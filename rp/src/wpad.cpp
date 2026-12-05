@@ -294,7 +294,7 @@ void WPADSetSamplingCallback(Cpu& c) {
 }
 void WPADProbe(Cpu& c) {  // (chan, s32* type) -> error
     const bool on = here(c.r[3]);
-    if (c.r[4]) rt::poke32(c.r[4], on ? g_ch[c.r[3]].dev : kDevNotFound);
+    if (c.r[4]) rt::poke32(c.r[4], on ? uint32_t{g_ch[c.r[3]].dev} : uint32_t{kDevNotFound});
     c.r[3] = on ? kErrNone : kErrNoController;
 }
 void WPADDisconnect(Cpu& c) { c.r[3] = here(c.r[3]) ? kErrNone : kErrNoController; }  // (the player's controller stays: so does the remote)

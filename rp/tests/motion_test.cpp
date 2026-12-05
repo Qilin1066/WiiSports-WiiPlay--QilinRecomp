@@ -119,7 +119,7 @@ void test_pointer() {
                 const Pose p = aim(x, y, roll, k.sensor_height);
                 int16_t c[3];
                 accelerometer(p, {}, kAccOneG, c);
-                double hx, hy, px, py, ox, oy;
+                double hx = 0, hy = 0, px = 0, py = 0, ox = 0, oy = 0;
                 ++tried;
                 if (!Kpad::acc_horizon(Kpad::acc(c, kAccOneG), hx, hy) || !k.read(camera(p), hx, hy, px, py, ox, oy)) {
                     std::printf("  not read: twist %.2f at (%.2f, %.2f)\n", roll, x, y);
@@ -142,7 +142,7 @@ void test_pointer() {
         const Pose p = aim(0, 0, 0.6, k.sensor_height);
         int16_t c[3];
         accelerometer(p, {}, kAccOneG, c);
-        double hx, hy, px, py, ox, oy;
+        double hx = 0, hy = 0, px = 0, py = 0, ox = 0, oy = 0;
         Kpad::acc_horizon(Kpad::acc(c, kAccOneG), hx, hy);
         check(k.read(camera(p), hx, hy, px, py, ox, oy) && near(std::atan2(oy, ox), 0.6, 0.02),
               "KPAD's horizon is the twist (right side down: positive)");
