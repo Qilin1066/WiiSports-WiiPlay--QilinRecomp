@@ -164,12 +164,15 @@ struct Display::Impl {
         uint64_t rumble_until = 0;
         uint32_t buttons = 0;
         float stick_x = 0, stick_y = 0;
+        PadState state;
+        std::vector<MotionReading> motion;  // since the last take_motion (the newest kept: a second's worth)
+        MotionReading pending;              // gathering: accelerometer and gyroscope come as separate events
         bool rumbling = false;
         bool pressed = false;  // a button seen since it was opened (said once; it has joined)
     };
     std::vector<Pad> pads;                // every controller, as opened
     unsigned stick_threshold = 50, trigger_threshold = 50, pointer_deadzone = 25, rumble_strength = 100;
-    std::array<std::string, 2> selected;
+    std::array<std::string, 4> selected;
     std::vector<std::string> joined;   // in the order each first had a button pressed
     bool log_input = false;    // RP_INPUT_LOG: every change of the buttons
     uint32_t logged = 0;
@@ -200,6 +203,11 @@ struct Display::Impl {
         }
         Pad entry;
         entry.pad = pad; entry.id = id; entry.key = key;
+        // Motion sensors (a DualSense or DualShock 4, a Switch Pro Controller, Joy-Cons, the
+        // iPad's game controllers that have them): on, for the Wii Remote's motion.
+        entry.state.motion = SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL) && SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) &&
+                             SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_ACCEL, true) && SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true);
+        if (entry.state.motion) say("controllers: its motion sensors are on");
         pads.push_back(std::move(entry));
         const char* name = SDL_GetGamepadName(pad);
         say("controllers: \"%s\" connected (press a button to check it)", name ? name : "a controller");
@@ -223,13 +231,14 @@ struct Display::Impl {
         }
     }
     Pad* pad_at(int place) {
-        if (place < 0 || place > 1) return nullptr;
+        if (place < 0 || place >= static_cast<int>(selected.size())) return nullptr;
         std::string key = selected[static_cast<size_t>(place)];
         if (key.empty()) {
-            int automatic = place == 1 && selected[0].empty() ? 1 : 0;
+            // The automatic places take the controllers that joined, in order, past those chosen.
+            int automatic = 0;
+            for (int p = 0; p < place; ++p) automatic += selected[static_cast<size_t>(p)].empty();
             for (const std::string& joined_key : joined) {
-                if ((!selected[0].empty() && joined_key == selected[0]) ||
-                    (!selected[1].empty() && joined_key == selected[1])) continue;
+                if (std::find(selected.begin(), selected.end(), joined_key) != selected.end()) continue;
                 if (automatic-- == 0) { key = joined_key; break; }
             }
         }
@@ -239,6 +248,7 @@ struct Display::Impl {
     }
 
     float stick_x = 0, stick_y = 0;
+    float wheel = 0;  // notches since take_wheel
     bool moved = false;
     float mouse_x = 0, mouse_y = 0;  // window pixels
     float pic_x = 0, pic_y = 0, pic_w = 1, pic_h = 1;  // the picture's place, last present
@@ -692,7 +702,22 @@ bool Display::poll() {
             set_fullscreen(!fullscreen());
             continue;
         }
+        if (e.type == SDL_EVENT_GAMEPAD_SENSOR_UPDATE) {
+            for (Impl::Pad& pad : d.pads) {
+                if (pad.id != e.gsensor.which) continue;
+                MotionReading& r = pad.pending;
+                if (e.gsensor.sensor == SDL_SENSOR_ACCEL) std::copy(e.gsensor.data, e.gsensor.data + 3, r.accel);
+                if (e.gsensor.sensor == SDL_SENSOR_GYRO) {  // (a reading is whole with its gyroscope's part)
+                    std::copy(e.gsensor.data, e.gsensor.data + 3, r.gyro);
+                    r.ns = e.gsensor.sensor_timestamp;
+                    if (pad.motion.size() >= 1000) pad.motion.erase(pad.motion.begin());
+                    pad.motion.push_back(r);
+                }
+            }
+            continue;
+        }
         if (d.hook && d.hook(&e)) continue;
+        if (e.type == SDL_EVENT_MOUSE_WHEEL) d.wheel += e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
         if (e.type == SDL_EVENT_MOUSE_MOTION) {
             const float density = SDL_GetWindowPixelDensity(d.window);
             d.mouse_x = e.motion.x * density;
@@ -702,7 +727,12 @@ bool Display::poll() {
     }
     if (!focused()) {
         d.buttons = 0; d.stick_x = d.stick_y = 0; d.moved = false;
-        for (Impl::Pad& pad : d.pads) { pad.buttons = pad.analog_held = 0; pad.stick_x = pad.stick_y = 0; }
+        for (Impl::Pad& pad : d.pads) {
+            pad.buttons = pad.analog_held = 0; pad.stick_x = pad.stick_y = 0;
+            pad.state = PadState{.motion = pad.state.motion};
+            pad.motion.clear();
+        }
+        d.wheel = 0;
         rumble(false);
         return true;
     }
@@ -737,13 +767,20 @@ bool Display::poll() {
         axis_button(-x, d.stick_threshold, kPadLeft); axis_button(x, d.stick_threshold, kPadRight);
         axis_button(-y, d.stick_threshold, kPadUp); axis_button(y, d.stick_threshold, kPadDown);
         pad.analog_held = analog;
+        pad.state.stick_buttons = analog & (kPadLeft | kPadRight | kPadUp | kPadDown) & ~held;
         held |= analog;
+        pad.state.left_x = pointer_axis(x, d.pointer_deadzone);
+        pad.state.left_y = -pointer_axis(y, d.pointer_deadzone);
+        pad.state.left_trigger = std::clamp(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) / 32767.0f, 0.0f, 1.0f);
+        pad.state.right_trigger = std::clamp(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) / 32767.0f, 0.0f, 1.0f);
         pad.stick_x = pointer_axis(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTX), d.pointer_deadzone);
         pad.stick_y = -pointer_axis(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTY), d.pointer_deadzone);
         // The right stick is whichever controller's is pushed furthest.
         if (pad.stick_x * pad.stick_x + pad.stick_y * pad.stick_y > d.stick_x * d.stick_x + d.stick_y * d.stick_y)
             d.stick_x = pad.stick_x, d.stick_y = pad.stick_y;
         pad.buttons = held;
+        pad.state.buttons = held;
+        pad.state.right_x = pad.stick_x, pad.state.right_y = pad.stick_y;
         b |= held;
         if (!pad.pressed && held) {
             pad.pressed = true;
@@ -751,7 +788,12 @@ bool Display::poll() {
             say("controllers: \"%s\" works (buttons 0x%x)", SDL_GetGamepadName(p) ? SDL_GetGamepadName(p) : "the controller", held);
         }
     }
-    if (SDL_GetMouseFocus() == d.window && (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_LMASK)) b |= kPadClick;
+    if (SDL_GetMouseFocus() == d.window) {
+        const SDL_MouseButtonFlags mouse = SDL_GetMouseState(nullptr, nullptr);
+        if (mouse & SDL_BUTTON_LMASK) b |= kPadClick;
+        if (mouse & SDL_BUTTON_RMASK) b |= kPadMouseRight;
+        if (mouse & SDL_BUTTON_MMASK) b |= kPadMouseMiddle;
+    }
     if (d.log_input && b != d.logged) say("input: buttons 0x%05x", b);
     d.logged = b;
     d.buttons = b;
@@ -798,9 +840,45 @@ std::vector<Display::Controller> Display::controllers() const {
     return out;
 }
 void Display::set_player_controllers(const std::string& first, const std::string& second) {
-    if (impl_->selected[0] == first && impl_->selected[1] == second) return;
+    set_player_controllers(std::array<std::string, 4>{first, second, "", ""});
+}
+void Display::set_player_controllers(const std::array<std::string, 4>& keys) {
+    if (impl_->selected == keys) return;
     rumble(false);
-    impl_->selected = {first, second};
+    impl_->selected = keys;
+}
+PadState Display::pad_state(int place) const {
+    if (place >= 0) {
+        const Impl::Pad* p = impl_->pad_at(place);
+        return p ? p->state : PadState{};
+    }
+    PadState all;
+    for (const Impl::Pad& pad : impl_->pads) {
+        const PadState& s = pad.state;
+        all.buttons |= s.buttons, all.stick_buttons |= s.stick_buttons, all.motion |= s.motion;
+        if (s.left_x * s.left_x + s.left_y * s.left_y > all.left_x * all.left_x + all.left_y * all.left_y) all.left_x = s.left_x, all.left_y = s.left_y;
+        if (s.right_x * s.right_x + s.right_y * s.right_y > all.right_x * all.right_x + all.right_y * all.right_y)
+            all.right_x = s.right_x, all.right_y = s.right_y;
+        all.left_trigger = std::max(all.left_trigger, s.left_trigger), all.right_trigger = std::max(all.right_trigger, s.right_trigger);
+    }
+    all.stick_buttons &= ~(all.buttons & ~all.stick_buttons);
+    return all;
+}
+std::vector<MotionReading> Display::take_motion(int place) {
+    Impl::Pad* p = place >= 0 ? impl_->pad_at(place) : nullptr;
+    if (place < 0)
+        for (Impl::Pad& pad : impl_->pads)
+            if (pad.state.motion) { p = &pad; break; }
+    std::vector<MotionReading> out;
+    if (p) out.swap(p->motion);
+    // (The others' are dropped: only one player reads each controller.)
+    if (place < 0) for (Impl::Pad& pad : impl_->pads) pad.motion.clear();
+    return out;
+}
+float Display::take_wheel() {
+    const float w = impl_->wheel;
+    impl_->wheel = 0;
+    return w;
 }
 void Display::reset_player_order() { rumble(false); impl_->joined.clear(); for (auto& pad : impl_->pads) pad.pressed = false; }
 bool Display::pad_connected(int place) const { return impl_->pad_at(place) != nullptr; }

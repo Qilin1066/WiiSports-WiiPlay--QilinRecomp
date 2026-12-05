@@ -16,6 +16,23 @@ enum PadButton : uint32_t {
     kPadLB = 1u << 12, kPadRB = 1u << 13,  // the shoulder buttons
     kPadLT = 1u << 14, kPadRT = 1u << 15,  // the triggers, past half way
     kPadL3 = 1u << 16, kPadR3 = 1u << 17,  // the sticks, pressed in
+    kPadMouseRight = 1u << 18, kPadMouseMiddle = 1u << 19,  // the mouse's other buttons
+};
+
+// One controller's state as of the last poll (Display::pad_state).
+struct PadState {
+    uint32_t buttons = 0;        // PadButton bits, the left stick past its threshold counting as the D-pad
+    uint32_t stick_buttons = 0;  // those of them the left stick alone presses (not the D-pad itself)
+    float left_x = 0, left_y = 0, right_x = 0, right_y = 0;  // -1 to 1, y up, dead zone removed
+    float left_trigger = 0, right_trigger = 0;               // 0 to 1
+    bool motion = false;         // it has an accelerometer and a gyroscope, both on
+};
+// A motion-sensing controller's reading (SDL's axes for a pad held in front of
+// you: x right, y out of its face, z towards the player): acceleration in
+// m/s^2 (gravity's included, away from the earth), turning in rad/s.
+struct MotionReading {
+    uint64_t ns = 0;  // when, by SDL's sensor clock
+    float accel[3] = {0, 0, 0}, gyro[3] = {0, 0, 0};
 };
 
 }  // namespace qilin::host

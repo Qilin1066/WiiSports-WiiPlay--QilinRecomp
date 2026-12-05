@@ -1,0 +1,230 @@
+// The Wii Remote as a body in space, and the raw data its sensors report:
+// the accelerometer's counts, the pointer camera's dots and the MotionPlus
+// gyroscope's counts, all from one pose that moves, so the three agree as on
+// the real remote (KPAD checks the camera's tilt against the accelerometer's,
+// and MotionPlus's sums against both). wpad.cpp turns a Sample into WPAD's
+// status structures; KPAD, lifted, does the rest as on the console.
+//
+// The world: x to the player's right, y towards the television, z up, in
+// metres; the sensor bar's two lights at (+-0.1, 0, 0). The remote's own axes,
+// as vectors in the world: r its right side, f where it points, u its face
+// (the buttons). Its pose q turns (1,0,0), (0,1,0), (0,0,1) into r, f, u.
+//
+// The hardware's numbers:
+//   accelerometer  X towards the remote's left, Y forward, Z out of the face,
+//                  counts of the force it feels other than gravity's pull
+//                  (at rest: 1 g up), 104 counts a g, zero point taken off
+//                  (WPAD reports it so); the Nunchuk's alike at 200 counts a g
+//   camera         1024 by 768, the view 2 * atan(0.383864) = 42 degrees across
+//                  (KPAD's own figure), square pixels; x grows to the right of
+//                  the picture, y downwards
+//   MotionPlus     three 14-bit counts about the remote's right (pitch: nose
+//                  up), down (yaw: nose right) and forward (roll: right side
+//                  down) axes, zero at 8192: 20 counts a degree a second in its
+//                  slow mode (to 400 degrees a second), 1200/5333 in its fast
+//                  mode, as the calibration wpad.cpp reports says
+// The signs are the games' own: KPAD's acceleration is (-X, -Z, Y), so its x
+// is the remote's right, y down, z forward; KMPLS turns its pose about those
+// same three axes by its pitch, yaw and roll (motion_test.cpp checks both).
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cmath>
+#include <cstdint>
+
+namespace wiiplay::motion {
+
+struct Vec3 {
+    double x = 0, y = 0, z = 0;
+    friend Vec3 operator+(Vec3 a, Vec3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+    friend Vec3 operator-(Vec3 a, Vec3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+    friend Vec3 operator*(Vec3 a, double s) { return {a.x * s, a.y * s, a.z * s}; }
+    friend Vec3 operator*(double s, Vec3 a) { return a * s; }
+    friend double dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+    friend Vec3 cross(Vec3 a, Vec3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+    double length() const { return std::sqrt(x * x + y * y + z * z); }
+};
+
+// A rotation, as a unit quaternion.
+struct Quat {
+    double w = 1, x = 0, y = 0, z = 0;
+    static Quat axis_angle(Vec3 axis, double angle);  // (axis: unit)
+    friend Quat operator*(Quat a, Quat b);
+    Quat conj() const { return {w, -x, -y, -z}; }
+    Vec3 rotate(Vec3 v) const;
+    Quat normalized() const;
+    // The rotation vector (axis times angle, the shorter way round).
+    Vec3 log() const;
+    static Quat exp(Vec3 rotation);
+};
+
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kGravity = 9.80665;  // m/s^2 a g
+constexpr double kSampleHz = 200;     // the remote's reports a second
+
+// ---- the hardware's numbers
+constexpr int kAccOneG = 104, kNunchukOneG = 200;
+constexpr int kAccMin = -512, kAccMax = 511;  // 10 bits about the zero point
+constexpr double kCameraTan = 0.383864;       // tan(21 degrees): the camera's half width
+constexpr double kFocal = 512.0 / kCameraTan; // in pixels
+constexpr double kLedHalfSeparation = 0.1;
+constexpr double kRestDistance = 2.0;          // the player from the sensor bar, metres
+constexpr int kGyroZero = 8192, kGyroMax = 16383;
+constexpr double kGyroSlowCounts = 20.0;              // a degree a second
+constexpr double kGyroFastCounts = 5333.0 / 1200.0;
+constexpr double kGyroSlowLimit = 400.0;              // degrees a second
+// The calibration wpad.cpp reports (WPADMplsCalibration: zero, scale per
+// axis; `degrees` a second make `scale` counts): fast mode, slow mode.
+constexpr float kGyroFastScale = 5333.0f, kGyroSlowScale = 5400.0f;
+constexpr int kGyroFastDegrees = 1200, kGyroSlowDegrees = 270;
+
+struct Dot {
+    uint16_t x = 0, y = 0;
+    uint8_t size = 0;  // 0: no object
+};
+
+// One report's raw data.
+struct Sample {
+    int16_t acc[3] = {0, 0, kAccOneG};     // X Y Z
+    std::array<Dot, 4> dots{};
+    int16_t nunchuk_acc[3] = {0, 0, kNunchukOneG};
+    int8_t stick[2] = {0, 0};
+    uint16_t gyro[3] = {kGyroZero, kGyroZero, kGyroZero};  // pitch, yaw, roll
+    bool gyro_slow[3] = {true, true, true};
+};
+
+struct Pose {
+    Quat q;                                 // body to world
+    Vec3 pos{0, -kRestDistance, 0};
+    Vec3 right() const { return q.rotate({1, 0, 0}); }
+    Vec3 forward() const { return q.rotate({0, 1, 0}); }
+    Vec3 up() const { return q.rotate({0, 0, 1}); }
+};
+
+// ---- the sensors, for a pose
+// The camera's view of the sensor bar's lights.
+std::array<Dot, 4> camera(const Pose& p);
+// The accelerometer's counts for an acceleration (world, m/s^2), gravity's included.
+void accelerometer(const Pose& p, Vec3 accel, int one_g, int16_t out[3]);
+// The same from a force already in the remote's own axes (r, f, u; in g, gravity's included).
+void accelerometer_body(Vec3 force_g, int one_g, int16_t out[3]);
+// MotionPlus's counts for an angular velocity in the remote's own axes (r, f, u; rad/s,
+// right-handed).
+void gyroscope(Vec3 body_rate, uint16_t out[3], bool slow[3]);
+
+// ---- WPAD's status structures (WPADRead), big-endian as the guest reads
+// them: buttons (+0), acceleration X, Y, Z (+2), four camera objects of 8
+// bytes (+8: x, y, size, trace id), the device type (+0x28) and an error
+// (+0x29); after it, by the data format: the Nunchuk's (+0x2A: acceleration,
+// +0x30: stick), and MotionPlus's (2009's format 16; +0x36: status, +0x38:
+// pitch, yaw, roll).
+struct StatusInfo {
+    uint32_t format = 0;        // WPAD's data format (0-2 the remote, 3-5 with a Nunchuk, 9 extended, 16 MotionPlus)
+    uint8_t dev = 0;            // the device type reported
+    uint16_t buttons = 0;       // the remote's, and the Nunchuk's C (0x4000) and Z (0x2000)
+    bool camera = false;        // the camera on
+    bool nunchuk = false;       // a Nunchuk plugged in
+    bool through = false;       // MotionPlus passing the Nunchuk's data through (mode 5)
+    bool sdk_2009 = false;      // MotionPlus's format known
+    bool present = true;        // false: no remote (error -1, nothing else)
+};
+constexpr size_t kStatusMax = 0x5A;
+constexpr uint8_t kMplsDataValid = 0x80, kMplsExtensionValid = 0x40, kMplsYawSlow = 0x08, kMplsPitchSlow = 0x04,
+                  kMplsRollSlow = 0x02, kMplsExtensionConnected = 0x01;
+// Writes the status for a sample into `out` (kStatusMax bytes); the size the format has.
+size_t pack_status(const StatusInfo& info, const Sample& s, uint8_t* out);
+
+// ---- the pointer: KPAD's view of the dots
+// Where KPAD puts the middle of the two lights in its own units (x right, y
+// down, 2/1024 a pixel, 0 at the picture's middle) for a pose, and the
+// pointer position it works out from that (KPADStatus pos: x right, y down,
+// -1 to 1 about the screen) with its sensor height (+0.2 with the bar below
+// the screen, -0.2 above). False if either light is out of view.
+bool dots_centre(const Pose& p, double& cx, double& cy);
+double pointer_scale(double sensor_height);
+// The pose (at the rest position) whose dots put KPAD's pointer at (x, y),
+// turned `roll` radians about where it points (right side down for more).
+Pose aim(double x, double y, double roll, double sensor_height);
+// Held sideways, like a NES pad: pointing left, the buttons up, the 1 and 2
+// end on the right; `roll` turns it like a steering wheel (clockwise, the
+// right end down, for more).
+Pose sideways(double roll);
+
+// ---- movement
+// What a hand does now and then: a stroke drawn by the remote over a
+// fraction of a second, from its rest pose and back to it. A swing or a
+// thrust can be wound up first (drawn back, slowly, as long as its control
+// is held: a backswing, a cue drawn back) and strikes when let go; a tap
+// strikes at once, from rest.
+enum class Gesture : uint8_t {
+    none,
+    swing,    // an arc about a pivot behind the hand, in the direction given (tennis, bat, golf, sword, bowling)
+    thrust,   // a straight push where it points (punch, cue, stab)
+    flick,    // a quick tip of the nose up and back (fishing pull, a jump)
+    shake,    // shaken side to side
+};
+struct GestureCommand {
+    Gesture kind = Gesture::none;
+    double dir_x = 0, dir_y = 0;  // swing: the direction it moves, in the screen's plane (x right, y up)
+    double strength = 1;          // 0 to 1: slow to as fast as a player swings
+    double wound = 0;             // 0 to 1: how far it was drawn back before the stroke
+};
+constexpr double kWindSeconds = 0.35;  // to draw all the way back
+
+// Where a gesture has the remote at time t (seconds since it began), as an
+// offset from the rest pose: a rotation (world) about the hand and a move.
+// Done once it has run its length. wound_at: drawn back that far (0 to 1).
+struct Offset {
+    Quat turn;
+    Vec3 move;
+};
+double gesture_length(const GestureCommand& g);
+Offset gesture_at(const GestureCommand& g, Vec3 rest_forward, double t);
+Offset wound_at(const GestureCommand& g, Vec3 rest_forward, double wound);
+
+// One remote (or Nunchuk) through time: each step, a target pose (from the
+// pointer, the twist and the hold) and the gestures under way, followed
+// closely enough to look like a hand (a few milliseconds' smoothing, so a
+// jump of the mouse is a fast turn, not an infinite one); the sensors' data
+// worked out from the poses it takes: acceleration from its path, angular
+// velocity from its turns.
+class Body {
+public:
+    // A real controller's motion (SDL's sensors, in the remote's own axes):
+    // its acceleration in g and its turning in rad/s, used for this step in
+    // place of what the path gives (gestures still add theirs).
+    struct Real {
+        bool present = false;
+        Vec3 force_g, rate;
+    };
+    // Draw back for `g` (a swing or a thrust) while its control is held: call
+    // every step with how long it has been held. strike() lets it go.
+    void wind(const GestureCommand& g, double held);
+    // Strike now: from as far as it was wound for that gesture, else from rest.
+    void strike(GestureCommand g);
+    // Let a drawn-back stroke go without striking (back to rest at once).
+    void unwind() { wind_ = {}; }
+    bool busy() const { return gesture_.kind != Gesture::none || wind_.kind != Gesture::none; }
+    // Advance by one report (1/200 s) towards `target`; the pose it has now.
+    const Pose& step(const Pose& target, const Real& real);
+    // The sensors for the pose reached: acceleration (g, the remote's axes,
+    // gravity's included) and angular velocity (rad/s, the remote's axes).
+    Vec3 force_g() const { return force_; }
+    Vec3 rate() const { return rate_; }
+    const Pose& pose() const { return pose_; }
+    void reset(const Pose& p);
+
+private:
+    Pose base_, pose_;
+    Vec3 prev_pos_[2];
+    Quat prev_q_;
+    bool primed_ = false;
+    int history_ = 0;
+    GestureCommand gesture_, wind_;
+    double gesture_t_ = 0;
+    Offset prev_off_;
+    Vec3 force_{0, 0, 1}, rate_;
+};
+
+}  // namespace wiiplay::motion

@@ -486,7 +486,8 @@ endif()
 set(rp_runtime_sources rp/src/save_history.cpp rp/src/main.cpp rp/src/boot.cpp rp/src/os.cpp rp/src/nwc24.cpp rp/src/dvd.cpp rp/src/vi.cpp
     rp/src/threads.cpp rp/src/sc.cpp rp/src/gpu.cpp rp/src/video.cpp rp/src/wpad.cpp rp/src/nand.cpp rp/src/hw.cpp rp/src/dsp.cpp
     rp/src/ax.cpp rp/src/recorder.cpp rp/src/hud.cpp rp/src/enhance.cpp rp/src/interp.cpp rp/src/mtxtag.cpp rp/src/texture.cpp
-    rp/src/renderer.cpp rp/src/settings.cpp rp/src/restart.cpp rp/src/profile.cpp rp/src/menu.cpp rp/src/priority.cpp)
+    rp/src/renderer.cpp rp/src/settings.cpp rp/src/restart.cpp rp/src/profile.cpp rp/src/menu.cpp rp/src/priority.cpp
+    rp/src/motion.cpp rp/src/controls.cpp)
 # The games' descriptions (game.hpp): data only, in the runtime and in the tests.
 set(rp_game_descriptions rp/games/RSPE01.cpp rp/games/RHAE01.cpp rp/games/RZTE01.cpp)
 # The games: program name, the name of its description in wiiplay::games, its
@@ -645,6 +646,13 @@ target_include_directories(rp_audio_dma_test PRIVATE rp/src)
 target_link_libraries(rp_audio_dma_test PRIVATE qilin_rt qilin_warnings)
 qilin_tool(rp_audio_dma_test)
 add_test(NAME rp_audio_dma_test COMMAND rp_audio_dma_test)
+
+# The Wii Remote's emulated sensors against KPAD's and KMPLS's math (motion.hpp).
+add_executable(rp_motion_test rp/tests/motion_test.cpp rp/src/motion.cpp)
+target_include_directories(rp_motion_test PRIVATE rp/src)
+target_link_libraries(rp_motion_test PRIVATE qilin_warnings)
+qilin_tool(rp_motion_test)
+add_test(NAME rp_motion_test COMMAND rp_motion_test)
 
 add_executable(qilin_analog_test host/tests/analog_test.cpp)
 target_include_directories(qilin_analog_test PRIVATE host/include)

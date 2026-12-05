@@ -20,13 +20,20 @@
 
 namespace wiiplay {
 
-// The Wii Remote's buttons, held sideways, as the player sees them: up is
-// the player's up (the remote's cross pad turned a quarter, wpad.cpp).
+// What the player can do with a Wii Remote (controls.cpp): its buttons (the
+// cross pad as the player sees it: held sideways, the remote's own is turned
+// a quarter), a Nunchuk's, the strokes made with them (motion.hpp: swings,
+// thrusts, a flick, a shake) and the twist; holding it sideways, and
+// pointing it back at the middle.
 enum Control : unsigned {
-    kCtlUp, kCtlDown, kCtlLeft, kCtlRight, kCtlOne, kCtlTwo, kCtlA, kCtlPlus, kCtlMinus, kCtlHome, kControlCount
+    kCtlUp, kCtlDown, kCtlLeft, kCtlRight, kCtlOne, kCtlTwo, kCtlA, kCtlPlus, kCtlMinus, kCtlHome,
+    kCtlB, kCtlC, kCtlZ, kCtlStickUp, kCtlStickDown, kCtlStickLeft, kCtlStickRight,
+    kCtlSwingLeft, kCtlSwingRight, kCtlSwingUp, kCtlSwingDown, kCtlThrust, kCtlNunchukThrust, kCtlFlick, kCtlShake,
+    kCtlTwistLeft, kCtlTwistRight, kCtlSideways, kCtlRecentre,
+    kControlCount
 };
 const char* control_name(Control c);   // as the file names it: "one"
-const char* control_label(Control c);  // as the menu shows it: "1 (left punch)"
+const char* control_label(Control c);  // as the menu shows it: "1"
 
 // One input that presses a control.
 struct Binding {
@@ -35,8 +42,9 @@ struct Binding {
     std::string key;   // kKey: the key's name, as SDL names keys ("X", "Space", "Left")
     bool operator==(const Binding& o) const { return kind == o.kind && pad == o.pad && key == o.key; }
 };
-// As the file writes it ("pad:A", "key:Space", "mouse"), and as the menu
-// shows it ("Pad A", "Space", "Mouse").
+// As the file writes it ("pad:A", "key:Space", "mouse", "mouse:right"), and
+// as the menu shows it ("Pad A", "Space", "Mouse", "Mouse right"). A mouse
+// binding's `pad` is 0 for its left button, else kPadMouseRight or kPadMouseMiddle.
 std::string binding_text(const Binding& b);
 std::string binding_label(const Binding& b);
 // The pad buttons that can be bound, by the file's names.
@@ -81,7 +89,7 @@ struct Settings {
     bool texture_dump = false;        // texture packs: every texture the game draws saved to textures/dump in the data folder
     bool texture_load = true;         // ... the replacements in textures/load drawn in their place
     // [controls]
-    std::string controller1, controller2;  // device identity; empty: automatic assignment
+    std::string controller1, controller2, controller3, controller4;  // device identity; empty: automatic assignment
     unsigned stick_threshold = 50, trigger_threshold = 50, pointer_deadzone = 25, rumble_strength = 100;
     unsigned volume = 100;
     bool mute_unfocused = false;
@@ -89,7 +97,13 @@ struct Settings {
     // A second player's Wii Remote (Head-to-Head): 0 none, every controller plays the first remote;
     // 1 the second controller to have a button pressed, the first playing the first remote with the
     // keyboard and mouse; 2 the first controller, player one on the keyboard and mouse alone.
+    // With 1 or 2, players three and four too: the next controllers to join.
     unsigned second_player = 0;
+    // A Nunchuk in each Wii Remote: 0 the game's usual (Wii Sports and Resort:
+    // yes, for Boxing and Resort's Archery, Cycling, ...; Wii Play: no), 1 always, 2 never.
+    unsigned nunchuk = 0;
+    // A controller with motion sensors moves its Wii Remote (and points with it).
+    bool motion_controls = true;
     bool speaker = true;  // the Wii Remote speaker's sounds, from the PC's speakers
     std::vector<Binding> controls[kControlCount];
     // [console]: what the game reads as the Wii's own settings

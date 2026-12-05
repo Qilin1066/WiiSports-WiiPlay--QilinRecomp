@@ -18,11 +18,17 @@ namespace host = qilin::host;
 
 namespace {
 
-constexpr const char* kControlNames[kControlCount] = {"up", "down", "left", "right", "one",
-                                                      "two", "a", "plus", "minus", "home"};
+constexpr const char* kControlNames[kControlCount] = {
+    "up", "down", "left", "right", "one", "two", "a", "plus", "minus", "home",
+    "b", "c", "z", "stick_up", "stick_down", "stick_left", "stick_right",
+    "swing_left", "swing_right", "swing_up", "swing_down", "thrust", "nunchuk_thrust", "flick", "shake",
+    "twist_left", "twist_right", "sideways", "recentre"};
 constexpr const char* kControlLabels[kControlCount] = {
-    "Up (block)", "Down (duck)", "Left (dodge)", "Right (dodge)", "1 (left punch)",
-    "2 (right punch)", "A (Star Punch, OK)", "+ (pause)", "- (back)", "Home"};
+    "Up", "Down", "Left", "Right", "1", "2", "A", "+", "-", "Home",
+    "B (trigger)", "Nunchuk C", "Nunchuk Z", "Nunchuk stick up", "Nunchuk stick down", "Nunchuk stick left", "Nunchuk stick right",
+    "Swing left", "Swing right", "Swing up (bowl, underhand)", "Swing down (overhead)", "Thrust (punch, cue)",
+    "Nunchuk thrust (left punch)", "Flick up (pull, jump)", "Shake", "Twist left", "Twist right",
+    "Hold sideways (switch)", "Point at the middle"};
 struct PadName {
     const char* name;   // in the file
     const char* label;  // in the menu
@@ -51,8 +57,8 @@ std::string lower(std::string s) {
 bool parse_binding(const std::string& text, Binding& b, std::string& why) {
     const std::string t = trim(text);
     const std::string l = lower(t);
-    if (l == "mouse") {
-        b = {Binding::kMouse, 0, {}};
+    if (l == "mouse" || l == "mouse:left" || l == "mouse:right" || l == "mouse:middle") {
+        b = {Binding::kMouse, l == "mouse:right" ? host::kPadMouseRight : l == "mouse:middle" ? host::kPadMouseMiddle : 0u, {}};
         return true;
     }
     const size_t colon = t.find(':');
@@ -116,7 +122,7 @@ bool key_reserved(const std::string& name) {
 
 std::string binding_text(const Binding& b) {
     switch (b.kind) {
-        case Binding::kMouse: return "mouse";
+        case Binding::kMouse: return b.pad == host::kPadMouseRight ? "mouse:right" : b.pad == host::kPadMouseMiddle ? "mouse:middle" : "mouse";
         case Binding::kKey: return "key:" + b.key;
         case Binding::kPad:
             if (const char* n = pad_button_name(b.pad)) return std::string("pad:") + n;
@@ -126,7 +132,7 @@ std::string binding_text(const Binding& b) {
 
 std::string binding_label(const Binding& b) {
     switch (b.kind) {
-        case Binding::kMouse: return "Mouse";
+        case Binding::kMouse: return b.pad == host::kPadMouseRight ? "Mouse right" : b.pad == host::kPadMouseMiddle ? "Mouse middle" : "Mouse";
         case Binding::kKey: return b.key;
         case Binding::kPad:
             for (const PadName& p : kPadNames)
@@ -141,12 +147,31 @@ Settings default_settings() {
     s.controls[kCtlDown] = {pad(host::kPadDown), key("Down")};
     s.controls[kCtlLeft] = {pad(host::kPadLeft), key("Left")};
     s.controls[kCtlRight] = {pad(host::kPadRight), key("Right")};
-    s.controls[kCtlOne] = {pad(host::kPadB), key("Z")};
-    s.controls[kCtlTwo] = {pad(host::kPadA), key("X")};
-    s.controls[kCtlA] = {pad(host::kPadX), pad(host::kPadY), {Binding::kMouse, 0, {}}, key("C"), key("Space")};
+    s.controls[kCtlOne] = {pad(host::kPadX), key("1")};
+    s.controls[kCtlTwo] = {pad(host::kPadY), key("2")};
+    s.controls[kCtlA] = {pad(host::kPadA), {Binding::kMouse, 0, {}}, key("Space")};
     s.controls[kCtlPlus] = {pad(host::kPadStart), key("Return")};
     s.controls[kCtlMinus] = {pad(host::kPadBack), key("Backspace")};
     s.controls[kCtlHome] = {pad(host::kPadGuide), key("H")};
+    s.controls[kCtlB] = {pad(host::kPadB), {Binding::kMouse, host::kPadMouseRight, {}}, key("Left Shift")};
+    s.controls[kCtlC] = {pad(host::kPadLB), key("C")};
+    s.controls[kCtlZ] = {pad(host::kPadRB), key("Z")};
+    s.controls[kCtlStickUp] = {key("W")};
+    s.controls[kCtlStickDown] = {key("S")};
+    s.controls[kCtlStickLeft] = {key("A")};
+    s.controls[kCtlStickRight] = {key("D")};
+    s.controls[kCtlSwingLeft] = {key("J")};
+    s.controls[kCtlSwingRight] = {key("L")};
+    s.controls[kCtlSwingUp] = {key("I")};
+    s.controls[kCtlSwingDown] = {key("K")};
+    s.controls[kCtlThrust] = {pad(host::kPadR3), key("U")};
+    s.controls[kCtlNunchukThrust] = {pad(host::kPadL3), key("O")};
+    s.controls[kCtlFlick] = {key("Y")};
+    s.controls[kCtlShake] = {key("G")};
+    s.controls[kCtlTwistLeft] = {pad(host::kPadLT), key("Q")};
+    s.controls[kCtlTwistRight] = {pad(host::kPadRT), key("E")};
+    s.controls[kCtlSideways] = {key("Tab")};
+    s.controls[kCtlRecentre] = {{Binding::kMouse, host::kPadMouseMiddle, {}}, key("R")};
     return s;
 }
 
@@ -366,6 +391,16 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         // [controls]
         if (name == "controller1") { s.controller1 = value; return true; }
         if (name == "controller2") { s.controller2 = value; return true; }
+        if (name == "controller3") { s.controller3 = value; return true; }
+        if (name == "controller4") { s.controller4 = value; return true; }
+        if (name == "motion_controls") { if (!boolean(s.motion_controls)) return false; return true; }
+        if (name == "nunchuk") {
+            if (v == "game") s.nunchuk = 0;
+            else if (v == "always") s.nunchuk = 1;
+            else if (v == "never") s.nunchuk = 2;
+            else return fail("nunchuk is game, always or never");
+            return true;
+        }
         if (name == "stick_threshold") { if (!number(s.stick_threshold, 5, 95)) return false; return true; }
         if (name == "trigger_threshold") { if (!number(s.trigger_threshold, 5, 95)) return false; return true; }
         if (name == "pointer_deadzone") { if (!number(s.pointer_deadzone, 0, 95)) return false; return true; }
@@ -390,7 +425,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         unsigned c = 0;
         while (c < kControlCount && name != kControlNames[c]) ++c;
         if (c == kControlCount)
-            return fail("'" + name + "' isn't a Wii Remote button (up down left right one two a plus minus home), rumble, speaker or second_player");
+            return fail("'" + name + "' isn't a Wii Remote button or stroke (up down left right one two a b plus minus home, c z, stick_..., swing_..., thrust, flick, shake, twist_..., sideways, recentre) or a setting of [controls]");
         std::vector<Binding> list;  // (built aside and moved in whole: a bad item leaves the control as it was)
         std::istringstream items(value);
         for (std::string item; std::getline(items, item, ',');) {
@@ -410,10 +445,16 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             if (!line.empty() && line.front() == '[') section = "?";
         }
     }
-    if (!s.controller1.empty() && s.controller1 == s.controller2) {
-        errors.push_back("player one and player two cannot use the same explicit controller");
-        if (!keep_going) return false;
-        s.controller2.clear();  // (the second: automatic)
+    {
+        std::string* chosen[4] = {&s.controller1, &s.controller2, &s.controller3, &s.controller4};
+        for (int i = 1; i < 4; ++i)
+            for (int j = 0; j < i; ++j)
+                if (!chosen[i]->empty() && *chosen[i] == *chosen[j]) {
+                    errors.push_back(i == 1 ? "player one and player two cannot use the same explicit controller"
+                                            : "two players cannot use the same explicit controller");
+                    if (!keep_going) return false;
+                    chosen[i]->clear();  // (that one: automatic)
+                }
     }
     out = std::move(s);
     return errors.empty();
@@ -520,6 +561,8 @@ std::string settings_text(const Settings& s) {
         "# Preferred device identities selected in the menu; empty: automatic.\n"
         "controller1 = " + q(s.controller1) + "\n"
         "controller2 = " + q(s.controller2) + "\n"
+        "controller3 = " + q(s.controller3) + "\n"
+        "controller4 = " + q(s.controller4) + "\n"
         "# Press thresholds, 5-95 percent. Release is 5 points lower to resist jitter.\n"
         "stick_threshold = " + std::to_string(s.stick_threshold) + "\n"
         "trigger_threshold = " + std::to_string(s.trigger_threshold) + "\n"
@@ -539,15 +582,24 @@ std::string settings_text(const Settings& s) {
         "#                      the keyboard and mouse), the next one the second\n"
         "#   first controller   player one has the keyboard and mouse, the controller is the second Wii Remote\n"
         "second_player = " + std::string(s.second_player == 1 ? "second controller" : s.second_player == 2 ? "first controller" : "off") + "\n"
-        "# The Wii Remote held sideways, buttons only. Each of its buttons takes a list of inputs, separated by\n"
-        "# commas; an empty list leaves it unused. The settings menu's Controls page sets them by pressing them.\n"
+        "#                      (players three and four: the next controllers to have a button pressed)\n"
+        "# A Nunchuk in each Wii Remote: game (Wii Sports and Wii Sports Resort: yes; Wii Play: no), always, never.\n"
+        "nunchuk = " + std::string(s.nunchuk == 1 ? "always" : s.nunchuk == 2 ? "never" : "game") + "\n"
+        "# A controller with motion sensors (DualSense, DualShock 4, Switch Pro, Joy-Con) is the Wii Remote's\n"
+        "# accelerometer and MotionPlus, and points by turning it.\n"
+        "motion_controls = " + b(s.motion_controls) + "\n"
+        "# The Wii Remote. Each of its controls takes a list of inputs, separated by commas; an empty list leaves\n"
+        "# it unused. The settings menu's Controls page sets them by pressing them.\n"
         "#   pad:<button>  a gamepad's button by an Xbox pad's names: Up Down Left Right A B X Y Start Back Guide\n"
-        "#                 LB RB LT RT L3 R3 (the left stick counts as Up/Down/Left/Right past half way)\n"
+        "#                 LB RB LT RT L3 R3 (the left stick counts as Up/Down/Left/Right past half way, unless\n"
+        "#                 there's a Nunchuk: then it is the Nunchuk's stick)\n"
         "#   key:<name>    a key, as SDL names it: A-Z, 0-9, Up, Down, Left, Right, Space, Return, Backspace,\n"
         "#                 Tab, Left Shift, Right Ctrl, F2 ... (not Escape, F1, F3, F9 or F11: they're the program's)\n"
-        "#   mouse         the mouse's left button\n"
-        "# up/down/left/right are the player's directions (dodge, duck, block). one and two punch left and right;\n"
-        "# a is the Star Punch, and the menus' OK. The pointer follows the mouse and the right stick.\n";
+        "#   mouse         the mouse's left button; mouse:right, mouse:middle the others\n"
+        "# The pointer follows the mouse and the right stick (and a motion controller's turning); a quick flick of\n"
+        "# the right stick swings that way. The swings, thrusts and the flick draw back while held and strike when\n"
+        "# let go; the mouse wheel and the triggers twist it. up/down/left/right are the cross pad as the player\n"
+        "# sees it: held sideways (Charge!, Resort's Wakeboarding), up is the remote's right.\n";
     for (unsigned c = 0; c < kControlCount; ++c) {
         t += kControlNames[c];
         t += " =";
