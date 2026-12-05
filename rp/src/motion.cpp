@@ -1,0 +1,324 @@
+#include "motion.hpp"
+
+#include <algorithm>
+
+namespace wiiplay::motion {
+
+Quat Quat::axis_angle(Vec3 a, double angle) {
+    const double s = std::sin(angle / 2);
+    return {std::cos(angle / 2), a.x * s, a.y * s, a.z * s};
+}
+Quat operator*(Quat a, Quat b) {
+    return {a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z, a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+            a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x, a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w};
+}
+Vec3 Quat::rotate(Vec3 v) const {
+    const Vec3 u{x, y, z};
+    const Vec3 t = 2.0 * cross(u, v);
+    return v + w * t + cross(u, t);
+}
+Quat Quat::normalized() const {
+    const double n = std::sqrt(w * w + x * x + y * y + z * z);
+    return n > 0 ? Quat{w / n, x / n, y / n, z / n} : Quat{};
+}
+Vec3 Quat::log() const {
+    Quat q = normalized();
+    if (q.w < 0) q = {-q.w, -q.x, -q.y, -q.z};
+    const double s = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z);
+    if (s < 1e-12) return {2 * q.x, 2 * q.y, 2 * q.z};
+    const double angle = 2 * std::atan2(s, q.w);
+    return Vec3{q.x, q.y, q.z} * (angle / s);
+}
+Quat Quat::exp(Vec3 r) {
+    const double angle = r.length();
+    if (angle < 1e-12) return Quat{1, r.x / 2, r.y / 2, r.z / 2}.normalized();
+    return axis_angle(r * (1 / angle), angle);
+}
+
+namespace {
+
+int16_t counts(double g, int one_g) {
+    return static_cast<int16_t>(std::clamp<long>(std::lround(g * one_g), kAccMin, kAccMax));
+}
+
+// The two lights in the camera's picture, in pixels (unrounded); false when one is behind it.
+bool project(const Pose& p, double px[2], double py[2]) {
+    const Vec3 r = p.right(), f = p.forward(), u = p.up();
+    for (int i = 0; i < 2; ++i) {
+        const Vec3 d = Vec3{i == 0 ? -kLedHalfSeparation : kLedHalfSeparation, 0, 0} - p.pos;
+        const double depth = dot(d, f);
+        if (depth <= 0.05) return false;
+        // KPAD's units put the picture's middle half a pixel in (1023/1024, 767/1024): so does the lens.
+        px[i] = 511.5 + kFocal * dot(d, r) / depth;
+        py[i] = 383.5 - kFocal * dot(d, u) / depth;
+    }
+    return true;
+}
+
+// A smooth step from 0 to 1 (zero speed and acceleration at both ends: a hand's stroke).
+double smooth(double t) {
+    t = std::clamp(t, 0.0, 1.0);
+    return t * t * t * (10 + t * (-15 + 6 * t));
+}
+
+constexpr double kDeg = kPi / 180;
+
+}  // namespace
+
+std::array<Dot, 4> camera(const Pose& p) {
+    std::array<Dot, 4> dots{};
+    double px[2], py[2];
+    if (!project(p, px, py)) return dots;
+    for (int i = 0; i < 2; ++i) {
+        const long x = std::lround(px[i]), y = std::lround(py[i]);
+        if (x < 0 || x > 1023 || y < 0 || y > 767) continue;
+        // A light's size shrinks with distance (about 2 pixels at the usual 2 m).
+        const double depth = dot(Vec3{i == 0 ? -kLedHalfSeparation : kLedHalfSeparation, 0, 0} - p.pos, p.forward());
+        dots[static_cast<size_t>(i)] = {static_cast<uint16_t>(x), static_cast<uint16_t>(y),
+                                        static_cast<uint8_t>(std::clamp<long>(std::lround(4.0 / depth), 1, 15))};
+    }
+    return dots;
+}
+
+void accelerometer_body(Vec3 force_g, int one_g, int16_t out[3]) {
+    out[0] = counts(-force_g.x, one_g);  // X: the remote's left
+    out[1] = counts(force_g.y, one_g);
+    out[2] = counts(force_g.z, one_g);
+}
+
+void accelerometer(const Pose& p, Vec3 accel, int one_g, int16_t out[3]) {
+    const Vec3 force = accel * (1 / kGravity) + Vec3{0, 0, 1};  // what it feels: the push holding it up, and its acceleration
+    accelerometer_body({dot(force, p.right()), dot(force, p.forward()), dot(force, p.up())}, one_g, out);
+}
+
+void gyroscope(Vec3 rate, uint16_t out[3], bool slow[3]) {
+    // KMPLS's pitch, yaw and roll: about the remote's right, down and forward axes.
+    const double deg[3] = {rate.x / kDeg, -rate.z / kDeg, rate.y / kDeg};
+    for (int i = 0; i < 3; ++i) {
+        slow[i] = std::fabs(deg[i]) < kGyroSlowLimit;
+        const long v = std::lround(kGyroZero + deg[i] * (slow[i] ? kGyroSlowCounts : kGyroFastCounts));
+        out[i] = static_cast<uint16_t>(std::clamp<long>(v, 0, kGyroMax));
+    }
+}
+
+bool dots_centre(const Pose& p, double& cx, double& cy) {
+    const std::array<Dot, 4> d = camera(p);
+    if (!d[0].size || !d[1].size) return false;
+    // As KPAD reads them: (pixel * 2 - 1023) / 1024 across, (pixel * 2 - 767) / 1024 down.
+    cx = ((d[0].x + d[1].x) - 1023.0) / 1024.0;
+    cy = ((d[0].y + d[1].y) - 767.0) / 1024.0;
+    return true;
+}
+
+double pointer_scale(double sensor_height) {
+    // KPAD's: the picture's half diagonal over the nearer edge from the aiming point.
+    const double sx = 1.0, sy = 768.0 / 1024.0;
+    const double edge = std::min(sx, sy - std::fabs(sensor_height));
+    return std::sqrt(sx * sx + sy * sy) / edge;
+}
+
+Pose aim(double x, double y, double roll, double sensor_height) {
+    // Wanted: the lights' middle where KPAD reads (x, y) from it (with no twist, the pointer is the
+    // sensor height's point less the middle, scaled). Found by Newton's method on the turn left or
+    // right and up or down, from the angles a pinhole camera gives.
+    const double scale = pointer_scale(sensor_height);
+    const double want_x = -x / scale, want_y = sensor_height - y / scale;
+    const auto pose_of = [](double yaw, double pitch) {
+        Pose p;
+        p.q = Quat::axis_angle({0, 0, -1}, yaw) * Quat::axis_angle({1, 0, 0}, pitch);
+        return p;
+    };
+    double yaw = std::atan(-want_x * kCameraTan), pitch = std::atan(want_y * kCameraTan) + std::atan2(0.0, kRestDistance);
+    for (int i = 0; i < 6; ++i) {
+        double cx, cy, ax, ay, bx, by;
+        constexpr double h = 1e-5;
+        const auto centre = [&](double yw, double pt, double& ox, double& oy) {
+            const Pose p = pose_of(yw, pt);
+            double px[2], py[2];
+            if (!project(p, px, py)) return false;
+            ox = ((px[0] + px[1]) - 1023.0) / 1024.0, oy = ((py[0] + py[1]) - 767.0) / 1024.0;
+            return true;
+        };
+        if (!centre(yaw, pitch, cx, cy) || !centre(yaw + h, pitch, ax, ay) || !centre(yaw, pitch + h, bx, by)) break;
+        const double j11 = (ax - cx) / h, j21 = (ay - cy) / h, j12 = (bx - cx) / h, j22 = (by - cy) / h;
+        const double det = j11 * j22 - j12 * j21;
+        if (std::fabs(det) < 1e-12) break;
+        const double ex = want_x - cx, ey = want_y - cy;
+        yaw += (j22 * ex - j12 * ey) / det;
+        pitch += (-j21 * ex + j11 * ey) / det;
+    }
+    Pose p = pose_of(yaw, pitch);
+    // A twist about where it points turns the picture about its middle; KPAD turns it back.
+    p.q = Quat::axis_angle(p.forward(), roll) * p.q;
+    return p;
+}
+
+Pose sideways(double roll) {
+    Pose p;
+    p.q = Quat::axis_angle({0, 1, 0}, roll) * Quat::axis_angle({0, 0, 1}, kPi / 2);
+    return p;
+}
+
+namespace {
+
+// A swing's arc: about the axis that carries where it points towards the direction given.
+Vec3 swing_axis(const GestureCommand& g, Vec3 f) {
+    Vec3 d{g.dir_x, 0, g.dir_y};
+    d = d - f * dot(d, f);
+    if (d.length() < 1e-6) d = Vec3{1, 0, 0} - f * f.x;
+    const Vec3 axis = cross(f, d * (1 / d.length()));
+    return axis * (1 / axis.length());
+}
+constexpr double kSwingBack = 45 * kDeg;  // drawn all the way back
+constexpr double kSwingRadius = 0.5;      // the pivot (elbow and shoulder) behind the hand
+constexpr double kThrustBack = 0.12;      // metres drawn back
+// The stroke's time and reach, by strength.
+double stroke_seconds(const GestureCommand& g) {
+    const double s = std::clamp(g.strength, 0.0, 1.0);
+    switch (g.kind) {
+        case Gesture::swing: return 0.5 - 0.32 * s;
+        case Gesture::thrust: return 0.5 - 0.38 * s;
+        case Gesture::flick: return 0.3 - 0.2 * s;
+        case Gesture::shake: return 0.5;
+        case Gesture::none: break;
+    }
+    return 0;
+}
+double swing_through(const GestureCommand& g) { return (50 + 40 * std::clamp(g.strength, 0.0, 1.0)) * kDeg; }
+double thrust_reach(const GestureCommand& g) { return 0.15 + 0.2 * std::clamp(g.strength, 0.0, 1.0); }
+constexpr double kRecover = 0.5;  // back to rest after a swing or a thrust, unhurried
+
+Offset arc(Vec3 axis, Vec3 f, double radius, double angle) {
+    Offset o;
+    o.turn = Quat::axis_angle(axis, angle);
+    o.move = o.turn.rotate(f * radius) - f * radius;
+    return o;
+}
+
+}  // namespace
+
+double gesture_length(const GestureCommand& g) {
+    switch (g.kind) {
+        case Gesture::swing:
+        case Gesture::thrust: return stroke_seconds(g) + kRecover;
+        case Gesture::flick: return stroke_seconds(g) + 0.25;
+        case Gesture::shake: return stroke_seconds(g);
+        case Gesture::none: break;
+    }
+    return 0;
+}
+
+Offset wound_at(const GestureCommand& g, Vec3 f, double wound) {
+    const double w = smooth(std::clamp(wound, 0.0, 1.0));
+    Offset o;
+    if (g.kind == Gesture::swing) o = arc(swing_axis(g, f), f, kSwingRadius, -kSwingBack * w);
+    else if (g.kind == Gesture::thrust) o.move = f * (-kThrustBack * w);
+    return o;
+}
+
+Offset gesture_at(const GestureCommand& g, Vec3 f, double t) {
+    const double ts = stroke_seconds(g);
+    const double from = std::clamp(g.wound, 0.0, 1.0);
+    Offset o;
+    switch (g.kind) {
+        case Gesture::swing: {
+            // From where it was drawn back to, through, and back to rest.
+            const double start = -kSwingBack * smooth(from), through = swing_through(g);
+            const double a = t < ts ? start + (through - start) * smooth(t / ts) : through * (1 - smooth((t - ts) / kRecover));
+            o = arc(swing_axis(g, f), f, kSwingRadius, a);
+            break;
+        }
+        case Gesture::thrust: {
+            const double start = -kThrustBack * smooth(from), reach = thrust_reach(g);
+            const double d = t < ts ? start + (reach - start) * smooth(t / ts) : reach * (1 - smooth((t - ts) / kRecover));
+            o.move = f * d;
+            break;
+        }
+        case Gesture::flick: {
+            Vec3 side = cross(f, Vec3{0, 0, 1});
+            if (side.length() < 1e-6) side = {1, 0, 0};
+            const double a = t < ts ? 45 * kDeg * smooth(t / ts) : 45 * kDeg * (1 - smooth((t - ts) / 0.25));
+            o = arc(side * (1 / side.length()), f, 0.12, a);  // about the wrist: the nose lifts
+            break;
+        }
+        case Gesture::shake: {
+            const double window = std::sin(kPi * std::clamp(t / ts, 0.0, 1.0));
+            o.move = Vec3{0.06 * std::sin(2 * kPi * 6 * t) * window, 0, 0};
+            break;
+        }
+        case Gesture::none: break;
+    }
+    return o;
+}
+
+void Body::wind(const GestureCommand& g, double held) {
+    if (gesture_.kind != Gesture::none || (g.kind != Gesture::swing && g.kind != Gesture::thrust)) return;
+    wind_ = g;
+    wind_.wound = std::min(held / kWindSeconds, 1.0);
+}
+
+void Body::strike(GestureCommand g) {
+    if (g.kind == Gesture::none || gesture_.kind != Gesture::none) return;
+    g.wound = wind_.kind == g.kind ? wind_.wound : 0;
+    if (wind_.kind == g.kind) g.dir_x = wind_.dir_x, g.dir_y = wind_.dir_y;  // (the arc it was drawn back along)
+    wind_ = {};
+    gesture_ = g;
+    gesture_t_ = 0;
+}
+
+void Body::reset(const Pose& p) {
+    base_ = pose_ = p;
+    prev_pos_[0] = prev_pos_[1] = p.pos;
+    prev_q_ = p.q;
+    primed_ = true;
+    history_ = 0;
+    gesture_ = wind_ = {};
+    prev_off_ = {};
+    force_ = {dot(Vec3{0, 0, 1}, p.right()), dot(Vec3{0, 0, 1}, p.forward()), dot(Vec3{0, 0, 1}, p.up())};
+    rate_ = {};
+}
+
+const Pose& Body::step(const Pose& target, const Real& real) {
+    constexpr double dt = 1 / kSampleHz;
+    if (!primed_) reset(target);
+    // A hand follows in about 12 ms.
+    const double k = 1 - std::exp(-dt / 0.012);
+    Quat to = target.q;
+    if (base_.q.w * to.w + base_.q.x * to.x + base_.q.y * to.y + base_.q.z * to.z < 0) to = {-to.w, -to.x, -to.y, -to.z};
+    base_.q = (base_.q * Quat::exp((base_.q.conj() * to).log() * k)).normalized();
+    base_.pos = base_.pos + (target.pos - base_.pos) * k;
+
+    Offset off;
+    if (gesture_.kind != Gesture::none) {
+        const double length = gesture_length(gesture_);
+        gesture_t_ += dt;
+        off = gesture_at(gesture_, base_.forward(), std::min(gesture_t_, length));
+        if (gesture_t_ >= length) gesture_ = {};
+    } else if (wind_.kind != Gesture::none) {
+        off = wound_at(wind_, base_.forward(), wind_.wound);
+    }
+    pose_.q = (off.turn * base_.q).normalized();
+    pose_.pos = base_.pos + off.move;
+
+    const Vec3 accel = (pose_.pos - 2.0 * prev_pos_[0] + prev_pos_[1]) * (1 / (dt * dt));
+    const Vec3 r = pose_.right(), f = pose_.forward(), u = pose_.up();
+    const Vec3 felt = (history_ >= 2 ? accel : Vec3{}) * (1 / kGravity);
+    if (real.present) {
+        // The controller's own acceleration and turning, and the gesture's on top.
+        const Vec3 gesture_rate_world = (off.turn * prev_off_.turn.conj()).log() * (1 / dt);
+        force_ = real.force_g + Vec3{dot(felt, r), dot(felt, f), dot(felt, u)};
+        rate_ = real.rate + Vec3{dot(gesture_rate_world, r), dot(gesture_rate_world, f), dot(gesture_rate_world, u)};
+    } else {
+        const Vec3 total = felt + Vec3{0, 0, 1};
+        force_ = {dot(total, r), dot(total, f), dot(total, u)};
+        rate_ = (prev_q_.conj() * pose_.q).log() * (1 / dt);  // in the remote's own axes
+    }
+    prev_off_ = off;
+    prev_pos_[1] = prev_pos_[0];
+    prev_pos_[0] = pose_.pos;
+    prev_q_ = pose_.q;
+    history_ = std::min(history_ + 1, 2);
+    return pose_;
+}
+
+}  // namespace wiiplay::motion
