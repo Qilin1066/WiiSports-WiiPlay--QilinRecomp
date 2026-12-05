@@ -49,7 +49,7 @@ changed.
 
 The game's output is in run.log and run-errors.log, and the build's in
 build.log, all in ~/Library/Application Support/qilin/@GAME@/work (in Finder:
-Go, Go to Folder); the game's own log is wiiplay.log, one folder up. Send
+Go, Go to Folder); the game's own log is @GAME@.log, one folder up. Send
 them when reporting a problem.
 
 About "Open Anyway": the app is signed only by itself ("ad hoc"), not by an
@@ -78,27 +78,22 @@ On the iPad you need a controller: an Xbox, PlayStation or made-for-iPhone
 (MFi) one, connected in the iPad's Bluetooth settings (a keyboard works
 too). There are no touch controls: a touch is only the Wii Remote's
 pointer and its click, and works the settings menu. The controller plays
-the Wii Remote held sideways, with the buttons in the table below; a second
-controller is the second player. Back + Start opens the settings. The game
-pauses when you leave the app. Saves, settings and the log (wiiplay.log)
+the Wii Remote as described under Controls; a second controller is the
+second player. Back + Start opens the settings. The game
+pauses when you leave the app. Saves, settings and the log (@GAME@.log)
 are in the Files app: On My iPad, @TITLE@, qilin, @GAME@.
 
 
 Controls
 --------
-A Wii Remote held sideways, buttons only (no motion controls).
-
-  Controller           Keyboard        Wii Remote
-  D-pad, left stick    arrows          dodge, duck, block
-  B                    Z               1 (left punch)
-  A                    X               2 (right punch)
-  X or Y               C, Space        A (Star Punch, OK)
-  Start / Back         Return / Delete + / -
-  Guide                H               HOME
-  right stick          mouse or trackpad  the pointer (click is A)
+The Wii Remote's pointer and motion (swing, tilt, shake) are mapped to what
+you have: the mouse, the keyboard and a controller's sticks, buttons and
+(where it has them) motion sensors, or a real Wii Remote. The settings
+menu's Controls page lists every input, and you rebind one by pressing it.
+@INPUT_NOTE@
 
 Back + Start together, or F1 or Esc: the settings menu (the game pauses):
-controls (set by pressing them), a second player for Head-to-Head, the
+controls (set by pressing them), more players, the
 picture (size, a CRT look, internal resolution, filtering), full screen,
 the game's language and widescreen. Option+Return, F11 or the window's
 green button: full screen. On a Mac keyboard F1, F3, F9 and F11 may need the

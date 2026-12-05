@@ -1,16 +1,16 @@
 #!/bin/sh
-# Builds the Windows download, as Toy Commander's:
-#   tools/player-kit/package.sh <version> <out.zip>
+# Builds a game's Windows download, as Toy Commander's:
+#   tools/player-kit/package.sh <wiisports|wiiplay|wiisportsresort> <version> <out.zip>
 #
 # Cross-compiles on Linux with llvm-mingw, then lays out:
-#   WiiSports-WiiPlay--QilinRecomp/Play Wii Play.exe, README.txt, LICENSES/
-#   WiiSports-WiiPlay--QilinRecomp/kit/  qilin.exe, lib/libwiiplay_kit.a, lib/icon.o,
-#                                  include/, plan.tsv, build-flags.txt, game.txt,
-#                                  files.txt, VERSION, toolchain/ (llvm-mingw, trimmed)
+#   <Package>/Play <Title>.exe, README.txt, LICENSES/
+#   <Package>/kit/  qilin.exe, lib/lib<game>_kit.a, lib/icon.o, include/, plan.tsv,
+#                   build-flags.txt, game.txt, files.txt, VERSION,
+#                   toolchain/ (llvm-mingw, trimmed)
 # Nothing in it is made from the game: the player's PC lifts main.dol from
 # their own extracted disc and compiles that code with the bundled compiler
-# (Play Wii Play.exe, the launcher: tools/player-kit/launcher, which reads
-# kit/game.txt).
+# (Play <Title>.exe, the launcher: tools/player-kit/launcher, the same
+# program for the three games, which reads kit/game.txt).
 #
 # Environment:
 #   LLVM_MINGW_CROSS    the Linux-hosted llvm-mingw release, unpacked
@@ -18,8 +18,9 @@
 #   BUILD_DIR           where to build (default build-player-kit)
 #   CMAKE_EXTRA         more cmake arguments (e.g. -DFETCHCONTENT_SOURCE_DIR_IMGUI=...)
 set -eu
-version=$1
-out=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+game=$1
+version=$2
+out=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 . "$here/games.sh"
@@ -31,7 +32,7 @@ pkg="$stage/$PACKAGE"
 # shellcheck disable=SC2086
 cmake -S "$root" -B "$build" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$here/mingw-cross.cmake" \
       -DCMAKE_BUILD_TYPE=Release -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON ${CMAKE_EXTRA:-}
-cmake --build "$build" --target qilin qilin_launcher wiiplay_kit wiiplay_kit_link_check --parallel
+cmake --build "$build" --target qilin qilin_launcher "${game}_kit" "${game}_kit_link_check" --parallel
 cmake --install "$build" --component "$game" --prefix "$pkg"
 
 "$here/trim-toolchain.sh" "$LLVM_MINGW_WINDOWS" "$pkg/kit/toolchain"

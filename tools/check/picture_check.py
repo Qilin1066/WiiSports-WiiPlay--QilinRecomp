@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 """Compare our renderer with Dolphin's on the same frames, pixel for pixel.
 
-    tools/check/picture_check.py --game <build>/wiiplay --disc <extracted disc>
+    tools/check/picture_check.py --game <build>/<wiisports|wiiplay|wiisportsresort> --disc <extracted disc>
                                  --dolphin <dolphin-emu-nogui> --dolphin-user <dir>
                                  [--save <user folder>] [--out <dir>] [--slow] [--only name,...]
                                  [--colour console|true|both]
 
-For each scene in picture_scenes.json (beside this script), the game runs
+For each of the game's scenes in picture_scenes.json (beside this script, a
+list per program name), the game runs
 headless from a fresh save (or, for scenes marked "needs_save", a copy of
 the saves in --save: a user folder with a profile in it, such as your own
-qilin/wiiplay; it's only read), driven there by the scene's scripted input, and
+qilin/<program>; it's only read), driven there by the scene's scripted input, and
 captures one frame as a Dolphin FIFO log (RP_DFF). Both renderers then
 draw that log from the same start (an empty EFB, the log's registers and
-memory): ours with `wiiplay --render-dff`, Dolphin with its FIFO player, each
+memory): ours with `<program> --render-dff`, Dolphin with its FIFO player, each
 at the console's resolution with the console's copy filter, and the two
 pictures are compared as they are, with no resampling. Each scene is compared
 in the console's 18-bit colour and in true colour (Dolphin's "Force 24-Bit
@@ -75,9 +76,10 @@ def capture(scene, args, out):
     save = Path(tempfile.mkdtemp(prefix="picture_check_save_"))
     if scene.get("needs_save"):
         shutil.copytree(Path(args.save) / "nand", save / "nand")
-        ini = Path(args.save) / "wiiplay.ini"
+        ini_name = Path(args.game).stem + ".ini"
+        ini = Path(args.save) / ini_name
         if ini.exists():
-            shutil.copyfile(ini, save / "wiiplay.ini")
+            shutil.copyfile(ini, save / ini_name)
     env = dict(os.environ)
     env.update(scene.get("env", {}))
     env.update({"RP_SAVE_DIR": str(save), "RP_DFF": f"{dff}@{scene['seconds']}"})
@@ -192,7 +194,7 @@ def compare(ours_path, theirs_path, out, name):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--game", required=True, help="the wiiplay executable")
+    ap.add_argument("--game", required=True, help="the game's program (wiisports, wiiplay or wiisportsresort)")
     ap.add_argument("--disc", required=True, help="the extracted disc's folder (sys/, files/)")
     ap.add_argument("--dolphin", required=True, help="dolphin-emu-nogui")
     ap.add_argument("--dolphin-user", required=True, help="a user folder for Dolphin, used for nothing else (its settings are changed)")
@@ -207,7 +209,7 @@ def main():
     args = ap.parse_args()
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    scenes = json.loads(Path(args.scenes).read_text())["scenes"]
+    scenes = json.loads(Path(args.scenes).read_text()).get(Path(args.game).stem, [])
     if args.only:
         wanted = set(args.only.split(","))
         scenes = [s for s in scenes if s["name"] in wanted]

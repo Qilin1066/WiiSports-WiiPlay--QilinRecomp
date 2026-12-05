@@ -12,7 +12,7 @@
 namespace wiiplay::enhance {
 
 // A picture `aspect` wide (width over height) where the console's own is
-// `console` (16:9 or 4:3): frames with a 3D scene across the screen (a fight,
+// `console` (16:9 or 4:3): frames with a 3D scene across the screen (a sport,
 // the menus' 3D) show more at the sides (Hor+: the vertical field of view
 // stays), their flat parts placed as `hud` says; other frames keep the
 // console's shape. From the main thread, at start and whenever the settings or

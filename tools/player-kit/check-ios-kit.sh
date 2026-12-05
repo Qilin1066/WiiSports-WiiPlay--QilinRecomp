@@ -1,7 +1,7 @@
 #!/bin/sh
-# Checks the iOS kit as the Mac app's "Play on iPad" uses it (CI, on a Mac
+# Checks a game's iOS kit as the Mac app's "Play on iPad" uses it (CI, on a Mac
 # with Xcode), as Toy Commander's:
-#   tools/player-kit/check-ios-kit.sh <ios-kit> [<simulator ios-kit>]
+#   tools/player-kit/check-ios-kit.sh <wiisports|wiiplay|wiisportsresort> <ios-kit> [<simulator ios-kit>]
 # The kit's layout and archive; then the game's app built as README-ios.txt
 # says, with tools/player-kit/link_check.cpp (empty tables) as the lifted
 # code: compiled with build-flags.txt, archived, and linked by the kit's
@@ -11,9 +11,10 @@
 # "no game data" message, make the guest's address space (4 GB, MEM1 and
 # MEM2 backed), then open its window and draw with MoltenVK.
 set -eu
-kit=$(cd "$1" && pwd)
+game=$1
+kit=$(cd "$2" && pwd)
 sim=
-[ $# -ge 2 ] && sim=$(cd "$2" && pwd)
+[ $# -ge 3 ] && sim=$(cd "$3" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/games.sh"
 EXE=${EXE%.exe}
@@ -109,13 +110,13 @@ xcrun simctl bootstatus "$udid" -b
 bundle="io.github.qilin1066.$game-check"
 xcrun simctl install "$udid" "$app"
 # The self test: started with nothing in its Documents. It logs to its data
-# folder's wiiplay.log (Documents/qilin/wiiplay), read here from the app's
+# folder's $game.log (Documents/qilin/$game), read here from the app's
 # container (a console attached by simctl was found to end before the app,
 # in Toy Commander's); it ends by itself, or the check stops it after 3
 # minutes.
 SIMCTL_CHILD_QILIN_IOS_SELFTEST=1 xcrun simctl launch --terminate-running-process "$udid" "$bundle"
 container=$(xcrun simctl get_app_container "$udid" "$bundle" data)
-log="$container/Documents/qilin/$game/wiiplay.log"
+log="$container/Documents/qilin/$game/$game.log"
 echo "check-ios-kit: the self test's log is $log"
 waited=0
 until [ -f "$log" ] && grep -qE '^QILIN_IOS_SELFTEST: (passed|ended by)' "$log"; do

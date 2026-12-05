@@ -1,4 +1,4 @@
-// The settings file: wiiplay.ini in the game's data folder (host/paths.hpp),
+// The settings file: <exe>.ini (wiiplay.ini, ...) in the game's data folder (host/paths.hpp),
 // as the other Qilin recomps keep theirs: [display], [controls] and
 // [console] sections, written with every key and its comments the first time
 // the game runs. The settings menu (F1 or Esc in the game) changes them and
@@ -60,7 +60,7 @@ struct Settings {
     std::string monitor;              // the display's name (empty: the main one)
     // The picture's shape, width:height (from 4:3 to 4:1): wider than the console's
     // own (16:9, or 4:3 with [console] widescreen off) shows more at the sides in a
-    // fight (enhance.hpp); 0:0 is the console's own; aspect_auto: the screen's.
+    // 3D scene (enhance.hpp); 0:0 is the console's own; aspect_auto: the screen's.
     unsigned aspect_w = 0, aspect_h = 0;
     bool aspect_auto = false;
     Hud hud = Hud::edges;
@@ -93,7 +93,7 @@ struct Settings {
     bool speaker = true;  // the Wii Remote speaker's sounds, from the PC's speakers
     std::vector<Binding> controls[kControlCount];
     // [console]: what the game reads as the Wii's own settings
-    unsigned language = 1;   // 1 English, 2 German, 3 French, 4 Spanish, 5 Italian (the PAL disc's)
+    unsigned language = 1;   // 1 English, 2 German, 3 French, 4 Spanish, 5 Italian (SC's codes; a USA disc has 1, 3 and 4)
     bool widescreen = true;  // 16:9 rather than 4:3
     unsigned sound = 1;      // 0 mono, 1 stereo
 };
@@ -121,10 +121,10 @@ Settings parse_settings_keeping_going(const std::string& text, std::vector<std::
 // The file's text for the given settings, with comments explaining each part.
 std::string settings_text(const Settings& s);
 
-// wiiplay.ini in `folder`: read it, or write the defaults there if it's
+// <exe>.ini in `folder` (game.hpp): read it, or write the defaults there if it's
 // missing (from v0.17.0's settings.ini, if that's there). A file with
 // mistakes doesn't stop the program: the lines that read are kept, the file
-// as it was is copied to wiiplay.ini.bad and written again clean, and what
+// as it was is copied to <exe>.ini.bad and written again clean, and what
 // went wrong is added to `problems` (for the player; the log has it all).
 Settings load_settings(const std::filesystem::path& folder, std::vector<std::string>* problems = nullptr);
 // Write it back (through a temporary file, so a failure leaves the old one);

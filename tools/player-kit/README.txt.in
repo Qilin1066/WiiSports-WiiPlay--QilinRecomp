@@ -34,7 +34,7 @@ folder), and Play starts the game straight away. After an update it builds
 the game again first, recompiling only what changed.
 
 The game's output is in work\run.log and work\run-errors.log, and the
-build's in work\build.log; the game also keeps wiiplay.log beside its
+build's in work\build.log; the game also keeps @GAME@.log beside its
 settings (below). Send them when reporting a problem.
 
 If Windows says "Windows protected your PC": More info, then Run anyway.
@@ -47,19 +47,14 @@ Needs: Windows 10 or 11, 64-bit, and a graphics driver with Vulkan 1.3
 
 Controls
 --------
-A Wii Remote held sideways, buttons only (no motion controls).
-
-  Xbox controller      Keyboard        Wii Remote
-  D-pad, left stick    arrows          dodge, duck, block
-  B                    Z               1 (left punch)
-  A                    X               2 (right punch)
-  X or Y               C, Space        A (Star Punch, OK)
-  Start / Back         Enter / Bksp    + / -
-  Guide                H               HOME
-  right stick          mouse           the pointer (left click is A)
+The Wii Remote's pointer and motion (swing, tilt, shake) are mapped to what
+you have: the mouse, the keyboard and a controller's sticks, buttons and
+(where it has them) motion sensors, or a real Wii Remote. The settings
+menu's Controls page lists every input, and you rebind one by pressing it.
+@INPUT_NOTE@
 
 Back + Start together, or F1 or Esc: the settings menu (the game pauses):
-controls (set by pressing them), a second player for Head-to-Head, the
+controls (set by pressing them), more players, the
 picture (size, a CRT look, internal resolution, filtering), full screen,
 the game's language and widescreen. Alt+Enter or F11: full screen. F3: the
 frame rate. F9: captures the next pictures for a bug report, with the log and
@@ -95,9 +90,8 @@ launcher, then starts again and builds the game for the new version. If
 anything fails on the way, the old version is left as it was. You can also
 unzip a new download anywhere, even over this folder: it finds your folder
 and the cache by itself, and at its first start it removes what an older
-version left behind (the Play @TITLE@.bat of the first downloads, and
-files the new kit no longer has: anything in kit\ or LICENSES\
-that kit\files.txt doesn't name). Your saves and settings are never in this
+version left behind (files the new kit no longer has: anything in kit\ or
+LICENSES\ that kit\files.txt doesn't name). Your saves and settings are never in this
 folder, so nothing of yours is touched.
 
 The game is compiled for this PC's processor; moved to another PC, it is

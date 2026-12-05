@@ -4,13 +4,16 @@
 # (The launcher's macOS part, apple_tools.cpp, is added by
 # tools/player-kit/launcher/launcher.cmake.)
 
-# The macOS player kit (called from CMakeLists.txt's player kit section, which
-# sets kit_libraries, kit_archive and lifted_text): everything but the lifted
-# code in one universal archive (arm64 and x86_64), the recompiler, the
-# runtime's headers and build-flags.txt, which the launcher compiles and
-# links the player's lifted code with, using Apple's clang from the Command
-# Line Tools (/usr/bin/clang++, game.txt's compiler).
-function(qilin_player_kit_macos)
+# One game's macOS player kit (called by qilin_player_kit in kit.cmake with the
+# game's name, the libraries to merge and the lifted code's flags):
+# everything but the lifted code in one universal archive (arm64 and x86_64),
+# the recompiler and build-flags.txt, which the launcher compiles and links
+# the player's lifted code with, using Apple's clang from the Command Line
+# Tools (/usr/bin/clang++, game.txt's compiler).
+function(qilin_player_kit_macos game lifted_text)
+    set(kit_libraries ${ARGN})
+    set(kit_dir "${CMAKE_BINARY_DIR}/kit/${game}")
+    set(kit_archive "${kit_dir}/lib${game}_kit.a")
     if(NOT "arm64" IN_LIST CMAKE_OSX_ARCHITECTURES OR NOT "x86_64" IN_LIST CMAKE_OSX_ARCHITECTURES)
         message(FATAL_ERROR "the macOS player kit is universal: configure it with -DCMAKE_OSX_ARCHITECTURES=\"arm64;x86_64\"")
     endif()
@@ -21,12 +24,12 @@ function(qilin_player_kit_macos)
         list(APPEND inputs "$<TARGET_FILE:${library}>")
     endforeach()
     add_custom_command(OUTPUT "${kit_archive}"
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/kit"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${kit_dir}"
         COMMAND "${CMAKE_COMMAND}" -E rm -f "${kit_archive}"
         COMMAND "${QILIN_APPLE_LIBTOOL}" -static -no_warning_for_no_symbols -o "${kit_archive}" ${inputs}
         DEPENDS ${kit_libraries}
         COMMENT "Merging the player kit's libraries" VERBATIM)
-    add_custom_target(wiiplay_kit ALL DEPENDS "${kit_archive}")
+    add_custom_target(${game}_kit ALL DEPENDS "${kit_archive}")
     # What SDL3 links on macOS (its CMakeLists.txt, sdl_link_dependency), and
     # iconv (SDL_iconv). The rest is the C++ library, which clang++ adds.
     set(kit_system_libraries
@@ -42,8 +45,8 @@ function(qilin_player_kit_macos)
     # processor's architecture and its CPU (Apple clang's -mcpu=native on
     # Apple silicon, -march=native on Intel), and for the macOS it runs
     # (clang's default, the SDK's). The main thread's stack is the system's
-    # (8 MB), as the wiiplay target's.
-    file(WRITE "${CMAKE_BINARY_DIR}/kit/build-flags.txt"
+    # (8 MB), as the game's own executable.
+    file(WRITE "${kit_dir}/build-flags.txt"
         "# Written by CMake for the player kit (QILIN_PLAYER_KIT), macOS: universal.\n"
         "cxxflags = -O2 -DNDEBUG -std=c++23 -w ${lifted_text} -I$kit/include\n"
         "native.arm64 = -arch arm64 -mcpu=native\n"
@@ -51,14 +54,14 @@ function(qilin_player_kit_macos)
         "ldflags = -O2\n"
         "ldflags.arm64 = -arch arm64\n"
         "ldflags.x86_64 = -arch x86_64\n"
-        "libs = $kit/lib/libwiiplay_kit.a ${kit_system_text}\n")
+        "libs = $kit/lib/lib${game}_kit.a ${kit_system_text}\n")
     # The kit's archive linked with stand-ins for the lifted code, for both
     # processors (CMAKE_OSX_ARCHITECTURES): it's complete.
-    add_executable(wiiplay_kit_link_check ${CMAKE_SOURCE_DIR}/tools/player-kit/link_check.cpp)
-    target_include_directories(wiiplay_kit_link_check PRIVATE ${CMAKE_SOURCE_DIR}/runtime/include)
-    target_link_libraries(wiiplay_kit_link_check PRIVATE "${kit_archive}" ${kit_system_libraries})
-    add_dependencies(wiiplay_kit_link_check wiiplay_kit)
-    install(TARGETS qilin RUNTIME DESTINATION kit COMPONENT wiiplay)
-    install(FILES "${kit_archive}" DESTINATION kit/lib COMPONENT wiiplay)
-    install(FILES "${CMAKE_BINARY_DIR}/kit/build-flags.txt" DESTINATION kit COMPONENT wiiplay)
+    add_executable(${game}_kit_link_check ${CMAKE_SOURCE_DIR}/tools/player-kit/link_check.cpp)
+    target_include_directories(${game}_kit_link_check PRIVATE ${CMAKE_SOURCE_DIR}/runtime/include)
+    target_link_libraries(${game}_kit_link_check PRIVATE "${kit_archive}" ${kit_system_libraries})
+    add_dependencies(${game}_kit_link_check ${game}_kit)
+    install(TARGETS qilin RUNTIME DESTINATION kit COMPONENT ${game})
+    install(FILES "${kit_archive}" DESTINATION kit/lib COMPONENT ${game})
+    install(FILES "${kit_dir}/build-flags.txt" DESTINATION kit COMPONENT ${game})
 endfunction()

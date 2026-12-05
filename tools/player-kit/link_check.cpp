@@ -1,6 +1,6 @@
 // Stands in for the code qilin lift makes from main.dol (empty tables), so
 // the player kit can be linked without it: CI builds this to show that
-// libwiiplay_kit.a and its system libraries are complete.
+// lib<game>_kit.a and its system libraries are complete.
 #include "qilin/rt/system.hpp"
 
 namespace qilin::gen {

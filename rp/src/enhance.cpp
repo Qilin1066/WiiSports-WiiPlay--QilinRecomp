@@ -1,17 +1,14 @@
 // A picture wider than the console's (enhance.hpp): the settings' side.
 //
-// Wii Play supports 16:9 itself: with the console set to widescreen
-// (SCGetAspectRatio, sc.cpp) its video set-up (801BA9A4) keeps a flag that
-// its 2D reads through 801BAF94 and 801BAFA4 (854 virtual columns rather than
-// 640) and its cameras through their own aspect; the frame stays 640 wide in
-// the EFB and the TV stretches it. Wider than that, the recorder does the rest
-// at the GPU's level (hud.cpp): the cameras' projections are widened in each
-// frame that holds a scene, the flat parts squeezed back, and the frame is
-// shown that much wider. The cameras' perspective is built by one function
-// (80133F40: field of view, aspect, near, far; five callers, one of them,
-// 80159898, with an aspect of its own sizes). The guest is left alone: its cameras
-// keep the console's aspect, and what it culls by them wasn't traced, so
-// something just outside the console's picture may be missing at the sides.
+// The games support 16:9 themselves: with the console set to widescreen
+// (SCGetAspectRatio, sc.cpp) they lay out their 2D and set their cameras for
+// it, and the frame stays 640 wide in the EFB for the TV to stretch. Wider
+// than that, the recorder does the rest at the GPU's level (hud.cpp): the
+// cameras' projections are widened in each frame that holds a scene, the flat
+// parts squeezed back, and the frame is shown that much wider. The guest is
+// left alone: its cameras keep the console's aspect and it culls by them, so
+// something just outside the console's picture may be missing at the sides
+// until a game's description (game.hpp, Program::hooks) widens what it culls.
 #include "enhance.hpp"
 
 #include <algorithm>

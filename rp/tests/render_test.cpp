@@ -186,7 +186,7 @@ struct Target {
         return px;
     }
     // A frame ended by its copy to the XFB, which also clears the EFB (black, and far where
-    // `clearing`; else its depth is left, as Wii Play's fights leave it). `hold`: the renderer
+    // `clearing`; else its depth is left, as a frame may leave it). `hold`: the renderer
     // keeps it, for pictures between.
     std::vector<uint8_t> end_frame(Gx& g, bool hold, bool clearing = true) {
         g.BP(0x4F, 0), g.BP(0x50, 0), g.BP(0x51, 0xFFFFFF);
@@ -535,7 +535,7 @@ std::string num(double v) {
 // moves, one that turns 170 degrees, one that jumps, one only in the newer
 // frame and one only in the older. Screen x of world x under a camera at e:
 // 320 + 64 (x - e). `clearing`: the frames end by clearing the EFB; else the
-// renderer keeps what each started from (Wii Play's fights leave the depth).
+// renderer keeps what each started from (a game may leave the depth).
 void between_frames(Target& t, Gx& g, bool clearing) {
     const std::string how = clearing ? "" : " (frames that don't clear)";
     const auto frame = [&](int n) {

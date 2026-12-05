@@ -187,8 +187,8 @@ jobs:
           cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQILIN_SANITIZE=thread -DQILIN_HOST=OFF \
             -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19
       - name: Build
-        run: cmake --build build --parallel --target wiiplay_threads_test wiiplay_guest_clock_test
+        run: cmake --build build --parallel
       - name: Test
         env:
           TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
-        run: ctest --test-dir build -R 'wiiplay_threads_test|wiiplay_guest_clock_test' --output-on-failure --timeout 300
+        run: ctest --test-dir build -R 'threads_test|guest_clock_test' --output-on-failure --timeout 300

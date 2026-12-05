@@ -31,7 +31,7 @@
 	<string>$(QILIN_DISPLAY_NAME) QilinRecomp, GPL-3.0. Built from your own disc; no game data included.</string>
 	<!-- The Files app shows Documents (On My iPad, the game's name): the
 	     extracted disc's folder goes there, and the data folder is there
-	     (qilin/wiiplay). -->
+	     (qilin/<game>). -->
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>

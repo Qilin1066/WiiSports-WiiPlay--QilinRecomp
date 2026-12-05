@@ -44,7 +44,7 @@ folder), and Play starts the game straight away. After an update it builds
 the game again first, recompiling only what changed.
 
 The game's output is in work/run.log and work/run-errors.log, and the
-build's in work/build.log; the game also keeps wiiplay.log beside its
+build's in work/build.log; the game also keeps @GAME@.log beside its
 settings (below). Send them when reporting a problem.
 
 Needs: a 64-bit Linux on x86-64 (the linux-x86_64 download) or ARM64 (the
@@ -68,7 +68,7 @@ Raspberry Pi
   longer on a 2 GB Pi, which compiles one file at a time. Leave it running.
   Later builds take compiled files from the cache.
 - In the settings menu, use the "low-end" or "original" preset (both draw
-  the console's own 640x528 picture), keep vsync on, and play full screen
+  the console's own picture), keep vsync on, and play full screen
   (F11).
 - "Add to the applications menu" (once the game is built) puts @TITLE@ in
   the Raspberry Pi menu, under Games.
@@ -76,19 +76,14 @@ Raspberry Pi
 
 Controls
 --------
-A Wii Remote held sideways, buttons only (no motion controls).
-
-  Xbox controller      Keyboard        Wii Remote
-  D-pad, left stick    arrows          dodge, duck, block
-  B                    Z               1 (left punch)
-  A                    X               2 (right punch)
-  X or Y               C, Space        A (Star Punch, OK)
-  Start / Back         Enter / Bksp    + / -
-  Guide                H               HOME
-  right stick          mouse           the pointer (left click is A)
+The Wii Remote's pointer and motion (swing, tilt, shake) are mapped to what
+you have: the mouse, the keyboard and a controller's sticks, buttons and
+(where it has them) motion sensors, or a real Wii Remote. The settings
+menu's Controls page lists every input, and you rebind one by pressing it.
+@INPUT_NOTE@
 
 Back + Start together, or F1 or Esc: the settings menu (the game pauses):
-controls (set by pressing them), a second player for Head-to-Head, the
+controls (set by pressing them), more players, the
 picture (size, a CRT look, internal resolution, filtering), full screen,
 the game's language and widescreen. Alt+Enter or F11: full screen. F3: the
 frame rate. F9: captures the next pictures for a bug report, with the log and

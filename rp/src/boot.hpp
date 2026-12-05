@@ -8,8 +8,8 @@
 
 namespace wiiplay {
 
-// main.dol (checked against the supported build) into MEM1, and the boot
-// information in low memory. `folder` holds the extracted disc: sys/, files/.
+// The game's main.dol (checked against its description's build, game.hpp)
+// into MEM1, and the boot information in low memory. `folder` holds the extracted disc: sys/, files/.
 void load_game(const std::filesystem::path& folder);
 
 // __start, natively: registers, data, DBInit, OSInit, constructors, main, exit.

@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "qilin/host/paths.hpp"
 #include "qilin/host/vulkan.hpp"
 #include "shaders.inc"
 
@@ -554,7 +555,7 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         // Controllers work whichever window has the focus (the game is often
         // started from a console, which may keep it).
         SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
-        SDL_SetHint(SDL_HINT_APP_NAME, "Wii Play");  // what the system's sound mixer and the like call it
+        SDL_SetHint(SDL_HINT_APP_NAME, app_title());  // what the system's sound mixer and the like call it
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) die("SDL can't start: %s", SDL_GetError());
         d.log_input = std::getenv("RP_INPUT_LOG") != nullptr;
         list_controllers();

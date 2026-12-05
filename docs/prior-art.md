@@ -1,24 +1,28 @@
-# Prior art: Wii and PowerPC recompilation, and this game (researched 2026-11-18)
+# Prior art: Wii and PowerPC recompilation, and these games (researched 2026-11-18, updated for the three-game project)
 
-What exists, what each project chose, and what it means for this one (C++23, Vulkan 1.3, cross-platform including low-end ARM boards, efficiency and reliability first, the same targets as GBTGhoulies--QilinRecomp). Sections 4–9 are RhythmHeavenFever--QilinRecomp's survey, which applies to every Wii game, carried over unchanged.
+What exists, what each project chose, and what it means for this one (C++23, Vulkan 1.3, cross-platform including low-end ARM boards, efficiency and reliability first, the same targets as the owner's other QilinRecomp projects). Sections 4-9 are RhythmHeavenFever--QilinRecomp's survey, which applies to every Wii game, carried over unchanged.
 
-## 1. Sibling projects: GBTGhoulies--QilinRecomp and RhythmHeavenFever--QilinRecomp
-- **GBTGhoulies--QilinRecomp** (Grabbed by the Ghoulies, Xbox) set the requirements and scope this project shares: static recompilation to C++, the platform's system libraries replaced natively, Vulkan 1.3 only, a Raspberry Pi 4–class board as the low-end reference.
-- **RhythmHeavenFever--QilinRecomp** (Beat the Beat: Rhythm Paradise, Wii) applied them to the Wii, and wrote the recompiler core this project started from (v0.4.0): the DOL loader, the Broadway decoder and its binutils cross-check, function discovery and CFG, coverage, the CLI, the tests and CI.
+## 1. Sibling projects
+- **GBTGhoulies--QilinRecomp** (Grabbed by the Ghoulies, Xbox) set the requirements and scope this project shares: static recompilation to C++, the platform's system libraries replaced natively, Vulkan 1.3 only, a Raspberry Pi 4-class board as the low-end reference.
+- **RhythmHeavenFever--QilinRecomp** (Beat the Beat: Rhythm Paradise, Wii) applied them to the Wii, and wrote the recompiler core this project's tools descend from: the DOL loader, the Broadway decoder and its binutils cross-check, function discovery and CFG, coverage, the CLI, the tests and CI.
+- **Mario Kart: Double Dash!!, Billy Hatcher and Ridge Racer 7** carried the lifter and the runtime further (whole-program lifting, single mode, frame interpolation, ultrawide, texture packs); this project takes them from the family's Wii recompilation it starts from.
+- **Toy Commander** ships two games from one repository, which is the model for shipping three here: one launcher program, one `game.txt` and one download per game.
 
-**Takeaways:** the core is game-independent apart from the supported build's hash. Wii Play exercised it harder (56% more code, three times the indirect calls) and needed four new switch rules and a soundness fix (`recompiler-core.md`). They belong in the shared core, so they should go back to RhythmHeavenFever--QilinRecomp too.
+**Takeaways:** the core is game-independent apart from the supported build's hash; the games here add their own switch rules and library plans where analysis finds them, and what is general goes back to the shared core.
 
-## 2. This game: no decompilation, no symbols
-- There's no public decompilation of Wii Play (Wii), and none of the public Wii symbol collections (for example `riptl/wii-symbols`, 21 game IDs) has `R7P*`. The disc ships no linker map or ELF.
-- What the game does give: the SDK's build banners, MSL's and MetroTRK's strings, C++ class names in `.rodata` (`AK::`, `homebutton::`, `nw4hbm::`, Next Level Games' `nl*`, `Sl*` and `FE*` classes), and a disc whose file names are readable (`art/`, `art/wwiseaudio/SoundbanksInfo.xml`).
-- The libraries it shares with other games have names elsewhere: the Revolution SDK, MSL, the EABI runtime and MetroTRK are named by the Rhythm Heaven Fever decomp (CC0, vendored in RhythmHeavenFever--QilinRecomp) and other Wii decomps (Wii Sports, Super Paper Mario, Mario Kart Wii); the HOME Button Menu and `nw4hbm` by the decomps that link it.
+## 2. These games: the ogws decompilation, and no symbols for the rest
+- **ogws** (https://github.com/kiwi515/ogws, a fork of doldecomp/ogws) is a work-in-progress decompilation of Wii Sports, licensed CC0-1.0. Its only supported version is the US revision 1, which is the `RSPE01` build this project targets. It is the main source of names for Wii Sports: the Pack Project engine (RP) and the libraries around it. Wii Play and Wii Sports Resort are built on the same engine, so its names carry over where the code matches; a name is always confirmed against the function's own code before use.
+- There is no public decompilation of Wii Play or Wii Sports Resort, and none of the public Wii symbol collections has their game IDs. The discs ship no linker map or ELF.
+- What the games do give: the SDK's build banners (Wii Sports and Wii Play carry the same 2007 SDK build; Wii Sports Resort the 2009 one), MSL's and MetroTRK's strings, C++ class names in `.rodata`, and discs whose file names are readable (`Common/<Xxx>Scene` per sport or game).
+- The libraries they share with other games have names elsewhere: the Revolution SDK, MSL, the EABI runtime and MetroTRK are named by the Rhythm Heaven Fever decomp (CC0, vendored in `third_party/rhf`) and other Wii decomps; the HOME Button Menu and `nw4hbm` by the decomps that link it.
 
-**Takeaways:** names for the libraries come from matching against those decomps by function size sequences and strings, as RhythmHeavenFever--QilinRecomp ported US names to PAL; the game and engine code keep address names, with class names where vtables give them. Done for the Rhythm Heaven Fever decomp in v0.2.0 (`code-analysis.md`): it names 1,988 functions of the SDK, MSL, the EABI runtime, the HOME Button Menu and RFL.
+**Takeaways:** names for the libraries come from matching against those decomps by function size sequences and strings; the SDK of Wii Sports Resort is two years newer than the other two games', so a replaced SDK function is checked against each game's own code. The game and engine code keep address names, with class names where vtables give them.
 
-## 3. Audiokinetic Wwise on the Wii
-- Wwise is a commercial sound engine; its Wii version runs on top of AX and includes Wii Remote speaker output (`CAkWiimoteMgr`). The game's banks were generated with Wwise's authoring tool (the disc keeps `SoundBanksGeneration.log` and `SoundbanksInfo.xml`, which name the version and every event).
+## 3. Wii MotionPlus and the motion controls
+- Wii Sports Resort requires the MotionPlus gyroscope: the remote's orientation drives every sport, and its disc carries a separate `player.dol` (the MotionPlus introduction movie), a second program the game hands over to.
+- Wii Sports and Wii Play read the accelerometer and the pointer (IR), and Wii Sports Boxing the Nunchuk.
 
-**Takeaways:** Wwise is lifted with the game, like NW4R's sound code in Beat the Beat, and AX underneath it is replaced. The banks' metadata on the disc will help name Wwise's functions and check its behaviour.
+**Takeaways:** the input layer maps pointer, acceleration and orientation from the devices a player has; Dolphin's WPAD and MotionPlus handling is the reference for what the game expects.
 
 ## 4. DolRecomp, ModernGekko, RecompCore (ExpansionPak)
 - **DolRecomp:** a static recompiler for GameCube and Wii DOLs and RELs (and early Wii U), with C and LLVM back ends. It handles the CPU side only; the README leaves graphics, audio, input and the platform to the host.
@@ -56,8 +60,8 @@ What exists, what each project chose, and what it means for this one (C++23, Vul
 - `objdump -M broadway,raw` decodes the 750CL's instructions with the paired singles, without simplified mnemonics. It is our decoder's cross-check (`tools/check/verify_decoder.py`). It differs from Broadway in reviewed ways: it leaves out `mftb`, accepts `fsqrt`, `fsqrts`, `tlbia`, `tlbld` and `tlbli` (not on the 750CL), accepts later ISAs' hint fields that are reserved on Broadway, and doesn't check several invalid forms. The full list is in the script.
 
 ## Decisions changed or added
-1. **Core:** RhythmHeavenFever--QilinRecomp's recompiler core, extended where this game needed it; the extensions go back to it.
+1. **Core:** the family's recompiler core, extended where these games need it; the extensions go back to it.
 2. **Decoder:** our own, cross-checked against binutils on every word, in CI over a sweep of the encoding space (unchanged).
-3. **Names:** no decomp exists for this game. Libraries are named by matching against the CC0 Rhythm Heaven Fever decomp and other Wii decomps; the rest keeps address names, with class names from vtables.
-4. **System boundary:** replace the SDK's hardware-facing libraries at their API (no hardware register emulation beyond the write-gather pipe); lift the C/C++ runtime, the pure-software SDK libraries, THP, RFL, the HOME Button Menu, Wwise and Next Level Games' engine. Confirm per library in analysis.
+3. **Names:** ogws (CC0) names much of Wii Sports; libraries are named by matching against it, the CC0 Rhythm Heaven Fever decomp and other Wii decomps; the rest keeps address names, with class names from vtables.
+4. **System boundary:** replace the SDK's hardware-facing libraries at their API (no hardware register emulation beyond the write-gather pipe); lift the C/C++ runtime, the pure-software SDK libraries, THP, RFL, the HOME Button Menu and the RP and EGG engine code. Confirm per library in analysis.
 5. **References:** Dolphin for behaviour and timing; CastawayRecomp's TAS test as the model for our end-to-end test.

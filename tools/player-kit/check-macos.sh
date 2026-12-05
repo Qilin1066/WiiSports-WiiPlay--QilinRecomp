@@ -1,7 +1,7 @@
 #!/bin/sh
-# Checks the macOS download as a player's Mac would see it (CI's smoke test,
+# Checks a game's macOS download as a player's Mac would see it (CI's smoke test,
 # on Apple silicon and on Intel), as Toy Commander's:
-#   tools/player-kit/check-macos.sh <download.dmg>
+#   tools/player-kit/check-macos.sh <wiisports|wiiplay|wiisportsresort> <download.dmg>
 # Mounts the disk image; checks the app's layout (the iOS kit's too), that
 # its programs and libraries are universal, its signature and files.txt
 # (which lists the iOS kit's files too); and builds a program
@@ -9,7 +9,8 @@
 # /usr/bin/clang++ (tools/player-kit/link_check.cpp, the lifted code's
 # stand-in, linked with the kit's library), then runs it.
 set -eu
-dmg=$1
+game=$1
+dmg=$2
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/games.sh"
 EXE=${EXE%.exe}
@@ -26,7 +27,7 @@ ios_kit="$contents/Resources/ios-kit"
 
 # The layout.
 for f in "$mnt/README.txt" "$contents/Info.plist" "$contents/MacOS/Play $TITLE" "$contents/Frameworks/libMoltenVK.dylib" \
-         "$contents/Resources/AppIcon.icns" "$kit/qilin" "$kit/lib/libwiiplay_kit.a" "$kit/include/qilin/rt/system.hpp" \
+         "$contents/Resources/AppIcon.icns" "$kit/qilin" "$kit/lib/lib${game}_kit.a" "$kit/include/qilin/rt/system.hpp" \
          "$kit/plan.tsv" "$kit/build-flags.txt" "$kit/game.txt" "$kit/files.txt" "$kit/VERSION" \
          "$contents/Resources/LICENSES/$PACKAGE/LICENSE.txt" "$contents/Resources/LICENSES/SDL3/LICENSE.txt" \
          "$contents/Resources/LICENSES/rhf-decomp/LICENSE.txt" \
@@ -53,13 +54,13 @@ grep -qx "compiler=/usr/bin/clang++" "$kit/game.txt" || fail "game.txt: compiler
 if grep -q '^compiler_args' "$kit/game.txt"; then fail "game.txt has compiler_args"; fi
 
 # Universal: Apple silicon and Intel.
-for f in "$contents/MacOS/Play $TITLE" "$kit/qilin" "$kit/lib/libwiiplay_kit.a" "$contents/Frameworks/libMoltenVK.dylib"; do
+for f in "$contents/MacOS/Play $TITLE" "$kit/qilin" "$kit/lib/lib${game}_kit.a" "$contents/Frameworks/libMoltenVK.dylib"; do
     archs=$(lipo -archs "$f")
     echo "$(basename "$f"): $archs"
     case " $archs " in *" arm64 "*) ;; *) fail "$f has no arm64";; esac
     case " $archs " in *" x86_64 "*) ;; *) fail "$f has no x86_64";; esac
 done
-lipo -info "$kit/lib/libwiiplay_kit.a"
+lipo -info "$kit/lib/lib${game}_kit.a"
 
 # Signed (ad hoc), every file sealed as it was packaged.
 codesign --verify --deep --strict --verbose=2 "$app"
