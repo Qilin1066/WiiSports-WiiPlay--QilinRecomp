@@ -172,24 +172,22 @@ void test_boxing() {
     nunchuk_rest.pos = {-0.25, -1.9, -0.2};
     const GestureCommand punch{Gesture::thrust, 0, 0, 1};
     for (const double wind : {0.0, 0.2}) {
-        const std::vector<Vec3> still_r = stroke(rest, {}, 0, 3.0, 0, kAccOneG);
-        std::vector<Vec3> rp = stroke(rest, {}, 0, 1.5, 0), np = stroke(nunchuk_rest, {}, 0, 1.5, 0, kNunchukOneG);
+        std::vector<Vec3> r_rest = stroke(rest, {}, 0, 1.5, 0), n_rest = stroke(nunchuk_rest, {}, 0, 1.5, 0, kNunchukOneG);
         const std::vector<Vec3> r = stroke(rest, punch, wind), n = stroke(nunchuk_rest, punch, wind, 0.5, 0.6, kNunchukOneG);
-        std::vector<Vec3> remote = rp, nunchuk = np;
+        std::vector<Vec3> remote = r_rest, nunchuk = n_rest;
         remote.insert(remote.end(), r.begin(), r.end());
-        nunchuk.insert(nunchuk.end(), n.size(), np.back());
+        nunchuk.insert(nunchuk.end(), n.size(), n_rest.back());
         std::vector<int> right, left;
         box(remote, nunchuk, right, left);
         std::printf("  right punch (wound %.1f s): %zu right, %zu left, first type %d\n", wind, right.size(), left.size(), right.empty() ? 0 : right[0]);
         check(right.size() == 1 && left.empty() && right[0] == 1, "Boxing: a thrust of the remote is one right straight");
-        remote = rp, nunchuk = np;
-        remote.insert(remote.end(), n.size(), rp.back());
+        remote = r_rest, nunchuk = n_rest;
+        remote.insert(remote.end(), n.size(), r_rest.back());
         nunchuk.insert(nunchuk.end(), n.begin(), n.end());
         right.clear(), left.clear();
         box(remote, nunchuk, right, left);
         std::printf("  left punch: %zu right, %zu left, first type %d\n", right.size(), left.size(), left.empty() ? 0 : left[0]);
         check(left.size() == 1 && right.empty() && left[0] == 1, "Boxing: a thrust of the Nunchuk is one left straight");
-        (void)still_r;
     }
 }
 
