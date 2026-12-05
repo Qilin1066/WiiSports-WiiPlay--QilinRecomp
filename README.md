@@ -12,16 +12,17 @@ Each is turned into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Window
 
 ## Status
 
-The analysis of the three games and the runtime are under way. **No game starts yet**, and there is no release: the downloads described below are what the project will publish, and their packaging is in place.
+Wii Sports and Wii Play start, reach their title screens, create their saves and go through the menus to the Mii select screen; the sports and minigames themselves are next. Wii Sports Resort is analysed and lifts in full, and its start-up comes after. There is no release yet: the downloads described below are what the project will publish, and their packaging is in place.
 
 | Part | State |
 |---|---|
 | Recompiler: Broadway decoder, function discovery, lifter and its differential test | ✅ the family's Wii tools, shared by the three games |
 | GX front end and Vulkan renderer, OS, DVD, NAND, VI, AX/DSP sound, input, settings menu | ✅ in the runtime, from the family's Wii recompilations |
-| Wii Sports (`RSPE01`): `main.dol` analysis, library plan, game start-up | 🔧 under way |
-| Wii Play (`RHAE01`): `main.dol` analysis, library plan, game start-up | 🔧 under way |
-| Wii Sports Resort (`RZTE01`): `main.dol` analysis, library plan, game start-up, MotionPlus | 🔧 under way |
-| Motion and pointer input, Nunchuk, Miis (RFL), HOME Button Menu | 🔧 under way |
+| Wii Sports (`RSPE01`) | ✅ analysis and library plan (names from the ogws decompilation); 🔧 starts and reaches the Mii select screen |
+| Wii Play (`RHAE01`) | ✅ analysis and library plan (names from the Rhae decompilation); 🔧 starts and reaches the Mii select screen |
+| Wii Sports Resort (`RZTE01`) | ✅ analysis and library plan; 🔧 start-up and MotionPlus |
+| Input: pointer, twist, motion (real from motion-sensing pads, or made from buttons, sticks and the mouse), Nunchuk, MotionPlus, four players | ✅ in the runtime; 🔧 tuning to each sport |
+| Miis: one collection for the three games with eight starter Miis, a Mii maker in the menu, import and export | ✅ |
 | Player downloads: launcher, Windows, Linux (x86-64, ARM64), macOS, iPad | ✅ packaging: one download per system, the three games in it |
 | CI | ✅ Linux x64 (GCC 14, Clang 19), Linux ARM64, macOS ARM64 and x64, Windows x64, warnings as errors |
 
@@ -167,7 +168,7 @@ Releases are tagged `vX.Y.Z` on GitHub, one release for the three games, and eve
 
 ## Licence
 
-This project's own code and documentation are under the [GNU General Public License, version 3](LICENSE) (GPL-3.0): you may use, share, change and sell it, but anything you distribute that is built from it must come with its full source under the same licence. `third_party/rhf/` keeps its own licence, CC0 1.0 (`third_party/rhf/LICENSE`). The glyphs of the system font the runtime makes for the games (`rp/src/rom_font.cpp`, standing in for the console's boot ROM font) are Daniel Hepper's font8x8, public domain. The dependencies CMake fetches keep theirs: SDL3 (zlib), the Vulkan headers (Apache-2.0 or MIT), volk (MIT) and Dear ImGui (MIT); each download carries them under `LICENSES/`, with its compiler's (llvm-mingw, zig) and, on macOS, MoltenVK's.
+This project's own code and documentation are under the [GNU General Public License, version 3](LICENSE) (GPL-3.0): you may use, share, change and sell it, but anything you distribute that is built from it must come with its full source under the same licence. `third_party/ogws/`, `third_party/rhae/` and `third_party/rhf/` (symbols and splits from the Wii Sports, Wii Play and Rhythm Heaven Fever decompilations) keep their own licence, CC0 1.0 (the `LICENSE` in each). The glyphs of the system font the runtime makes for the games (`rp/src/rom_font.cpp`, standing in for the console's boot ROM font) are Daniel Hepper's font8x8, public domain. The dependencies CMake fetches keep theirs: SDL3 (zlib), the Vulkan headers (Apache-2.0 or MIT), volk (MIT) and Dear ImGui (MIT); each download carries them under `LICENSES/`, with its compiler's (llvm-mingw, zig) and, on macOS, MoltenVK's.
 
 The Quiver launcher icon (`assets/quiver/icon.png`) is *Wii Play Dock Icon* by [LexiLoo826](https://www.deviantart.com/lexiloo826/art/Wii-Play-Dock-Icon-1284751797), used with the artist's permission and credited at their request (`assets/quiver/CREDITS.md`).
 
