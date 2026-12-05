@@ -246,6 +246,8 @@ Releases are tagged `vX.Y.Z` on GitHub, and every release is recorded in [`CHANG
 
 This project's own code and documentation are under the [GNU General Public License, version 3](LICENSE) (GPL-3.0): you may use, share, change and sell it, but anything you distribute that is built from it must come with its full source under the same licence. `third_party/rhf/` keeps its own licence, CC0 1.0 (`third_party/rhf/LICENSE`). The dependencies CMake fetches keep theirs: SDL3 (zlib), the Vulkan headers (Apache-2.0 or MIT), volk (MIT) and Dear ImGui (MIT); each download carries them under `LICENSES/`, with its compiler's (llvm-mingw, zig) and, on macOS, MoltenVK's.
 
+The Quiver launcher icon (`assets/quiver/icon.png`) is *Wii Play Dock Icon* by [LexiLoo826](https://www.deviantart.com/lexiloo826/art/Wii-Play-Dock-Icon-1284751797), used with the artist's permission and credited at their request (`assets/quiver/CREDITS.md`).
+
 Wii Play itself, its code and data, belong to Nintendo and are not covered by anything here: you need your own copy, and nothing built from it may be shared.
 
 ## Design targets
