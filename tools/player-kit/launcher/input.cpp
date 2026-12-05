@@ -1,6 +1,7 @@
 // Checking the player's data (input.hpp).
 #include "input.hpp"
 
+#include <algorithm>
 #include <system_error>
 
 #include "json.hpp"
@@ -77,6 +78,56 @@ InputCheck check_input(const Kit& kit, const fs::path& input) {
         else if (*code == 3) out.message = "This isn't " + kit.the_input() + " this download needs: it is for " + kit.wanted() + ".";
         else out.message = "Can't read " + kit.the_input() + ". This download is for " + kit.wanted() + ".";
     }
+    return out;
+}
+
+std::string not_any_of(const std::vector<Kit>& kits, const InputCheck& what) {
+    std::string it = what.title;
+    if (!what.id.empty()) it += ", " + what.id;
+    if (!what.version.empty()) it += " version " + what.version;
+    // The game of the same name (before its region: "Wii Sports" of "Wii
+    // Sports (Europe)"), if exactly one is: then only it is named.
+    const auto name = [](std::string_view s) { return std::string(trim(s.substr(0, s.find(" (")))); };
+    std::vector<std::string> wanted, same;
+    for (const Kit& k : kits) {
+        wanted.push_back(k.wanted());
+        if (!name(what.title).empty() && (name(k.build) == name(what.title) || name(k.title) == name(what.title))) same.push_back(k.wanted());
+    }
+    if (same.size() == 1) wanted = same;
+    std::string list;
+    for (std::size_t i = 0; i < wanted.size(); ++i) {
+        if (i) list += i + 1 < wanted.size() ? "; " : wanted.size() > 2 ? "; or " : " or ";
+        list += wanted[i];
+    }
+    return "This is " + it + ". This download is for " + list + ".";
+}
+
+Routed identify_input(const std::vector<Kit>& kits, const fs::path& input, int preferred) {
+    Routed out;
+    if (kits.empty()) return out;
+    std::vector<int> order;
+    const int count = static_cast<int>(kits.size());
+    if (preferred >= 0 && preferred < count) order.push_back(preferred);
+    for (int i = 0; i < count; ++i)
+        if (i != preferred) order.push_back(i);
+    std::vector<InputCheck> answers;
+    for (const int i : order) {
+        InputCheck check = check_input(kits[static_cast<std::size_t>(i)], input);
+        if (check.ok) {
+            out.game = i;
+            out.check = std::move(check);
+            return out;
+        }
+        answers.push_back(std::move(check));
+    }
+    out.check = answers.front();
+    if (kits.size() == 1 || (preferred >= 0 && preferred < count)) return out;
+    // Dropped onto a list of games: what it is, if any answer knows, and
+    // which game it would have to be.
+    const auto known = std::find_if(answers.begin(), answers.end(), [](const InputCheck& c) { return !c.title.empty(); });
+    if (known == answers.end()) return out;
+    out.check = *known;
+    out.check.message = not_any_of(kits, *known);
     return out;
 }
 

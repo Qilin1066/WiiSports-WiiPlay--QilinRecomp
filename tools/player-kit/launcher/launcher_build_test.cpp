@@ -6,7 +6,9 @@
 // Commander's first downloads), and a second kit with everything game.txt
 // can say: a folder as the input, several steps with placeholders, a tool
 // whose path has spaces, lifted files in subfolders of gen, the game's own
-// arguments and the identify contract's three outcomes. Then the project's
+// arguments and the identify contract's three outcomes. A third kit with
+// several games: each one's settings, folders and build, and a disc routed
+// to the game it is. Then the project's
 // real recompiler's identify on a Unicode path. On Windows also a locked
 // .exe, another CPU and the command line's quoting. No game data.
 //
@@ -168,6 +170,13 @@ int main(int argc, char** argv) {
     CHECK(kit.steps == std::vector<std::string>({"{qilin} lift {input} --out {gen} --files 64"}));
     CHECK(kit.run_args == "{input}" && kit.compile_memory_mb == 1200 && kit.build_space_mb == 2048 && kit.cache_mb == 2048);
     CHECK(kit.release_tag_prefix == "fixturegame-v" && kit.release_asset_prefix == "Fixture--QilinRecomp-" && kit.repo.empty());
+    // A download of one game: the download's names are the game's, its folders as always.
+    CHECK(!kit.one_of_several() && kit.download == "fixturegame" && kit.download_title == "Fixture" && kit.ios_settings.empty());
+    CHECK(kit.user == top / "user" && kit.work == top / "work");
+    {
+        const auto all = load_kits(launcher, top / "user");
+        CHECK(all && all->size() == 1 && all->front().game == "fixturegame");
+    }
     {
         const auto words = expand_command(kit, kit.steps[0], disc);
         CHECK(words && *words == std::vector<std::string>({show(kit.qilin()), "lift", show(disc), "--out", show(kit.work / "gen"), "--files", "64"}));
@@ -529,6 +538,154 @@ int main(int argc, char** argv) {
         broken("input=disc\n", "input = disc");
         broken("compile_memory_mb=lots\n", "compile_memory_mb");
         put(top2 / "kit" / "game.txt", game_txt);
+    }
+
+    // A download with several games (game.txt's games, each one's
+    // kit/games/<id>.txt over game.txt): each game its own data folder and
+    // work/<game>, the shared kit once, a disc routed to the game it is.
+    {
+        const fs::path top3 = scratch / fs::path(u8"several games \u00fc & 'x'");
+        fs::remove_all(top3, ec);
+        for (const char* dir : {"kit/lib", "kit/include", "kit/games", "user"}) fs::create_directories(top3 / dir);
+        const fs::path compiler3 = top3 / compiler.lexically_relative(top);
+        fs::create_directories(compiler3.parent_path());
+        const fs::path launcher3 = top3 / ("Play Pair Fixture" + suffix);
+        copy_program(stub, launcher3);
+        copy_program(stub, top3 / "kit" / ("qilin" + suffix));
+        copy_program(stub, compiler3);
+        put(top3 / "kit" / "include" / "stub.hpp", "header1");
+        put(top3 / "kit" / "VERSION", "launcher-test\n");
+        for (const char* lib : {"libalpha.a", "libbeta.a", "libshared.a"}) put(top3 / "kit" / "lib" / lib, lib);
+        put(top3 / "kit" / "build-flags.txt", "cxxflags = -O2 -I$kit/include\nlibs = $kit/lib/lib$game.a $kit/lib/libshared.a\n");
+        const std::string shared =
+            "game=pair\r\ntitle=Pair Fixture\r\ngames=alpha; beta\r\npackage=Pair--QilinRecomp\r\nrepo=example/Pair--QilinRecomp\r\n" +
+            compiler_lines + "input=folder\r\ninput_noun=extracted disc\r\nbuild_space_mb=1\r\n";
+        const std::string alpha = "title=Alpha\nexe=" + exe + "\nbuild=Alpha (USA)\nproduct=A-1\ndisc_version=1\n";
+        const std::string beta = "title=Beta\nexe=" + exe + "\nbuild=Beta (USA)\nproduct=B-1\nrun_args=--data {input} --fullscreen\n"
+                                 "ios_settings=QILIN_GAME={game:game} \"QILIN_DISPLAY_NAME={game:title} Game\"\n";
+        put(top3 / "kit" / "game.txt", shared);
+        put(top3 / "kit" / "games" / "alpha.txt", alpha);
+        put(top3 / "kit" / "games" / "beta.txt", beta);
+
+        auto loaded3 = load_kits(launcher3, top3 / "user");
+        CHECK(loaded3.has_value());
+        if (!loaded3) {
+            std::printf("%s\n", loaded3.error().c_str());
+            return 1;
+        }
+        const std::vector<Kit> kits = *loaded3;
+        CHECK(kits.size() == 2);
+        if (kits.size() != 2) return 1;
+        const Kit& a = kits[0];
+        const Kit& b = kits[1];
+        CHECK(a.game == "alpha" && a.title == "Alpha" && b.game == "beta" && b.title == "Beta");
+        CHECK(a.one_of_several() && b.one_of_several() && a.definition == top3 / "kit" / "games" / "alpha.txt");
+        // The download's names are game.txt's; the shared keys reach every game.
+        CHECK(a.download == "pair" && b.download_title == "Pair Fixture" && a.release_tag_prefix == "pair-v");
+        CHECK(b.release_asset_prefix == "Pair--QilinRecomp-" && b.repo == "example/Pair--QilinRecomp" && a.package == "Pair--QilinRecomp");
+        CHECK(a.input == InputKind::Folder && b.input_noun == "extracted disc" && a.build_space_mb == 1);
+        CHECK(a.run_args == "{input}" && b.run_args == "--data {input} --fullscreen");
+        CHECK(a.wanted() == "Alpha (USA), A-1 version 1" && b.wanted() == "Beta (USA), B-1");
+        // Each its own data folder and build folder; the kit is one.
+        CHECK(a.user == top3 / "user" / "alpha" && b.user == top3 / "user" / "beta");
+        CHECK(a.work == top3 / "work" / "alpha" && b.work == top3 / "work" / "beta");
+        CHECK(a.disc_file() != b.disc_file() && a.cache() != b.cache() && a.kit == b.kit && a.qilin() == b.qilin());
+        CHECK(a.ios_settings.empty() && b.ios_settings == std::vector<std::string>({"QILIN_GAME=beta", "QILIN_DISPLAY_NAME=Beta Game"}));
+        {
+            const auto id = expand_command(b, b.identify, top3);
+            CHECK(id && id->size() == 6 && (*id)[5] == "Beta (USA)");  // {game:build}: the game's own
+        }
+        {
+            const auto first = load_kit(launcher3, top3 / "user");
+            CHECK(first && first->game == "alpha");
+        }
+
+        // The discs: each one's identify says which game it is.
+        const auto data = [&](const char* name, std::string_view says) {
+            const fs::path d = top3 / fs::path(name);
+            fs::create_directories(d);
+            put(d / "identity.txt", says);
+            return d;
+        };
+        const fs::path disc_a = data("disc a", "for:Alpha (USA)");
+        const fs::path disc_b = data("disc b", "for:Beta (USA)");
+        const fs::path disc_eu = data("disc eu", "for:Alpha (Europe)");
+        const fs::path disc_other = data("disc other", "for:Gamma (Japan)");
+        const fs::path disc_bad = data("disc bad", "garbage");
+        {
+            const Routed r = identify_input(kits, disc_b);
+            CHECK(r.game == 1 && r.check.ok && r.check.message == "This is Beta (USA): the right one.");
+            // Chosen with Alpha's button, it is still Beta's disc.
+            CHECK(identify_input(kits, disc_b, 0).game == 1);
+            CHECK(identify_input(kits, disc_a, 1).game == 0);
+            // Another region of one of them: that game is named, and what is needed.
+            const Routed eu = identify_input(kits, disc_eu);
+            CHECK(eu.game < 0 && eu.check.message == "This is Alpha (Europe), X-2 version 2. This download is for Alpha (USA), A-1 version 1.");
+            const Routed other = identify_input(kits, disc_other);
+            CHECK(other.game < 0 && other.check.message == "This is Gamma (Japan), X-2 version 2. This download is for Alpha (USA), A-1 version 1 or Beta (USA), B-1.");
+            // Chosen with a game's own button: that game's identify says it.
+            CHECK(identify_input(kits, disc_eu, 1).check.message == "This is Alpha (Europe), not Beta (USA).");
+            // Not readable at all: the recompiler's own words.
+            CHECK(identify_input(kits, disc_bad).game < 0 && identify_input(kits, disc_bad).check.message == "Can't read it at all.");
+            CHECK(identify_input(kits, disc_a / "identity.txt").check.message.starts_with("That's a file, not a folder."));
+            // A download of one game: its own answer, as before.
+            const Routed one = identify_input({kit}, top / "notes.txt");
+            CHECK(one.game < 0 && one.check.message == check_input(kit, top / "notes.txt").message);
+            CHECK(identify_input({kit}, disc).game == 0);
+        }
+
+        // Each game is built on its own: its own definition in its identity,
+        // its own library in its link, its own work folder.
+        const auto id_a = build_identity(a), id_b = build_identity(b);
+        CHECK(id_a && id_b && *id_a != *id_b);
+        BuildOptions options3;
+        options3.native.clear();
+        {
+            const auto r = build_game(a, disc_a, progress, cancel, options3);
+            if (!r) std::printf("build (alpha): %s\n", r.error().c_str());
+            CHECK(r.has_value());
+        }
+        CHECK(fs::is_regular_file(a.game_exe()) && up_to_date(a, *id_a));
+        CHECK(!fs::exists(b.game_exe()) && !up_to_date(b, *id_b));
+        {
+            const auto log = read_file(a.build_log());
+            CHECK(log && log->find("../../kit/lib/libalpha.a") != std::string::npos && log->find("../../kit/lib/libshared.a") != std::string::npos);
+            CHECK(log && log->find("libbeta.a") == std::string::npos);
+        }
+        // Beta's disc doesn't build Alpha.
+        CHECK(!build_game(a, disc_b, progress, cancel, options3).has_value());
+        // A change to one game's definition is that game's alone.
+        put(top3 / "kit" / "games" / "beta.txt", beta + "# changed\n");
+        CHECK(build_identity(a) == id_a && build_identity(b) != id_b);
+        {
+            const auto r = build_game(b, disc_b, progress, cancel, options3);
+            if (!r) std::printf("build (beta): %s\n", r.error().c_str());
+            CHECK(r.has_value());
+            const auto c = game_command(b, disc_b);
+            CHECK(c && c->args == std::vector<std::string>({"--data", show(disc_b), "--fullscreen"}));
+        }
+        CHECK(fs::is_regular_file(b.game_exe()) && fs::is_regular_file(a.game_exe()));
+        CHECK(tidy_folder(kits).problems.empty());
+
+        // The definitions' mistakes are said at start-up.
+        const auto broken3 = [&](const std::string& game_txt, const std::string& beta_txt, std::string_view says) {
+            put(top3 / "kit" / "game.txt", game_txt);
+            put(top3 / "kit" / "games" / "beta.txt", beta_txt);
+            const auto k = load_kits(launcher3, top3 / "user");
+            check(!k && k.error().find(says) != std::string::npos, "games: " + std::string(says) + ": " + (k ? std::string("loaded") : k.error()), __LINE__);
+        };
+        broken3(shared + "games=alpha; gamma\n", beta, "kit/games/gamma.txt");
+        broken3(shared, "exe=" + exe + "\nbuild=Beta (USA)\n", "kit/games/beta.txt is incomplete");
+        broken3(shared, beta + "game=alpha\n", "same game");
+        broken3(shared + "title=\n", beta, "needs game and title");
+        broken3(shared + "games= ; \n", beta, "empty games list");
+        broken3(shared + "games=alpha; ../beta\n", beta, "plain names");
+        broken3(shared, beta + "games=x\n", "only kit/game.txt");
+        broken3(shared, beta + "ios_settings=NOVALUE\n", "isn't NAME=value");
+        broken3(shared, beta + "step.2={qilin} x\n", "kit/games/beta.txt has step.2 without step.1");
+        put(top3 / "kit" / "game.txt", shared);
+        put(top3 / "kit" / "games" / "beta.txt", beta);
+        fs::remove_all(top3, ec);
     }
 
     // The real recompiler's identify (the contract every project's qilin

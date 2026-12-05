@@ -90,12 +90,31 @@ std::string read_all(const fs::path& path) {
     return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
 }
 
+// The kit's folder from work/ (a download of one game) or work/<game>/ (of several).
+fs::path kit_folder() {
+    std::error_code ec;
+    return fs::is_directory("../kit", ec) ? fs::path("../kit") : fs::path("../../kit");
+}
+
 // qilin identify's contract (ADOPTING.md), answered from the input's text (a
-// folder's identity.txt): "right", "wrong", "liar" (says ok, exits 3), or
-// anything else (unreadable).
-int identify(const fs::path& input) {
+// folder's identity.txt): "right", "wrong", "liar" (says ok, exits 3),
+// "for:<build>" (right for `--build <build>`, else that build, which isn't
+// the one wanted), or anything else (unreadable).
+int identify(const fs::path& input, const std::string& build) {
     std::error_code ec;
     const std::string text = read_all(fs::is_directory(input, ec) ? input / "identity.txt" : input);
+    if (text.starts_with("for:")) {
+        std::string is = text.substr(4);
+        while (!is.empty() && (is.back() == '\n' || is.back() == '\r')) is.pop_back();
+        if (is == build) {
+            std::printf("{\"ok\": true, \"title\": \"%s\", \"id\": \"X-1\", \"version\": \"1\", \"message\": \"This is %s: the right one.\"}\n",
+                        is.c_str(), is.c_str());
+            return 0;
+        }
+        std::printf("{\"ok\": false, \"title\": \"%s\", \"id\": \"X-2\", \"version\": \"2\", \"message\": \"This is %s, not %s.\"}\n",
+                    is.c_str(), is.c_str(), build.c_str());
+        return 3;
+    }
     if (text.starts_with("right")) {
         std::printf("{\"ok\": true, \"title\": \"Fixture (World)\", \"id\": \"T-0\", \"version\": \"1.000\", "
                     "\"message\": \"This is Fixture (World), T-0 version 1.000: the right one.\"}\n");
@@ -133,7 +152,7 @@ int main(int argc, char** argv) {
         std::printf("stub clang version %s\n", version ? version : "1");
         return 0;
     }
-    if (n >= 4 && args[1] == "identify" && args[3] == "--json") return identify(native(args[2]));
+    if (n >= 4 && args[1] == "identify" && args[3] == "--json") return identify(native(args[2]), n >= 6 && args[4] == "--build" ? args[5] : "");
     if (n == 7 && args[1] == "lift" && args[3] == "--out" && args[5] == "--files") {
         if (!fs::exists(native(args[2]))) return 7;
         const fs::path dir = native(args[4]);
@@ -170,7 +189,7 @@ int main(int argc, char** argv) {
         if (compile) {
             fs::create_directories(target.parent_path());
             std::ofstream object(target, std::ios::binary);
-            std::ifstream header("../kit/include/stub.hpp", std::ios::binary);
+            std::ifstream header(kit_folder() / "include" / "stub.hpp", std::ios::binary);
             object << header.rdbuf();
             return object ? 0 : 3;
         }
@@ -186,7 +205,7 @@ int main(int argc, char** argv) {
             if (!object) return 4;
             executable << object.rdbuf();
         }
-        const auto archive_path = fs::directory_iterator("../kit/lib")->path();
+        const auto archive_path = fs::directory_iterator(kit_folder() / "lib")->path();
         std::ifstream archive(archive_path, std::ios::binary);
         executable << archive.rdbuf();
         return executable ? 0 : 4;

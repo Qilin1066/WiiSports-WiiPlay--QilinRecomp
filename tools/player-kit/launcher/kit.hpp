@@ -23,6 +23,14 @@
 //
 // Everything about the game is kit/game.txt's (ADOPTING.md lists its keys):
 // nothing in the launcher's code names a game.
+//
+// A download may carry several games (game.txt's `games`, ADOPTING.md): one
+// kit/ for all of them (the recompiler, the compiler, the runtime's
+// libraries), and each game's own kit/games/<id>.txt, whose keys go over
+// game.txt's. Each game is then a Kit of its own, with its own data folder
+// (qilin/<game>: its remembered disc, its object cache, the game's saves) and
+// its own work/<game>/ (macOS: the data folder's work/), so each is set up,
+// built and removed on its own.
 #pragma once
 
 #include <cstdint>
@@ -77,8 +85,17 @@ struct Kit {
     std::uint64_t compile_memory_mb = 1200;  // what one compiler needs at its peak
     std::uint64_t build_space_mb = 2048;     // free space a build needs on the work folder's drive
     std::uint64_t cache_mb = 2048;           // the object cache is trimmed to its newest this much
+    std::vector<std::string> ios_settings;  // "Play on iPad": more build settings for xcodebuild (NAME=value each)
     std::map<std::string, std::string, std::less<>> about;  // every game.txt line, for {game:KEY}
     std::string version;       // kit/VERSION
+    // A download with several games: this game's kit/games/<id>.txt, and the
+    // download's own names, game.txt's `game` and `title` (the release tags,
+    // the update, Play <title>, the window, the macOS app). For a download
+    // of one game, no definition, and the download's names are the game's.
+    std::filesystem::path definition;
+    std::string download;        // wiisports-wiiplay (or the game's own name)
+    std::string download_title;  // Wii Sports & Wii Play (or the game's own title)
+    bool one_of_several() const { return !definition.empty(); }
 
     std::filesystem::path game_exe() const;  // work/<exe>
     std::filesystem::path flags_file() const { return kit / "build-flags.txt"; }
@@ -103,9 +120,14 @@ struct Kit {
 // {qilin}, {kit}, {input}, {gen}, {work}, {tool:NAME}, {game:KEY}.
 std::expected<std::vector<std::string>, std::string> expand_command(const Kit& kit, std::string_view text, const std::filesystem::path& input);
 
-// Reads the kit beside `launcher`, or says what's missing or wrong.
+// Reads the kit beside `launcher`: every game it carries, in game.txt's
+// order (one for a download of one game), or says what's missing or wrong.
+std::expected<std::vector<Kit>, std::string> load_kits(const std::filesystem::path& launcher);
+// The same, with the data folder given (the tests): a download of one game
+// uses it as it is, one of several games a folder in it per game.
+std::expected<std::vector<Kit>, std::string> load_kits(const std::filesystem::path& launcher, const std::filesystem::path& user);
+// The first game (a download's only one).
 std::expected<Kit, std::string> load_kit(const std::filesystem::path& launcher);
-// The same, with the data folder given (the tests).
 std::expected<Kit, std::string> load_kit(const std::filesystem::path& launcher, const std::filesystem::path& user);
 
 // One launcher per folder at a time: false if another already has it.

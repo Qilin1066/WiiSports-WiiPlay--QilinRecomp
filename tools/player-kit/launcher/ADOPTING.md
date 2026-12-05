@@ -109,6 +109,12 @@ step.2 = {qilin} lift {input} --cpu sound --out {gen}/sound
 run_args = --roms {input}
 ```
 
+### "Play on iPad"
+
+| Key | Default | What |
+|---|---|---|
+| `ios_settings` | empty | more build settings for the iOS app's `xcodebuild`, `NAME=value` each, split and filled in as a command (`QILIN_GAME={game:game} "QILIN_DISPLAY_NAME={game:title}"`): a download with several games names each one's app here, as the iOS kit's Xcode project is one for all of them. |
+
 ### Updates
 
 | Key | Default | What |
@@ -118,6 +124,51 @@ run_args = --roms {input}
 | `release_asset_prefix` | `<package>-` | the downloads' names before `X.Y.Z-<system>`. |
 
 The `<system>` part is fixed by the launcher (`platform_*.cpp`'s `release_asset_suffix`): `windows-x64.zip`, `linux-x86_64.tar.gz`, `linux-arm64.tar.gz`, `macos.dmg`. Drafts and pre-releases are skipped. The zip and tarball hold one folder, `package`, with `Play <title>` and `kit/game.txt` inside, whose `game` must match. The dmg holds `<title>.app`.
+
+## Several games in one download
+
+One download may carry several games that share a runtime (Wii Sports, Wii Play and Wii Sports Resort): the recompiler, the compiler and the runtime's libraries once, and each game built only when the player has its disc. A download of one game is unchanged: `kit/game.txt` alone, no list, everything as above.
+
+**`kit/game.txt`** then names the download and holds what the games share:
+
+| Key | What |
+|---|---|
+| `games` | the games, in the order the window lists them: plain names, `;` (or `,` or spaces) between them (`wiisports; wiiplay; wiisportsresort`). Its presence is what makes a download one of several games. |
+| `game` | the download's name: the release tags (`release_tag_prefix`'s default, `<game>-v`) and the update's check that a download is this one. Not a game's data folder. |
+| `title` | the download's name for the player: `Play <title>`, the window, the macOS app `<title>.app`, the update's messages ("Wii Sports & Wii Play"). |
+| any other key | the games' shared value (`package`, `repo`, `input`, `input_hint`, `identify`, `compiler`, `compile_memory_mb`, ...), which a game's own file may change. |
+
+**`kit/games/<name>.txt`**, one for each name in `games`, the same `name=value` lines: each key it has goes over game.txt's. It must say `title`, `exe` and `build` (a game's `title` is never game.txt's); its `game` is `<name>` unless it says otherwise (the data folder, `qilin/<game>`). Its steps are its own if it has any (`step.1`...; game.txt's otherwise), so each game may lift with its own plan:
+
+```
+# kit/game.txt
+game = wiisports-wiiplay
+title = Wii Sports & Wii Play
+games = wiisports; wiiplay; wiisportsresort
+package = WiiSports-WiiPlay--QilinRecomp
+repo = Qilin1066/WiiSports-WiiPlay--QilinRecomp
+input = folder
+identify = {qilin} identify {input} --json --build {game:build}
+
+# kit/games/wiiplay.txt
+title = Wii Play
+exe = wiiplay.exe
+build = Wii Play (USA)
+product = RHAE01
+step.1 = {qilin} lift {input}/sys/main.dol -o {gen} --plan {kit}/plans/RHAE01.tsv --files 32
+ios_settings = QILIN_GAME=wiiplay "QILIN_DISPLAY_NAME=Wii Play" PRODUCT_NAME=wiiplay
+```
+
+What changes for a game of several:
+
+- **Its own folders.** Its data folder is `qilin/<game>` (its remembered disc, its object cache, `file-hashes.txt`, the game's saves); with `QILIN_SAVE_DIR`, `<that folder>/<game>`. Its build is `work/<game>/` (macOS: the data folder's `work/`, as before), so `{gen}` is `work/<game>/gen`.
+- **`build-flags.txt` is the kit's, for every game**, with `$game` for the game's name: `libs = $kit/lib/lib$game.a $kit/lib/libwii_kit.a ...` links the runtime the games share and the game's own small part. (`$game` works in a download of one game too.) The game's identity takes in its own `games/<name>.txt` as well, so a change to one game's definition rebuilds that game alone.
+- **The window** lists every game with its state (not set up, waiting, building, ready, failed) and its buttons: choose its disc, Play, choose another, build again, a shortcut, "Play on iPad" (macOS), Remove. Remove deletes `work/<game>`, its object cache and its remembered disc; its saves and settings stay. One build runs at a time; others wait their turn. At start-up only the games with a remembered disc are checked and, if the kit changed (an update), built again; the rest stay "not set up".
+- **Identification routes the disc.** A disc dropped onto the window is checked with each game's `identify` in turn, and sets up the first game whose identify says it is its build. If none does, the player is told what it is (the `title`, `id` and `version` identify gave) and which game it would have to be: the one whose `build` (or `title`) has the same name before its region in brackets ("Wii Sports (Europe)" for "Wii Sports (USA)"), else all of them. A disc chosen with one game's button is checked for that game first; if it is another game's, that game is set up, and if it is none, that game's identify's message is shown. So identify's message for a wrong disc should name what it is.
+- **Shortcuts are per game**: "Wii Play" on the desktop (Windows) or in the applications menu (Linux, `qilinrecomp-<game>.desktop`), starting the launcher with `--game <game>`, which starts that game straight away when it is ready and otherwise shows the list with that game first in line.
+- **"Play on iPad" is per game**: the iOS kit (`Contents/Resources/ios-kit`) is one for all games. Its `build-flags.txt` may say `kit_lib` (the runtime the games share; `$game` is the game's name there) and `game_lib` (an archive of the game's own, merged into the lifted code's archive: `lib/lib$game_ios.a`). Each game's `ios_settings` names its app (`PRODUCT_NAME`, the display name); its bundle identifier, team and install are its own, in its data folder.
+- **Updates** are the download's: one release, one asset per system, `game` and `title` as game.txt's. After an update the games already set up are built again (each in turn); the others are not.
+- **`files.txt`** names `kit/games/*.txt` like any other file of the release.
 
 ## What a project provides, step by step
 
@@ -169,6 +220,8 @@ The `<system>` part is fixed by the launcher (`platform_*.cpp`'s `release_asset_
 - Placeholders are replaced after splitting: `{input}` with spaces is safe unquoted, but a literal argument with spaces needs quotes.
 
 ## Changes that need the projects
+
+- Launcher 8: nothing for projects with one game per download; copy the folder again. A download may now carry several games (above, "Several games in one download"): `games` in game.txt and a `kit/games/<name>.txt` per game. New and optional everywhere: `$game` in `build-flags.txt`, `ios_settings` in game.txt, `game_lib` (and `$game` in `kit_lib`) in the iOS kit's `build-flags.txt`. The test stub's `identify` also answers `for:<build>` inputs (right for `--build <build>`).
 
 - Launcher 6: nothing for projects whose iPad app asks for no entitlements; copy the folder again. One whose app asks for some must have `CODE_SIGN_ENTITLEMENTS = $(QILIN_ENTITLEMENTS)` (or name its own setting in `entitlements_setting`) and a game that says at start-up what it lacks without them, or set `entitlements_required = 1` (above, "Entitlements"). "Play on iPad" no longer tells a player that a free Apple ID works for such an app without saying what it may cost.
 
