@@ -606,13 +606,14 @@ foreach(exe IN LISTS rp_games)
     rp_game(${exe} ${rp_game_${exe}_args})
 endforeach()
 
-# ---- The player kits: per game, everything its program needs but the code lifted from main.dol ----
-# For the downloads (tools/player-kit, kit.cmake): per game, the shared
-# runtime, the game's selector and every library they link (the host layer,
-# SDL3, Dear ImGui, volk) in one archive, <exe>_kit (kit/<exe>/lib<exe>_kit.a),
-# with qilin, the game's library plan and build-flags.txt: how the launcher
-# compiles and links the code it lifts from the player's own main.dol.
-option(QILIN_PLAYER_KIT "Build the player kits (tools/player-kit): each game's runtime as one archive, for the downloads" OFF)
+# ---- The player kit: everything the games' programs need but the code lifted from main.dol ----
+# For the downloads (tools/player-kit, kit.cmake), one for the three games:
+# the shared runtime and every library it links (the host layer, SDL3, Dear
+# ImGui, volk) in one archive, wii_kit (kit/lib/libwii_kit.a), each game's
+# selector as its own (kit/lib/lib<exe>.a), with qilin, the games' library
+# plans and build-flags.txt: how the launcher compiles and links the code it
+# lifts from the player's own main.dol.
+option(QILIN_PLAYER_KIT "Build the player kit (tools/player-kit): the games' runtime as one archive, for the downloads" OFF)
 # What the lifted code is compiled with, in build-flags.txt: as the game
 # programs' (CMake's Release flags, and -ffp-contract=off from above).
 set(QILIN_LIFTED_OPTIONS -ffp-contract=off)
@@ -621,11 +622,15 @@ if(QILIN_PLAYER_KIT)
         message(FATAL_ERROR "the player kit needs the host layer with SDL3 built statically (QILIN_HOST=ON)")
     endif()
     include(tools/player-kit/kit.cmake)
+    set(kit_ids)
+    set(kit_selectors)
     foreach(exe IN LISTS rp_games)
         list(GET rp_game_${exe}_args 1 id)
-        qilin_player_kit(GAME ${exe} PLAN ${CMAKE_SOURCE_DIR}/data/${id}/plan.tsv
-                         LIBRARIES rp_game_${exe} rp_runtime qilin_rt qilin_dol qilin_host qilin_imgui qilin_volk SDL3-static)
+        list(APPEND kit_ids ${id})
+        list(APPEND kit_selectors rp_game_${exe})
     endforeach()
+    qilin_player_kit(NAME wii GAMES ${rp_games} IDS ${kit_ids} GAME_LIBRARIES ${kit_selectors}
+                     LIBRARIES rp_runtime qilin_rt qilin_dol qilin_host qilin_imgui qilin_volk SDL3-static)
 endif()
 
 add_executable(rp_save_history_test rp/tests/save_history_test.cpp rp/src/save_history.cpp)

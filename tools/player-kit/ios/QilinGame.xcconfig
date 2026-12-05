@@ -1,9 +1,11 @@
 // The game's iPadOS and iOS app, as the iOS kit's Xcode project builds it
 // (included by Game.xcconfig, which tools/player-kit/package-ios-kit.sh
-// writes for each game). The app is two static libraries and this folder's
+// writes). The app is two static libraries and this folder's
 // Info.plist and icon: QILIN_LIFTED_LIB, the player's lifted code (compiled
 // with the kit's build-flags.txt), and QILIN_KIT_LIB, everything else
-// (lib<game>_ios_kit.a). xcodebuild's command line sets both, and the team,
+// (libwii_ios_kit.a, the three games' runtime; the launcher merges the
+// game's own lib<game>_ios.a into the lifted code's archive). xcodebuild's
+// command line sets both, and the team,
 // the bundle identifier and the product name (README-ios.txt).
 
 SDKROOT = iphoneos
@@ -38,5 +40,5 @@ CODE_SIGN_IDENTITY[sdk=iphonesimulator*] = -
 // as it builds a copy of xcode/ elsewhere); nothing else here reaches into it.
 QILIN_IOS_KIT = $(PROJECT_DIR)/..
 QILIN_LIFTED_LIB =
-QILIN_KIT_LIB = $(QILIN_IOS_KIT)/lib/lib$(QILIN_GAME)_ios_kit.a
+QILIN_KIT_LIB = $(QILIN_IOS_KIT)/lib/libwii_ios_kit.a
 OTHER_LDFLAGS = -ObjC "$(QILIN_LIFTED_LIB)" "$(QILIN_KIT_LIB)" -lc++ -liconv -framework UIKit -framework Foundation -framework QuartzCore -framework Metal -framework IOSurface -framework CoreGraphics -framework CoreVideo -framework CoreMedia -framework CoreAudio -framework AudioToolbox -framework AVFoundation -framework CoreMotion -framework GameController -weak_framework CoreHaptics

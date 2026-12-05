@@ -1,41 +1,53 @@
 @TITLE@ QilinRecomp for Windows (64-bit)
-==========================================
+========================================================
 
-@FULL_TITLE@ (@STUDIO@), recompiled to run natively: the game's own program
-translated into C++ and compiled for your PC, drawn with Vulkan.
+Wii Sports (Nintendo, Wii, 2006), Wii Play (2007) and Wii Sports Resort
+(2009), recompiled to run natively: each game's own program translated into
+C++ and compiled for your PC, drawn with Vulkan. One download for the
+three: it lists them, and builds each game you have the disc for.
 
-No game data is included. You need your own copy of the game: @RELEASE@,
-extracted into a folder with Dolphin.
+No game data is included. You need your own copy of each game you want to
+play, the USA release, revision 1, extracted into a folder with Dolphin:
+Wii Sports (disc RSPE01), Wii Play (RHAE01), Wii Sports Resort (RZTE01).
 
 
-Your game folder
-----------------
+Your game folders
+-----------------
 In Dolphin, right-click the game in the list, choose Properties, open the
 Filesystem tab, right-click the disc at the top and choose Extract Entire
 Disc, and pick an empty folder. The folder you need is the one holding
 "sys" and "files": if Dolphin made a DATA folder inside the one you picked,
-it is that DATA folder.
+it is that DATA folder. One folder for each game.
 
 
 Playing
 -------
-1. Unzip the download anywhere. Building the game needs about 2 GB free.
-2. Open the folder and double-click "Play @TITLE@.exe".
-3. Click "Choose your extracted disc" and pick the folder above, or drag it
-   onto the window. It tells you straight away if it is the wrong game,
-   another region or another revision.
-4. Wait for the first build: a few minutes (up to 15 on a slower PC). Your
-   game files never leave your PC.
-5. Click Play. The window hides while the game runs. "Add a desktop
-   shortcut" puts Play @TITLE@ on your desktop.
+1. Unzip the download anywhere. Building a game needs about 2 GB free.
+2. Open the folder and double-click "Play @TITLE@.exe". The window lists
+   the three games.
+3. Click a game's "Choose your extracted disc" and pick its folder, or drag
+   any of your folders onto the window: it finds which game it is and sets
+   that one up. It tells you straight away if it isn't one of the three, or
+   is another region or revision, and what is needed.
+4. Wait for that game's first build: a few minutes (up to 15 on a slower
+   PC). One game builds at a time; another one you set up meanwhile waits
+   its turn. Your game files never leave your PC.
+5. Click the game's Play. The window hides while the game runs. "Add a
+   desktop shortcut" beside a game puts that game on your desktop: it starts
+   the game straight away.
 
-After that, Play @TITLE@.exe remembers your folder (even in a new download
-folder), and Play starts the game straight away. After an update it builds
-the game again first, recompiling only what changed.
+After that, Play @TITLE@.exe remembers each game's folder (even in a new
+download folder). After an update it builds the games you've set up again
+first, recompiling only what changed.
 
-The game's output is in work\run.log and work\run-errors.log, and the
-build's in work\build.log; the game also keeps @GAME@.log beside its
-settings (below). Send them when reporting a problem.
+"Remove" beside a game deletes its built game and its build's cache (about
+2 GB). Its saves and settings stay; choosing its folder again builds it
+again.
+
+Each game's output is in work\<game>\run.log and run-errors.log, and its
+build's in work\<game>\build.log (<game> is wiisports, wiiplay or
+wiisportsresort); the game also keeps <game>.log beside its settings
+(below). Send them when reporting a problem.
 
 If Windows says "Windows protected your PC": More info, then Run anyway.
 (The download isn't signed.) Or before unpacking, right-click the zip,
@@ -51,7 +63,12 @@ The Wii Remote's pointer and motion (swing, tilt, shake) are mapped to what
 you have: the mouse, the keyboard and a controller's sticks, buttons and
 (where it has them) motion sensors, or a real Wii Remote. The settings
 menu's Controls page lists every input, and you rebind one by pressing it.
-@INPUT_NOTE@
+Wii Sports' Boxing is played with the Nunchuk as well: its stick is one
+more input to set. Several of Wii Play's nine games are played with the
+pointer alone, so a mouse is enough there. Wii Sports Resort reads the
+remote's orientation through Wii MotionPlus: the Controls page says where
+it comes from (a controller's gyroscope, a real remote, or the mouse and
+sticks).
 
 Back + Start together, or F1 or Esc: the settings menu (the game pauses):
 controls (set by pressing them), more players, the
@@ -60,22 +77,28 @@ the game's language and widescreen. Alt+Enter or F11: full screen. F3: the
 frame rate. F9: captures the next pictures for a bug report, with the log and
 the settings, in one file in captures (in the folder below). Send it.
 
-Settings, saves and the game's log are kept in %LOCALAPPDATA%\qilin\@GAME@,
-with the folder you chose and the build's cache of compiled files
-(build-cache).
+Each game's settings, saves and log are kept in %LOCALAPPDATA%\qilin\<game>
+(wiisports, wiiplay, wiisportsresort), with the folder you chose for it and
+its build's cache of compiled files (build-cache).
 
 
 What's in here
 --------------
-Play @TITLE@.exe    chooses your extracted disc, builds the game (once) and starts it
-kit\qilin.exe       the recompiler: turns the disc's @BOOT@ into C++
-kit\plan.tsv        which parts of the game are recompiled, and which run natively
-kit\lib, include    the prebuilt rest of the game: its runtime, the renderer,
-                    sound, the window and controls (SDL3), the menu (Dear ImGui)
+Play @TITLE@.exe
+                    lists the games, builds each from your extracted disc
+                    (once) and starts it
+kit\qilin.exe       the recompiler: turns a disc's @BOOT@ into C++
+kit\plans           each game's plan (by disc ID): which parts of the game
+                    are recompiled, and which run natively
+kit\games           each game's description for the launcher
+kit\lib, include    the prebuilt rest of the games: their shared runtime,
+                    the renderer, sound, the window and controls (SDL3), the
+                    menu (Dear ImGui), and each game's own small part
 kit\toolchain       LLVM-MinGW, a C++ compiler for Windows (Clang)
 kit\files.txt       every file this release holds (see below)
-work\               made when building: the game (@EXE@), built from your
-                    disc, the recompiled code, the build's files and the logs
+work\<game>\        made when building a game: the game (<game>.exe), built
+                    from your disc, the recompiled code, the build's files
+                    and the logs
 LICENSES\           the licences of everything included
 
 Source, changes and issues: https://github.com/Qilin1066/WiiSports-WiiPlay--QilinRecomp
@@ -83,23 +106,24 @@ Source, changes and issues: https://github.com/Qilin1066/WiiSports-WiiPlay--Qili
 
 Updates and recovery
 --------------------
-"Check for updates" in Play @TITLE@.exe asks GitHub for a newer release of
-@FULL_TITLE@ (it sends nothing about you or your PC). If there is one, it
-downloads it, unpacks it beside this folder and swaps in the new kit and
-launcher, then starts again and builds the game for the new version. If
+"Check for updates" in Play @TITLE@.exe asks GitHub for a newer release
+(it sends nothing about you or your PC). If there is one, it downloads it,
+unpacks it beside this folder and swaps in the new kit and launcher, then
+starts again and builds the games you've set up for the new version. If
 anything fails on the way, the old version is left as it was. You can also
-unzip a new download anywhere, even over this folder: it finds your folder
-and the cache by itself, and at its first start it removes what an older
+unzip a new download anywhere, even over this folder: it finds your folders
+and the caches by itself, and at its first start it removes what an older
 version left behind (files the new kit no longer has: anything in kit\ or
-LICENSES\ that kit\files.txt doesn't name). Your saves and settings are never in this
-folder, so nothing of yours is touched.
+LICENSES\ that kit\files.txt doesn't name). Your saves and settings are
+never in this folder, so nothing of yours is touched.
 
-The game is compiled for this PC's processor; moved to another PC, it is
+A game is compiled for this PC's processor; moved to another PC, it is
 built again. Compiled files come from the cache when nothing they're made
 from has changed. A failed build leaves the working game as it was; the one
-before a new build is kept as work\@EXE@.previous until the new one has run
-and closed normally. "Build again from scratch" compiles everything anew.
+before a new build is kept as work\<game>\<game>.exe.previous until the new
+one has run and closed normally. "Build again from scratch" compiles that
+game anew.
 
-Before the game writes a save, the copy it replaces is kept: up to five of
+Before a game writes a save, the copy it replaces is kept: up to five of
 each save file. The settings menu's Game page, Previous saves, restores one
 and restarts (backing up the current save first).

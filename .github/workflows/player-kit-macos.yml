@@ -1,12 +1,12 @@
 name: macOS download
 
-# Builds the macOS downloads (tools/player-kit/package-macos.sh), as Toy
-# Commander's: for each of the three games one universal disk image,
-# <Game>--QilinRecomp-X.Y.Z-macos.dmg (WiiSports, WiiPlay, WiiSportsResort),
-# for Apple silicon and Intel Macs, whose app carries the iOS kit for "Play on iPad"
-# (tools/player-kit/package-ios-kit.sh; checked by check-ios-kit.sh: an app
-# linked from it for a device, and for the Simulator, run there in its self
-# test). On every push, as an artifact to check, checked on both kinds of Mac
+# Builds the macOS download (tools/player-kit/package-macos.sh), as Toy
+# Commander's: one universal disk image for the three games,
+# WiiSports-WiiPlay--QilinRecomp-X.Y.Z-macos.dmg, for Apple silicon and
+# Intel Macs, whose app carries the iOS kit for "Play on iPad" with each game
+# (tools/player-kit/package-ios-kit.sh; checked by check-ios-kit.sh: each
+# game's app linked from it for a device, and for the Simulator, run there in
+# its self test). On every push, as an artifact to check, checked on both kinds of Mac
 # (tools/player-kit/check-macos.sh); on a version tag (vX.Y.Z), attached to
 # that tag's GitHub Release. No game data is used or included: players lift
 # main.dol from their own extracted disc, and compile it with Apple's clang
@@ -21,6 +21,8 @@ permissions:
   contents: write   # to create the release and attach the download
 
 env:
+  PACKAGE: WiiSports-WiiPlay--QilinRecomp
+  TITLE: Wii Sports and Wii Play
   # MoltenVK (Apache-2.0, KhronosGroup): its macOS release, pinned and checked.
   MOLTENVK_VERSION: v1.4.2
   MOLTENVK_SHA256: f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e
@@ -47,23 +49,12 @@ concurrency:
 
 jobs:
   # The iOS kit (iPadOS and iOS): built for a device, which the download
-  # carries, and for the Simulator; an app linked from each by the kit's
-  # Xcode project (unsigned), and the Simulator's run there in its self test.
+  # carries, and for the Simulator; each game's app linked from each by the
+  # kit's Xcode project (unsigned), and the Simulator's run there in its self test.
   ios-kit:
-    strategy:
-      fail-fast: false
-      matrix:
-        game:
-          - { name: wiisports, package: WiiSports--QilinRecomp, title: Wii Sports }
-          - { name: wiiplay, package: WiiPlay--QilinRecomp, title: Wii Play }
-          - { name: wiisportsresort, package: WiiSportsResort--QilinRecomp, title: Wii Sports Resort }
-    env:
-      GAME: ${{ matrix.game.name }}
-      PACKAGE: ${{ matrix.game.package }}
-      TITLE: ${{ matrix.game.title }}
-    name: ios-kit-${{ matrix.game.name }}
+    name: ios-kit
     runs-on: macos-15   # Apple silicon, Xcode 16 with the iOS SDK and Simulator
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
         with:
@@ -88,10 +79,10 @@ jobs:
           else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
-          tools/player-kit/package-ios-kit.sh "$GAME" "$version" "$PWD/ios-kit" device
-          tools/player-kit/package-ios-kit.sh "$GAME" "$version" "$PWD/ios-kit-simulator" simulator
-      - name: Check (an app for a device and for the Simulator, run there)
-        run: tools/player-kit/check-ios-kit.sh "$GAME" "$PWD/ios-kit" "$PWD/ios-kit-simulator"
+          tools/player-kit/package-ios-kit.sh "$version" "$PWD/ios-kit" device
+          tools/player-kit/package-ios-kit.sh "$version" "$PWD/ios-kit-simulator" simulator
+      - name: Check (each game's app for a device and for the Simulator, run there)
+        run: tools/player-kit/check-ios-kit.sh "$PWD/ios-kit" "$PWD/ios-kit-simulator"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.PACKAGE }}-ios-kit
@@ -100,18 +91,7 @@ jobs:
 
   package:
     needs: ios-kit
-    strategy:
-      fail-fast: false
-      matrix:
-        game:
-          - { name: wiisports, package: WiiSports--QilinRecomp, title: Wii Sports }
-          - { name: wiiplay, package: WiiPlay--QilinRecomp, title: Wii Play }
-          - { name: wiisportsresort, package: WiiSportsResort--QilinRecomp, title: Wii Sports Resort }
-    env:
-      GAME: ${{ matrix.game.name }}
-      PACKAGE: ${{ matrix.game.package }}
-      TITLE: ${{ matrix.game.title }}
-    name: macos-${{ matrix.game.name }}
+    name: macos
     runs-on: macos-15   # Apple silicon, Xcode 16
     timeout-minutes: 120
     steps:
@@ -149,9 +129,9 @@ jobs:
           clang++ --version
           # A tag's version must be CMakeLists.txt's.
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then tools/player-kit/check-tag.sh "$version"; fi
-          tools/player-kit/package-macos.sh "$GAME" "$version" "$PWD/$PACKAGE-$version-macos.dmg"
+          tools/player-kit/package-macos.sh "$version" "$PWD/$PACKAGE-$version-macos.dmg"
       - name: Check (Apple silicon)
-        run: tools/player-kit/check-macos.sh "$GAME" "$PWD/$PACKAGE-$VERSION-macos.dmg"
+        run: tools/player-kit/check-macos.sh "$PWD/$PACKAGE-$VERSION-macos.dmg"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.PACKAGE }}-${{ env.VERSION }}-macos
@@ -162,18 +142,7 @@ jobs:
   # -march=native there.
   check-intel:
     needs: package
-    strategy:
-      fail-fast: false
-      matrix:
-        game:
-          - { name: wiisports, package: WiiSports--QilinRecomp, title: Wii Sports }
-          - { name: wiiplay, package: WiiPlay--QilinRecomp, title: Wii Play }
-          - { name: wiisportsresort, package: WiiSportsResort--QilinRecomp, title: Wii Sports Resort }
-    env:
-      GAME: ${{ matrix.game.name }}
-      PACKAGE: ${{ matrix.game.package }}
-      TITLE: ${{ matrix.game.title }}
-    name: macos-intel-${{ matrix.game.name }}
+    name: macos-intel
     runs-on: macos-15-intel
     timeout-minutes: 120
     steps:
@@ -191,24 +160,13 @@ jobs:
       - name: Check (Intel)
         run: |
           clang++ --version
-          tools/player-kit/check-macos.sh "$GAME" "$PWD/$PACKAGE-$VERSION-macos.dmg"
+          tools/player-kit/check-macos.sh "$PWD/$PACKAGE-$VERSION-macos.dmg"
 
   # On a version tag: attached to its release, after both checks.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [package, check-intel]
-    strategy:
-      fail-fast: false
-      matrix:
-        game:
-          - { name: wiisports, package: WiiSports--QilinRecomp, title: Wii Sports }
-          - { name: wiiplay, package: WiiPlay--QilinRecomp, title: Wii Play }
-          - { name: wiisportsresort, package: WiiSportsResort--QilinRecomp, title: Wii Sports Resort }
-    env:
-      GAME: ${{ matrix.game.name }}
-      PACKAGE: ${{ matrix.game.package }}
-      TITLE: ${{ matrix.game.title }}
-    name: release-${{ matrix.game.name }}
+    name: release
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -235,7 +193,8 @@ jobs:
             if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
               gh release upload "$GITHUB_REF_NAME" "$dmg" --clobber
             else
-              gh release create "$GITHUB_REF_NAME" "$dmg" --title "Wii Sports, Wii Play and Wii Sports Resort QilinRecomp $VERSION"                 --notes "$(tools/player-kit/release-notes.sh "$VERSION")"
+              gh release create "$GITHUB_REF_NAME" "$dmg" --title "Wii Sports, Wii Play and Wii Sports Resort QilinRecomp $VERSION" \
+                --notes "$(tools/player-kit/release-notes.sh "$VERSION")"
             fi
           }
           # One retry: another workflow may have created the release meanwhile.

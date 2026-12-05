@@ -1,10 +1,10 @@
 name: Linux downloads
 
-# Builds the Linux downloads (tools/player-kit/package-linux.sh), as Toy
-# Commander's: for each of the three games, x86-64 and ARM64 (the Raspberry
-# Pi's), each on its own processor. On every push, as artifacts to check; on
-# a version tag (vX.Y.Z), attached to that tag's GitHub Release as
-# <Game>--QilinRecomp-X.Y.Z-linux-x86_64.tar.gz and -linux-arm64.tar.gz.
+# Builds the Linux downloads (tools/player-kit/package-linux.sh), the three
+# games in each, as Toy Commander's: x86-64 and ARM64 (the Raspberry Pi's),
+# each on its own processor. On every push, as artifacts to check; on a
+# version tag (vX.Y.Z), attached to that tag's GitHub Release as
+# WiiSports-WiiPlay--QilinRecomp-X.Y.Z-linux-x86_64.tar.gz and -linux-arm64.tar.gz.
 # Built on Ubuntu 22.04, whose glibc (2.35) is the oldest the downloads run
 # on. No game data is used or included: players lift main.dol from their
 # own extracted disc with the bundled tools.
@@ -36,14 +36,11 @@ jobs:
         target:
           - { arch: x86_64, zig: x86_64, runner: ubuntu-22.04 }
           - { arch: arm64, zig: aarch64, runner: ubuntu-22.04-arm }
-        game:
-          - { name: wiisports, package: WiiSports--QilinRecomp }
-          - { name: wiiplay, package: WiiPlay--QilinRecomp }
-          - { name: wiisportsresort, package: WiiSportsResort--QilinRecomp }
-    name: linux-${{ matrix.target.arch }}-${{ matrix.game.name }}
+    name: linux-${{ matrix.target.arch }}
     runs-on: ${{ matrix.target.runner }}
     timeout-minutes: 90
     env:
+      PACKAGE: WiiSports-WiiPlay--QilinRecomp
       ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/../zig-cache
       ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/../zig-cache
     steps:
@@ -77,8 +74,6 @@ jobs:
       - name: Package
         env:
           ARCH: ${{ matrix.target.arch }}
-          GAME: ${{ matrix.game.name }}
-          PACKAGE: ${{ matrix.game.package }}
         run: |
           # A tag's version must be CMakeLists.txt's; an untagged build's is git describe's (X.Y.Z-N-gHASH).
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"; tools/player-kit/check-tag.sh "$version"
@@ -86,7 +81,7 @@ jobs:
           echo "VERSION=$version" >> "$GITHUB_ENV"
           tarball="$PACKAGE-$version-linux-$ARCH.tar.gz"
           echo "TARBALL=$tarball" >> "$GITHUB_ENV"
-          BUILD_DIR="$PWD/build-player-kit-linux" tools/player-kit/package-linux.sh "$GAME" "$version" "$PWD/$tarball"
+          BUILD_DIR="$PWD/build-player-kit-linux" tools/player-kit/package-linux.sh "$version" "$PWD/$tarball"
       # The launcher's build test and its portable parts, built with the
       # bundled zig, and qilin's own tests (identify's among them).
       - name: Launcher and recompiler tests (zig)
@@ -97,11 +92,11 @@ jobs:
         run: tools/player-kit/smoke-linux.sh "$TARBALL" "$GLIBC_FLOOR"
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.game.package }}-${{ env.VERSION }}-linux-${{ matrix.target.arch }}
+          name: ${{ env.PACKAGE }}-${{ env.VERSION }}-linux-${{ matrix.target.arch }}
           path: ${{ env.TARBALL }}
           retention-days: 14
-      # The release (v<X.Y.Z>, one for the three games) may already be there
-      # (another download's job made it), or be made by one at the same moment:
+      # The release (v<X.Y.Z>) may already be there (another download's job
+      # made it), or be made by one at the same moment:
       # upload if it exists, else create it, and once more after a pause if
       # that lost the race.
       - name: Attach to the release

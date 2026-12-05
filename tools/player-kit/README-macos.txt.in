@@ -1,56 +1,66 @@
 @TITLE@ QilinRecomp for macOS (Apple silicon and Intel)
-========================================================
+=======================================================================
 
-@FULL_TITLE@ (@STUDIO@), recompiled to run natively: the game's own program
-translated into C++ and compiled for your Mac, drawn with Vulkan (through
-MoltenVK, which comes with the app).
+Wii Sports (Nintendo, Wii, 2006), Wii Play (2007) and Wii Sports Resort
+(2009), recompiled to run natively: each game's own program translated into
+C++ and compiled for your Mac, drawn with Vulkan (through MoltenVK, which
+comes with the app). One app for the three: it lists them, and builds each
+game you have the disc for.
 
-No game data is included. You need your own copy of the game: @RELEASE@,
-extracted into a folder with Dolphin.
+No game data is included. You need your own copy of each game you want to
+play, the USA release, revision 1, extracted into a folder with Dolphin:
+Wii Sports (disc RSPE01), Wii Play (RHAE01), Wii Sports Resort (RZTE01).
 
 
-Your game folder
-----------------
+Your game folders
+-----------------
 In Dolphin, right-click the game in the list, choose Properties, open the
 Filesystem tab, right-click the disc at the top and choose Extract Entire
 Disc, and pick an empty folder. The folder you need is the one holding
 "sys" and "files": if Dolphin made a DATA folder inside the one you picked,
-it is that DATA folder.
+it is that DATA folder. One folder for each game.
 
 
 Playing
 -------
-1. Drag @TITLE@.app onto Applications (in this disk image's window). Building
-   the game needs about 2 GB free.
+1. Drag @TITLE@.app onto Applications (in this disk image's window).
+   Building a game needs about 2 GB free.
 2. Open @TITLE@ from Applications. The first time, macOS stops it, because
    the app isn't signed by an Apple developer account (see below):
    - open System Settings, then Privacy & Security;
-   - scroll down to Security, where it says "@TITLE@ was blocked to protect
-     your Mac" (or "... was blocked from use because it is not from an
-     identified developer");
+   - scroll down to Security, where it says "@TITLE@ was blocked to
+     protect your Mac" (or "... was blocked from use because it is not from
+     an identified developer");
    - click Open Anyway, then Open Anyway again in the window that appears,
      and confirm with your password or Touch ID.
    macOS asks only once. (On macOS 14, right-clicking the app in Finder and
    choosing Open does the same.)
-3. The game is compiled with Apple's own compiler, free from Apple (its
+3. The games are compiled with Apple's own compiler, free from Apple (its
    licence doesn't let it come with this download). If your Mac doesn't have
    it yet, the app says so: click "Install Apple's command line tools",
    follow Apple's installer (a few minutes), then click "Check again".
-4. Click "Choose your extracted disc" and pick the folder above, or drag it
-   onto the window. It tells you straight away if it is the wrong game,
-   another region or another revision.
-5. Wait for the first build: a few minutes. Your game files never leave your
-   Mac.
-6. Click Play. The window hides while the game runs.
+4. The window lists the three games. Click a game's "Choose your extracted
+   disc" and pick its folder, or drag any of your folders onto the window:
+   it finds which game it is and sets that one up. It tells you straight
+   away if it isn't one of the three, or is another region or revision, and
+   what is needed.
+5. Wait for that game's first build: a few minutes. One game builds at a
+   time; another one you set up meanwhile waits its turn. Your game files
+   never leave your Mac.
+6. Click the game's Play. The window hides while the game runs.
 
-After that, the app remembers your folder, and Play starts the game straight
-away. After an update it builds the game again first, recompiling only what
-changed.
+After that, the app remembers each game's folder. After an update it builds
+the games you've set up again first, recompiling only what changed.
 
-The game's output is in run.log and run-errors.log, and the build's in
-build.log, all in ~/Library/Application Support/qilin/@GAME@/work (in Finder:
-Go, Go to Folder); the game's own log is @GAME@.log, one folder up. Send
-them when reporting a problem.
+"Remove" beside a game deletes its built game and its build's cache (about
+2 GB). Its saves and settings stay; choosing its folder again builds it
+again.
+
+Each game's output is in run.log and run-errors.log, and its build's in
+build.log, all in ~/Library/Application Support/qilin/<game>/work (<game> is
+wiisports, wiiplay or wiisportsresort; in Finder: Go, Go to Folder); the
+game's own log is <game>.log, one folder up. Send them when reporting a
+problem.
 
 About "Open Anyway": the app is signed only by itself ("ad hoc"), not by an
 Apple developer account, so Gatekeeper can't name who made it. Check that you
@@ -65,14 +75,15 @@ Software Update). Graphics go through MoltenVK, Vulkan over Apple's Metal.
 
 Playing on an iPad
 ------------------
-Once the game is built for your Mac, "Play on iPad" builds it for an iPad
-(or iPhone, iOS 16 or newer) too, from the same folder, and installs it
-there with a copy of your extracted disc. It needs Xcode (the full one, free
-from the App Store), your Apple ID added in Xcode (Settings, Accounts: a
-free one works) and the iPad connected and trusted, with Developer Mode on
-(Settings, Privacy & Security); the app says what's missing. With a free
-Apple ID the game stops opening after 7 days: "Reinstall on iPad" signs it
-again without rebuilding.
+Once a game is built for your Mac, "Play on iPad" beside it builds it for
+an iPad (or iPhone, iOS 16 or newer) too, from the same folder, and
+installs it there with a copy of its extracted disc: each game is an app of
+its own on the iPad. It needs Xcode (the full one, free from the App Store),
+your Apple ID added in Xcode (Settings, Accounts: a free one works) and the
+iPad connected and trusted, with Developer Mode on (Settings, Privacy &
+Security); the app says what's missing. With a free Apple ID a game stops
+opening after 7 days: "Reinstall on iPad" signs it again without
+rebuilding.
 
 On the iPad you need a controller: an Xbox, PlayStation or made-for-iPhone
 (MFi) one, connected in the iPad's Bluetooth settings (a keyboard works
@@ -80,8 +91,8 @@ too). There are no touch controls: a touch is only the Wii Remote's
 pointer and its click, and works the settings menu. The controller plays
 the Wii Remote as described under Controls; a second controller is the
 second player. Back + Start opens the settings. The game
-pauses when you leave the app. Saves, settings and the log (@GAME@.log)
-are in the Files app: On My iPad, @TITLE@, qilin, @GAME@.
+pauses when you leave the app. Saves, settings and the log (<game>.log)
+are in the Files app: On My iPad, the game's name, qilin, <game>.
 
 
 Controls
@@ -90,7 +101,12 @@ The Wii Remote's pointer and motion (swing, tilt, shake) are mapped to what
 you have: the mouse, the keyboard and a controller's sticks, buttons and
 (where it has them) motion sensors, or a real Wii Remote. The settings
 menu's Controls page lists every input, and you rebind one by pressing it.
-@INPUT_NOTE@
+Wii Sports' Boxing is played with the Nunchuk as well: its stick is one
+more input to set. Several of Wii Play's nine games are played with the
+pointer alone, so a mouse is enough there. Wii Sports Resort reads the
+remote's orientation through Wii MotionPlus: the Controls page says where
+it comes from (a controller's gyroscope, a real remote, or the mouse and
+sticks).
 
 Back + Start together, or F1 or Esc: the settings menu (the game pauses):
 controls (set by pressing them), more players, the
@@ -101,27 +117,31 @@ fn key. F3: the frame rate. F9: captures the next pictures for a bug report,
 with the log and the settings, in one file in captures (in the folder
 below). Send it.
 
-Settings, saves and the game's log are kept in ~/Library/Application
-Support/qilin/@GAME@, with the folder you chose, the build (work) and its
-cache of compiled files (build-cache).
+Each game's settings, saves and log are kept in ~/Library/Application
+Support/qilin/<game>, with the folder you chose for it, its build (work)
+and its build's cache of compiled files (build-cache).
 
 
 What's in the app
 -----------------
 Right-click @TITLE@.app, Show Package Contents:
 
-Contents/MacOS/Play @TITLE@       chooses your extracted disc, builds the
-                                  game (once) and starts it
-Contents/Resources/kit/qilin      the recompiler: turns the disc's @BOOT@
+Contents/MacOS/Play @TITLE@
+                                  lists the games, builds each from your
+                                  extracted disc (once) and starts it
+Contents/Resources/kit/qilin      the recompiler: turns a disc's @BOOT@
                                   into C++
-Contents/Resources/kit/plan.tsv   which parts of the game are recompiled,
-                                  and which run natively
+Contents/Resources/kit/plans      each game's plan (by disc ID): which parts
+                                  of the game are recompiled, and which run
+                                  natively
+Contents/Resources/kit/games      each game's description for the launcher
 Contents/Resources/kit/lib, include
-                                  the prebuilt rest of the game: its
-                                  runtime, the renderer, sound, the window
-                                  and controls (SDL3), the menu (Dear ImGui)
+                                  the prebuilt rest of the games: their
+                                  shared runtime, the renderer, sound, the
+                                  window and controls (SDL3), the menu (Dear
+                                  ImGui), and each game's own small part
 Contents/Resources/kit/files.txt  every file this release holds (see below)
-Contents/Resources/ios-kit        the same prebuilt rest of the game for
+Contents/Resources/ios-kit        the same prebuilt rest of the games for
                                   iPadOS and iOS, with an Xcode project:
                                   what "Play on iPad" builds from
                                   (README-ios.txt there)
@@ -129,31 +149,31 @@ Contents/Frameworks/libMoltenVK.dylib
                                   MoltenVK: Vulkan over Metal (Khronos)
 Contents/Resources/LICENSES       the licences of everything included
 
-The game itself (@EXE@), built from your disc, is in the work folder above,
-not in the app: the app is never changed by building.
+Each game itself (<game>), built from your disc, is in its work folder
+above, not in the app: the app is never changed by building.
 
 Source, changes and issues: https://github.com/Qilin1066/WiiSports-WiiPlay--QilinRecomp
 
 
 Updates and recovery
 --------------------
-"Check for updates" in the app asks GitHub for a newer release of
-@FULL_TITLE@ (it sends nothing about you or your Mac). If there is one, it
-downloads the disk image, copies the new app beside this one and swaps it
-in, then starts again and builds the game for the new version. If anything
+"Check for updates" in the app asks GitHub for a newer release (it sends
+nothing about you or your Mac). If there is one, it downloads the disk
+image, copies the new app beside this one and swaps it in, then starts
+again and builds the games you've set up for the new version. If anything
 fails on the way, the old version is left as it was. The app must be
 somewhere you can write to for that (Applications is, for an
 administrator): run from the disk image itself, it can't update. You can
 also drag a new download's app over this one in Applications: it finds your
-folder and the cache by itself. Your saves and settings are never in the
+folders and the caches by itself. Your saves and settings are never in the
 app, so nothing of yours is touched.
 
-The game is compiled for this Mac's processor; on another Mac, it is built
+A game is compiled for this Mac's processor; on another Mac, it is built
 again. Compiled files come from the cache when nothing they're made from has
 changed. A failed build leaves the working game as it was; the one before a
-new build is kept as work/@EXE@.previous until the new one has run and
-closed normally. "Build again from scratch" compiles everything anew.
+new build is kept as work/<game>.previous until the new one has run and
+closed normally. "Build again from scratch" compiles that game anew.
 
-Before the game writes a save, the copy it replaces is kept: up to five of
+Before a game writes a save, the copy it replaces is kept: up to five of
 each save file. The settings menu's Game page, Previous saves, restores one
 and restarts (backing up the current save first).

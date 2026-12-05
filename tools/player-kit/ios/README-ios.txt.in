@@ -1,73 +1,80 @@
 @TITLE@ iOS kit (iPadOS and iOS, arm64 devices, iOS 16 or newer)
-=================================================================
+================================================================================
 
-What the Mac app's "Play on iPad" builds the game's iPad (or iPhone) app
-from. $kit below is this folder (Contents/Resources/ios-kit). The app's own
-copy is read-only (sealed with the app): build in a folder of your own.
+What the Mac app's "Play on iPad" builds each game's iPad (or iPhone) app
+from: one kit for Wii Sports, Wii Play and Wii Sports Resort. $kit below is
+this folder (Contents/Resources/ios-kit). The app's own copy is read-only
+(sealed with the app): build in a folder of your own.
 
 What's here
 -----------
-lib/lib@GAME@_ios_kit.a  Everything but the lifted code, one static archive
-                         for arm64 devices (iphoneos SDK): the game's
-                         runtime, the host layer, SDL3, Dear ImGui, volk
-                         and MoltenVK (its release's static library, App
-                         Store build: no private API).
+lib/libwii_ios_kit.a     Everything but the lifted code and the game's
+                         selector, one static archive for arm64 devices
+                         (iphoneos SDK): the games' runtime, the host layer,
+                         SDL3, Dear ImGui, volk and MoltenVK (its release's
+                         static library, App Store build: no private API).
+lib/lib<game>_ios.a      Each game's own part (<game> is wiisports, wiiplay
+                         or wiisportsresort): which game the app is.
 include/                 The runtime's headers, which the lifted code
                          includes (as the desktop kit's include/).
-build-flags.txt          `name = value` lines, $kit this folder:
+build-flags.txt          `name = value` lines, $kit this folder, $game the
+                         game's name:
                            sdk = iphoneos
                            cxxflags = what each lifted .cpp is compiled with
+                           kit_lib = lib/libwii_ios_kit.a
+                           game_lib = lib/lib$game_ios.a
                          There is no native line: the code runs on every
                          arm64 iPad and iPhone with iOS 16 or newer.
 xcode/                   The app's Xcode project: QilinGame.xcodeproj
-                         (scheme QilinGame), Info.plist, Game.xcconfig (this
-                         game's defaults), QilinGame.xcconfig (the build
-                         settings), app.c, Assets.xcassets (the icon).
+                         (scheme QilinGame), Info.plist, Game.xcconfig (the
+                         defaults, Wii Sports'), QilinGame.xcconfig (the
+                         build settings), app.c, Assets.xcassets (the icon).
 VERSION                  The release this kit is from.
 
-Building and installing
------------------------
+Building and installing a game
+------------------------------
 1. Compile each lifted .cpp (qilin lift's output of the player's main.dol,
    as for the Mac):
      xcrun --sdk iphoneos clang++ <cxxflags, $kit replaced> -c <file>.cpp -o <file>.o
-2. Put them in one static library:
-     xcrun --sdk iphoneos libtool -static -o <work>/liblifted.a <the .o files>
+2. Put them in one static library with the game's own part:
+     xcrun --sdk iphoneos libtool -static -o <work>/liblifted.a <the .o files> $kit/lib/lib<game>_ios.a
 3. Copy $kit/xcode to a folder you can write to, <work>/xcode, and build:
      xcodebuild -project <work>/xcode/QilinGame.xcodeproj -scheme QilinGame \
        -configuration Release -destination generic/platform=iOS \
        -derivedDataPath <work>/derived -allowProvisioningUpdates \
        DEVELOPMENT_TEAM=<the player's team ID> \
-       PRODUCT_BUNDLE_IDENTIFIER=<an identifier made once per player> \
-       PRODUCT_NAME=@EXE@ \
+       PRODUCT_BUNDLE_IDENTIFIER=<an identifier made once per player and game> \
+       QILIN_GAME=<game> "QILIN_DISPLAY_NAME=<the game's title>" PRODUCT_NAME=<game> \
        QILIN_LIFTED_LIB=<work>/liblifted.a \
-       QILIN_KIT_LIB=$kit/lib/lib@GAME@_ios_kit.a \
+       QILIN_KIT_LIB=$kit/lib/libwii_ios_kit.a \
        QILIN_IOS_KIT=$kit \
        build
-   The app is <work>/derived/Build/Products/Release-iphoneos/@EXE@.app
+   (The game's QILIN_GAME, QILIN_DISPLAY_NAME and PRODUCT_NAME are its
+   kit/games/<game>.txt's ios_settings.) The app is
+   <work>/derived/Build/Products/Release-iphoneos/<game>.app
    (PRODUCT_NAME.app). `archive` works too (-archivePath <path>), but
    `build` is enough for a development install. Paths may have spaces.
    The project reaches into the kit only through QILIN_IOS_KIT (its
    default, the folder above the project, holds only for the kit's own
    copy); everything else it needs is inside xcode/.
-   Optional settings: QILIN_DISPLAY_NAME (the name under the icon and in
-   the Files app; default "@TITLE@"), MARKETING_VERSION and
-   CURRENT_PROJECT_VERSION (default this kit's version).
+   Optional settings: MARKETING_VERSION and CURRENT_PROJECT_VERSION
+   (default this kit's version).
 4. Install it: xcrun devicectl device install app --device <device> <the .app>
 5. Copy the player's extracted disc into the app's Documents folder
    (devicectl device copy to, the app's data container): the folder they
-   extracted @RELEASE@ into, the one holding sys and files (or the DATA
-   folder inside it), as Documents/<the folder's name>/, every file at its
-   own path in it. One disc only: with none, more than one, or one without
-   the rest of the disc beside sys/main.dol, the game says so and waits
-   ("Check again"). The player can also copy it with the Files app: On My
-   iPad, @TITLE@.
+   extracted the game (the USA release, revision 1) into, the one holding
+   sys and files (or the DATA folder inside it), as Documents/<the folder's
+   name>/, every file at its own path in it. One disc only: with none, more
+   than one, or one without the rest of the disc beside sys/main.dol, the
+   game says so and waits ("Check again"). The player can also copy it with
+   the Files app: On My iPad, the game's name.
 
 On the iPad
 -----------
-Documents/qilin/@GAME@ is the game's data folder (the settings,
-@GAME@.ini; the Wii's NAND with the saves, and their history; the
-pipeline cache) with @GAME@.log, the log of the last start
-(@GAME@.old.log the one before; the launch environment's
+Documents/qilin/<game> is the game's data folder (the settings,
+<game>.ini; the Wii's NAND with the saves, and their history; the
+pipeline cache) with <game>.log, the log of the last start
+(<game>.old.log the one before; the launch environment's
 QILIN_LOG=console keeps it on stderr instead). The game needs a
 controller (MFi, Xbox, PlayStation; or a keyboard): it plays the Wii
 Remote as on a computer (the pointer and motion mapped to its sticks and
