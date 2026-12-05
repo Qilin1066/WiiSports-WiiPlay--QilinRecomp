@@ -268,6 +268,9 @@ void OSCalendarTimeToTicks(Cpu& c) {
     c.r[4] = static_cast<uint32_t>(ticks);
 }
 
+// ---- the serial interface (GameCube controller ports): nothing plugged in.
+void SIGetType(Cpu& c) { c.r[3] = 0x08; }  // SI_ERROR_NO_RESPONSE
+
 // ---- the system font (the boot ROM's, for nw4r::ut::RomFont): none here.
 // OSGetFontEncode answers as a USA console does (Windows-1252); OSInitFont
 // says the font couldn't be read, as when the ROM read fails.
@@ -352,6 +355,7 @@ const Hle kReplacements[] = {
     {"OSGetTick", OSGetTick},
     {"OSTicksToCalendarTime", OSTicksToCalendarTime},
     {"OSCalendarTimeToTicks", OSCalendarTimeToTicks},
+    {"SIGetType", SIGetType},
     {"OSGetFontEncode", OSGetFontEncode},
     {"OSInitFont", OSInitFont},
     {"OSGetFontTexture", OSGetFontTexture},

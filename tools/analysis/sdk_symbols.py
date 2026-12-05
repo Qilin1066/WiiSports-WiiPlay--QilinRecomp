@@ -273,13 +273,13 @@ def main():
             if not a:
                 missing[g].append(name)
             row.append(a)
-        out.append('{"%s", 0x%08Xu, 0x%08Xu, 0x%08Xu},' % (name, *row))
+        out.append('{"%s", {0x%08Xu, 0x%08Xu, 0x%08Xu}},' % (name, *row))
     for var, fn, how in VARIABLES:
         row = []
         for g in ("sports", "play", "resort"):
             start = games[g].get(fn, 0)
             row.append(variable(dols[g], start, how) if start else 0)
-        out.append('{"%s", 0x%08Xu, 0x%08Xu, 0x%08Xu},' % (var, *row))
+        out.append('{"%s", {0x%08Xu, 0x%08Xu, 0x%08Xu}},' % (var, *row))
     pathlib.Path(args.o).write_text("\n".join(out) + "\n", newline="\n")
     for g, names in missing.items():
         print(f"{g}: {len(FUNCTIONS) - len(names)} of {len(FUNCTIONS)} functions; not found: {' '.join(names)}")
