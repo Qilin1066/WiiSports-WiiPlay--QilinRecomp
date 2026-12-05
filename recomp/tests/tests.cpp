@@ -259,6 +259,17 @@ void test_identify() {
     CHECK(identify(disc.dir, "No Such Build", ours).code == 2);
     CHECK(identify(disc.dir, "", known_builds()).code == 3);  // the real list: the fixture is no build of it
 
+    // A recognised executable cannot be used with another game's files.
+    {
+        FakeDisc d("mixed");
+        d.header("sys/boot.bin", "RSPP01", 0, "Wii Sports");
+        const Identity i = identify(d.dir, "", ours);
+        CHECK(!i.ok && i.code == 3 && i.message.find("RSPP01") != std::string::npos);
+        d.write("sys/boot.bin", {0, 0});
+        const Identity j = identify(d.dir, "", ours);
+        CHECK(!j.ok && j.code == 2 && j.message.find("sys/boot.bin") != std::string::npos);
+    }
+
     // Another build this port knows.
     const Identity usa = identify(disc.dir, "Fixture!! (Europe, Australia)", other);
     CHECK(!usa.ok && usa.code == 3 && usa.title == "Fixture!! (USA)" && usa.id == "R7PE01");
