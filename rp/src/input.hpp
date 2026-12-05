@@ -25,6 +25,9 @@ struct RemoteInput {
     float point_x = 0, point_y = 0;  // where it points: -1 to 1 across the picture (y up)
     bool pointer_on = true;          // at the screen at all
     float twist = 0;                 // turned about where it points, radians (right side down: positive)
+    float tilt = 0;                  // tipped about the player's left-right line, radians (its top towards the
+                                     // player: positive; nose up, or held sideways, leaning back)
+    float nunchuk_twist = 0, nunchuk_tilt = 0;  // the Nunchuk's hold, alike
     bool sideways = false;           // held like a NES pad (twist steers)
     bool nunchuk = false;            // a Nunchuk plugged in
     // Strokes: [0] the remote, [1] the Nunchuk. `wind`: one being drawn back

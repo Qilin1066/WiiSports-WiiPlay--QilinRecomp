@@ -27,6 +27,7 @@ enum : uint16_t {
 constexpr uint32_t bit(Control c) { return 1u << c; }
 constexpr double kDeg = motion::kPi / 180;
 constexpr float kPointerPerRadian = 4.0f;  // a motion controller's turn to the pointer: the screen is half a radian across
+constexpr double kTiltFull = 85 * kDeg;   // a tilt control held: nose up nearly upright (Boxing's guard), or a deep lean
 
 // Whether a guest pointer is to MEM1 or MEM2 (with room for what is read there).
 bool guest_pointer(uint32_t p) { return (p >= 0x80000000u && p < 0x817FFFE0u) || (p >= 0x90000000u && p < 0x93FFFFE0u); }
@@ -57,6 +58,31 @@ bool sports_nunchuk() {
     if (!guest_pointer(chosen)) return false;
     if (rt::peek32(chosen + 8) == 2) return guest_pointer(next) && rt::peek32(next + 8) == 7;
     return rt::peek32(chosen + 4) == 3;
+}
+
+// Wii Sports Golf (scene 5). Its recogniser (0x802B4794, per sample) follows the club from the remote's
+// gravity: pointing down, a club swings about the remote's right-left axis and the putter about the
+// axis out of its face (so the hold is twisted a quarter for the clubs and square for the putter, and
+// the swing is along the screen). The swing starts once the energy of the downswing (the filtered pull's
+// changes times its size) passes a threshold the backswing sets, and the power is that energy: about
+// 0.3 to 0.95 for a downswing of 0.9 down to 0.35 s, past 60 degrees back; the putter's from a short
+// backswing (15 degrees), 0.15 to full for 0.6 down to 0.3 s. A held 8 frames still before the club
+// moves (else it starts again), and over 20 frames by the strike (else it is a practice swing).
+bool in_golf() { return &game() == &games::wii_sports && scene() == 5; }
+constexpr double kGolfDown = 80 * kDeg;  // addressing the ball: pointing down
+constexpr double kGolfAddress = 0.2;     // A held still before the backswing
+constexpr double kGolfAfter = 0.8;       // and after the strike, through the follow-through
+motion::GestureCommand golf_club() {
+    // The club in hand: 0 wood, 1 iron, 2 wedge, 3 putter (+28 of the object at 0x804BF900).
+    const uint32_t mgr = rt::peek32(0x804BF900);
+    const bool putter = guest_pointer(mgr) && rt::peek32(mgr + 28) == 3;
+    motion::GestureCommand g{motion::Gesture::swing, putter ? -1.0 : 1.0, 0, putter ? 1.0 : 0.78};
+    g.back = (putter ? 15 : 60) * kDeg;
+    g.wind_time = putter ? 1.2 : 0.8;
+    g.through = (putter ? 30 : 90) * kDeg;
+    g.slowest = putter ? 0.6 : 0.9;
+    g.by_wound = true;
+    return g;
 }
 
 double host_seconds() {
@@ -193,6 +219,11 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
     else place[1] = 0, place[2] = 1, place[3] = 2;
 
     // Into Charge! the remotes turn sideways, and back out of it (the sideways control still switches).
+    if (const int now_scene = scene(); now_scene != scene_) {
+        if (now_scene >= 0) rt::log("scene %d (0x%X)", now_scene, static_cast<unsigned>(now_scene));
+        scene_ = now_scene;
+    }
+    const bool golf = in_golf();
     const bool charge = in_charge();
     if (charge != charge_)
         for (Player& p : players_) p.sideways = charge;
@@ -221,7 +252,9 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         if (!r.present) continue;
         r.nunchuk = nunchuk;
         uint32_t pad = ps.buttons;
-        if (nunchuk) pad &= ~ps.stick_buttons;  // (the left stick is the Nunchuk's)
+        // (The left stick is the Nunchuk's; with none, held sideways, it turns and tilts the remote.)
+        const bool stick_holds = !nunchuk && pl.sideways;
+        if (nunchuk || stick_holds) pad &= ~ps.stick_buttons;
         uint32_t scripted = 0;
         if (i < 2)
             for (const Press& p : presses_[i])
@@ -325,7 +358,8 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         r.pointer_on = (!display || !display->sdl_window() || display->focused()) && std::fabs(pl.point_x) <= 1.1f && std::fabs(pl.point_y) <= 1.1f;
 
         // The twist: a motion controller's own tilt, or the triggers (as far as pressed), the keys, the wheel.
-        if (keyboard) pl.wheel_twist = std::clamp(pl.wheel_twist + wheel * 10.0f * static_cast<float>(kDeg), -1.6f, 1.6f);
+        // (A wheel's notch is 5 degrees: Pose Mii turns the Mii four times the remote's twist, and wants it within 20.)
+        if (keyboard) pl.wheel_twist = std::clamp(pl.wheel_twist + wheel * 5.0f * static_cast<float>(kDeg), -1.6f, 1.6f);
         float twist = pl.wheel_twist;
         const auto analog = [&](Control c, float value) {
             for (const Input& in : bindings_[c])
@@ -335,7 +369,16 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         };
         const float left = on(kCtlTwistLeft) ? 1.0f : analog(kCtlTwistLeft, 0), right = on(kCtlTwistRight) ? 1.0f : analog(kCtlTwistRight, 0);
         twist += (right - left) * static_cast<float>(75 * kDeg);
+        if (stick_holds) twist += ps.left_x * static_cast<float>(75 * kDeg);
         r.twist = pl.real ? pl.real_roll : twist;
+        // The tilt: its keys (all the way, about upright), or the left stick held sideways (Charge!: forward to go).
+        float tilt = 0;
+        if (on(kCtlTiltBack)) tilt += static_cast<float>(kTiltFull);
+        if (on(kCtlTiltForward)) tilt -= static_cast<float>(kTiltFull);
+        if (stick_holds) tilt -= ps.left_y * static_cast<float>(kTiltFull);
+        r.tilt = pl.real ? 0.0f : std::clamp(tilt, static_cast<float>(-kTiltFull), static_cast<float>(kTiltFull));
+        // Wii Sports's Nunchuk hand does as the remote's (Boxing's guard and lean are both hands at once).
+        if (&game() == &games::wii_sports) r.nunchuk_twist = r.twist, r.nunchuk_tilt = r.tilt;
 
         // The strokes: swings and thrusts drawn back while held, struck when let go; a flick and a shake at once.
         const motion::GestureCommand kinds[] = {
@@ -346,6 +389,28 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         for (size_t k = 0; k < 6; ++k) {
             const size_t hand = drawn[k] == kCtlNunchukThrust ? 1 : 0;
             if (on(drawn[k]) && wind[hand].kind == motion::Gesture::none) wind[hand] = kinds[k];
+        }
+        // Wii Sports Golf: a swing key addresses the ball (A held, the remote pointing down) for a moment, then
+        // draws the club back (longer, harder), and strikes when let go; A stays held through the shot.
+        if (golf) {
+            const bool swing = on(kCtlSwingLeft) || on(kCtlSwingRight) || on(kCtlSwingUp) || on(kCtlSwingDown);
+            const motion::GestureCommand club = golf_club();
+            if (swing && !pl.golf) pl.golf = true, pl.golf_since = now;
+            if (pl.golf) {
+                r.buttons |= kA;
+                r.tilt = static_cast<float>(-kGolfDown);
+                r.twist = static_cast<float>(club.dir_x < 0 ? 0.0 : motion::kPi / 2);  // (see golf_club)
+                if (swing) {
+                    pl.golf_until = now + kGolfAfter;
+                    wind[0] = now - pl.golf_since >= kGolfAddress ? club : motion::GestureCommand{};
+                } else if (pl.wind[0].kind == motion::Gesture::none && pl.golf_since > pl.golf_struck) {
+                    ++pl.strike_seq[0], pl.strike[0] = club;  // let go while still addressing: the gentlest stroke
+                }
+                if (!swing) pl.golf_struck = now;
+                if (!swing && now >= pl.golf_until) pl.golf = false;
+            }
+        } else {
+            pl.golf = false;
         }
         if (pressed & bit(kCtlFlick)) ++pl.strike_seq[0], pl.strike[0] = {motion::Gesture::flick, 0, 0, 1};
         if (pressed & bit(kCtlShake)) ++pl.strike_seq[0], pl.strike[0] = {motion::Gesture::shake, 0, 0, 1};

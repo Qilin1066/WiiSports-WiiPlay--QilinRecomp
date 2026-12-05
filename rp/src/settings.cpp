@@ -22,12 +22,13 @@ constexpr const char* kControlNames[kControlCount] = {
     "up", "down", "left", "right", "one", "two", "a", "plus", "minus", "home",
     "b", "c", "z", "stick_up", "stick_down", "stick_left", "stick_right",
     "swing_left", "swing_right", "swing_up", "swing_down", "thrust", "nunchuk_thrust", "flick", "shake",
-    "twist_left", "twist_right", "sideways", "recentre"};
+    "twist_left", "twist_right", "tilt_forward", "tilt_back", "sideways", "recentre"};
 constexpr const char* kControlLabels[kControlCount] = {
     "Up", "Down", "Left", "Right", "1", "2", "A", "+", "-", "Home",
     "B (trigger)", "Nunchuk C", "Nunchuk Z", "Nunchuk stick up", "Nunchuk stick down", "Nunchuk stick left", "Nunchuk stick right",
     "Swing left", "Swing right", "Swing up (bowl, underhand)", "Swing down (overhead)", "Thrust (punch, cue)",
     "Nunchuk thrust (left punch)", "Flick up (pull, jump)", "Shake", "Twist left", "Twist right",
+    "Tilt forward (lean on)", "Tilt back (guard up)",
     "Hold sideways (switch)", "Point at the middle"};
 struct PadName {
     const char* name;   // in the file
@@ -170,6 +171,8 @@ Settings default_settings() {
     s.controls[kCtlShake] = {key("G")};
     s.controls[kCtlTwistLeft] = {pad(host::kPadLT), key("Q")};
     s.controls[kCtlTwistRight] = {pad(host::kPadRT), key("E")};
+    s.controls[kCtlTiltForward] = {key("F")};
+    s.controls[kCtlTiltBack] = {key("V")};
     s.controls[kCtlSideways] = {key("Tab")};
     s.controls[kCtlRecentre] = {{Binding::kMouse, host::kPadMouseMiddle, {}}, key("R")};
     return s;
@@ -425,7 +428,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         unsigned c = 0;
         while (c < kControlCount && name != kControlNames[c]) ++c;
         if (c == kControlCount)
-            return fail("'" + name + "' isn't a Wii Remote button or stroke (up down left right one two a b plus minus home, c z, stick_..., swing_..., thrust, flick, shake, twist_..., sideways, recentre) or a setting of [controls]");
+            return fail("'" + name + "' isn't a Wii Remote button or stroke (up down left right one two a b plus minus home, c z, stick_..., swing_..., thrust, flick, shake, twist_..., tilt_..., sideways, recentre) or a setting of [controls]");
         std::vector<Binding> list;  // (built aside and moved in whole: a bad item leaves the control as it was)
         std::istringstream items(value);
         for (std::string item; std::getline(items, item, ',');) {
@@ -592,15 +595,18 @@ std::string settings_text(const Settings& s) {
         "# it unused. The settings menu's Controls page sets them by pressing them.\n"
         "#   pad:<button>  a gamepad's button by an Xbox pad's names: Up Down Left Right A B X Y Start Back Guide\n"
         "#                 LB RB LT RT L3 R3 (the left stick counts as Up/Down/Left/Right past half way, unless\n"
-        "#                 there's a Nunchuk: then it is the Nunchuk's stick)\n"
+        "#                 there's a Nunchuk: then it is the Nunchuk's stick; held sideways, it tilts and turns\n"
+        "#                 the remote)\n"
         "#   key:<name>    a key, as SDL names it: A-Z, 0-9, Up, Down, Left, Right, Space, Return, Backspace,\n"
         "#                 Tab, Left Shift, Right Ctrl, F2 ... (not Escape, F1, F3, F9 or F11: they're the program's)\n"
         "#   mouse         the mouse's left button; mouse:right, mouse:middle the others\n"
         "# The pointer follows the mouse and the right stick (and a motion controller's turning); a quick flick of\n"
         "# the right stick swings that way. The swings, thrusts and the flick draw back while held and strike when\n"
-        "# let go; the mouse wheel and the triggers twist it. up/down/left/right are the cross pad as the player\n"
-        "# sees it: held sideways (Charge!, Resort's Wakeboarding), up is the remote's right. Wii Play's Charge!\n"
-        "# turns it sideways by itself, and back after; 'sideways' switches it at any time.\n";
+        "# let go; the mouse wheel and the triggers twist it. tilt_back raises its nose (and the Nunchuk's: Boxing's\n"
+        "# guard), tilt_forward lowers it; held sideways they lean it back and forward (Charge!'s brake and speed).\n"
+        "# up/down/left/right are the cross pad as the player sees it: held sideways (Charge!, Resort's\n"
+        "# Wakeboarding), up is the remote's right. Wii Play's Charge! turns it sideways by itself, and back\n"
+        "# after; 'sideways' switches it at any time.\n";
     for (unsigned c = 0; c < kControlCount; ++c) {
         t += kControlNames[c];
         t += " =";

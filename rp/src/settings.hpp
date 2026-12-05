@@ -23,13 +23,13 @@ namespace rp {
 // What the player can do with a Wii Remote (controls.cpp): its buttons (the
 // cross pad as the player sees it: held sideways, the remote's own is turned
 // a quarter), a Nunchuk's, the strokes made with them (motion.hpp: swings,
-// thrusts, a flick, a shake) and the twist; holding it sideways, and
+// thrusts, a flick, a shake), the twist and the tilt; holding it sideways, and
 // pointing it back at the middle.
 enum Control : unsigned {
     kCtlUp, kCtlDown, kCtlLeft, kCtlRight, kCtlOne, kCtlTwo, kCtlA, kCtlPlus, kCtlMinus, kCtlHome,
     kCtlB, kCtlC, kCtlZ, kCtlStickUp, kCtlStickDown, kCtlStickLeft, kCtlStickRight,
     kCtlSwingLeft, kCtlSwingRight, kCtlSwingUp, kCtlSwingDown, kCtlThrust, kCtlNunchukThrust, kCtlFlick, kCtlShake,
-    kCtlTwistLeft, kCtlTwistRight, kCtlSideways, kCtlRecentre,
+    kCtlTwistLeft, kCtlTwistRight, kCtlTiltForward, kCtlTiltBack, kCtlSideways, kCtlRecentre,
     kControlCount
 };
 const char* control_name(Control c);   // as the file names it: "one"
