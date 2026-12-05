@@ -1,10 +1,10 @@
 name: Linux downloads
 
 # Builds the Linux downloads (tools/player-kit/package-linux.sh), as Toy
-# Commander's: x86-64 and ARM64 (the Raspberry Pi's), each on its own
-# processor. On every push, as artifacts to check; on a version tag
-# (vX.Y.Z), attached to that tag's GitHub Release as
-# WiiSports-WiiPlay--QilinRecomp-X.Y.Z-linux-x86_64.tar.gz and -linux-arm64.tar.gz.
+# Commander's: for each of the three games, x86-64 and ARM64 (the Raspberry
+# Pi's), each on its own processor. On every push, as artifacts to check; on
+# a version tag (vX.Y.Z), attached to that tag's GitHub Release as
+# <Game>--QilinRecomp-X.Y.Z-linux-x86_64.tar.gz and -linux-arm64.tar.gz.
 # Built on Ubuntu 22.04, whose glibc (2.35) is the oldest the downloads run
 # on. No game data is used or included: players lift main.dol from their
 # own extracted disc with the bundled tools.
@@ -22,9 +22,6 @@ env:
   ZIG_X86_64_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
   ZIG_AARCH64_SHA256: a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795
   GLIBC_FLOOR: "2.35"     # Ubuntu 22.04's: the smoke test fails anything that needs newer
-  PACKAGE: WiiSports-WiiPlay--QilinRecomp
-  TITLE: Wii Play
-  DISC: "the Europe/Australia release (disc R7PP01, revision 1), extracted into a folder with Dolphin (Properties, Filesystem, Extract Entire Disc)"
 
 # A newer push to a branch replaces the run before it; a tag's run (a release) is never cancelled.
 concurrency:
@@ -39,7 +36,11 @@ jobs:
         target:
           - { arch: x86_64, zig: x86_64, runner: ubuntu-22.04 }
           - { arch: arm64, zig: aarch64, runner: ubuntu-22.04-arm }
-    name: linux-${{ matrix.target.arch }}
+        game:
+          - { name: wiisports, package: WiiSports--QilinRecomp }
+          - { name: wiiplay, package: WiiPlay--QilinRecomp }
+          - { name: wiisportsresort, package: WiiSportsResort--QilinRecomp }
+    name: linux-${{ matrix.target.arch }}-${{ matrix.game.name }}
     runs-on: ${{ matrix.target.runner }}
     timeout-minutes: 90
     env:
@@ -76,13 +77,16 @@ jobs:
       - name: Package
         env:
           ARCH: ${{ matrix.target.arch }}
+          GAME: ${{ matrix.game.name }}
+          PACKAGE: ${{ matrix.game.package }}
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"
+          # A tag's version must be CMakeLists.txt's; an untagged build's is git describe's (X.Y.Z-N-gHASH).
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"; tools/player-kit/check-tag.sh "$version"
           else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
           tarball="$PACKAGE-$version-linux-$ARCH.tar.gz"
           echo "TARBALL=$tarball" >> "$GITHUB_ENV"
-          BUILD_DIR="$PWD/build-player-kit-linux" tools/player-kit/package-linux.sh "$version" "$PWD/$tarball"
+          BUILD_DIR="$PWD/build-player-kit-linux" tools/player-kit/package-linux.sh "$GAME" "$version" "$PWD/$tarball"
       # The launcher's build test and its portable parts, built with the
       # bundled zig, and qilin's own tests (identify's among them).
       - name: Launcher and recompiler tests (zig)
@@ -93,11 +97,11 @@ jobs:
         run: tools/player-kit/smoke-linux.sh "$TARBALL" "$GLIBC_FLOOR"
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.PACKAGE }}-${{ env.VERSION }}-linux-${{ matrix.target.arch }}
+          name: ${{ matrix.game.package }}-${{ env.VERSION }}-linux-${{ matrix.target.arch }}
           path: ${{ env.TARBALL }}
           retention-days: 14
-      # The release may already be there (the Windows or macOS download's
-      # workflow made it), or be made by one of them at the same moment:
+      # The release (v<X.Y.Z>, one for the three games) may already be there
+      # (another download's job made it), or be made by one at the same moment:
       # upload if it exists, else create it, and once more after a pause if
       # that lost the race.
       - name: Attach to the release
@@ -110,8 +114,8 @@ jobs:
             if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
               gh release upload "$GITHUB_REF_NAME" "$TARBALL" --clobber
             else
-              gh release create "$GITHUB_REF_NAME" "$TARBALL" --title "Wii Play QilinRecomp $VERSION" \
-                --notes "To play on Windows: download $PACKAGE-$VERSION-windows-x64.zip below, unzip it, open the folder and double-click Play $TITLE.exe. On Linux: $PACKAGE-$VERSION-linux-x86_64.tar.gz, or -linux-arm64.tar.gz for ARM computers such as a Raspberry Pi 4 or 5 (64-bit Raspberry Pi OS only); unpack it and double-click Play $TITLE. Choose your extracted disc's folder (or drag it onto the window); the first start builds the game from it. You need your own copy of the game, $DISC. Changes: CHANGELOG.md."
+              gh release create "$GITHUB_REF_NAME" "$TARBALL" --title "Wii Sports, Wii Play and Wii Sports Resort QilinRecomp $VERSION" \
+                --notes "$(tools/player-kit/release-notes.sh "$VERSION")"
             fi
           }
           attach || { sleep 20; attach; }

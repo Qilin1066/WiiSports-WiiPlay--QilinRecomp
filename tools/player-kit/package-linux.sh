@@ -1,7 +1,7 @@
 #!/bin/sh
-# Builds the Linux download for the processor it runs on (x86-64 or ARM64,
+# Builds a game's Linux download for the processor it runs on (x86-64 or ARM64,
 # the Raspberry Pi's), as Toy Commander's:
-#   tools/player-kit/package-linux.sh <version> <out.tar.gz>
+#   tools/player-kit/package-linux.sh <wiisports|wiiplay|wiisportsresort> <version> <out.tar.gz>
 #
 # Built with the zig it bundles (zig cc and zig c++ as CMake's compilers),
 # so the kit's library has the libc++ the player's compiles link with, for
@@ -10,21 +10,22 @@
 # glibc 2.35), and finds the system's X11, Wayland and sound headers for
 # SDL3. Everything is compiled for the processor family's baseline
 # (-mcpu=baseline), not this computer's. Then lays out:
-#   WiiSports-WiiPlay--QilinRecomp/Play Wii Play, README.txt, LICENSES/
-#   WiiSports-WiiPlay--QilinRecomp/kit/  qilin, lib/libwiiplay_kit.a, include/, plan.tsv,
-#                                  build-flags.txt, game.txt, files.txt, VERSION, icon.png,
-#                                  toolchain/zig/ (the zig release, less other systems' C libraries)
+#   <Package>/Play <Title>, README.txt, LICENSES/
+#   <Package>/kit/  qilin, lib/lib<game>_kit.a, include/, plan.tsv,
+#                   build-flags.txt, game.txt, files.txt, VERSION, icon.png,
+#                   toolchain/zig/ (the zig release, less other systems' C libraries)
 # Nothing in it is made from the game: the player's computer lifts main.dol
 # from their own extracted disc and compiles that code with the bundled zig
-# (Play Wii Play, the launcher, tools/player-kit/launcher).
+# (Play <Title>, the launcher, tools/player-kit/launcher).
 #
 # Environment:
 #   ZIG_DIR        the unpacked zig release for this processor (pinned by the workflow)
 #   BUILD_DIR      where to build (default build-player-kit-linux)
 #   CMAKE_EXTRA    more cmake arguments (e.g. -DFETCHCONTENT_SOURCE_DIR_IMGUI=...)
 set -eu
-version=$1
-out=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+game=$1
+version=$2
+out=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 . "$here/games.sh"
@@ -33,7 +34,7 @@ zig_dir=$(cd "${ZIG_DIR:?set ZIG_DIR to the unpacked zig release}" && pwd)
 build=${BUILD_DIR:-$root/build-player-kit-linux}
 stage=$(mktemp -d)
 pkg="$stage/$PACKAGE"
-exe=${EXE%.exe}   # Wii Play: no .exe on Linux
+exe=${EXE%.exe}   # no .exe on Linux
 
 # zig as CMake's compilers and archiver, through wrappers (CMake wants one
 # program per tool).
@@ -53,7 +54,7 @@ cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_C_COMPILER="$tools/zig-cc" -DCMAKE_CXX_COMPILER="$tools/zig-c++" \
       -DCMAKE_AR="$tools/zig-ar" -DCMAKE_RANLIB="$tools/zig-ranlib" \
       -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON ${CMAKE_EXTRA:-}
-cmake --build "$build" --target qilin qilin_launcher wiiplay_kit wiiplay_kit_link_check --parallel
+cmake --build "$build" --target qilin qilin_launcher "${game}_kit" "${game}_kit_link_check" --parallel
 cmake --install "$build" --component "$game" --prefix "$pkg"
 
 cp "$build/qilin_launcher" "$pkg/Play $TITLE"

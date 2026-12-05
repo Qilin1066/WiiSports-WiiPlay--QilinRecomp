@@ -65,13 +65,13 @@ Building and installing
 On the iPad
 -----------
 Documents/qilin/@GAME@ is the game's data folder (the settings,
-wiiplay.ini; the Wii's NAND with the saves, and their history; the
-pipeline cache) with wiiplay.log, the log of the last start
-(wiiplay.old.log the one before; the launch environment's
+@GAME@.ini; the Wii's NAND with the saves, and their history; the
+pipeline cache) with @GAME@.log, the log of the last start
+(@GAME@.old.log the one before; the launch environment's
 QILIN_LOG=console keeps it on stderr instead). The game needs a
 controller (MFi, Xbox, PlayStation; or a keyboard): it plays the Wii
-Remote held sideways, as on a computer, and a second one is the second
-player. There are no touch controls; with neither a controller nor a
+Remote as on a computer (the pointer and motion mapped to its sticks and
+buttons), and a second one is the second player. There are no touch controls; with neither a controller nor a
 keyboard connected the game says so on screen. Back and Start together (or
 Esc on a keyboard) open the settings. A touch works as a mouse does on a
 computer: the Wii Remote's pointer and its click, and it works the menu.

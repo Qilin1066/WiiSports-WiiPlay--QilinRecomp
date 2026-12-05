@@ -42,7 +42,7 @@ not move. Reconnecting the identifiable pad reclaims its slot. A device
 explicitly assigned to one player is excluded from the other player's
 automatic choice. Missing explicit devices stay disconnected.
 
-Controls also expose stick/trigger thresholds, pointer dead zone, rumble
+Controls also expose stick/trigger thresholds, motion sensitivity, pointer dead zone, rumble
 strength, volume and optional background muting. Release thresholds are five
 percentage points below press thresholds. Focus loss clears physical input
 and stops rumble; rumble uses renewable short leases. Closing settings waits
@@ -50,7 +50,7 @@ for gameplay controls to be released before forwarding them again.
 
 ## Reports
 
-**F9** captures the next four pictures shown (or, with the menu open, the paused one; with the game showing no new picture for a second after F9, the picture as it is, marked as stuck) as PNG, with the log so far, the settings and what the program knows of the machine, into one tar in `captures/` in the data folder; the place is shown on screen and logged (from Mario Kart: Double Dash!!'s and Ridge Racer 7's). The log alone is `wiiplay.log` there (`wiiplay.old.log`: the run before).
+**F9** captures the next four pictures shown (or, with the menu open, the paused one; with the game showing no new picture for a second after F9, the picture as it is, marked as stuck) as PNG, with the log so far, the settings and what the program knows of the machine, into one tar in `captures/` in the data folder; the place is shown on screen and logged (from Mario Kart: Double Dash!!'s and Ridge Racer 7's). The log alone is `<game>.log` there (`<game>.old.log`: the run before), `<game>` being `wiisports`, `wiiplay` or `wiisportsresort`.
 
 ## Updates and checks
 
@@ -59,9 +59,9 @@ and validate `sys/main.dol`, `sys/fst.bin` and `files/`. The Windows kit's
 build stamp includes hashes of the kit archive, recompiler, plan and flags,
 so an update using the same version number still rebuilds. Executable copies
 are staged; replacing an existing Windows executable keeps its previous
-copy in `Wii Play.exe.previous`.
+copy in `<game>.exe.previous`.
 
-Ordinary builds compile/link `wiiplay_runtime_check` with empty stand-ins
+Ordinary builds compile/link the runtime check with empty stand-ins
 for generated game functions. It is a build check, not a playable game. CI
 checks all runtime sources on each platform and runs Linux graphical tests
 under Xvfb/Mesa. `QILIN_REQUIRE_GRAPHICS=1` turns absent graphics into a test
@@ -69,5 +69,5 @@ failure there. Machines without graphics can still skip those tests normally.
 Audio tests use actual SDL dummy-device callbacks while producers change
 rates and volume. Scheduler/save/audio tests also run with ASan and UBSan;
 leak checking is disabled because live guest threads intentionally survive
-to process exit. These checks need no disc; actual fight timing still needs
+to process exit. These checks need no disc; actual game timing still needs
 matched game captures (see `timing-validation.md`).

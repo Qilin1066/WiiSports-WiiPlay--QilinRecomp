@@ -1,11 +1,11 @@
 #!/bin/sh
-# Builds the iOS kit (iPadOS and iOS), which the macOS download carries in
+# Builds a game's iOS kit (iPadOS and iOS), which the macOS download carries in
 # its app as Contents/Resources/ios-kit (package-macos.sh), as Toy
 # Commander's:
-#   tools/player-kit/package-ios-kit.sh <version> <out folder> [device|simulator]
+#   tools/player-kit/package-ios-kit.sh <wiisports|wiiplay|wiisportsresort> <version> <out folder> [device|simulator]
 #
 # On a Mac with Xcode 16 or newer (the iOS SDK), arm64, iOS 16 and later:
-#   <out>/lib/libwiiplay_ios_kit.a  everything but the lifted code, MoltenVK too
+#   <out>/lib/lib<game>_ios_kit.a  everything but the lifted code, MoltenVK too
 #        include/                    the runtime's headers (qilin/rt/*.hpp)
 #        build-flags.txt             sdk, cxxflags ($kit: the ios-kit folder)
 #        xcode/                      QilinGame.xcodeproj, Info.plist, Game.xcconfig,
@@ -22,10 +22,11 @@
 #   BUILD_DIR               where to build (default build-ios-kit-<device|simulator>)
 #   CMAKE_EXTRA             more cmake arguments (e.g. -DFETCHCONTENT_SOURCE_DIR_IMGUI=...)
 set -eu
-version=$1
-mkdir -p "$2"
-out=$(cd "$2" && pwd)
-sdk=${3:-device}
+game=$1
+version=$2
+mkdir -p "$3"
+out=$(cd "$3" && pwd)
+sdk=${4:-device}
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 . "$here/games.sh"
@@ -48,12 +49,12 @@ fi
 cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=iOS "-DCMAKE_OSX_SYSROOT=$sysroot" \
       -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 "-DQILIN_MOLTENVK_STATIC=$moltenvk" \
       -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON ${CMAKE_EXTRA:-}
-cmake --build "$build" --target wiiplay_ios_kit --parallel
+cmake --build "$build" --target "${game}_ios_kit" --parallel
 
 rm -rf "$out"
 mkdir -p "$out/lib" "$out/include/qilin/rt" "$out/xcode"
-cp "$build/ios-kit/lib/lib${game}_ios_kit.a" "$out/lib/"
-cp "$build/ios-kit/build-flags.txt" "$out/"
+cp "$build/ios-kit/$game/lib/lib${game}_ios_kit.a" "$out/lib/"
+cp "$build/ios-kit/$game/build-flags.txt" "$out/"
 cp "$root"/runtime/include/qilin/rt/*.hpp "$out/include/qilin/rt/"
 cp -R "$here/ios/QilinGame.xcodeproj" "$here/ios/Assets.xcassets" "$here/ios/Info.plist" "$here/ios/QilinGame.xcconfig" \
       "$here/ios/app.c" "$out/xcode/"

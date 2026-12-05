@@ -8,14 +8,15 @@
 # merged into the kit's archive, so the app needs no framework of its own.
 set(QILIN_MOLTENVK_STATIC "" CACHE FILEPATH "MoltenVK's libMoltenVK.a for this SDK (its release's static MoltenVK.xcframework)")
 
-# The iOS kit (called from CMakeLists.txt's player kit section, which sets
-# kit_libraries and lifted_text): everything but the lifted code in one
-# static archive, libwiiplay_ios_kit.a (the game's runtime, the host layer,
+# One game's iOS kit (called by qilin_player_kit in kit.cmake with the game's
+# name, the libraries to merge and the lifted code's flags): everything but
+# the lifted code in one static archive, lib<game>_ios_kit.a (the game's runtime, the host layer,
 # SDL3, Dear ImGui, volk, MoltenVK), and build-flags.txt, which the Mac
 # launcher compiles the player's lifted code with (xcrun --sdk iphoneos
 # clang++). The app around them is the kit's Xcode project
 # (tools/player-kit/ios).
-function(qilin_player_kit_ios)
+function(qilin_player_kit_ios game lifted_text)
+    set(kit_libraries ${ARGN})
     if(NOT CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
         message(FATAL_ERROR "the iOS kit is arm64 only: configure it with -DCMAKE_OSX_ARCHITECTURES=arm64")
     endif()
@@ -32,8 +33,8 @@ function(qilin_player_kit_ios)
     endif()
     # Apple's libtool merges archives (Apple's ar has no MRI scripts), as for macOS.
     find_program(QILIN_APPLE_LIBTOOL NAMES libtool PATHS /usr/bin NO_DEFAULT_PATH REQUIRED)
-    set(kit_dir "${CMAKE_BINARY_DIR}/ios-kit")
-    set(ios_archive "${kit_dir}/lib/libwiiplay_ios_kit.a")
+    set(kit_dir "${CMAKE_BINARY_DIR}/ios-kit/${game}")
+    set(ios_archive "${kit_dir}/lib/lib${game}_ios_kit.a")
     set(inputs)
     foreach(library IN LISTS kit_libraries)
         list(APPEND inputs "$<TARGET_FILE:${library}>")
@@ -44,7 +45,7 @@ function(qilin_player_kit_ios)
         COMMAND "${QILIN_APPLE_LIBTOOL}" -static -no_warning_for_no_symbols -o "${ios_archive}" ${inputs} "${QILIN_MOLTENVK_STATIC}"
         DEPENDS ${kit_libraries} "${QILIN_MOLTENVK_STATIC}"
         COMMENT "Merging the iOS kit's libraries (${sdk})" VERBATIM)
-    add_custom_target(wiiplay_ios_kit ALL DEPENDS "${ios_archive}")
+    add_custom_target(${game}_ios_kit ALL DEPENDS "${ios_archive}")
     # Read by the Mac launcher: `name = value` lines, $kit the ios-kit folder.
     # The player's lifted code is compiled with these (xcrun --sdk <sdk>
     # clang++) and archived into one static library, which the Xcode project
