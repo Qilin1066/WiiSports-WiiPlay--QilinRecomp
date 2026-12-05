@@ -11,6 +11,8 @@
 #include "qilin/host/ios.hpp"
 #endif
 
+#include "qilin/program_name.hpp"
+
 namespace qilin::host {
 
 #if defined(QILIN_IOS)
@@ -30,7 +32,7 @@ void die(const char* format, ...) {
     std::vsnprintf(text, sizeof text, format, args);
     va_end(args);
     if (const auto handler = g_fatal.load(std::memory_order_acquire)) handler(text);  // (doesn't return)
-    std::fprintf(stderr, "wiiplay: %s\n", text);
+    std::fprintf(stderr, "%s: %s\n", g_program_name, text);
     std::fflush(nullptr);
 #if defined(QILIN_IOS)
     ios::show_fatal(text);  // before the game's own fatal path is set (the self test's display): nobody sees an app's stderr

@@ -12,7 +12,7 @@
 #include "qilin/rt/file.hpp"
 #include "save_history.hpp"
 
-namespace wiiplay::mii {
+namespace rp::mii {
 namespace fs = std::filesystem;
 
 uint16_t crc16(std::span<const uint8_t> data) {
@@ -162,9 +162,12 @@ std::u16string text_at(const Raw& m, unsigned at) {
     return s;
 }
 void put_text(Raw& m, unsigned at, std::u16string_view s) {
+    // Through a zeroed field-sized copy: GCC 14 takes a bounds test inside one
+    // loop over the whole field for a read past a short literal (-Warray-bounds).
+    std::array<char16_t, kNameLength> field{};
+    s.copy(field.data(), std::min<std::size_t>(s.size(), kNameLength));
     for (unsigned i = 0; i < kNameLength; ++i) {
-        const char16_t c = i < s.size() ? s[i] : u'\0';
-        m[at + 2 * i] = uint8_t(c >> 8), m[at + 2 * i + 1] = uint8_t(c);
+        m[at + 2 * i] = uint8_t(field[i] >> 8), m[at + 2 * i + 1] = uint8_t(field[i]);
     }
 }
 }  // namespace
@@ -691,4 +694,4 @@ bool export_shared(const fs::path& shared_dir, fs::path& written, std::string& e
     return true;
 }
 
-}  // namespace wiiplay::mii
+}  // namespace rp::mii

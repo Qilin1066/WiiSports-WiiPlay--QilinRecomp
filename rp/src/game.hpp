@@ -16,7 +16,7 @@
 
 #include "qilin/rt/system.hpp"
 
-namespace wiiplay {
+namespace rp {
 
 // The Revolution SDK a game links. Wii Sports and Wii Play link the same
 // builds (OS Apr 2007, GX Nov 2006, WPAD May 2007, ...); Wii Sports Resort
@@ -109,4 +109,4 @@ extern const Game wii_play;            // RHAE01
 extern const Game wii_sports_resort;   // RZTE01
 }  // namespace games
 
-}  // namespace wiiplay
+}  // namespace rp

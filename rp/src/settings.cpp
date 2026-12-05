@@ -13,7 +13,7 @@
 #include "qilin/path.hpp"
 #include <set>
 
-namespace wiiplay {
+namespace rp {
 namespace host = qilin::host;
 
 namespace {
@@ -583,7 +583,7 @@ std::string settings_text(const Settings& s) {
         "#   first controller   player one has the keyboard and mouse, the controller is the second Wii Remote\n"
         "second_player = " + std::string(s.second_player == 1 ? "second controller" : s.second_player == 2 ? "first controller" : "off") + "\n"
         "#                      (players three and four: the next controllers to have a button pressed)\n"
-        "# A Nunchuk in each Wii Remote: game (Wii Sports and Wii Sports Resort: yes; Wii Play: no), always, never.\n"
+        "# A Nunchuk in each Wii Remote: game (Wii Sports: for Boxing; Wii Sports Resort: yes; Wii Play: no), always, never.\n"
         "nunchuk = " + std::string(s.nunchuk == 1 ? "always" : s.nunchuk == 2 ? "never" : "game") + "\n"
         "# A controller with motion sensors (DualSense, DualShock 4, Switch Pro, Joy-Con) is the Wii Remote's\n"
         "# accelerometer and MotionPlus, and points by turning it.\n"
@@ -599,7 +599,8 @@ std::string settings_text(const Settings& s) {
         "# The pointer follows the mouse and the right stick (and a motion controller's turning); a quick flick of\n"
         "# the right stick swings that way. The swings, thrusts and the flick draw back while held and strike when\n"
         "# let go; the mouse wheel and the triggers twist it. up/down/left/right are the cross pad as the player\n"
-        "# sees it: held sideways (Charge!, Resort's Wakeboarding), up is the remote's right.\n";
+        "# sees it: held sideways (Charge!, Resort's Wakeboarding), up is the remote's right. Wii Play's Charge!\n"
+        "# turns it sideways by itself, and back after; 'sideways' switches it at any time.\n";
     for (unsigned c = 0; c < kControlCount; ++c) {
         t += kControlNames[c];
         t += " =";
@@ -709,4 +710,4 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
     return s;
 }
 
-}  // namespace wiiplay
+}  // namespace rp

@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "qilin/program_name.hpp"
 #include "qilin/rt/memory.hpp"
 
 namespace qilin::rt {
@@ -164,7 +165,7 @@ void backtrace(const Cpu& c) {
 }
 
 void vreport(Cpu* c, const char* format, va_list args) {
-    std::string line = "wiiplay: ";
+    std::string line = std::string(g_program_name) + ": ";
     line += format;
     line += '\n';
     vemit(line.c_str(), args);
@@ -260,7 +261,7 @@ void set_log_path(const char* path) { g_log_path = path ? path : ""; }
 void set_thread_role(const char* role) { tl_role = role; }
 
 void report_crash(const char* what) {
-    emit("wiiplay: crashed: %s\n", what);
+    emit("%s: crashed: %s\n", g_program_name, what);
     if (tl_cpu && g) {
         emit("  the guest's thread here:\n");
         backtrace(*tl_cpu);

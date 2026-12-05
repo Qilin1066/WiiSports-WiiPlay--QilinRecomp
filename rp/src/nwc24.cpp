@@ -14,7 +14,7 @@
 #include "boot.hpp"
 #include "sdk.hpp"
 
-namespace wiiplay {
+namespace rp {
 namespace rt = qilin::rt;
 using rt::Cpu;
 
@@ -131,4 +131,4 @@ std::span<const rt::Provided> nwc24_replacements() {
     return list;
 }
 
-}  // namespace wiiplay
+}  // namespace rp

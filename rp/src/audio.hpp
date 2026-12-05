@@ -8,7 +8,7 @@
 
 #include "qilin/rt/system.hpp"
 
-namespace wiiplay {
+namespace rp {
 
 // Map the DSP (0xCC005000) and AI (0xCD006C00) registers; init_hardware calls it.
 void init_audio();
@@ -50,4 +50,4 @@ void start(uint32_t crc);
 void mail(qilin::rt::Cpu& c, uint32_t mail);
 }  // namespace ax
 
-}  // namespace wiiplay
+}  // namespace rp

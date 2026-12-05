@@ -19,7 +19,7 @@
 #include "threads.hpp"
 #include "sdk.hpp"
 
-namespace wiiplay {
+namespace rp {
 namespace rt = qilin::rt;
 using rt::Cpu;
 
@@ -272,4 +272,4 @@ void set_retrace_speed(double speed) {
     apply_period();
 }
 
-}  // namespace wiiplay
+}  // namespace rp

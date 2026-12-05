@@ -30,7 +30,7 @@
 #include "interp.hpp"
 #include "qilin/rt/system.hpp"
 
-namespace wiiplay::mtxtag {
+namespace rp::mtxtag {
 namespace rt = qilin::rt;
 using rt::Cpu;
 
@@ -79,4 +79,4 @@ std::span<const rt::Provided> replacements() {
 }
 bool installed() { return g_installed.load(std::memory_order_relaxed); }
 
-}  // namespace wiiplay::mtxtag
+}  // namespace rp::mtxtag

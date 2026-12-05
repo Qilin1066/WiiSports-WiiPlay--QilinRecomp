@@ -14,14 +14,14 @@
 #include "interp.hpp"
 
 // Only the Blender is exercised: no matrix-loader replacement is installed.
-namespace wiiplay::mtxtag {
+namespace rp::mtxtag {
 bool installed() { return false; }
-}  // namespace wiiplay::mtxtag
+}  // namespace rp::mtxtag
 
 namespace {
-namespace gx = wiiplay::gx;
-namespace hud = wiiplay::hud;
-namespace interp = wiiplay::interp;
+namespace gx = rp::gx;
+namespace hud = rp::hud;
+namespace interp = rp::interp;
 int failures = 0;
 void check(bool ok, const char* what) {
     if (!ok) {

@@ -10,7 +10,7 @@
 
 #include <cstdint>
 
-namespace wiiplay {
+namespace rp {
 
 enum class Priority { background, high };
 
@@ -28,4 +28,4 @@ void tune_process();
 // the compositor (Windows: DwmGetCompositionTimingInfo). False where there are none.
 bool display_vblank(uint64_t& vblank_ns, uint64_t& period_ns);
 
-}  // namespace wiiplay
+}  // namespace rp

@@ -29,14 +29,14 @@
 
 // The renderer's pictures between frames ask whether the tagged matrix loader is in the build
 // (interp::supported): here it isn't, and the tests tag their loads themselves.
-namespace wiiplay::mtxtag {
+namespace rp::mtxtag {
 bool installed() { return false; }
-}  // namespace wiiplay::mtxtag
+}  // namespace rp::mtxtag
 
 namespace rt = qilin::rt;
 namespace host = qilin::host;
-namespace gx = wiiplay::gx;
-namespace interp = wiiplay::interp;
+namespace gx = rp::gx;
+namespace interp = rp::interp;
 
 namespace {
 
@@ -172,7 +172,7 @@ void quad(Gx& g, float x0, float y0, float x1, float y1, float z, uint8_t r, uin
 // The Vulkan side: render each frame the recorder hands over, read the XFB back.
 struct Target {
     host::Gpu& gpu;
-    wiiplay::Renderer renderer;
+    rp::Renderer renderer;
     Target(host::Gpu& g) : gpu(g), renderer(g, 1) {}
 
     std::vector<uint8_t> finish(Gx& g, bool clear_after = true) {
@@ -620,15 +620,15 @@ void replay_changes(Target& t, Gx& g) {
 // The phase of each picture presented between two frames (interp::phase), as main.cpp's loop
 // asks for it.
 void phases() {
-    interp::set_frame_rate(wiiplay::FrameRate::display, 120.0);
+    interp::set_frame_rate(rp::FrameRate::display, 120.0);
     const double tick = 1e9 / 60.0;
     check(std::fabs(interp::phase(0, uint64_t(tick / 2)) - 0.5) < 1e-9 && interp::phase(0, uint64_t(tick)) == 1.0,
           "at 120 Hz, the pictures are at phases 1/2 and 1");
     check(interp::phase(0, uint64_t(3 * tick)) == 1.0 && interp::phase(1000, 0) == 1.0 / 64.0, "phases stay between 1/64 and 1");
-    interp::set_frame_rate(wiiplay::FrameRate::display, 144.0);
+    interp::set_frame_rate(rp::FrameRate::display, 144.0);
     check(std::fabs(interp::phase(0, uint64_t(tick * 0.3)) - 0.3) < 1e-6, "at 144 Hz, where the time says");
     check(!interp::between_frames(), "without the tagged loader in the build, no pictures between are offered");
-    interp::set_frame_rate(wiiplay::FrameRate::original, 0);
+    interp::set_frame_rate(rp::FrameRate::original, 0);
 }
 
 const rt::FunctionEntry kNoFunctions[] = {{0x80004000u, [](rt::Cpu&) {}}};

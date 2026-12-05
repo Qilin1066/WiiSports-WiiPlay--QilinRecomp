@@ -27,7 +27,7 @@ uint32_t last_callback_result = 0;
 namespace qilin::host {
 fs::path user_folder() { return folder; }
 }
-namespace wiiplay {
+namespace rp {
 void post_interrupt(std::function<void(rt::Cpu&)> fn) { pending.push_back(std::move(fn)); }
 void guest_callback(rt::Cpu&, uint32_t, uint32_t result, uint32_t) { ++callbacks; last_callback_result = result; }
 }
@@ -45,7 +45,7 @@ int main() {
     rt::init({{}, {}});
     // The tests' game is Wii Play (home 52484145); every NAND function at a
     // made-up address (the test calls them by name), whether or not it links it.
-    wiiplay::set_symbol_lookup([](std::string_view) { return 0x80000004u; });
+    rp::set_symbol_lookup([](std::string_view) { return 0x80000004u; });
     auto cpu = rt::new_cpu();
     constexpr uint32_t path = 0x80100000, info = path + 0x100, buffer = path + 0x200, result = path + 0x300, block = path + 0x400;
     int failures = 0;
@@ -56,7 +56,7 @@ int main() {
     const auto call = [&](const char* name, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0, uint32_t d = 0,
                           uint32_t e = 0, uint32_t f = 0, uint32_t g = 0) {
         cpu.r[3] = a; cpu.r[4] = b; cpu.r[5] = c; cpu.r[6] = d; cpu.r[7] = e; cpu.r[8] = f; cpu.r[9] = g;
-        for (const auto& replacement : wiiplay::nand_replacements())
+        for (const auto& replacement : rp::nand_replacements())
             if (std::strcmp(name, replacement.name) == 0) { replacement.fn(cpu); return int32_t(cpu.r[3]); }
         std::fprintf(stderr, "unknown test replacement: %s\n", name);
         ++failures;
@@ -171,15 +171,15 @@ int main() {
     // The Mii database: NANDInit made the shared one, with the starter Miis, and copied it into the flash.
     std::vector<uint8_t> db, shared_db;
     std::string why;
-    check(wiiplay::mii::read_all(folder / "nand/shared2/menu/FaceLib/RFL_DB.dat", db) && wiiplay::mii::valid_database(db, why) &&
-              wiiplay::mii::count_miis(db) == 8 && wiiplay::mii::read_all(folder / "miis/database/RFL_DB.dat", shared_db) &&
+    check(rp::mii::read_all(folder / "nand/shared2/menu/FaceLib/RFL_DB.dat", db) && rp::mii::valid_database(db, why) &&
+              rp::mii::count_miis(db) == 8 && rp::mii::read_all(folder / "miis/database/RFL_DB.dat", shared_db) &&
               shared_db == db,
           "a valid Mii database with the starter Miis is made at start, shared, and copied into the flash");
 
     // Importing a player's database: a damaged one is refused, a good one
     // replaces it (the one before kept in the save history), and the dropped
     // file is renamed so it isn't imported again.
-    namespace mii = wiiplay::mii;
+    namespace mii = rp::mii;
     std::vector<std::string> said;
     const auto log = [&](const std::string& line) { said.push_back(line); };
     const fs::path nand = folder / "nand", drop = folder / "RFL_DB.dat", shared = folder / "miis";

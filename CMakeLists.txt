@@ -498,7 +498,7 @@ set(rp_runtime_sources rp/src/save_history.cpp rp/src/mii_db.cpp rp/src/main.cpp
     rp/src/motion.cpp rp/src/controls.cpp rp/src/rom_font.cpp rp/src/exec.cpp)
 # The games' descriptions (game.hpp): data only, in the runtime and in the tests.
 set(rp_game_descriptions rp/games/RSPE01.cpp rp/games/RHAE01.cpp rp/games/RZTE01.cpp)
-# The games: program name, the name of its description in wiiplay::games, its
+# The games: program name, the name of its description in rp::games, its
 # disc ID, its title, how many files its lifted code is split into (by its
 # size: Resort's main.dol is about twice the others'), and the cache variable
 # naming the player's main.dol.
@@ -563,8 +563,12 @@ function(rp_game exe description id title lift_files dol_variable)
     endif()
     if(NOT dol)
         if(NOT QILIN_IOS)
-            add_executable(${exe}_link_check tools/player-kit/link_check.cpp)
-            target_link_libraries(${exe}_link_check PRIVATE rp_game_${exe} rp_runtime)
+            # The selector is compiled into the program, not linked from rp_game_<exe>:
+            # rp_runtime calls game(), and GNU ld reads static libraries in order.
+            add_executable(${exe}_link_check tools/player-kit/link_check.cpp rp/games/select.cpp)
+            target_include_directories(${exe}_link_check PRIVATE rp/src runtime/include)
+            target_compile_definitions(${exe}_link_check PRIVATE RP_GAME=${description})
+            target_link_libraries(${exe}_link_check PRIVATE rp_runtime)
         endif()
         return()
     endif()
@@ -589,9 +593,10 @@ function(rp_game exe description id title lift_files dol_variable)
         DEPENDS qilin ${dol} ${plan}
         COMMENT "Lifting ${title}'s main.dol to C++"
         VERBATIM)
-    add_executable(${exe} ${gen_sources})
-    target_include_directories(${exe} PRIVATE ${gen})
-    target_link_libraries(${exe} PRIVATE rp_game_${exe} rp_runtime)
+    add_executable(${exe} ${gen_sources} rp/games/select.cpp)
+    target_include_directories(${exe} PRIVATE ${gen} rp/src runtime/include)
+    target_compile_definitions(${exe} PRIVATE RP_GAME=${description})
+    target_link_libraries(${exe} PRIVATE rp_runtime)
     # The lifter's output isn't held to our warning set (unused labels and locals).
     if(MSVC)
         set_source_files_properties(${gen_sources} PROPERTIES COMPILE_OPTIONS "/w;/bigobj")
@@ -673,6 +678,13 @@ target_include_directories(rp_motion_test PRIVATE rp/src)
 target_link_libraries(rp_motion_test PRIVATE qilin_warnings)
 qilin_tool(rp_motion_test)
 add_test(NAME rp_motion_test COMMAND rp_motion_test)
+
+# The strokes it draws through the games' own recognisers (Tennis, Boxing, Bowling, Charge!).
+add_executable(rp_gesture_test rp/tests/gesture_test.cpp rp/src/motion.cpp)
+target_include_directories(rp_gesture_test PRIVATE rp/src)
+target_link_libraries(rp_gesture_test PRIVATE qilin_warnings)
+qilin_tool(rp_gesture_test)
+add_test(NAME rp_gesture_test COMMAND rp_gesture_test)
 
 add_executable(qilin_analog_test host/tests/analog_test.cpp)
 target_include_directories(qilin_analog_test PRIVATE host/include)

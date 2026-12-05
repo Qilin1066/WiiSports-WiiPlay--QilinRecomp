@@ -24,9 +24,9 @@
 namespace {
 
 namespace rt = qilin::rt;
-namespace gx = wiiplay::gx;
-namespace hud = wiiplay::hud;
-namespace enhance = wiiplay::enhance;
+namespace gx = rp::gx;
+namespace hud = rp::hud;
+namespace enhance = rp::enhance;
 
 int g_failures = 0;
 void check(bool ok, const std::string& what) {
@@ -39,17 +39,17 @@ uint32_t f2u(float f) { return std::bit_cast<uint32_t>(f); }
 
 void test_settings_side() {
     constexpr float k169 = 16.0f / 9.0f, k43 = 4.0f / 3.0f;
-    enhance::set_aspect(k169, k169, wiiplay::Hud::edges);
+    enhance::set_aspect(k169, k169, rp::Hud::edges);
     check(enhance::widening() == 1.0f, "the console's own shape: no widening");
-    enhance::set_aspect(64.0f / 27.0f, k169, wiiplay::Hud::edges);
+    enhance::set_aspect(64.0f / 27.0f, k169, rp::Hud::edges);
     check(close(enhance::widening(), (64.0f / 27.0f) / k169, 1e-6f), "21:9 on the console's 16:9 is 4/3 as wide");
-    enhance::set_aspect(16.0f / 9.0f, k43, wiiplay::Hud::edges);
+    enhance::set_aspect(16.0f / 9.0f, k43, rp::Hud::edges);
     check(close(enhance::widening(), k169 / k43, 1e-6f), "16:9 with the console's widescreen off is 4/3 as wide");
-    enhance::set_aspect(1.0f, k169, wiiplay::Hud::edges);
+    enhance::set_aspect(1.0f, k169, rp::Hud::edges);
     check(enhance::widening() == 1.0f, "narrower than the console's is the console's");
-    enhance::set_aspect(20.0f, k43, wiiplay::Hud::edges);
+    enhance::set_aspect(20.0f, k43, rp::Hud::edges);
     check(enhance::widening() == 3.0f, "never more than 3 times as wide");
-    enhance::set_aspect(k169, k169, wiiplay::Hud::edges);
+    enhance::set_aspect(k169, k169, rp::Hud::edges);
 }
 
 // ---- The frame, through the recorder ----

@@ -16,7 +16,7 @@
 
 #include "qilin/rt/system.hpp"
 
-namespace wiiplay {
+namespace rp {
 
 // Run just before the program ends without destructors (the game leaving,
 // a reset, the window closing): main.cpp saves the pipeline cache there.
@@ -130,4 +130,4 @@ uint32_t os_error_handler(uint32_t error);
 const std::filesystem::path& game_folder();
 void set_game_folder(std::filesystem::path folder);
 
-}  // namespace wiiplay
+}  // namespace rp

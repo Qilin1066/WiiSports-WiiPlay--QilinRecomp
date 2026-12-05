@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace wiiplay {
+namespace rp {
 
 // From the guest's side (vi.cpp): the frame buffer shown from this retrace on.
 // `xfb` is a guest address, `width` and `height` the frame buffer's size; 0
@@ -37,4 +37,4 @@ void set_retrace_rate(uint32_t num, uint32_t den);
 // held within 1%), on top of the rate: vblank steering nudges the phase with it.
 void set_retrace_speed(double speed);
 
-}  // namespace wiiplay
+}  // namespace rp

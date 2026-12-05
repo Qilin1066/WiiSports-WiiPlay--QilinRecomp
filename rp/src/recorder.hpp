@@ -6,7 +6,7 @@
 
 #include <cstdint>
 
-namespace wiiplay::gx {
+namespace rp::gx {
 
 // The command processor's, XF's and BP's registers as gpu.cpp keeps them.
 struct Registers {
@@ -67,4 +67,4 @@ void tev_register_writes(const Registers& r, uint32_t out[16]);
 // Nanoseconds on a steady clock, for the counters.
 uint64_t now_ns();
 
-}  // namespace wiiplay::gx
+}  // namespace rp::gx

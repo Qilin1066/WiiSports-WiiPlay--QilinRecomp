@@ -18,7 +18,7 @@
 
 #include "qilin/host/picture.hpp"
 
-namespace wiiplay {
+namespace rp {
 
 // What the player can do with a Wii Remote (controls.cpp): its buttons (the
 // cross pad as the player sees it: held sideways, the remote's own is turned
@@ -99,8 +99,8 @@ struct Settings {
     // keyboard and mouse; 2 the first controller, player one on the keyboard and mouse alone.
     // With 1 or 2, players three and four too: the next controllers to join.
     unsigned second_player = 0;
-    // A Nunchuk in each Wii Remote: 0 the game's usual (Wii Sports and Resort:
-    // yes, for Boxing and Resort's Archery, Cycling, ...; Wii Play: no), 1 always, 2 never.
+    // A Nunchuk in each Wii Remote: 0 the game's usual (Wii Sports: plugged in for Boxing,
+    // out again after; Resort: yes, for Archery, Cycling, ...; Wii Play: no), 1 always, 2 never.
     unsigned nunchuk = 0;
     // A controller with motion sensors moves its Wii Remote (and points with it).
     bool motion_controls = true;
@@ -146,4 +146,4 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
 bool save_settings(const std::filesystem::path& folder, const Settings& s);
 std::filesystem::path settings_file(const std::filesystem::path& folder);
 
-}  // namespace wiiplay
+}  // namespace rp

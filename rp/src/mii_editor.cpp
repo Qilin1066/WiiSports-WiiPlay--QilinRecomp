@@ -16,7 +16,7 @@
 #include "qilin/host/paths.hpp"
 #include "qilin/path.hpp"
 
-namespace wiiplay {
+namespace rp {
 namespace {
 namespace fs = std::filesystem;
 using mii::FieldId;
@@ -359,4 +359,4 @@ void mii_page() {
     if (!e.note.empty()) ImGui::TextWrapped("%s", e.note.c_str());
 }
 
-}  // namespace wiiplay
+}  // namespace rp

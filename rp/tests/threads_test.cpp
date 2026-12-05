@@ -25,9 +25,9 @@
 namespace rt = qilin::rt;
 using rt::Cpu;
 
-namespace wiiplay {
+namespace rp {
 void dsp_interrupt_enables(uint32_t) {}  // no DSP here
-}  // namespace wiiplay
+}  // namespace rp
 
 namespace {
 
@@ -199,13 +199,13 @@ void fn_cancelled(Cpu& c) {
     note("FAIL cancelled thread resumed");
 }
 void fn_old_sleep(Cpu& c) {
-    const uint64_t ticks = wiiplay::kTimerHz / 1000;
+    const uint64_t ticks = rp::kTimerHz / 1000;
     os(c, kSleepTicks, uint32_t(ticks >> 32), uint32_t(ticks));
     note("FAIL old sleeper resumed");
 }
 
 void fn_new_sleep(Cpu& c) {
-    const uint64_t ticks = wiiplay::kTimerHz / 50; // 20 ms, later than the cancelled sleeper
+    const uint64_t ticks = rp::kTimerHz / 50; // 20 ms, later than the cancelled sleeper
     const auto start = std::chrono::steady_clock::now();
     os(c, kSleepTicks, uint32_t(ticks >> 32), uint32_t(ticks));
     const auto elapsed = std::chrono::steady_clock::now() - start;
@@ -451,7 +451,7 @@ void test_cancellation(Cpu& c) {
     os(c, kCancelThread, kThreadA);
     create(c, kThreadA, kFnSelf, 0, kStackA, 8);
     os(c, kResumeThread, kThreadA);
-    const uint64_t ticks = wiiplay::kTimerHz / 200;
+    const uint64_t ticks = rp::kTimerHz / 200;
     os(c, kSleepTicks, uint32_t(ticks >> 32), uint32_t(ticks));
     note("main-resumes-new");
     os(c, kResumeThread, kThreadA);
@@ -494,7 +494,7 @@ void test_donation_withdrawal(Cpu& c) {
 void test_alarm_and_sleep(Cpu& c) {
     // An alarm in 1 ms; main sleeps 5 ms with nothing else to run: the alarm's
     // handler runs while every thread waits, then main wakes on time.
-    const uint64_t ms = wiiplay::kTimerHz / 1000;
+    const uint64_t ms = rp::kTimerHz / 1000;
     const auto t0 = std::chrono::steady_clock::now();
     os(c, kCreateAlarm, kAlarm);
     c.r[3] = kAlarm, c.r[4] = 0, c.r[5] = 0, c.r[6] = static_cast<uint32_t>(ms), c.r[7] = kFnAlarm;
@@ -513,7 +513,7 @@ void test_alarm_and_sleep(Cpu& c) {
 // that readies a higher thread switches to it inside a loop that calls
 // nothing; not while interrupts are off, nor inside a handler that loops.
 void test_safe_points(Cpu& c) {
-    const uint64_t ms = wiiplay::kTimerHz / 1000;
+    const uint64_t ms = rp::kTimerHz / 1000;
     const auto alarm_in = [&](uint64_t ticks, uint32_t handler) {
         os(c, kCreateAlarm, kAlarm);
         c.r[3] = kAlarm, c.r[4] = 0, c.r[5] = 0, c.r[6] = static_cast<uint32_t>(ticks), c.r[7] = handler;
@@ -560,7 +560,7 @@ std::string calendar(Cpu& c, int64_t ticks) {
 }
 
 void test_calendar(Cpu& c) {
-    const int64_t s = int64_t(wiiplay::kTimerHz), day = s * 86400;
+    const int64_t s = int64_t(rp::kTimerHz), day = s * 86400;
     note(calendar(c, 0));
     note(calendar(c, -1 * s));  // a second before: 1999
     // 2024-02-29 (a leap day) 13:45:30.250128 (128 us is exactly 7776 ticks): 8825 days after 2000-01-01
@@ -621,23 +621,23 @@ void test_memory_map(Cpu& c) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    wiiplay::set_command_line(argc, argv);
-    wiiplay::set_symbol_lookup(symbol);
+    rp::set_command_line(argc, argv);
+    rp::set_symbol_lookup(symbol);
     // Every OS function the tests call is a replacement in the real build.
     static std::vector<rt::ReplacedEntry> replaced;
-    for (auto list : {wiiplay::thread_replacements(), wiiplay::os_replacements()})
+    for (auto list : {rp::thread_replacements(), rp::os_replacements()})
         for (const auto& p : list) replaced.push_back({p.address, "test", false});
     std::ranges::sort(replaced, {}, &rt::ReplacedEntry::address);
     rt::init({kFunctions, replaced});
-    rt::provide(wiiplay::thread_replacements());
-    rt::provide(wiiplay::os_replacements());
-    rt::set_poll(wiiplay::poll_point);  // as the game's hardware layer does (hw.cpp)
-    wiiplay::start_poll_clock();
+    rt::provide(rp::thread_replacements());
+    rt::provide(rp::os_replacements());
+    rt::set_poll(rp::poll_point);  // as the game's hardware layer does (hw.cpp)
+    rp::start_poll_clock();
 
     static Cpu main_cpu = rt::new_cpu();
     main_cpu.r[1] = 0x80180000u;
-    wiiplay::init_threads(main_cpu);
-    wiiplay::set_interrupts_enabled(true);
+    rp::init_threads(main_cpu);
+    rp::set_interrupts_enabled(true);
 
     Cpu& c = main_cpu;
     // The game's way out (OSShutdownSystem and the rest) closes the program;

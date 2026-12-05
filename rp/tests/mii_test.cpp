@@ -21,7 +21,7 @@
 #include "qilin/host/paths.hpp"
 
 namespace fs = std::filesystem;
-namespace mii = wiiplay::mii;
+namespace mii = rp::mii;
 
 namespace {
 fs::path folder;

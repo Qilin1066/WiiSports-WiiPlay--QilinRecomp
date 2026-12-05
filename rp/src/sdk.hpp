@@ -18,7 +18,7 @@
 #include "game.hpp"
 #include "qilin/rt/system.hpp"
 
-namespace wiiplay {
+namespace rp {
 
 namespace sdk_detail {
 struct Symbol {
@@ -74,4 +74,4 @@ inline std::span<const qilin::rt::Provided> resolve(std::span<const Hle> list) {
     return out;
 }
 
-}  // namespace wiiplay
+}  // namespace rp

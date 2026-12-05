@@ -45,7 +45,7 @@
 #include "recorder.hpp"
 #include "video.hpp"
 
-namespace wiiplay {
+namespace rp {
 namespace rt = qilin::rt;
 using rt::Cpu;
 
@@ -325,10 +325,13 @@ uint32_t be32(const uint8_t* p) { return uint32_t{p[0]} << 24 | uint32_t{p[1]} <
 // indexed loads) that changed since, at the place in the commands where it
 // was read. With <file>.prims, tools/analysis/dff_cut.py cuts the frame short
 // after any primitive, to see the EFB part way through.
+// RP_DFF=<file>@<seconds>,<n>: the first such frame with at most n primitives
+// (a loading screen's few, say, between a scene's hundreds).
 void dff_note_memory(uint32_t physical, uint32_t size);
 struct DffCapture {
     std::string path;
     double at = 0;
+    unsigned max_primitives = ~0u, primitives = 0;  // (,<n>)
     int state = 0;  // 0 waiting, 1 recording the frame, 2 written
     std::vector<uint8_t> bytes;
     std::array<uint32_t, 256> bp{}, cp{};
@@ -350,6 +353,8 @@ DffCapture* g_dff = [] () -> DffCapture* {
     const size_t atsign = spec.rfind('@');
     d->path = spec.substr(0, atsign);
     if (atsign != std::string::npos) d->at = std::atof(spec.c_str() + atsign + 1);
+    if (const size_t comma = spec.find(',', atsign == std::string::npos ? 0 : atsign); comma != std::string::npos)
+        d->max_primitives = unsigned(std::strtoul(spec.c_str() + comma + 1, nullptr, 10));
     return d;
 }();
 
@@ -549,6 +554,11 @@ void dff_after(const uint8_t* p, size_t n) {
     if (d.state == 1) d.bytes.insert(d.bytes.end(), p, p + n);
     if (!g_xfb_copied) return;
     g_xfb_copied = false;
+    if (d.state == 1 && d.primitives > d.max_primitives) {  // too many: this copy starts the next one to try
+        d.bytes.clear(), d.updates.clear(), d.prims.clear();
+        d.primitives = 0;
+        d.state = 0;
+    }
     if (d.state == 0 && frame_count() / 60.0 >= d.at) {
         d.bp = g_bp, d.cp = g_cpmem, d.xf = g_xf;
         const auto* m1 = static_cast<const uint8_t*>(rt::guest_ptr(0x80000000u));
@@ -670,6 +680,7 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
                     std::snprintf(line, sizeof line, "%u fifo %llu %llu\n", g_primitive_serial,
                                   static_cast<unsigned long long>(g_dff->bytes.size()), static_cast<unsigned long long>(3 + bytes));
                 g_dff->prims += line;
+                ++g_dff->primitives;
             }
             gx::set_primitive_serial(g_primitive_serial);
             gx::record_primitive(regs(), op, p + 3, count);
@@ -966,4 +977,4 @@ Stats gpu_stats() {
     return g_gpu_threaded ? g_stats_seen : g_stats;
 }
 
-}  // namespace wiiplay
+}  // namespace rp

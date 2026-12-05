@@ -30,7 +30,7 @@
 #include "qilin/host/image.hpp"
 #include "qilin/rt/system.hpp"
 
-namespace wiiplay::gx {
+namespace rp::gx {
 namespace rt = qilin::rt;
 
 namespace {
@@ -932,4 +932,4 @@ void textures_end_frame(Frame& frame) {
         }
 }
 
-}  // namespace wiiplay::gx
+}  // namespace rp::gx

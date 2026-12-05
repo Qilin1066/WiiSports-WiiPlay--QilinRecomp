@@ -7,7 +7,7 @@
 #include "gpu.hpp"
 #include "os.hpp"
 
-namespace wiiplay {
+namespace rp {
 namespace rt = qilin::rt;
 using rt::Cpu;
 
@@ -46,4 +46,4 @@ void init_hardware() {
     start_poll_clock();
 }
 
-}  // namespace wiiplay
+}  // namespace rp

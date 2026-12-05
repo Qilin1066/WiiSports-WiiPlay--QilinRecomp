@@ -12,7 +12,7 @@
 
 #include "motion.hpp"
 
-namespace wiiplay {
+namespace rp {
 
 constexpr unsigned kRemotes = 4;
 
@@ -50,4 +50,4 @@ inline std::array<std::deque<RealSample>, kRemotes> g_real_samples;  // (oldest 
 // Whether the guest wants each remote to rumble.
 inline std::array<std::atomic<bool>, kRemotes> g_rumble{};
 
-}  // namespace wiiplay
+}  // namespace rp
