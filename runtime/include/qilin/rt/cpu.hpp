@@ -1,0 +1,1097 @@
+// The guest CPU state and memory access that lifted code compiles against.
+//
+// Lifted functions take a `Cpu&`. Inside a function the guest registers live in
+// host locals; they are written back to the Cpu, and read again, only around
+// calls and returns, where another function can see them
+// (docs/recompiler-core.md, "Lifter").
+//
+// Runtime code: no std::format here (macOS 10.15, see CMakeLists.txt).
+#pragma once
+
+#include <atomic>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>  // __cpuid, __iso_volatile_load8
+#if defined(__AVX2__) || defined(_M_X64)
+#include <immintrin.h>  // fused(): MSVC's std::fma is a call even with /arch:AVX2
+#endif
+#endif
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__) && !defined(__FMA__)
+#include <cpuid.h>      // fused(): is the FMA instruction there?
+#endif
+
+// The lifted code's hottest helpers are forced inline: in a large lifted
+// function the compiler's own limits otherwise leave a call (and its register
+// spills) behind every load and store. Their rare paths stay out of line.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define QILIN_INLINE __forceinline
+#define QILIN_OUTLINE __declspec(noinline) inline
+#define QILIN_COLD_OUTLINE __declspec(noinline) inline  // MSVC has no "cold"
+#else
+#define QILIN_INLINE [[gnu::always_inline]] inline
+#define QILIN_OUTLINE [[gnu::noinline]] inline
+#define QILIN_COLD_OUTLINE [[gnu::noinline, gnu::cold]] inline
+#endif
+// The floating-point helpers' rare paths (a NaN, a denormal, a tie), called from every
+// check in single-mode code. With the usual convention such a call clobbers every
+// vector register (all of them on x86-64 SysV, all but d8-d15's low halves on ARM64),
+// so the lifted function keeps its floats on the stack around each of hundreds of
+// checks, though the call almost never happens. Clang's preserve_all makes the rare
+// path save what it uses instead. (GCC and MSVC have no such convention; Windows x64
+// keeps xmm6-xmm15 anyway. Apple's Clang is left out until checked.)
+// A single-mode function's double version (lift.cpp): taken only when a register
+// holds a double where floats were expected, which no profile of the game has
+// caught happening; a quarter of the lifted code. Out of the hot code's way, and
+// built for size where the compiler can be told so per function (GCC's cold
+// implies it; MSVC has no such attribute).
+#if defined(__clang__)
+#define QILIN_TWIN [[gnu::cold, clang::minsize]]
+#elif defined(__GNUC__)
+#define QILIN_TWIN [[gnu::cold]]
+#else
+#define QILIN_TWIN
+#endif
+// Not on x86-64 with AVX: Clang (17 to 23 at least) saves the ymm registers such a function
+// uses, as preserve_all asks, then ends it with a vzeroupper all the same, which zeroes the
+// upper halves of every ymm register its caller kept across the call (found by Billy Hatcher
+// QilinRecomp's sequence test: an stmw stored zeros for guest registers held there). The usual
+// convention there, under its own mangled name (abi_tag), so that a caller built with AVX
+// never links to a copy from a file built without it, which keeps the other convention.
+#if defined(__clang__) && !defined(__apple_build_version__) && __clang_major__ >= 17 && defined(__x86_64__) && defined(__AVX__)
+#define QILIN_RARE [[gnu::abi_tag("avx")]] QILIN_COLD_OUTLINE
+#elif defined(__clang__) && !defined(__apple_build_version__) && __clang_major__ >= 17 && (defined(__x86_64__) || defined(__aarch64__))
+#define QILIN_RARE [[clang::preserve_all]] QILIN_COLD_OUTLINE
+#else
+#define QILIN_RARE QILIN_COLD_OUTLINE
+#endif
+
+namespace qilin::rt {
+
+static_assert(std::endian::native == std::endian::little, "hosts are little-endian; the guest is big-endian");
+
+struct Cpu;
+using GuestFn = void (*)(Cpu&);
+
+// Called for an access outside cached MEM1 and MEM2 (hardware registers, the
+// write-gather pipe, uncached mirrors, the locked cache), for an indirect call,
+// when guest code traps, and when a replaced or dropped function is called
+// (the runtime runs its native replacement). Each must not return if it can't
+// handle the case.
+struct CpuHooks {
+    uint32_t (*read)(Cpu&, uint32_t addr, unsigned size);
+    void (*write)(Cpu&, uint32_t addr, uint32_t value, unsigned size);
+    void (*call)(Cpu&, uint32_t target);  // bctrl / bctr / blrl to a computed address
+    void (*trap)(Cpu&, uint32_t pc, const char* why);  // must not return
+    void (*replaced)(Cpu&, uint32_t function);         // a function the plan replaces or drops was called
+    void (*idle)(Cpu&);  // the back edge of a poll loop: a chance for interrupts to arrive (registers written back)
+    void (*poll)(Cpu&);  // the back edge of any other loop, when g_poll_due is set: likewise, with only r1 written back
+};
+
+// Safe points in long loops. Interrupts reach lifted code only where it lets
+// them (a replaced call, a poll loop); a loop that calls nothing (decompressing
+// a file, decoding a movie frame) would hold them back for as long as it runs,
+// and the sound's DMA interrupt can't wait 40 ms. So every backward branch
+// tests this flag, one load and a branch that is never taken until the
+// runtime's clock sets it (about every millisecond, and whenever something
+// is due), and then calls hooks->poll. The hook must leave the Cpu as it found
+// it (an interrupt's handler saves and restores it; a thread switch comes back
+// to the same one): the function's registers stay in its locals, and only the
+// stack pointer is written back first, for the handler's frame to go below.
+inline std::atomic<bool> g_poll_due{false};
+QILIN_INLINE bool poll_due() {
+#if defined(_MSC_VER) && !defined(__clang__)
+    // (What a relaxed load is on MSVC, as its <atomic> has it: std::atomic's own load is left a call in a large function.)
+    return __iso_volatile_load8(reinterpret_cast<const volatile char*>(&g_poll_due)) != 0;
+#else
+    return g_poll_due.load(std::memory_order_relaxed);
+#endif
+}
+
+struct Cpu {
+    uint32_t r[32] = {};
+    uint32_t cr = 0;  // CR0 in the top four bits, as mfcr reads it
+    uint32_t lr = 0, ctr = 0;
+    uint32_t xer_so = 0, xer_ov = 0, xer_ca = 0, xer_bc = 0;  // XER's bits, one per word
+    uint32_t gqr[8] = {};
+    double ps0[32] = {}, ps1[32] = {};  // FPRs: ps0 is the double the FP instructions use, ps1 the paired-single half
+    uint32_t fpscr = 0;
+    uint32_t reserve = 0, reserved = 0;  // lwarx's reservation
+    uint8_t* mem = nullptr;              // base of the 4 GB guest address space
+    const CpuHooks* hooks = nullptr;
+
+    uint32_t xer() const { return xer_so << 31 | xer_ov << 30 | xer_ca << 29 | (xer_bc & 0x7F); }
+    void set_xer(uint32_t v) {
+        xer_so = v >> 31;
+        xer_ov = (v >> 30) & 1;
+        xer_ca = (v >> 29) & 1;
+        xer_bc = v & 0x7F;
+    }
+};
+
+// Cached MEM1 (0x80000000, 24 MB), MEM2 (0x90000000, 64 MB) and the 16 KB
+// locked cache (0xE0000000: the game does its paired-single work there, every
+// skinned vertex of a fight) are plain host memory at mem + address, kept in
+// the guest's byte order. Accesses from 0xC0000000 to 0xDFFFFFFF take the slow
+// branch: the uncached RAM mirrors and the write-gather pipe are handled
+// there, the rest by the hooks. Anywhere else that nothing backs faults, and
+// the crash report names the address.
+constexpr uint32_t kSlowFrom = 0xC0000000u, kSlowSize = 0x20000000u;
+QILIN_INLINE bool is_slow(uint32_t a) { return a - kSlowFrom < kSlowSize; }
+
+// The write-gather pipe (0xCC008000-0xCC00801F), if the game's runtime set
+// one: stores there go straight to it instead of through the hooks and the
+// hardware-register table. A game streams megabytes a second through it, four
+// bytes at a time. Only the stores' slow branch looks at it.
+using PipeWrite = void (*)(Cpu&, uint32_t value, unsigned size);
+inline PipeWrite g_pipe_write = nullptr;
+inline bool is_pipe(uint32_t a) { return (a & ~31u) == 0xCC008000u; }
+
+// Plain memory in the slow range, for an access wholly inside it: the uncached
+// mirrors of MEM1 (0xC0000000) and MEM2 (0xD0000000), the same memory as
+// 0x80000000 and 0x90000000. The address in mem, else 0 (the hooks take it:
+// hardware).
+inline uint32_t plain_memory(uint32_t a, unsigned size) {
+    if (a - 0xC0000000u <= 0x01800000u - size) return a - 0x40000000u;
+    if (a - 0xD0000000u <= 0x04000000u - size) return a - 0x40000000u;
+    return 0;
+}
+
+// The slow branch of a load or store: the plain memory there (the uncached
+// mirrors), the write-gather pipe, or the hooks. One function per size, so that
+// each of the hundreds of thousands of places that may take it passes no more
+// than the address (and the value).
+template <unsigned N>
+QILIN_OUTLINE uint32_t read_slow(Cpu& c, uint32_t a) {
+    const uint32_t m = plain_memory(a, N);
+    if (!m) return c.hooks->read(c, a, N);
+    if constexpr (N == 1) {
+        return c.mem[m];
+    } else if constexpr (N == 2) {
+        uint16_t v;
+        std::memcpy(&v, c.mem + m, 2);
+        return std::byteswap(v);
+    } else {
+        uint32_t v;
+        std::memcpy(&v, c.mem + m, 4);
+        return std::byteswap(v);
+    }
+}
+template <unsigned N>
+QILIN_OUTLINE void write_slow(Cpu& c, uint32_t a, uint32_t v) {
+    if constexpr (N == 1) v &= 0xFFu;
+    if constexpr (N == 2) v &= 0xFFFFu;
+    if (is_pipe(a) && g_pipe_write) return g_pipe_write(c, v, N);
+    const uint32_t m = plain_memory(a, N);
+    if (!m) return c.hooks->write(c, a, v, N);
+    if constexpr (N == 1) {
+        c.mem[m] = static_cast<uint8_t>(v);
+    } else if constexpr (N == 2) {
+        const uint16_t s = std::byteswap(static_cast<uint16_t>(v));
+        std::memcpy(c.mem + m, &s, 2);
+    } else {
+        const uint32_t s = std::byteswap(v);
+        std::memcpy(c.mem + m, &s, 4);
+    }
+}
+
+// Lifted code reaches guest memory through `Mem`, the base it took from the Cpu on entry. A
+// store through `c.mem + a` could, for all the compiler knows, change the Cpu itself (it's
+// a byte store), so with the Cpu's own field every access after a store would load the
+// base again first. The base never changes once the runtime has set it.
+struct Mem {
+    uint8_t* base;
+    Cpu& c;
+};
+QILIN_INLINE uint32_t read8(Mem m, uint32_t a) {
+    if (is_slow(a)) [[unlikely]] return read_slow<1>(m.c, a);
+    return m.base[a];
+}
+QILIN_INLINE uint32_t read16(Mem m, uint32_t a) {
+    if (is_slow(a)) [[unlikely]] return read_slow<2>(m.c, a);
+    uint16_t v;
+    std::memcpy(&v, m.base + a, 2);
+    return std::byteswap(v);
+}
+QILIN_INLINE uint32_t read32(Mem m, uint32_t a) {
+    if (is_slow(a)) [[unlikely]] return read_slow<4>(m.c, a);
+    uint32_t v;
+    std::memcpy(&v, m.base + a, 4);
+    return std::byteswap(v);
+}
+// Several bytes as one host access where none of them is in the slow range: one
+// check, then plain loads and stores (eight bytes for lfd, stfd and a pair of
+// floats; up to 128 for lmw and stmw). The guest's reservation reaches past 4 GB
+// (memory.cpp), so an access running off the very top faults as the single ones would.
+QILIN_INLINE bool is_slow_n(uint32_t a, uint32_t n) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    // (ARM64 can't take the constants below as immediates.) The last byte's test alone: an access
+    // from the very end of the slow range into the locked cache (0xDFFFFFF9 on, for 8 bytes) then
+    // faults on the unbacked slow range, where the hooks would have stopped the runtime as loudly.
+    return is_slow(a + (n - 1));
+#else
+    return a - (kSlowFrom - (n - 1)) < kSlowSize + (n - 1);
+#endif
+}
+QILIN_INLINE bool is_slow8(uint32_t a) { return is_slow_n(a, 8); }
+QILIN_OUTLINE uint64_t read64_slow(Cpu& c, uint32_t a) {
+    const Mem m{c.mem, c};
+    return uint64_t{read32(m, a)} << 32 | read32(m, a + 4);
+}
+QILIN_INLINE uint64_t read64(Mem m, uint32_t a) {
+    if (is_slow8(a)) [[unlikely]] return read64_slow(m.c, a);
+    uint64_t v;
+    std::memcpy(&v, m.base + a, 8);
+    return std::byteswap(v);
+}
+QILIN_INLINE void write8(Mem m, uint32_t a, uint32_t v) {
+    if (is_slow(a)) [[unlikely]] return write_slow<1>(m.c, a, v);
+    m.base[a] = static_cast<uint8_t>(v);
+}
+QILIN_INLINE void write16(Mem m, uint32_t a, uint32_t v) {
+    if (is_slow(a)) [[unlikely]] return write_slow<2>(m.c, a, v);
+    const uint16_t s = std::byteswap(static_cast<uint16_t>(v));
+    std::memcpy(m.base + a, &s, 2);
+}
+QILIN_INLINE void write32(Mem m, uint32_t a, uint32_t v) {
+    if (is_slow(a)) [[unlikely]] return write_slow<4>(m.c, a, v);
+    const uint32_t s = std::byteswap(v);
+    std::memcpy(m.base + a, &s, 4);
+}
+QILIN_OUTLINE void write64_slow(Cpu& c, uint32_t a, uint64_t v) {
+    const Mem m{c.mem, c};
+    write32(m, a, static_cast<uint32_t>(v >> 32));
+    write32(m, a + 4, static_cast<uint32_t>(v));
+}
+QILIN_INLINE void write64(Mem m, uint32_t a, uint64_t v) {
+    if (is_slow8(a)) [[unlikely]] return write64_slow(m.c, a, v);
+    const uint64_t s = std::byteswap(v);
+    std::memcpy(m.base + a, &s, 8);
+}
+QILIN_INLINE void zero_block(Mem m, uint32_t a) {  // dcbz: the 32-byte block holding a
+    a &= ~31u;
+    if (is_slow(a)) [[unlikely]] {
+        for (uint32_t k = 0; k < 32; k += 4) m.c.hooks->write(m.c, a + k, 0, 4);
+        return;
+    }
+    std::memset(m.base + a, 0, 32);
+}
+// lmw and stmw: the words from register `first` to r31, at a. After is_slow_n, plain memory
+// (get32/put32); else these, from and to the Cpu's registers, which the lifted code writes
+// back first or reads again after.
+QILIN_INLINE uint32_t get32(Mem m, uint32_t a) {
+    uint32_t v;
+    std::memcpy(&v, m.base + a, 4);
+    return std::byteswap(v);
+}
+QILIN_INLINE void put32(Mem m, uint32_t a, uint32_t v) {
+    const uint32_t s = std::byteswap(v);
+    std::memcpy(m.base + a, &s, 4);
+}
+QILIN_INLINE uint32_t read16_plain(Mem m, uint32_t a) {
+    uint16_t v;
+    std::memcpy(&v, m.base + a, 2);
+    return std::byteswap(v);
+}
+QILIN_INLINE void write16_plain(Mem m, uint32_t a, uint32_t v) {
+    const uint16_t s = std::byteswap(static_cast<uint16_t>(v));
+    std::memcpy(m.base + a, &s, 2);
+}
+QILIN_OUTLINE void load_words_slow(Cpu& c, uint32_t a, unsigned first) {
+    const Mem m{c.mem, c};
+    for (unsigned r = first; r < 32; ++r) c.r[r] = read32(m, a + 4 * (r - first));
+}
+QILIN_OUTLINE void store_words_slow(Cpu& c, uint32_t a, unsigned first) {
+    const Mem m{c.mem, c};
+    for (unsigned r = first; r < 32; ++r) write32(m, a + 4 * (r - first), c.r[r]);
+}
+// Through the stack pointer (r1 plus a displacement, as the lifter emits them): plain memory,
+// without the test for the slow range. The stack is in MEM1 or MEM2 (or the locked cache); were r1
+// ever in the slow range, the access would fault on the unbacked mirror, as loudly as the hooks
+// would stop there, and the crash report names it. The lifter uses them for the small data
+// bases (r2, r13) as well, on the same terms.
+QILIN_INLINE uint32_t read8_stack(Mem m, uint32_t a) { return m.base[a]; }
+QILIN_INLINE uint32_t read16_stack(Mem m, uint32_t a) { return read16_plain(m, a); }
+QILIN_INLINE uint32_t read32_stack(Mem m, uint32_t a) { return get32(m, a); }
+QILIN_INLINE uint64_t read64_stack(Mem m, uint32_t a) {
+    uint64_t v;
+    std::memcpy(&v, m.base + a, 8);
+    return std::byteswap(v);
+}
+QILIN_INLINE void write8_stack(Mem m, uint32_t a, uint32_t v) { m.base[a] = static_cast<uint8_t>(v); }
+QILIN_INLINE void write16_stack(Mem m, uint32_t a, uint32_t v) { write16_plain(m, a, v); }
+QILIN_INLINE void write32_stack(Mem m, uint32_t a, uint32_t v) { put32(m, a, v); }
+QILIN_INLINE void write64_stack(Mem m, uint32_t a, uint64_t v) {
+    const uint64_t s = std::byteswap(v);
+    std::memcpy(m.base + a, &s, 8);
+}
+// lmw and stmw through the stack pointer: never the slow way.
+QILIN_INLINE constexpr bool is_slow_stack(uint32_t, uint32_t) { return false; }
+// The same from the Cpu, for native code.
+QILIN_INLINE uint32_t read8(Cpu& c, uint32_t a) { return read8(Mem{c.mem, c}, a); }
+QILIN_INLINE uint32_t read16(Cpu& c, uint32_t a) { return read16(Mem{c.mem, c}, a); }
+QILIN_INLINE uint32_t read32(Cpu& c, uint32_t a) { return read32(Mem{c.mem, c}, a); }
+QILIN_INLINE uint64_t read64(Cpu& c, uint32_t a) { return read64(Mem{c.mem, c}, a); }
+QILIN_INLINE void write8(Cpu& c, uint32_t a, uint32_t v) { write8(Mem{c.mem, c}, a, v); }
+QILIN_INLINE void write16(Cpu& c, uint32_t a, uint32_t v) { write16(Mem{c.mem, c}, a, v); }
+QILIN_INLINE void write32(Cpu& c, uint32_t a, uint32_t v) { write32(Mem{c.mem, c}, a, v); }
+QILIN_INLINE void write64(Cpu& c, uint32_t a, uint64_t v) { write64(Mem{c.mem, c}, a, v); }
+QILIN_INLINE void zero_block(Cpu& c, uint32_t a) { zero_block(Mem{c.mem, c}, a); }
+
+// CR0 after a record form ("."): the sign of the result, and XER's SO.
+QILIN_INLINE uint32_t record(uint32_t v, uint32_t so) {
+    const int32_t s = static_cast<int32_t>(v);
+    return (s < 0 ? 8u : s > 0 ? 4u : 2u) | so;
+}
+QILIN_INLINE uint32_t compare_signed(int32_t a, int32_t b, uint32_t so) { return (a < b ? 8u : a > b ? 4u : 2u) | so; }
+QILIN_INLINE uint32_t compare_unsigned(uint32_t a, uint32_t b, uint32_t so) { return (a < b ? 8u : a > b ? 4u : 2u) | so; }
+
+// a + b + carry_in, and the carry out.
+QILIN_INLINE uint32_t add_carry(uint32_t a, uint32_t b, uint32_t cin, uint32_t& cout) {
+    const uint64_t t = uint64_t{a} + b + cin;
+    cout = static_cast<uint32_t>(t >> 32);
+    return static_cast<uint32_t>(t);
+}
+
+QILIN_INLINE uint32_t sraw(uint32_t s, uint32_t n, uint32_t& ca) {
+    n &= 63;
+    const int32_t v = static_cast<int32_t>(s);
+    if (n >= 32) {
+        ca = v < 0;
+        return v < 0 ? 0xFFFFFFFFu : 0;
+    }
+    ca = v < 0 && n && (s & ((1u << n) - 1));
+    return static_cast<uint32_t>(v >> n);
+}
+// rlwnm, and rlwinm/rlwimi where the mask isn't a shift's (MSVC leaves std::rotl a call in a large function).
+QILIN_INLINE uint32_t rotl32(uint32_t v, uint32_t n) { return (v << (n & 31)) | (v >> ((32 - n) & 31)); }
+QILIN_INLINE uint32_t slw(uint32_t s, uint32_t n) { return (n & 32) ? 0 : s << (n & 31); }
+QILIN_INLINE uint32_t srw(uint32_t s, uint32_t n) { return (n & 32) ? 0 : s >> (n & 31); }
+
+// divw and divwu where the architecture leaves the result undefined (division
+// by zero, INT_MIN / -1): all ones for a negative dividend, else zero, as
+// Dolphin's interpreter has it (Interpreter_Integer.cpp, divwx; PR #6943).
+QILIN_INLINE uint32_t divw(uint32_t a, uint32_t b) {
+    const int32_t x = static_cast<int32_t>(a), y = static_cast<int32_t>(b);
+    if (y == 0 || (x == INT32_MIN && y == -1)) return x < 0 ? 0xFFFFFFFFu : 0;
+    return static_cast<uint32_t>(x / y);
+}
+QILIN_INLINE uint32_t divwu(uint32_t a, uint32_t b) { return b ? a / b : 0; }
+QILIN_INLINE uint32_t mulhw(uint32_t a, uint32_t b) {
+    return static_cast<uint32_t>(static_cast<uint64_t>(int64_t{static_cast<int32_t>(a)} * static_cast<int32_t>(b)) >> 32);
+}
+QILIN_INLINE uint32_t mulhwu(uint32_t a, uint32_t b) { return static_cast<uint32_t>((uint64_t{a} * b) >> 32); }
+
+// ---------------------------------------------------------------- floating point
+//
+// Broadway's floating-point results, bit for bit, as Dolphin's interpreter
+// records them from hardware tests (Source/Core/Core/PowerPC/Interpreter/
+// Interpreter_FPUtils.h, Common/FloatUtils.cpp; written here from those rules).
+// The game runs with FPSCR[NI] set (OSInit calls PPCSetFpNonIEEEMode), round
+// to nearest, and every exception disabled, so those are fixed here; the FPSCR
+// flags themselves aren't kept (only the replaced OS reads them).
+namespace fp {
+
+constexpr uint64_t kSign = 0x8000000000000000ull, kExp = 0x7FF0000000000000ull, kFrac = 0x000FFFFFFFFFFFFFull;
+constexpr uint64_t kQuiet = 0x0008000000000000ull, kDefaultNan = 0x7FF8000000000000ull;
+
+QILIN_INLINE uint64_t bits(double d) { return std::bit_cast<uint64_t>(d); }
+QILIN_INLINE double from_bits(uint64_t b) { return std::bit_cast<double>(b); }
+// (Compares, not bit tests, wherever the two say the same: MSVC takes a double's bits through memory.)
+QILIN_INLINE bool is_nan(double d) { return d != d; }
+QILIN_INLINE double quiet(double d) { return from_bits(bits(d) | kQuiet); }
+
+// A NaN result: the first NaN operand, made quiet, else the default NaN.
+inline double nan2(double a, double b) { return is_nan(a) ? quiet(a) : is_nan(b) ? quiet(b) : from_bits(kDefaultNan); }
+inline double nan3(double a, double b, double c) { return is_nan(a) || is_nan(b) ? nan2(a, b) : is_nan(c) ? quiet(c) : from_bits(kDefaultNan); }
+
+// FPSCR[NI]: a subnormal double result is a signed zero (d * 0.0: a zero of d's sign).
+QILIN_INLINE double flush(double d) { return std::fabs(d) < 0x1p-1022 ? d * 0.0 : d; }
+
+// Rounding to single precision under NI: anything below the smallest normal
+// single before rounding becomes a signed zero.
+QILIN_INLINE double single(double v) {
+    if (std::fabs(v) < 0x1p-126) return v * 0.0;  // (a zero of v's sign)
+    return static_cast<double>(static_cast<float>(v));
+}
+
+// frC of single-precision multiplies, rounded to 25 significant bits.
+QILIN_RARE double round25_subnormal(uint64_t i) {  // rounds as if normalised: at a lower bit
+    const unsigned shift = static_cast<unsigned>(std::countl_zero(i & kFrac)) - 11;
+    const uint64_t keep = static_cast<uint64_t>(static_cast<int64_t>(0xFFFFFFFFF8000000ull) >> shift), round = 0x8000000ull >> shift;
+    return from_bits((i & keep) + (i & round));
+}
+QILIN_INLINE double round25(double d) {
+    const uint64_t i = bits(d);
+    if ((i & kExp) == 0 && (i & kFrac) != 0) [[unlikely]] return round25_subnormal(i);
+    return from_bits((i & 0xFFFFFFFFF8000000ull) + (i & 0x8000000ull));
+}
+
+// a * b + c with one rounding: the FMA instruction where the build has it
+// (GCC and Clang inline std::fma then; MSVC needs the intrinsic). An x86-64
+// build for every CPU asks the CPU once instead and uses the instruction where
+// it is there: the library's fma is a call at best, and software in MinGW's
+// (80 ns against 5, measured), which is what a Windows player's build has.
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__FMA__) && !(defined(_MSC_VER) && !defined(__clang__) && defined(__AVX2__))
+#define QILIN_FMA_AT_RUN_TIME 1
+#if defined(_MSC_VER) && !defined(__clang__)
+inline bool detect_fma() {
+    int r[4];
+    __cpuid(r, 1);
+    if (!(r[2] & (1 << 12)) || !(r[2] & (1 << 27)) || !(r[2] & (1 << 28))) return false;  // FMA, OSXSAVE, AVX
+    return (_xgetbv(0) & 6) == 6;                                                         // the OS keeps the registers
+}
+QILIN_INLINE double fma_instruction(double a, double b, double c) { return _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(b), _mm_set_sd(c))); }
+QILIN_INLINE float fma_instruction(float a, float b, float c) { return _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(a), _mm_set_ss(b), _mm_set_ss(c))); }
+#else
+inline bool detect_fma() {  // (cpuid itself: not every runtime library fills in __builtin_cpu_supports)
+    unsigned a, b, c, d;
+    if (!__get_cpuid(1, &a, &b, &c, &d) || !(c & (1u << 12)) || !(c & (1u << 27)) || !(c & (1u << 28))) return false;  // FMA, OSXSAVE, AVX
+    __asm__("xgetbv" : "=a"(a), "=d"(d) : "c"(0));
+    return (a & 6) == 6;  // the OS keeps the registers
+}
+// (An asm statement inlines; a function with a target attribute can't be inlined into code built without it.)
+QILIN_INLINE double fma_instruction(double a, double b, double c) {
+    __asm__("vfmadd213sd %2, %1, %0" : "+x"(a) : "x"(b), "x"(c));  // a = b * a + c
+    return a;
+}
+QILIN_INLINE float fma_instruction(float a, float b, float c) {
+    __asm__("vfmadd213ss %2, %1, %0" : "+x"(a) : "x"(b), "x"(c));
+    return a;
+}
+#endif
+inline const bool g_fma = detect_fma();
+#endif
+QILIN_INLINE double fused(double a, double b, double c) {
+#if defined(QILIN_FMA_AT_RUN_TIME)
+    return g_fma ? fma_instruction(a, b, c) : std::fma(a, b, c);
+#elif defined(_MSC_VER) && !defined(__clang__) && defined(__AVX2__)
+    return _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(b), _mm_set_sd(c)));
+#else
+    return std::fma(a, b, c);
+#endif
+}
+
+QILIN_INLINE double add(double a, double b) {
+    const double r = a + b;
+    return is_nan(r) ? nan2(a, b) : r;
+}
+QILIN_INLINE double sub(double a, double b) {
+    const double r = a - b;
+    return is_nan(r) ? nan2(a, b) : r;
+}
+QILIN_INLINE double mul(double a, double b) {
+    const double r = a * b;
+    return is_nan(r) ? nan2(a, b) : r;
+}
+QILIN_INLINE double div(double a, double b) {
+    const double r = a / b;
+    return is_nan(r) ? nan2(a, b) : r;
+}
+// a * c + b (or - b) with one rounding; NaNs looked at in the order a, b, c,
+// with b as it was before any negation.
+QILIN_INLINE double madd(double a, double c, double b, bool subtract) {
+    const double r = fused(a, c, subtract ? -b : b);
+    return is_nan(r) ? nan3(a, b, c) : r;
+}
+// The single-precision form: frC rounded to 25 bits, a double fma, and where
+// that lands exactly halfway between two singles, the fma's own rounding
+// error (found with an error-free transformation) decides the direction, so
+// the result is rounded to single only once, as Broadway does.
+QILIN_RARE double madd_single_tie(double a, double cr, double bs, double r) {
+    const uint64_t rb = bits(r);
+    const double a1 = bs - r;  // -(a*cr) plus the fma's rounding error, rounded
+    const double b1 = r + a1;
+    double err = fused(a, cr, a1) + (bs - b1);
+    // A product below the smallest subnormal leaves r == bs with an error the
+    // transformation can't see (it underflows to zero): the error is then the
+    // product itself, and its sign is the product's.
+    if (err == 0.0 && r == bs && a != 0.0 && cr != 0.0 && std::isfinite(a) && std::isfinite(cr))
+        err = std::signbit(a) != std::signbit(cr) ? -1.0 : 1.0;
+    return err != 0.0 ? from_bits((err > 0.0) == (r > 0.0) ? rb + 1 : rb - 1) : r;
+}
+QILIN_INLINE double madd_single(double a, double c, double b, bool subtract) {
+    const double cr = round25(c), bs = subtract ? -b : b;
+    double r = fused(a, cr, bs);
+    if ((bits(r) & 0x1FFFFFFFull) == 0x10000000ull) [[unlikely]] r = madd_single_tie(a, cr, bs, r);
+    return is_nan(r) ? nan3(a, b, c) : r;
+}
+QILIN_INLINE double neg_unless_nan(double d) { return is_nan(d) ? d : -d; }
+
+// fctiw / fctiwz: the integer in the low word, 0xFFF80000 above it (and the
+// next bit up set for a negative value that converts to zero). The whole rule here;
+// to_int, below, takes fctiwz of a value in range inline.
+QILIN_COLD_OUTLINE double to_int_any(double b, bool truncate) {
+    uint32_t v;
+    const double r = truncate ? std::trunc(b) : std::nearbyint(b);
+    if (is_nan(b)) v = 0x80000000u;
+    else if (r >= 2147483648.0) v = 0x7FFFFFFFu;
+    else if (r < -2147483648.0) v = 0x80000000u;
+    else v = static_cast<uint32_t>(static_cast<int32_t>(r));
+    uint64_t out = 0xFFF8000000000000ull | v;
+    if (v == 0 && std::signbit(b)) out |= 0x100000000ull;
+    return from_bits(out);
+}
+// fctiwz (truncate, the compiler's float-to-int: a thousand places in a game) of a value that
+// truncates into range is the host's truncating conversion, one instruction, where std::trunc
+// is a library call; anything else (fctiw, NaNs, out of range) the whole rule.
+QILIN_INLINE double to_int(double b, bool truncate) {
+    if (truncate && b > -2147483649.0 && b < 2147483648.0) [[likely]] {
+        const uint32_t v = static_cast<uint32_t>(static_cast<int32_t>(b));
+        return from_bits(0xFFF8000000000000ull | v | (v == 0 && std::signbit(b) ? 0x100000000ull : 0));
+    }
+    return to_int_any(b, truncate);
+}
+
+QILIN_INLINE uint32_t compare(double a, double b) {
+    if (is_nan(a) || is_nan(b)) return 1;  // unordered
+    return a < b ? 8u : a > b ? 4u : 2u;
+}
+
+// lfs and stfs: the PowerPC manual's conversions, bit by bit (no rounding,
+// signalling NaNs kept), not the host's float/double conversions.
+// A NaN: the bits move over, the exponent's top bit filling the three new ones
+// (out of line: rare).
+QILIN_RARE double load_single_nan(uint32_t x) {
+    const uint64_t v = x;
+    return from_bits(((v & 0xC0000000u) << 32) | uint64_t{7} << 59 | ((v & 0x3FFFFFFFu) << 29));
+}
+// Any other value: the host's conversion, which is exact and gives the
+// manual's double (a denormal comes out normalised, as the manual has it).
+// Only a NaN must keep its bits, where the host would quiet a signalling one.
+QILIN_INLINE double load_single(uint32_t x) {
+    const float f = std::bit_cast<float>(x);
+    if (f != f) [[unlikely]] return load_single_nan(x);
+    return static_cast<double>(f);
+}
+QILIN_INLINE uint32_t store_single(double d) {
+    const uint64_t x = bits(d);
+    const uint32_t e = static_cast<uint32_t>((x >> 52) & 0x7FF);
+    if (e > 896 || (x & ~kSign) == 0 || e < 874)  // below 874 the manual says undefined; this is what hardware does
+        return static_cast<uint32_t>(((x >> 32) & 0xC0000000u) | ((x >> 29) & 0x3FFFFFFFu));
+    uint32_t t = static_cast<uint32_t>(0x80000000u | ((x & kFrac) >> 21));
+    t >>= (905 - e);
+    return t | static_cast<uint32_t>((x >> 32) & 0x80000000u);
+}
+
+// fres and frsqrte: Broadway's estimate tables (base, decrement) and algorithms,
+// measured on hardware by the Dolphin project and adapted from its
+// Source/Core/Common/FloatUtils.cpp.
+// Copyright 2018 Dolphin Emulator Project (GPL-2.0-or-later). See docs/prior-art.md.
+struct Estimate {
+    int32_t base, dec;
+};
+inline constexpr Estimate kResTable[32] = {
+    {0x7ff800, 0x3e1}, {0x783800, 0x3a7}, {0x70ea00, 0x371}, {0x6a0800, 0x340}, {0x638800, 0x313}, {0x5d6200, 0x2ea},
+    {0x579000, 0x2c4}, {0x520800, 0x2a0}, {0x4cc800, 0x27f}, {0x47ca00, 0x261}, {0x430800, 0x245}, {0x3e8000, 0x22a},
+    {0x3a2c00, 0x212}, {0x360800, 0x1fb}, {0x321400, 0x1e5}, {0x2e4a00, 0x1d1}, {0x2aa800, 0x1be}, {0x272c00, 0x1ac},
+    {0x23d600, 0x19b}, {0x209e00, 0x18b}, {0x1d8800, 0x17c}, {0x1a9000, 0x16e}, {0x17ae00, 0x15b}, {0x14f800, 0x15b},
+    {0x124400, 0x143}, {0x0fbe00, 0x143}, {0x0d3800, 0x12d}, {0x0ade00, 0x12d}, {0x088400, 0x11a}, {0x065000, 0x11a},
+    {0x041c00, 0x108}, {0x020c00, 0x106},
+};
+inline constexpr Estimate kRsqrtTable[32] = {
+    {0x1a7e800, -0x568}, {0x17cb800, -0x4f3}, {0x1552800, -0x48d}, {0x130c000, -0x435}, {0x10f2000, -0x3e7},
+    {0x0eff000, -0x3a2}, {0x0d2e000, -0x365}, {0x0b7c000, -0x32e}, {0x09e5000, -0x2fc}, {0x0867000, -0x2d0},
+    {0x06ff000, -0x2a8}, {0x05ab800, -0x283}, {0x046a000, -0x261}, {0x0339800, -0x243}, {0x0218800, -0x226},
+    {0x0105800, -0x20b}, {0x3ffa000, -0x7a4}, {0x3c29000, -0x700}, {0x38aa000, -0x670}, {0x3572000, -0x5f2},
+    {0x3279000, -0x584}, {0x2fb7000, -0x524}, {0x2d26000, -0x4cc}, {0x2ac0000, -0x47e}, {0x2881000, -0x43a},
+    {0x2665000, -0x3fa}, {0x2468000, -0x3c2}, {0x2287000, -0x38e}, {0x20c1000, -0x35e}, {0x1f12000, -0x332},
+    {0x1d79000, -0x30a}, {0x1bf4000, -0x2e6},
+};
+inline double estimate_reciprocal(double v) {
+    const int64_t i = static_cast<int64_t>(bits(v));
+    const int64_t m = i & ((int64_t{1} << 52) - 1), s = static_cast<int64_t>(bits(v) & kSign);
+    int64_t e = i & static_cast<int64_t>(kExp);
+    if (m == 0 && e == 0) return std::copysign(std::numeric_limits<double>::infinity(), v);
+    if (e == static_cast<int64_t>(kExp)) return m == 0 ? std::copysign(0.0, v) : quiet(v);
+    if (e < (int64_t{895} << 52)) return std::copysign(static_cast<double>(std::numeric_limits<float>::max()), v);
+    if (e >= (int64_t{1149} << 52)) return std::copysign(0.0, v);
+    e = (int64_t{0x7FD} << 52) - e;
+    const int idx = static_cast<int>(m >> 37);
+    const Estimate& t = kResTable[idx / 1024];
+    return from_bits(static_cast<uint64_t>(s | e | (static_cast<int64_t>(t.base - (t.dec * (idx % 1024) + 1) / 2) << 29)));
+}
+inline double estimate_rsqrt(double v) {
+    const int64_t i = static_cast<int64_t>(bits(v));
+    int64_t m = i & ((int64_t{1} << 52) - 1);
+    const int64_t s = static_cast<int64_t>(bits(v) & kSign);
+    int64_t e = i & static_cast<int64_t>(kExp);
+    if (m == 0 && e == 0) return std::copysign(std::numeric_limits<double>::infinity(), v);
+    if (e == static_cast<int64_t>(kExp)) {
+        if (m == 0) return s ? std::numeric_limits<double>::quiet_NaN() : 0.0;
+        return quiet(v);
+    }
+    if (s) return std::numeric_limits<double>::quiet_NaN();
+    if (!e) {  // normalise a subnormal
+        do {
+            e -= int64_t{1} << 52;
+            m <<= 1;
+        } while (!(m & (int64_t{1} << 52)));
+        m &= (int64_t{1} << 52) - 1;
+        e += int64_t{1} << 52;
+    }
+    const int64_t lsb = e & (int64_t{1} << 52);
+    e = ((int64_t{0x3FF} << 52) - ((e - (int64_t{0x3FE} << 52)) / 2)) & static_cast<int64_t>(kExp);
+    const int idx = static_cast<int>((lsb | m) >> 37);
+    const Estimate& t = kRsqrtTable[idx / 2048];
+    return from_bits(static_cast<uint64_t>(s | e | (static_cast<int64_t>(t.base + t.dec * (idx % 2048)) << 26)));
+}
+
+// ---- paired singles: GQR quantisation (psq_l / psq_st)
+// A GQR holds the store type (bits 0-2) and scale (8-13), and the load type
+// (16-18) and scale (24-29). Types: 0 float, 4 u8, 5 u16, 6 s8, 7 s16; 1-3 are
+// invalid. The 6-bit scale s is a power of two: loads multiply by 2^-s and
+// stores by 2^s, with s read as signed (32-63 mean -32..-1).
+enum class Quant : unsigned { kFloat = 0, kU8 = 4, kU16 = 5, kS8 = 6, kS16 = 7 };
+inline bool quant_valid(unsigned type) { return type == 0 || type >= 4; }
+inline unsigned quant_size(unsigned type) { return type == 0 ? 4 : (type == 4 || type == 6) ? 1 : 2; }
+// 2^e as a float, for a scale's -32..32: the exponent field, no library call.
+QILIN_INLINE float pow2f(int e) { return std::bit_cast<float>(static_cast<uint32_t>(127 + e) << 23); }
+QILIN_INLINE int signed_scale(unsigned s) { return s < 32 ? static_cast<int>(s) : static_cast<int>(s) - 64; }
+
+// One loaded element (raw is the big-endian value read, zero-extended) to its double.
+inline double dequantize(unsigned type, unsigned scale, uint32_t raw) {
+    float v;
+    switch (type) {
+    case 4: v = static_cast<float>(static_cast<uint8_t>(raw)); break;
+    case 5: v = static_cast<float>(static_cast<uint16_t>(raw)); break;
+    case 6: v = static_cast<float>(static_cast<int8_t>(static_cast<uint8_t>(raw))); break;
+    case 7: v = static_cast<float>(static_cast<int16_t>(static_cast<uint16_t>(raw))); break;
+    default: return load_single(raw);
+    }
+    return static_cast<double>(v * pow2f(-signed_scale(scale)));
+}
+
+// stfs's conversion, but values in the single-subnormal range become signed zeros.
+QILIN_INLINE uint32_t store_single_ftz(double d) {
+    const uint64_t x = bits(d);
+    const uint32_t e = static_cast<uint32_t>((x >> 52) & 0x7FF);
+    if (e > 896 || (x & ~kSign) == 0) return static_cast<uint32_t>(((x >> 32) & 0xC0000000u) | ((x >> 29) & 0x3FFFFFFFu));
+    return static_cast<uint32_t>((x >> 32) & 0x80000000u);
+}
+
+// One element to store: scaled in single precision, clamped, truncated toward
+// zero. A NaN stores as 0 (Dolphin leaves this to the host; unverified).
+inline uint32_t quantize(unsigned type, unsigned scale, double value) {
+    if (type == 0) return store_single_ftz(value);
+    const float v = static_cast<float>(value) * pow2f(signed_scale(scale));
+    float lo, hi;
+    switch (type) {
+    case 4: lo = 0.0f, hi = 255.0f; break;
+    case 5: lo = 0.0f, hi = 65535.0f; break;
+    case 6: lo = -128.0f, hi = 127.0f; break;
+    default: lo = -32768.0f, hi = 32767.0f; break;
+    }
+    if (v != v) return 0;
+    const float c = v < lo ? lo : v > hi ? hi : v;
+    const int32_t i = static_cast<int32_t>(c);
+    return static_cast<uint32_t>(i) & (quant_size(type) == 1 ? 0xFFu : 0xFFFFu);
+}
+
+// ---- single mode: an FPR half kept as a float.
+//
+// A function whose floating point is all single precision (lfs, psq_l, the
+// paired-single and "s" instructions: an engine's vector code) is lifted with
+// its FPRs as float locals instead of doubles (lift.cpp). A float f stands
+// for the double load_single(bits of f): exactly what the register would hold,
+// as every single-precision result is such a double. Each operation below
+// gives, bit for bit, what the double helpers above give for those doubles:
+// the host's own float arithmetic where the result is an ordinary number
+// (IEEE's rounding of a float operation is the single rounding Broadway does,
+// and two floats' product or sum is exact enough in a double for that to hold
+// there too), and the double helpers themselves for everything else (NaNs,
+// infinities, results at or below the smallest normal single, where NI mode
+// and the NaN rules differ from the host's). Tested against the double
+// helpers on random and edge operands (qilin_tests), and with them against
+// the reference interpreter (qilin_difftest).
+QILIN_INLINE uint32_t fbits(float f) { return std::bit_cast<uint32_t>(f); }
+QILIN_INLINE float ffrom(uint32_t b) { return std::bit_cast<float>(b); }
+QILIN_INLINE double to_d(float f) { return f == f ? static_cast<double>(f) : load_single_nan(fbits(f)); }  // (load_single's rule)
+QILIN_INLINE float to_f(double d) { return ffrom(store_single(d)); }
+// A register's double as a float, and whether that loses nothing (it holds a single-precision value).
+QILIN_COLD_OUTLINE bool to_f_exact_bits(double d, float& f) {  // the manual's conversion, bit for bit
+    const uint32_t b = store_single(d);
+    f = ffrom(b);
+    return bits(load_single(b)) == bits(d);
+}
+QILIN_INLINE bool to_f_exact(double d, float& f) {
+    // The host's conversion where it is exact: then it is the manual's too, and keeps the value
+    // (and the sign); an inexact one changes it. A NaN, an infinity or anything beyond a
+    // single's range the manual's way (rare; the host's conversion would also quiet a NaN).
+    if (!(std::fabs(d) <= 0x1.fffffep127)) [[unlikely]] return to_f_exact_bits(d, f);
+    f = static_cast<float>(d);
+    return static_cast<double>(f) == d;
+}
+// ordinary(), below, split in two for the common path: a normal number well inside the range (one comparison,
+// taken almost always), then the rest of ordinary (zero, and on ARM64 the lowest exponent's
+// tail), tested only where the first fails. As one expression the compiler computes both
+// with flags and an OR at every check; so the first gets a branch of its own. (Plain code
+// at each, not a helper taking the rare path as a lambda: MSVC takes many minutes over a large
+// lifted function with thousands of those.)
+QILIN_INLINE bool ordinary_normal(float r) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    // ARM64 can't take the constants below as immediates, and in a large function rebuilds
+    // both at every check (four instructions): the exponent field instead, from 2 to 254.
+    return ((fbits(r) >> 23) & 0xFFu) - 2u < 253u;
+#else
+    // The bits without the sign: 0x00800001 to 0x7F7FFFFF. One compare.
+    return (fbits(r) << 1) - 0x01000002u <= 0xFDFFFFFCu;
+#endif
+}
+QILIN_INLINE bool ordinary_rest(float r) {
+    const uint32_t u = fbits(r) << 1;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    // Exponent 1 above its smallest value (0x00800001 to 0x00FFFFFF) is ordinary as well, so the
+    // answer is exactly the x86 form's.
+    return u == 0 || u - 0x01000002u < 0x00FFFFFEu;
+#else
+    return u == 0;
+#endif
+}
+// A result the host's arithmetic gave as Broadway would: zero, or a normal
+// number above the smallest normal single (at it, the value before rounding
+// may have been below it: a zero in NI mode).
+QILIN_INLINE bool ordinary(float r) { return ordinary_normal(r) || ordinary_rest(r); }
+// A single-precision result from the double helpers (single mode's instructions on a double in
+// the Cpu: the int-to-float idiom's fsubs on two lfd'd doubles above all) as its float:
+// to_f(single(v)), bit for bit. Where the host's rounding of v is a normal single above the
+// smallest, that is the answer (single() rounds the same way, and to_f() of a normal single's
+// double is that single); anything else (zero, NI mode's zeros, infinities, NaNs) the long way.
+QILIN_INLINE float single_to_f(double v) {
+    const float f = static_cast<float>(v);
+    if (ordinary_normal(f)) [[likely]] return f;
+    return to_f(single(v));
+}
+QILIN_RARE float add_s_rare(float a, float b) { return to_f(single(add(to_d(a), to_d(b)))); }
+QILIN_RARE float sub_s_rare(float a, float b) { return to_f(single(sub(to_d(a), to_d(b)))); }
+QILIN_RARE float mul_s_rare(float a, float c) { return to_f(single(mul(to_d(a), round25(to_d(c))))); }
+QILIN_RARE float div_s_rare(float a, float b) { return to_f(single(div(to_d(a), to_d(b)))); }
+QILIN_RARE float madd_s_rare(float a, float c, float b, bool subtract) {
+    return to_f(single(madd_single(to_d(a), to_d(c), to_d(b), subtract)));
+}
+QILIN_INLINE float add_s(float a, float b) {
+    const float r = a + b;
+    if (ordinary_normal(r)) [[likely]] return r;
+    return ordinary_rest(r) ? r : add_s_rare(a, b);
+}
+QILIN_INLINE float sub_s(float a, float b) {
+    const float r = a - b;
+    if (ordinary_normal(r)) [[likely]] return r;
+    return ordinary_rest(r) ? r : sub_s_rare(a, b);
+}
+QILIN_INLINE float mul_s(float a, float c) {  // (a single frC is its own 25-bit rounding)
+    const float r = a * c;
+    if (ordinary_normal(r)) [[likely]] return r;
+    return ordinary_rest(r) ? r : mul_s_rare(a, c);
+}
+QILIN_INLINE float div_s(float a, float b) {
+    const float r = a / b;
+    if (ordinary_normal(r)) [[likely]] return r;
+    return ordinary_rest(r) ? r : div_s_rare(a, b);
+}
+// a * c + b (or - b), rounded once. Without a fused multiply-add: the product
+// is exact as a double and the sum rounds once to double; rounding that to
+// single is the single rounding of the exact value unless the double sits
+// exactly halfway between two singles and the sum's own rounding put it there
+// (it didn't if the sum was exact, which its error term tells: a weight of 1
+// or a half times a float, plus a float, is such a sum, and often a true
+// tie). Then the careful way decides. `fast` is false when it's needed.
+QILIN_INLINE float madd_by_double(float a, float c, float b, bool subtract, bool& fast) {
+    const double p = static_cast<double>(a) * static_cast<double>(c), bs = static_cast<double>(subtract ? -b : b);
+    const double d = p + bs;
+    const float r = static_cast<float>(d);
+    fast = ordinary(r);
+    if ((bits(d) & 0x1FFFFFFFull) == 0x10000000ull) {
+        const double bb = d - p;
+        if ((p - (d - bb)) + (bs - bb) != 0.0) fast = false;  // the sum was rounded: two roundings
+    }
+    return r;
+}
+#if defined(__FMA__) || defined(__aarch64__) || defined(_M_ARM64) || (defined(_MSC_VER) && !defined(__clang__) && defined(__AVX2__))
+#define QILIN_FUSED_FLOAT 1
+QILIN_INLINE float madd_fused(float a, float c, float b, bool subtract) {
+#if defined(_MSC_VER) && !defined(__clang__) && defined(__AVX2__)
+    return _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(a), _mm_set_ss(c), _mm_set_ss(subtract ? -b : b)));
+#else
+    return std::fma(a, c, subtract ? -b : b);
+#endif
+}
+#endif
+QILIN_INLINE float madd_s(float a, float c, float b, bool subtract) {
+#if defined(QILIN_FUSED_FLOAT)
+    const float r = madd_fused(a, c, b, subtract);
+    if (ordinary_normal(r)) [[likely]] return r;
+    return ordinary_rest(r) ? r : madd_s_rare(a, c, b, subtract);
+#else
+    bool fast;
+#if defined(QILIN_FMA_AT_RUN_TIME)
+    // (One fused operation where the CPU has it, in place of a double product, a sum and the tie's check.)
+    float r;
+    if (g_fma) {
+        r = fma_instruction(a, c, subtract ? -b : b);
+        fast = ordinary(r);
+    } else {
+        r = madd_by_double(a, c, b, subtract, fast);
+    }
+#else
+    const float r = madd_by_double(a, c, b, subtract, fast);
+#endif
+    return fast ? r : madd_s_rare(a, c, b, subtract);
+#endif
+}
+QILIN_INLINE float neg_s(float f) { return ffrom(fbits(f) ^ 0x80000000u); }
+QILIN_INLINE float abs_s(float f) { return ffrom(fbits(f) & 0x7FFFFFFFu); }
+QILIN_INLINE float nabs_s(float f) { return ffrom(fbits(f) | 0x80000000u); }
+QILIN_INLINE float neg_unless_nan_s(float f) { return f != f ? f : neg_s(f); }
+// frsp on a single (and ps_sum's moved half): itself, but a denormal becomes a signed zero and a signalling NaN quiet.
+QILIN_INLINE float single_s(float f) {
+    const uint32_t m = fbits(f) & 0x7FFFFFFFu;
+    return (m == 0 || m - 0x00800000u < 0x7F000000u) ? f : to_f(single(to_d(f)));
+}
+QILIN_INLINE float res_s(float f) { return to_f(estimate_reciprocal(to_d(f))); }
+QILIN_INLINE float rsqrte_s(float f) { return to_f(single(estimate_rsqrt(to_d(f)))); }
+QILIN_INLINE uint32_t compare_s(float a, float b) {
+    if (a != a || b != b) return 1;  // unordered
+    return a < b ? 8u : a > b ? 4u : 2u;
+}
+
+}  // namespace fp
+
+// psq_l / psq_st over guest memory, with GQR i. w: one element (ps1 = 1.0 on load).
+// The inline forms below take the GQR's value too, `g` (c.gqr[i]): lifted code keeps the GQRs
+// it uses in locals, so that a store's possible write to the Cpu doesn't make the compiler load
+// the GQR again at every psq_l and psq_st, and the tests of its type fold together.
+// The quantised types, and invalid GQRs (out of line: the float type is the common one).
+QILIN_OUTLINE void psq_load_quantized(Cpu& c, uint32_t ea, unsigned i, bool w, double& ps0, double& ps1) {
+    const uint32_t g = c.gqr[i];
+    const unsigned type = (g >> 16) & 7, scale = (g >> 24) & 63;
+    if (!fp::quant_valid(type)) c.hooks->trap(c, ea, "psq_l with an invalid GQR load type");
+    const unsigned n = fp::quant_size(type);
+    auto read = [&](uint32_t a) { return n == 1 ? read8(c, a) : n == 2 ? read16(c, a) : read32(c, a); };
+    const double v0 = fp::dequantize(type, scale, read(ea));
+    const double v1 = w ? 1.0 : fp::dequantize(type, scale, read(ea + n));
+    ps0 = v0;
+    ps1 = v1;
+}
+QILIN_OUTLINE void psq_store_quantized(Cpu& c, uint32_t ea, unsigned i, bool w, double ps0, double ps1) {
+    const uint32_t g = c.gqr[i];
+    const unsigned type = g & 7, scale = (g >> 8) & 63;
+    if (!fp::quant_valid(type)) c.hooks->trap(c, ea, "psq_st with an invalid GQR store type");
+    const unsigned n = fp::quant_size(type);
+    auto write = [&](uint32_t a, uint32_t v) { n == 1 ? write8(c, a, v) : n == 2 ? write16(c, a, v) : write32(c, a, v); };
+    write(ea, fp::quantize(type, scale, ps0));
+    if (!w) write(ea + n, fp::quantize(type, scale, ps1));
+}
+QILIN_INLINE void psq_load(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, double& ps0, double& ps1) {
+    if (((g >> 16) & 7) == 0) [[likely]] {  // floats: lfs's conversion, two at a time
+        if (w) {
+            ps0 = fp::load_single(read32(m, ea)), ps1 = 1.0;
+            return;
+        }
+        const uint64_t v = read64(m, ea);
+        ps0 = fp::load_single(static_cast<uint32_t>(v >> 32)), ps1 = fp::load_single(static_cast<uint32_t>(v));
+        return;
+    }
+    psq_load_quantized(m.c, ea, i, w, ps0, ps1);
+}
+QILIN_INLINE void psq_store(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, double ps0, double ps1) {
+    if ((g & 7) == 0) [[likely]] {
+        if (w) return write32(m, ea, fp::store_single_ftz(ps0));
+        return write64(m, ea, uint64_t{fp::store_single_ftz(ps0)} << 32 | fp::store_single_ftz(ps1));
+    }
+    psq_store_quantized(m.c, ea, i, w, ps0, ps1);
+}
+
+// Single mode's psq_l and psq_st (fp's single mode, above): floats move as their bits.
+// The quantised types in floats throughout: an integer times a power of two is
+// the same float whichever way it's reached (never a denormal: the scale stops
+// at 2^-32), and a float's own value is what the double helpers scale too. A
+// movie's decoder loads every DCT coefficient this way.
+QILIN_OUTLINE void psq_load_quantized_s(Cpu& c, uint32_t ea, unsigned i, bool w, float& ps0, float& ps1) {
+    const uint32_t g = c.gqr[i];
+    const unsigned type = (g >> 16) & 7;
+    const float k = fp::pow2f(-fp::signed_scale((g >> 24) & 63));
+    float v0, v1 = 1.0f;
+    switch (type) {
+    case 4:
+        v0 = static_cast<float>(read8(c, ea)) * k;
+        if (!w) v1 = static_cast<float>(read8(c, ea + 1)) * k;
+        break;
+    case 5:
+        v0 = static_cast<float>(read16(c, ea)) * k;
+        if (!w) v1 = static_cast<float>(read16(c, ea + 2)) * k;
+        break;
+    case 6:
+        v0 = static_cast<float>(static_cast<int8_t>(read8(c, ea))) * k;
+        if (!w) v1 = static_cast<float>(static_cast<int8_t>(read8(c, ea + 1))) * k;
+        break;
+    case 7:
+        v0 = static_cast<float>(static_cast<int16_t>(read16(c, ea))) * k;
+        if (!w) v1 = static_cast<float>(static_cast<int16_t>(read16(c, ea + 2))) * k;
+        break;
+    default: {  // an invalid type: traps, as the double version does
+        double d0, d1;
+        psq_load_quantized(c, ea, i, w, d0, d1);
+        v0 = fp::to_f(d0), v1 = fp::to_f(d1);
+    }
+    }
+    ps0 = v0;
+    ps1 = v1;
+}
+// One integer of type T in plain memory at a, scaled by k.
+template <typename T>
+QILIN_INLINE float dequantize_at(Mem m, uint32_t a, float k) {
+    if constexpr (sizeof(T) == 1) return static_cast<float>(static_cast<int32_t>(static_cast<T>(m.base[a]))) * k;
+    else return static_cast<float>(static_cast<int32_t>(static_cast<T>(read16_plain(m, a)))) * k;
+}
+// psq_l of integers of type T, scaled by k, from plain memory; false (nothing read) in the slow range.
+template <typename T>
+QILIN_INLINE bool psq_load_ints(Mem m, uint32_t ea, float k, bool w, float& ps0, float& ps1) {
+    constexpr uint32_t n = sizeof(T);
+    if (is_slow_n(ea, w ? n : 2 * n)) [[unlikely]] return false;
+    ps1 = w ? 1.0f : dequantize_at<T>(m, ea + n, k);
+    ps0 = dequantize_at<T>(m, ea, k);
+    return true;
+}
+QILIN_INLINE void psq_load_s(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, float& ps0, float& ps1) {
+    if (((g >> 16) & 7) == 0) [[likely]] {
+        if (w) {
+            ps0 = fp::ffrom(read32(m, ea)), ps1 = 1.0f;
+            return;
+        }
+        const uint64_t v = read64(m, ea);
+        ps0 = fp::ffrom(static_cast<uint32_t>(v >> 32)), ps1 = fp::ffrom(static_cast<uint32_t>(v));
+        return;
+    }
+    // The integer types here too where the GQR isn't the SDK's float pair (GQR0; `i` is a
+    // constant, so the test costs nothing there): the SDK's "fast cast" of a short, and a movie
+    // decoder's coefficients (s16) and pixels (u8). A pair is one check of the range and one
+    // load; the slow range and the invalid types go the general way.
+    if (i != 0) {
+        const float k = fp::pow2f(-fp::signed_scale((g >> 24) & 63));
+        switch ((g >> 16) & 7) {
+        case 4: if (psq_load_ints<uint8_t>(m, ea, k, w, ps0, ps1)) return; break;
+        case 5: if (psq_load_ints<uint16_t>(m, ea, k, w, ps0, ps1)) return; break;
+        case 6: if (psq_load_ints<int8_t>(m, ea, k, w, ps0, ps1)) return; break;
+        case 7: if (psq_load_ints<int16_t>(m, ea, k, w, ps0, ps1)) return; break;
+        default: break;
+        }
+    }
+    psq_load_quantized_s(m.c, ea, i, w, ps0, ps1);
+}
+// One float to store as a quantised integer: scaled, clamped, truncated (fp::quantize's rule:
+// a NaN stores as 0). Selects, not branches (a maximum and a minimum where the host has them):
+// a NaN fails the first comparison into `lo`, which is 0 for the unsigned types; the signed
+// ones choose 0 for it after (the test folds away for a constant `lo` of 0).
+QILIN_INLINE uint32_t quantize_s(float value, float k, float lo, float hi) {
+    const float v = value * k;
+    float x = v > lo ? v : lo;
+    x = x < hi ? x : hi;
+    if (lo != 0.0f) x = v == v ? x : 0.0f;
+    return static_cast<uint32_t>(static_cast<int32_t>(x));
+}
+QILIN_OUTLINE void psq_store_quantized_s(Cpu& c, uint32_t ea, unsigned i, bool w, float ps0, float ps1) {
+    const uint32_t g = c.gqr[i];
+    const unsigned type = g & 7;
+    const float k = fp::pow2f(fp::signed_scale((g >> 8) & 63));
+    switch (type) {
+    case 4:
+        write8(c, ea, quantize_s(ps0, k, 0.0f, 255.0f));
+        if (!w) write8(c, ea + 1, quantize_s(ps1, k, 0.0f, 255.0f));
+        break;
+    case 5:
+        write16(c, ea, quantize_s(ps0, k, 0.0f, 65535.0f));
+        if (!w) write16(c, ea + 2, quantize_s(ps1, k, 0.0f, 65535.0f));
+        break;
+    case 6:
+        write8(c, ea, quantize_s(ps0, k, -128.0f, 127.0f));
+        if (!w) write8(c, ea + 1, quantize_s(ps1, k, -128.0f, 127.0f));
+        break;
+    case 7:
+        write16(c, ea, quantize_s(ps0, k, -32768.0f, 32767.0f));
+        if (!w) write16(c, ea + 2, quantize_s(ps1, k, -32768.0f, 32767.0f));
+        break;
+    default: psq_store_quantized(c, ea, i, w, fp::to_d(ps0), w ? 0.0 : fp::to_d(ps1));  // an invalid type: traps
+    }
+}
+QILIN_INLINE uint32_t psq_bits_s(float f) {  // a value in the single-subnormal range is stored as a signed zero
+    const uint32_t b = fp::fbits(f);
+    return (b & 0x7F800000u) ? b : b & 0x80000000u;
+}
+// psq_st of integers of type T, scaled by k, to plain memory; false (nothing written) in the slow range.
+template <typename T>
+QILIN_INLINE bool psq_store_ints(Mem m, uint32_t ea, float k, bool w, float ps0, float ps1) {
+    constexpr uint32_t n = sizeof(T);
+    constexpr float lo = static_cast<float>(std::numeric_limits<T>::min()), hi = static_cast<float>(std::numeric_limits<T>::max());
+    if (is_slow_n(ea, w ? n : 2 * n)) [[unlikely]] return false;
+    const uint32_t b0 = quantize_s(ps0, k, lo, hi);
+    if constexpr (n == 1) {
+        if (w) {
+            m.base[ea] = static_cast<uint8_t>(b0);
+            return true;
+        }
+        const uint16_t s = static_cast<uint16_t>((b0 & 0xFFu) | (quantize_s(ps1, k, lo, hi) & 0xFFu) << 8);  // (b0 at ea: memory order)
+        std::memcpy(m.base + ea, &s, 2);
+    } else {
+        if (w) {
+            write16_plain(m, ea, b0);
+            return true;
+        }
+        put32(m, ea, (b0 & 0xFFFFu) << 16 | (quantize_s(ps1, k, lo, hi) & 0xFFFFu));
+    }
+    return true;
+}
+QILIN_INLINE void psq_store_s(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, float ps0, float ps1) {
+    if ((g & 7) == 0) [[likely]] {
+        if (w) return write32(m, ea, psq_bits_s(ps0));
+        return write64(m, ea, uint64_t{psq_bits_s(ps0)} << 32 | psq_bits_s(ps1));
+    }
+    // The integer types here too where the GQR isn't the SDK's float pair (GQR0; `i` is a
+    // constant, so the test costs nothing there): a movie's pixels (u8, 96 pairs in each decoded
+    // row) and coefficients (s16), JSystem's GQR2. A pair is one check of the range and one
+    // store; the slow range and the invalid types go the general way.
+    if (i != 0) {
+        const float k = fp::pow2f(fp::signed_scale((g >> 8) & 63));
+        switch (g & 7) {
+        case 4: if (psq_store_ints<uint8_t>(m, ea, k, w, ps0, ps1)) return; break;
+        case 5: if (psq_store_ints<uint16_t>(m, ea, k, w, ps0, ps1)) return; break;
+        case 6: if (psq_store_ints<int8_t>(m, ea, k, w, ps0, ps1)) return; break;
+        case 7: if (psq_store_ints<int16_t>(m, ea, k, w, ps0, ps1)) return; break;
+        default: break;
+        }
+    }
+    psq_store_quantized_s(m.c, ea, i, w, ps0, ps1);
+}
+
+// psq_l and psq_st through the stack pointer (a prologue saving the halves it uses, the
+// epilogue restoring them, with the SDK's GQR0 of floats): the float pairs as plain stack
+// memory, anything else the general way.
+QILIN_INLINE void psq_load_stack(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, double& ps0, double& ps1) {
+    if (((g >> 16) & 7) == 0 && !w) [[likely]] {
+        const uint64_t v = read64_stack(m, ea);
+        ps0 = fp::load_single(static_cast<uint32_t>(v >> 32)), ps1 = fp::load_single(static_cast<uint32_t>(v));
+        return;
+    }
+    psq_load(m, ea, i, g, w, ps0, ps1);
+}
+QILIN_INLINE void psq_store_stack(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, double ps0, double ps1) {
+    if ((g & 7) == 0 && !w) [[likely]] return write64_stack(m, ea, uint64_t{fp::store_single_ftz(ps0)} << 32 | fp::store_single_ftz(ps1));
+    psq_store(m, ea, i, g, w, ps0, ps1);
+}
+QILIN_INLINE void psq_load_s_stack(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, float& ps0, float& ps1) {
+    if (((g >> 16) & 7) == 0 && !w) [[likely]] {
+        const uint64_t v = read64_stack(m, ea);
+        ps0 = fp::ffrom(static_cast<uint32_t>(v >> 32)), ps1 = fp::ffrom(static_cast<uint32_t>(v));
+        return;
+    }
+    psq_load_s(m, ea, i, g, w, ps0, ps1);
+}
+QILIN_INLINE void psq_store_s_stack(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, float ps0, float ps1) {
+    if ((g & 7) == 0 && !w) [[likely]] return write64_stack(m, ea, uint64_t{psq_bits_s(ps0)} << 32 | psq_bits_s(ps1));
+    psq_store_s(m, ea, i, g, w, ps0, ps1);
+}
+
+}  // namespace qilin::rt
