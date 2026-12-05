@@ -29,8 +29,8 @@
 
 #include "boot.hpp"
 #include "guest_clock.hpp"
-#include "build.hpp"
 #include "priority.hpp"
+#include "sdk.hpp"
 #include "qilin/rt/report.hpp"
 
 namespace wiiplay {
@@ -42,22 +42,26 @@ namespace {
 // ---- start-up
 void DBInit(Cpu&) {}  // no debugger
 
+// The arenas as OSInit leaves them on a retail console with no debugger:
+// MEM1's from the linker's __ArenaLo (past the BSS and the stacks) to the end
+// IOS gives, MEM2's as IOS gives it. Its other work (the caches, the
+// interrupt and exception tables, the audio boot, the network's start) is
+// the runtime's own or has nothing to do here.
 void OSInit(Cpu&) {  // once: the game's constructors call it again
     static bool done = false;
     if (done) return;
     done = true;
-    namespace b = build;
-    rt::poke32(b::kArenaLoMem1, b::kArenaLoMem1Value);
-    rt::poke32(b::kArenaHiMem1, rt::peek32(0x80003110u));  // MEM1 arena end, from IOS
-    rt::poke32(b::kArenaLoMem2, rt::peek32(0x80003124u));
-    rt::poke32(b::kArenaHiMem2, rt::peek32(0x80003128u));
-    rt::log("OSInit: MEM1 arena %08X-%08X, MEM2 arena %08X-%08X", rt::peek32(b::kArenaLoMem1), rt::peek32(b::kArenaHiMem1),
-            rt::peek32(b::kArenaLoMem2), rt::peek32(b::kArenaHiMem2));
-    set_interrupts_enabled(true);  // as OSInit ends (801FF504: OSEnableInterrupts)
+    const uint32_t lo1 = sdk_required("__OSArenaLo"), hi1 = sdk_required("__OSArenaHi");
+    const uint32_t lo2 = sdk_required("s_mem2ArenaLo"), hi2 = sdk_required("s_mem2ArenaHi");
+    rt::poke32(lo1, (sdk_required("__ArenaLo") + 31) & ~31u);
+    rt::poke32(hi1, rt::peek32(0x80003110u));  // MEM1 arena end, from IOS
+    rt::poke32(lo2, rt::peek32(0x80003124u));
+    rt::poke32(hi2, rt::peek32(0x80003128u));
+    rt::log("OSInit: MEM1 arena %08X-%08X, MEM2 arena %08X-%08X", rt::peek32(lo1), rt::peek32(hi1), rt::peek32(lo2), rt::peek32(hi2));
+    set_interrupts_enabled(true);  // as OSInit ends (OSEnableInterrupts)
 }
 
 void returns_zero(Cpu& c) { c.r[3] = 0; }
-void returns_one(Cpu& c) { c.r[3] = 1; }  // what MetroTRK returns with no debugger attached: failure
 void OSGetConsoleType(Cpu& c) { c.r[3] = rt::peek32(0x8000002Cu); }  // retail Wii
 
 // The debug serial port (EXI's UART), where the C library's console output
@@ -206,7 +210,7 @@ void DCZeroRange(Cpu& c) {
 uint32_t blocks(uint32_t n) { return n == 0 ? 128 : n; }  // 0 means 128 blocks of 32 bytes
 void LCLoadBlocks(Cpu& c) { std::memmove(rt::guest_ptr(c.r[3]), rt::guest_ptr(c.r[4] | 0x80000000u), 32 * blocks(c.r[5])); }
 void LCStoreBlocks(Cpu& c) { std::memmove(rt::guest_ptr(c.r[3] | 0x80000000u), rt::guest_ptr(c.r[4]), 32 * blocks(c.r[5])); }
-void LCStore(Cpu& c) {  // (dest, srcLC, bytes) -> DMA transactions issued
+void LCStoreData(Cpu& c) {  // (dest, srcLC, bytes) -> DMA transactions issued
     const uint32_t n = (c.r[5] + 31) / 32;
     std::memmove(rt::guest_ptr(c.r[3] | 0x80000000u), rt::guest_ptr(c.r[4]), 32 * n);
     c.r[3] = (n + 127) / 128;
@@ -248,9 +252,37 @@ void OSTicksToCalendarTime(Cpu& c) {
     put(9, sub * 1000000 / kPerSecond % 1000);
 }
 
-// ---- leaving the game. The game's exit code (800E249C, after the HOME Button
-// Menu or the power and reset buttons) blanks the screen and calls one of these,
-// then spins: on the console they never return. Here the Wii Menu, data
+// OSCalendarTimeToTicks(OSCalendarTime*) -> OSTime (r3:r4): the other way.
+// As the OS does, a month outside 0-11 carries into the year, and the other
+// fields count as far as they say (a 32nd day is the next month's first).
+void OSCalendarTimeToTicks(Cpu& c) {
+    const uint32_t td = c.r[3];
+    const auto get = [&](unsigned field) { return int64_t(static_cast<int32_t>(rt::peek32(td + 4 * field))); };
+    int64_t year = get(5), mon = get(4);
+    year += mon >= 0 ? mon / 12 : -((11 - mon) / 12);
+    mon -= (mon >= 0 ? mon / 12 : -((11 - mon) / 12)) * 12;
+    const int64_t days = days_from_civil(year, unsigned(mon + 1), 1) - days_from_civil(2000, 1, 1) + get(3) - 1;
+    const int64_t secs = ((days * 24 + get(2)) * 60 + get(1)) * 60 + get(0);
+    const int64_t ticks = secs * int64_t(kTimerHz) + get(8) * int64_t(kTimerHz / 1000) + get(9) * int64_t(kTimerHz / 1000) / 1000;
+    c.r[3] = static_cast<uint32_t>(uint64_t(ticks) >> 32);
+    c.r[4] = static_cast<uint32_t>(ticks);
+}
+
+// ---- the system font (the boot ROM's, for nw4r::ut::RomFont): none here.
+// OSGetFontEncode answers as a USA console does (Windows-1252); OSInitFont
+// says the font couldn't be read, as when the ROM read fails.
+void OSGetFontEncode(Cpu& c) { c.r[3] = 0; }  // OS_FONT_ENCODE_ANSI
+void OSInitFont(Cpu& c) {
+    rt::log("OSInitFont: there is no boot ROM font here; the game goes on without it");
+    c.r[3] = 0;
+}
+// Only after an OSInitFont that succeeded: never, here.
+void OSGetFontTexture(Cpu& c) { rt::fatal(&c, "OSGetFontTexture with no font (OSInitFont said there is none)"); }
+void OSGetFontWidth(Cpu& c) { rt::fatal(&c, "OSGetFontWidth with no font (OSInitFont said there is none)"); }
+
+// ---- leaving the game. The RP engine's shut-down (RPSysSystem::systemShutDown,
+// after the HOME Button Menu or the power and reset buttons) blanks the screen and
+// calls one of these: on the console they never return. Here the Wii Menu, data
 // management and power off close the program; reset starts it again.
 [[noreturn]] void leave(const char* why) {
     rt::log("the game chose %s: closing", why);
@@ -267,74 +299,77 @@ void OSRestart(Cpu&) {  // (reset code): the game starts again
     restart_program();
 }
 
-const rt::Provided kReplacements[] = {
-    {0x801E17F8u, "DBInit", DBInit},
-    {0x801FF230u, "OSInit", OSInit},
-    {0x801FFBD8u, "OSRegisterVersion", OSRegisterVersion},
-    {0x801FE904u, "OSGetConsoleType", OSGetConsoleType},
-    {0x801EB3E0u, "InitializeUART", InitializeUART},
-    {0x801EB428u, "WriteUARTN", WriteUARTN},
-    {0x801C93D8u, "__TRK_write_console (no debugger)", returns_zero},
-    {0x801C9070u, "MetroTRK's host-file open behind fopen (no debugger: fails)", returns_one},
-    // MSL's FILE procedures on the debugger's host: an I/O error (1) with no debugger, as
-    // each returns on a retail console. exit's __close_all calls __close_console.
-    {0x801C8F10u, "MetroTRK host file: position (no debugger: I/O error)", returns_one},
-    {0x801C8FECu, "MetroTRK host file: close (no debugger: I/O error)", returns_one},
-    {0x801C91ECu, "MetroTRK host file: write (no debugger: I/O error)", returns_one},
-    {0x801C92A0u, "MetroTRK host file: read (no debugger: I/O error)", returns_one},
-    {0x801C9354u, "__close_console (no debugger: I/O error)", returns_one},
-    {0x801C9494u, "__read_console (no debugger: I/O error)", returns_one},
-    {0x80201CDCu, "OSPanic", OSPanic},
-    {0x80201E08u, "OSSetErrorHandler", OSSetErrorHandler},
-    {0x801E16C0u, "PPCSync", PPCSync},
-    {0x801E16C8u, "PPCHalt", PPCHalt},
-    {0x801E1754u, "PPCMfhid2", PPCMfhid2},
-    {0x801E175Cu, "PPCMthid2", PPCMthid2},
-    {0x802052FCu, "OSDisableInterrupts", OSDisableInterrupts},
-    {0x80205310u, "OSEnableInterrupts", OSEnableInterrupts},
-    {0x80205324u, "OSRestoreInterrupts", OSRestoreInterrupts},
-    {0x80200DA4u, "DCEnable", nothing},
-    {0x80200DB8u, "DCInvalidateRange", nothing},
-    {0x80200DE4u, "DCFlushRange", nothing},
-    {0x80200E14u, "DCStoreRange", nothing},
-    {0x80200E44u, "DCFlushRange without a sync (a dcbf loop)", nothing},
-    {0x80200E70u, "DCFlushRangeNoSync", nothing},
-    {0x80200E9Cu, "DCZeroRange", DCZeroRange},
-    {0x80200EC8u, "ICInvalidateRange", nothing},
-    {0x80200EFCu, "ICFlashInvalidate", nothing},
-    {0x80200F0Cu, "ICEnable", nothing},
-    {0x80205D6Cu, "OSGetPhysicalMem2Size", OSGetPhysicalMem2Size},
-    {0x80205D78u, "OSGetConsoleSimulatedMem1Size", OSGetConsoleSimulatedMem1Size},
-    {0x80205D84u, "OSGetConsoleSimulatedMem2Size", OSGetConsoleSimulatedMem2Size},
-    {0x802099E4u, "OSSetResetCallback", OSSetResetCallback},
-    {0x80209AD0u, "OSSetPowerCallback", OSSetPowerCallback},
-    {0x80200FECu, "LCEnable", nothing},
-    {0x80201024u, "LCDisable", nothing},
-    {0x8020104Cu, "LCLoadBlocks", LCLoadBlocks},
-    {0x80201070u, "LCStoreBlocks", LCStoreBlocks},
-    {0x80201094u, "LCStore", LCStore},
-    {0x80201134u, "LCQueueWait", nothing},
-    {0x80205348u, "__OSSetInterruptHandler", __OSSetInterruptHandler},
-    {0x8020535Cu, "__OSGetInterruptHandler", __OSGetInterruptHandler},
-    {0x8020568Cu, "__OSMaskInterrupts", __OSMaskInterrupts},
-    {0x8020570Cu, "__OSUnmaskInterrupts", __OSUnmaskInterrupts},
-    {0x8020161Cu, "OSSetCurrentContext", OSSetCurrentContext},
-    {0x80201844u, "OSClearContext", OSClearContext},
-    {0x80206850u, "OSRegisterShutdownFunction", OSRegisterShutdownFunction},
-    {0x801E1764u, "PPCMfwpar", PPCMfwpar},
-    {0x801E1770u, "PPCMtwpar", PPCMtwpar},
-    {0x80209370u, "OSGetTime", OSGetTime},
-    {0x802095BCu, "OSTicksToCalendarTime", OSTicksToCalendarTime},
-    {0x80206FFCu, "OSReturnToMenu", OSReturnToMenu},
-    {0x8020703Cu, "OSReturnToDataManager", OSReturnToDataManager},
-    {0x80206B84u, "OSShutdownSystem", OSShutdownSystem},
-    {0x80206CA0u, "OSRestart", OSRestart},
-    {0x80209388u, "OSGetTick", OSGetTick},
+// By the SDK's names; each game's addresses come from sdk.hpp.
+const Hle kReplacements[] = {
+    {"DBInit", DBInit},
+    {"OSInit", OSInit},
+    {"OSRegisterVersion", OSRegisterVersion},
+    {"OSGetConsoleType", OSGetConsoleType},
+    {"InitializeUART", InitializeUART},
+    {"WriteUARTN", WriteUARTN},
+    {"__TRK_write_console", returns_zero},  // no debugger
+    {"OSPanic", OSPanic},
+    {"OSSetErrorHandler", OSSetErrorHandler},
+    {"PPCSync", PPCSync},
+    {"PPCHalt", PPCHalt},
+    {"PPCMfhid2", PPCMfhid2},
+    {"PPCMthid2", PPCMthid2},
+    {"OSDisableInterrupts", OSDisableInterrupts},
+    {"OSEnableInterrupts", OSEnableInterrupts},
+    {"OSRestoreInterrupts", OSRestoreInterrupts},
+    {"DCEnable", nothing},
+    {"DCInvalidateRange", nothing},
+    {"DCFlushRange", nothing},
+    {"DCStoreRange", nothing},
+    {"DCFlushRangeNoSync", nothing},
+    {"DCStoreRangeNoSync", nothing},
+    {"DCZeroRange", DCZeroRange},
+    {"ICInvalidateRange", nothing},
+    {"ICFlashInvalidate", nothing},
+    {"ICEnable", nothing},
+    {"OSGetPhysicalMem2Size", OSGetPhysicalMem2Size},
+    {"OSGetConsoleSimulatedMem1Size", OSGetConsoleSimulatedMem1Size},
+    {"OSGetConsoleSimulatedMem2Size", OSGetConsoleSimulatedMem2Size},
+    {"OSSetResetCallback", OSSetResetCallback},
+    {"OSSetPowerCallback", OSSetPowerCallback},
+    {"LCEnable", nothing},
+    {"LCDisable", nothing},
+    {"LCLoadBlocks", LCLoadBlocks},
+    {"LCStoreBlocks", LCStoreBlocks},
+    {"LCStoreData", LCStoreData},
+    {"LCQueueLength", returns_zero},  // every DMA is done at once
+    {"LCQueueWait", nothing},
+    {"__OSSetInterruptHandler", __OSSetInterruptHandler},
+    {"__OSGetInterruptHandler", __OSGetInterruptHandler},
+    {"__OSMaskInterrupts", __OSMaskInterrupts},
+    {"__OSUnmaskInterrupts", __OSUnmaskInterrupts},
+    {"OSSetCurrentContext", OSSetCurrentContext},
+    {"OSClearContext", OSClearContext},
+    {"OSRegisterShutdownFunction", OSRegisterShutdownFunction},
+    {"PPCMfwpar", PPCMfwpar},
+    {"PPCMtwpar", PPCMtwpar},
+    {"OSGetTime", OSGetTime},
+    {"OSGetTick", OSGetTick},
+    {"OSTicksToCalendarTime", OSTicksToCalendarTime},
+    {"OSCalendarTimeToTicks", OSCalendarTimeToTicks},
+    {"OSGetFontEncode", OSGetFontEncode},
+    {"OSInitFont", OSInitFont},
+    {"OSGetFontTexture", OSGetFontTexture},
+    {"OSGetFontWidth", OSGetFontWidth},
+    {"OSReturnToMenu", OSReturnToMenu},
+    {"OSReturnToDataManager", OSReturnToDataManager},
+    {"OSShutdownSystem", OSShutdownSystem},
+    {"OSRestart", OSRestart},
 };
 
 }  // namespace
 
-std::span<const rt::Provided> os_replacements() { return kReplacements; }
+std::span<const rt::Provided> os_replacements() {
+    static const auto list = resolve(kReplacements);
+    return list;
+}
+
+uint32_t os_error_handler(uint32_t error) { return error < 17 ? g_error_handlers[error] : 0; }
 
 void post_interrupt(std::function<void(Cpu&)> work) { g_pending.push_back(std::move(work)); }
 
