@@ -65,10 +65,9 @@ private:
         double rest_time = 0;
         bool flicking = false;        // a flick under way: the stick moves no pointer until it rests
         motion::GestureCommand wind[2];
-        // Wii Sports Golf's swing under way: since the key went down, until A is let go, the last update
-        // without the key.
-        bool golf = false;
-        double golf_since = 0, golf_until = 0, golf_struck = 0;
+        bool golf_addressing = false;   // Golf's swing control is held, addressing or winding the club
+        double golf_since = 0, golf_until = 0;  // game time at address and end of follow-through
+        motion::GestureCommand golf_stroke;
         uint32_t strike_seq[2] = {0, 0};
         motion::GestureCommand strike[2];
         // A motion controller: its readings turned to 200 a second, the pointer's turning, and
