@@ -563,8 +563,12 @@ function(rp_game exe description id title lift_files dol_variable)
     endif()
     if(NOT dol)
         if(NOT QILIN_IOS)
-            add_executable(${exe}_link_check tools/player-kit/link_check.cpp)
-            target_link_libraries(${exe}_link_check PRIVATE rp_game_${exe} rp_runtime)
+            # The selector is compiled into the program, not linked from rp_game_<exe>:
+            # rp_runtime calls game(), and GNU ld reads static libraries in order.
+            add_executable(${exe}_link_check tools/player-kit/link_check.cpp rp/games/select.cpp)
+            target_include_directories(${exe}_link_check PRIVATE rp/src runtime/include)
+            target_compile_definitions(${exe}_link_check PRIVATE RP_GAME=${description})
+            target_link_libraries(${exe}_link_check PRIVATE rp_runtime)
         endif()
         return()
     endif()
@@ -589,9 +593,10 @@ function(rp_game exe description id title lift_files dol_variable)
         DEPENDS qilin ${dol} ${plan}
         COMMENT "Lifting ${title}'s main.dol to C++"
         VERBATIM)
-    add_executable(${exe} ${gen_sources})
-    target_include_directories(${exe} PRIVATE ${gen})
-    target_link_libraries(${exe} PRIVATE rp_game_${exe} rp_runtime)
+    add_executable(${exe} ${gen_sources} rp/games/select.cpp)
+    target_include_directories(${exe} PRIVATE ${gen} rp/src runtime/include)
+    target_compile_definitions(${exe} PRIVATE RP_GAME=${description})
+    target_link_libraries(${exe} PRIVATE rp_runtime)
     # The lifter's output isn't held to our warning set (unused labels and locals).
     if(MSVC)
         set_source_files_properties(${gen_sources} PROPERTIES COMPILE_OPTIONS "/w;/bigobj")
