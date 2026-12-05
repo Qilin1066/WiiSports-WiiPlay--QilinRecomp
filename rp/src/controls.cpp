@@ -28,6 +28,16 @@ constexpr uint32_t bit(Control c) { return 1u << c; }
 constexpr double kDeg = motion::kPi / 180;
 constexpr float kPointerPerRadian = 4.0f;  // a motion controller's turn to the pointer: the screen is half a radian across
 
+// Whether Wii Play is in Charge!, played with the remote held sideways: its scene (0x15) is the
+// scene manager's current one (RPSysSceneMgr, its pointer at 0x8043C468, the scene's ID at +0x18).
+// The game itself can't tell the holds apart (held level, both read (0, -1, 0)), so it says
+// nothing about it: the hold follows the scene.
+bool in_charge() {
+    if (&game() != &games::wii_play || !rt::guest_base()) return false;
+    const uint32_t mgr = rt::peek32(0x8043C468);
+    return mgr >= 0x80000000u && mgr < 0x817FFFE0u && rt::peek32(mgr + 0x18) == 0x15;
+}
+
 double host_seconds() {
     using namespace std::chrono;
     static const auto t0 = steady_clock::now();
@@ -37,7 +47,9 @@ double host_seconds() {
 }  // namespace
 
 Controls::Controls() {
-    // RP_INPUT="A@12,Start@20.5": each pad button held for a fifth of a second at that many seconds of game time.
+    // RP_INPUT="A@12,Start@20.5": each pad button held for a fifth of a second at that many seconds of game time;
+    // "B@12+1.5" holds it a second and a half. A Wii Remote control by its settings name ("swing_up@14+0.3",
+    // "thrust@20", "sideways@3") is held as if its binding were: a stroke drawn back while held, struck when let go.
     const auto presses = [](const char* text) {
         static constexpr struct {
             const char* name;
@@ -54,8 +66,18 @@ Controls::Controls() {
             const size_t end = std::min(all.find(',', at), all.size());
             const std::string item = all.substr(at, end - at);
             const size_t sep = item.find('@');
+            if (sep == std::string::npos) rt::fatal(nullptr, "RP_INPUT: expected name@seconds at \"%s\"", item.c_str());
+            const std::string name = item.substr(0, sep);
+            char* rest = nullptr;
+            Press p{std::strtod(item.c_str() + sep + 1, &rest), 0.2, 0, 0};
+            if (*rest == '+') p.length = std::strtod(rest + 1, &rest);
+            if (*rest) rt::fatal(nullptr, "RP_INPUT: unexpected \"%s\" in \"%s\"", rest, item.c_str());
             for (const auto& n : kNames)
-                if (sep != std::string::npos && item.substr(0, sep) == n.name) out.push_back({std::atof(item.c_str() + sep + 1), n.bit});
+                if (name == n.name) p.button = n.bit;
+            for (unsigned c = 0; c < kControlCount; ++c)
+                if (name == control_name(static_cast<Control>(c))) p.controls = bit(static_cast<Control>(c));
+            if (!p.button && !p.controls) rt::fatal(nullptr, "RP_INPUT: no pad button or control called \"%s\"", name.c_str());
+            out.push_back(p);
             at = end + 1;
         }
         return out;
@@ -149,6 +171,12 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
     else if (mode == 1) place[0] = 0, place[1] = 1, place[2] = 2, place[3] = 3;
     else place[1] = 0, place[2] = 1, place[3] = 2;
 
+    // Into Charge! the remotes turn sideways, and back out of it (the sideways control still switches).
+    const bool charge = in_charge();
+    if (charge != charge_)
+        for (Player& p : players_) p.sideways = charge;
+    charge_ = charge;
+
     const double now = host_seconds();
     const float dt = last_seconds_ < 0 ? 0.0f : static_cast<float>(std::clamp(now - last_seconds_, 0.0, 0.05));
     last_seconds_ = now;
@@ -173,11 +201,12 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         r.nunchuk = nunchuk;
         uint32_t pad = ps.buttons;
         if (nunchuk) pad &= ~ps.stick_buttons;  // (the left stick is the Nunchuk's)
+        uint32_t scripted = 0;
         if (i < 2)
             for (const Press& p : presses_[i])
-                if (seconds >= p.at && seconds < p.at + 0.2) pad |= p.button;
+                if (seconds >= p.at && seconds < p.at + p.length) pad |= p.button, scripted |= p.controls;
         if (keyboard) pad |= mouse;
-        uint32_t held = controls_held(bindings_, pad, display, keyboard);
+        uint32_t held = controls_held(bindings_, pad, display, keyboard) | scripted;
         any_held |= held;
         if (wait_release_) held = 0;
         const uint32_t pressed = held & ~pl.held_before;  // (pressed since the last update)

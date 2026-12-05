@@ -599,7 +599,8 @@ std::string settings_text(const Settings& s) {
         "# The pointer follows the mouse and the right stick (and a motion controller's turning); a quick flick of\n"
         "# the right stick swings that way. The swings, thrusts and the flick draw back while held and strike when\n"
         "# let go; the mouse wheel and the triggers twist it. up/down/left/right are the cross pad as the player\n"
-        "# sees it: held sideways (Charge!, Resort's Wakeboarding), up is the remote's right.\n";
+        "# sees it: held sideways (Charge!, Resort's Wakeboarding), up is the remote's right. Wii Play's Charge!\n"
+        "# turns it sideways by itself, and back after; 'sideways' switches it at any time.\n";
     for (unsigned c = 0; c < kControlCount; ++c) {
         t += kControlNames[c];
         t += " =";

@@ -47,8 +47,9 @@ private:
         int key;
     };
     struct Press {
-        double at;
-        uint32_t button;
+        double at, length;
+        uint32_t button;    // a pad button
+        uint32_t controls;  // or a Wii Remote control (bit(Control))
     };
     struct Point {
         double at;
@@ -79,6 +80,7 @@ private:
     std::vector<Point> points_[2];
     bool scripted_second_ = false;
     bool wait_release_ = false;
+    bool charge_ = false;  // Wii Play's Charge! under way (held sideways)
     std::array<Player, 4> players_;
     double last_seconds_ = -1;
 
