@@ -18,6 +18,7 @@
 // by YAGCD and Dolphin (VideoCommon: OpcodeDecoding.h, CPMemory.h,
 // VertexLoader_*.h, PixelEngine.h; GPL-2.0-or-later; facts only, our code).
 #include "gpu.hpp"
+#include "game.hpp"
 #include "hw.hpp"
 #include "priority.hpp"
 
@@ -500,7 +501,9 @@ void dff_write(const DffCapture& d) {
     u64le(xfm_at), u32le(4096), u64le(xfr_at), u32le(88);
     u64le(frame_at), u32le(1), u32le(1);                      // one frame; flags: Wii
     u64le(tex_at), u32le(kTex), u32le(kMem1), u32le(kMem2);
-    std::fwrite("R7PP01\0\0", 1, 8, f);
+    char game_id[8] = {};  // the disc's game ID
+    std::memcpy(game_id, game().id, 6);
+    std::fwrite(game_id, 1, 8, f);
     u8s(0, 24);
     // The FIFO the player streams the commands through: the game's own, as it was when a burst
     // last went to the GPU. (Not the PI's registers as they are now: while the game builds a

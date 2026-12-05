@@ -31,6 +31,7 @@
 #include "guest_clock.hpp"
 #include "priority.hpp"
 #include "rom_font.hpp"
+#include "sc.hpp"
 #include "sdk.hpp"
 #include "qilin/rt/report.hpp"
 
@@ -286,7 +287,7 @@ void OSInitFont(Cpu& c) {  // (OSFontHeader* buffer, 32-byte aligned) -> TRUE
 // One character of an ANSI string: its code (0 at the end), and the string past it.
 uint32_t font_char(Cpu& c, uint32_t string, uint32_t& code) {
     if (!g_font) rt::fatal(&c, "the system font is read before OSInitFont");
-    code = rt::peek8(string);
+    code = *rt::guest_ptr(string);
     return code ? string + 1 : string;
 }
 // OSGetFontTexture(string, void** image, s32* x, s32* y, s32* width) -> the string past the character.
@@ -297,14 +298,14 @@ void OSGetFontTexture(Cpu& c) {
     rt::poke32(c.r[4], g_font + rom_font::kSheetImage);  // one sheet holds every character
     rt::poke32(c.r[5], cell % rom_font::kColumns * rom_font::kCellWidth);
     rt::poke32(c.r[6], cell / rom_font::kColumns * rom_font::kCellHeight);
-    rt::poke32(c.r[7], rt::peek8(g_font + rom_font::kWidthTable + cell));
+    rt::poke32(c.r[7], *rt::guest_ptr(g_font + rom_font::kWidthTable + cell));
     c.r[3] = next;
 }
 // OSGetFontWidth(string, s32* width) -> the string past the character.
 void OSGetFontWidth(Cpu& c) {
     uint32_t code;
     const uint32_t next = font_char(c, c.r[3], code);
-    rt::poke32(c.r[4], rt::peek8(g_font + rom_font::kWidthTable + rom_font::cell(code)));
+    rt::poke32(c.r[4], *rt::guest_ptr(g_font + rom_font::kWidthTable + rom_font::cell(code)));
     c.r[3] = next;
 }
 
@@ -321,6 +322,23 @@ void OSGetFontWidth(Cpu& c) {
 void OSReturnToMenu(Cpu&) { leave("the Wii Menu"); }
 void OSReturnToDataManager(Cpu&) { leave("Data Management"); }
 void OSShutdownSystem(Cpu&) { leave("to power off"); }
+// OSExecl(dol, arg0, ..., NULL): hand the console over to another program on
+// the disc. Wii Sports Resort starts its MotionPlus introduction movie this
+// way (files/sys/mpls_movie/player.dol, game.hpp); the movie marks the
+// console's MPLS.MOVIE setting and starts the game again. The movie isn't
+// part of this port: the setting is marked and the game starts again at once,
+// as it does once the movie ends.
+void OSExecl(Cpu& c) {
+    const std::string dol = reinterpret_cast<const char*>(rt::guest_ptr(c.r[3]));
+    for (const Program& p : game().programs)
+        if (!p.built && std::string("files/") + dol == p.dol) {
+            rt::log("OSExecl(%s): the %s program isn't part of this port; the game starts again as after it", dol.c_str(), p.name);
+            set_mpls_movie_seen();
+            std::fflush(nullptr);
+            restart_program();
+        }
+    rt::fatal(&c, "OSExecl(%s): no such program here", dol.c_str());
+}
 void OSRestart(Cpu&) {  // (reset code): the game starts again
     rt::log("the game chose to reset: starting again");
     std::fflush(nullptr);
@@ -390,6 +408,7 @@ const Hle kReplacements[] = {
     {"OSReturnToDataManager", OSReturnToDataManager},
     {"OSShutdownSystem", OSShutdownSystem},
     {"OSRestart", OSRestart},
+    {"OSExecl", OSExecl},
 };
 
 }  // namespace
