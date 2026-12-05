@@ -261,6 +261,16 @@ void DVDCancel(Cpu& c) {  // (block) -> 0, or -1 if it couldn't be
     c.r[3] = 0;
 }
 
+// DVDCheckDiskAsync(block, callback) -> 1: the disc is always in, so the
+// check ends at once with result 1, the callback (result, block) at the next
+// interrupt as a finished command's is.
+void DVDCheckDiskAsync(Cpu& c) {
+    const uint32_t block = c.r[3], callback = c.r[4];
+    rt::poke32(block + 0x0C, 0);  // DVD_STATE_END
+    if (callback) post_interrupt([callback, block](Cpu& cc) { guest_callback(cc, callback, 1, block); });
+    c.r[3] = 1;
+}
+
 void DVDGetCommandBlockStatus(Cpu& c) {
     deliver_interrupts(c);  // a polling loop: let a pending completion arrive
     const uint32_t s = rt::peek32(c.r[3] + 0x0C);
@@ -288,6 +298,7 @@ const Hle kReplacements[] = {
     {"DVDReadAsyncPrio", DVDReadAsyncPrio},
     {"DVDCancel", DVDCancel},
     {"DVDCancelAsync", DVDCancelAsync},
+    {"DVDCheckDiskAsync", DVDCheckDiskAsync},
     {"DVDGetCommandBlockStatus", DVDGetCommandBlockStatus},
     {"DVDGetDriveStatus", DVDGetDriveStatus},
     {"DVDSetAutoInvalidation", DVDSetAutoInvalidation},

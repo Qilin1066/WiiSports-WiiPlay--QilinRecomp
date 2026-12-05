@@ -30,6 +30,7 @@
 #include "boot.hpp"
 #include "guest_clock.hpp"
 #include "priority.hpp"
+#include "rom_font.hpp"
 #include "sdk.hpp"
 #include "qilin/rt/report.hpp"
 
@@ -270,18 +271,42 @@ void OSCalendarTimeToTicks(Cpu& c) {
 
 // ---- the serial interface (GameCube controller ports): nothing plugged in.
 void SIGetType(Cpu& c) { c.r[3] = 0x08; }  // SI_ERROR_NO_RESPONSE
+void PADControlMotor(Cpu&) {}            // (port, command): no GameCube controller to rumble
 
-// ---- the system font (the boot ROM's, for nw4r::ut::RomFont): none here.
-// OSGetFontEncode answers as a USA console does (Windows-1252); OSInitFont
-// says the font couldn't be read, as when the ROM read fails.
+// ---- the system font (the boot ROM's, for nw4r::ut::RomFont): made from an
+// open bitmap font (rom_font.hpp), in the ROM's ANSI format, as a USA
+// console's (Windows-1252). The RP engine writes "Now Loading" with it.
+uint32_t g_font = 0;  // the buffer OSInitFont filled
 void OSGetFontEncode(Cpu& c) { c.r[3] = 0; }  // OS_FONT_ENCODE_ANSI
-void OSInitFont(Cpu& c) {
-    rt::log("OSInitFont: there is no boot ROM font here; the game goes on without it");
-    c.r[3] = 0;
+void OSInitFont(Cpu& c) {  // (OSFontHeader* buffer, 32-byte aligned) -> TRUE
+    g_font = c.r[3];
+    rom_font::write(rt::guest_ptr(g_font));
+    c.r[3] = 1;
 }
-// Only after an OSInitFont that succeeded: never, here.
-void OSGetFontTexture(Cpu& c) { rt::fatal(&c, "OSGetFontTexture with no font (OSInitFont said there is none)"); }
-void OSGetFontWidth(Cpu& c) { rt::fatal(&c, "OSGetFontWidth with no font (OSInitFont said there is none)"); }
+// One character of an ANSI string: its code (0 at the end), and the string past it.
+uint32_t font_char(Cpu& c, uint32_t string, uint32_t& code) {
+    if (!g_font) rt::fatal(&c, "the system font is read before OSInitFont");
+    code = rt::peek8(string);
+    return code ? string + 1 : string;
+}
+// OSGetFontTexture(string, void** image, s32* x, s32* y, s32* width) -> the string past the character.
+void OSGetFontTexture(Cpu& c) {
+    uint32_t code;
+    const uint32_t next = font_char(c, c.r[3], code);
+    const uint32_t cell = rom_font::cell(code);
+    rt::poke32(c.r[4], g_font + rom_font::kSheetImage);  // one sheet holds every character
+    rt::poke32(c.r[5], cell % rom_font::kColumns * rom_font::kCellWidth);
+    rt::poke32(c.r[6], cell / rom_font::kColumns * rom_font::kCellHeight);
+    rt::poke32(c.r[7], rt::peek8(g_font + rom_font::kWidthTable + cell));
+    c.r[3] = next;
+}
+// OSGetFontWidth(string, s32* width) -> the string past the character.
+void OSGetFontWidth(Cpu& c) {
+    uint32_t code;
+    const uint32_t next = font_char(c, c.r[3], code);
+    rt::poke32(c.r[4], rt::peek8(g_font + rom_font::kWidthTable + rom_font::cell(code)));
+    c.r[3] = next;
+}
 
 // ---- leaving the game. The RP engine's shut-down (RPSysSystem::systemShutDown,
 // after the HOME Button Menu or the power and reset buttons) blanks the screen and
@@ -356,6 +381,7 @@ const Hle kReplacements[] = {
     {"OSTicksToCalendarTime", OSTicksToCalendarTime},
     {"OSCalendarTimeToTicks", OSCalendarTimeToTicks},
     {"SIGetType", SIGetType},
+    {"PADControlMotor", PADControlMotor},
     {"OSGetFontEncode", OSGetFontEncode},
     {"OSInitFont", OSInitFont},
     {"OSGetFontTexture", OSGetFontTexture},

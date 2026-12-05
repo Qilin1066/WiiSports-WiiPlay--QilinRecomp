@@ -15,6 +15,10 @@ constexpr Program kPrograms[] = {
         .dol = "sys/main.dol",
         .sha256 = "ef8a9e3069168ac2f6f664ab5258a320dd4b748ff46d0f6142435801c1d49447",
         // entry 80006124; text1 80007800 + 3,024,064 B; BSS 8035F980 + 925,868 B
+        // From __start (80006124), __init_registers (80006290) and __init_data (80006320).
+        .boot = {.stack_top = 0x80451A30u, .sda_base = 0x80442AC0u, .sda2_base = 0x80444B00u,
+                 .rom_copy_info = 0x80006420u, .bss_init_info = 0x800064B0u, .init_user = 0x800F6938u,
+                 .main = 0x80183B1Cu, .exit = 0x800F69A0u, .db_init = 0x80138400u, .os_init = 0x800EC4A0u},
     },
 };
 

@@ -370,9 +370,17 @@ target_link_libraries(qilin_frame_times_test PRIVATE qilin_warnings)
 qilin_tool(qilin_frame_times_test)
 add_test(NAME qilin_frame_times_test COMMAND qilin_frame_times_test)
 
+# The system font made for OSInitFont (rom_font.hpp): its header, widths and sheet.
+add_executable(rp_rom_font_test rp/tests/rom_font_test.cpp rp/src/rom_font.cpp)
+target_include_directories(rp_rom_font_test PRIVATE rp/src)
+target_link_libraries(rp_rom_font_test PRIVATE qilin_warnings)
+qilin_tool(rp_rom_font_test)
+add_test(NAME rp_rom_font_test COMMAND rp_rom_font_test)
+
 # The thread model (the game's scheduler and interrupt layer) with guest
 # functions written in C++: no game files needed.
-add_executable(rp_threads_test rp/tests/threads_test.cpp rp/src/threads.cpp rp/src/os.cpp rp/src/restart.cpp rp/src/priority.cpp)
+add_executable(rp_threads_test rp/tests/threads_test.cpp rp/src/threads.cpp rp/src/os.cpp rp/src/restart.cpp rp/src/priority.cpp
+               rp/src/rom_font.cpp)
 target_include_directories(rp_threads_test PRIVATE rp/src)
 target_link_libraries(rp_threads_test PRIVATE rp_test_game qilin_rt qilin_warnings)
 qilin_tool(rp_threads_test)
@@ -487,7 +495,7 @@ set(rp_runtime_sources rp/src/save_history.cpp rp/src/main.cpp rp/src/boot.cpp r
     rp/src/threads.cpp rp/src/sc.cpp rp/src/gpu.cpp rp/src/video.cpp rp/src/wpad.cpp rp/src/nand.cpp rp/src/hw.cpp rp/src/dsp.cpp
     rp/src/ax.cpp rp/src/recorder.cpp rp/src/hud.cpp rp/src/enhance.cpp rp/src/interp.cpp rp/src/mtxtag.cpp rp/src/texture.cpp
     rp/src/renderer.cpp rp/src/settings.cpp rp/src/restart.cpp rp/src/profile.cpp rp/src/menu.cpp rp/src/priority.cpp
-    rp/src/motion.cpp rp/src/controls.cpp)
+    rp/src/motion.cpp rp/src/controls.cpp rp/src/rom_font.cpp)
 # The games' descriptions (game.hpp): data only, in the runtime and in the tests.
 set(rp_game_descriptions rp/games/RSPE01.cpp rp/games/RHAE01.cpp rp/games/RZTE01.cpp)
 # The games: program name, the name of its description in wiiplay::games, its
