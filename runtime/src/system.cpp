@@ -90,7 +90,8 @@ bool is_hardware(uint32_t a) { return a >= 0xCC000000u && a < 0xCD010000u; }
 uint32_t on_read(Cpu& c, uint32_t a, unsigned size) {
     if (const uint8_t* p = slow_ptr(c, a, size))
         return size == 1 ? p[0] : size == 2 ? uint32_t{p[0]} << 8 | p[1] : uint32_t{p[0]} << 24 | uint32_t{p[1]} << 16 | uint32_t{p[2]} << 8 | p[3];
-    if (is_hardware(a) && g->mmio_read) return g->mmio_read(c, a, size);
+    // (and the EFB's depth, which the CPU reads at 0xC8400000: GXPeekZ)
+    if ((is_hardware(a) || a - 0xC8400000u < 0x00400000u) && g->mmio_read) return g->mmio_read(c, a, size);
     fatal(&c, "load of %u bytes from %08X: nothing is there", size, a);
 }
 void on_write(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
