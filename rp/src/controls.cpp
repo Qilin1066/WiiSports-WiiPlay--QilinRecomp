@@ -42,10 +42,20 @@ int scene() {
     const uint32_t mgr = rt::peek32(at);
     return guest_pointer(mgr) ? static_cast<int>(rt::peek32(mgr + 0x18)) : -1;
 }
-// Wii Play's Charge! (scene 0x15) is played with the remote held sideways. The game itself can't
-// tell the holds apart (held level, both read (0, -1, 0)) and says nothing about it: the hold
-// follows the scene.
-bool in_charge() { return &game() == &games::wii_play && scene() == 0x15; }
+// The Wii Play scenes where the right stick aims the pointer throughout play.
+bool play_pointer_aim(int scene_id) {
+    switch (scene_id) {
+        case 0x11:  // Laser Hockey
+        case 0x12:  // Shooting Range
+        case 0x13:  // Table Tennis
+        case 0x16:  // Find Mii
+        case 0x17:  // Tanks!
+        case 0x18:  // Pose Mii
+            return true;
+        default:
+            return false;
+    }
+}
 // Wii Sports wants the Nunchuk in Boxing (scene 7) and, Boxing chosen, at the player and Nunchuk
 // checks before it (scenes 1 and 2), and out of the way elsewhere: the other sports stop at
 // "Unplug the extension controller" until it is. The scene to come after the checks is the one
@@ -228,7 +238,9 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         scene_ = now_scene;
     }
     const bool golf = in_golf();
-    const bool charge = in_charge();
+    const int play_scene = &game() == &games::wii_play ? scene_ : -1;
+    const bool charge = play_scene == 0x15;
+    const bool pointer_aim = play_pointer_aim(play_scene);
     if (charge != charge_)
         for (Player& p : players_) p.sideways = charge;
     charge_ = charge;
@@ -342,10 +354,11 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         if (i < 2)
             for (const Point& p : points_[i])
                 if (seconds >= p.at && seconds < p.at + 0.2) pl.point_x = p.x, pl.point_y = p.y;
-        // A quick flick of the right stick (from rest to the edge within a tenth of a second) swings that way.
+        // Outside pointer-aim scenes, a quick flick from rest to the edge swings that way.
         const float mag = std::sqrt(ps.right_x * ps.right_x + ps.right_y * ps.right_y);
-        if (mag < 0.25f) {
-            pl.rest_time = now;
+        const bool stick_at_rest = mag < 0.25f;
+        if (pointer_aim || stick_at_rest) {
+            pl.rest_time = stick_at_rest ? now : -1;  // an aiming stick held through a scene change is not a new flick
             pl.flicking = false;
         } else if (!golf && !pl.flicking && mag > 0.9f && now - pl.rest_time < 0.1 && !wait_release_) {
             pl.flicking = true;
@@ -359,7 +372,9 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         }
         if (pressed & bit(kCtlRecentre)) pl.point_x = pl.point_y = 0, pl.wheel_twist = 0;
         r.point_x = pl.point_x, r.point_y = pl.point_y;
-        r.pointer_on = (!display || !display->sdl_window() || display->focused()) && std::fabs(pl.point_x) <= 1.1f && std::fabs(pl.point_y) <= 1.1f;
+        // Charge! expects no IR marks while the remote is held sideways.
+        r.pointer_on = !(charge && pl.sideways) && (!display || !display->sdl_window() || display->focused()) &&
+                       std::fabs(pl.point_x) <= 1.1f && std::fabs(pl.point_y) <= 1.1f;
 
         // The twist: a motion controller's own tilt, or the triggers (as far as pressed), the keys, the wheel.
         // (A wheel's notch is 5 degrees: Pose Mii turns the Mii four times the remote's twist, and wants it within 20.)
