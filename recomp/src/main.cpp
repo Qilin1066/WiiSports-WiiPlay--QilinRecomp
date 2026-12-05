@@ -294,20 +294,22 @@ std::string cpp_string(std::string_view s) {
 }
 
 const char* native_memory_helper(const Dol& dol, const Function& f) {
-    // The two RVL SDK revisions have different copy loops and identical fill loops.
-    // Require the exact routine before emitting a fast path for its register effects.
+    // Match the instructions as well as the address because the fast paths
+    // reproduce each routine's exact register effects.
     static constexpr struct {
-        uint32_t address, size;
+        uint32_t addresses[3], size;
         std::string_view digest;
         const char* helper;
     } routines[] = {
-        {0x80004000u, 0x50, "2ae30d938e412adf2364d7d2c9768f1b36c4b0bcefaf934345ec62b428b2a046", "try_native_memcpy_2007"},
-        {0x80004000u, 0x29C, "4b0937a77677e415129d2bd25a0e7f39d5b343260cdb65575a3044fac5bf9281", "try_native_memcpy_2009"},
-        {0x80004050u, 0xB4, "5c05dd3ef66ec373c547f7d833fbd49a94758ee85bb65eea3509074be3e9c792", "try_native_fill_mem"},
-        {0x8000429Cu, 0xB4, "5c05dd3ef66ec373c547f7d833fbd49a94758ee85bb65eea3509074be3e9c792", "try_native_fill_mem"},
+        {{0x80004000u}, 0x50, "2ae30d938e412adf2364d7d2c9768f1b36c4b0bcefaf934345ec62b428b2a046", "try_native_memcpy_2007"},
+        {{0x80004000u}, 0x29C, "4b0937a77677e415129d2bd25a0e7f39d5b343260cdb65575a3044fac5bf9281", "try_native_memcpy_2009"},
+        {{0x80004050u, 0x8000429Cu}, 0xB4, "5c05dd3ef66ec373c547f7d833fbd49a94758ee85bb65eea3509074be3e9c792", "try_native_fill_mem"},
+        {{0x800B1750u, 0x800B1BD4u, 0x800071C0u}, 0x1C, "f58f7c8d679971405aab2dad8962c759a9df2175d01e58db592f9ae361e706db", "try_native_strlen"},
+        {{0x800B4F1Cu, 0x800B5420u, 0x8000AB14u}, 0x4C, "ab681fe16038d8d49dd2cb6d793333d30bdf07835454dd43af45f03296fe3bcd", "try_native_memcmp"},
+        {{0x800B8ECCu, 0x800B9414u, 0x8000E9CCu}, 0x40, "24e8c9534c8f394b64dc4a77d2b554b37dffe12239c2edb866851283eac57039", "try_native_strncmp"},
     };
     for (const auto& routine : routines) {
-        if (f.start == routine.address && f.end - f.start == routine.size &&
+        if (f.end - f.start == routine.size && std::ranges::find(routine.addresses, f.start) != std::end(routine.addresses) &&
             sha256_hex(dol.image().subspan(f.start - dol.base(), routine.size)) == routine.digest)
             return routine.helper;
     }

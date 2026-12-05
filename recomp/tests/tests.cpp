@@ -123,6 +123,38 @@ void test_native_memory() {
     rt::g_poll_due.store(true, std::memory_order_relaxed);
     CHECK(!rt::try_native_memcpy_2007(cpu) && !rt::try_native_memcpy_2009(cpu) && !rt::try_native_fill_mem(cpu));
     rt::g_poll_due.store(false, std::memory_order_relaxed);
+
+    uint8_t* const a = bytes + 128;
+    uint8_t* const b = bytes + 512;
+    std::memset(a, 'x', 256);
+    std::memcpy(b, a, 256);
+    a[17] = b[17] = 0;
+    b[65] = 0xFF;
+    cpu.r[3] = base + 128;
+    CHECK(rt::try_native_strlen(cpu));
+    CHECK(cpu.r[3] == 17 && cpu.r[4] == base + 145 && cpu.r[0] == 0);
+    cpu.r[3] = base + 128;
+    cpu.r[4] = base + 512;
+    cpu.r[5] = 256;
+    CHECK(rt::try_native_memcmp(cpu));
+    CHECK(cpu.r[3] == UINT32_MAX && cpu.r[6] == base + 193 && cpu.r[7] == base + 577);
+    cpu.r[3] = base + 128;
+    cpu.r[4] = base + 512;
+    cpu.r[5] = 256;
+    CHECK(rt::try_native_strncmp(cpu));
+    CHECK(cpu.r[3] == 0 && cpu.r[4] == base + 529 && cpu.r[6] == 239);
+
+    constexpr uint32_t bank_end = 0x81800000u;
+    const bool mapped_end = mem.commit(bank_end - 4096, 4096);
+    CHECK(mapped_end);
+    if (!mapped_end) return;
+    uint8_t* const last = mem.base() + bank_end - 1;
+    *last = 0;
+    cpu.r[3] = bank_end - 1;
+    CHECK(rt::try_native_strlen(cpu) && cpu.r[3] == 0);
+    *last = 'x';
+    cpu.r[3] = bank_end - 1;
+    CHECK(!rt::try_native_strlen(cpu) && cpu.r[3] == bank_end - 1);
 }
 
 // ---------------------------------------------------------------- DOL

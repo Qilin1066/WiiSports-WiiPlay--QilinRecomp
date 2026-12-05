@@ -138,6 +138,8 @@ It changes no result: the unit test runs three million random and edge-case oper
 
 The lifter matches the RVL SDK's `memcpy` and `__fill_mem` by address, size, and instruction fingerprint. Matched functions use host bulk copies and fills for bounded transfers in cached MEM1 or MEM2. The native paths reproduce the guest's exit registers, including the 2009 copy's floating-point scratch registers. Small transfers, larger transfers that need interrupt opportunities, uncached aliases, and calls with a pending poll run through the lifted body. `qilin lift --full-sync` emits the original lifted routines for comparison.
 
+The same checks select native `strlen`, `memcmp`, and `strncmp`. The scans stay within cached memory banks and keep the original terminator and comparison semantics. A string search that reaches the end of its bounded scan without finding a terminator resumes through the lifted body from its original address.
+
 ### `qilin` CLI (`recomp/src/main.cpp`)
 `info` (JSON), `insns` (every word of the text sections: address, word, text), `disasm` (a raw file of big-endian words, for the sweep), `profile` (instruction mix of the text sections, with paired-single, floating-point and privileged counts), `cfg` (summary, `--json` for every function), `coverage` (exit status 3 while any word is unknown), `suspects` (with the rejected starts' addresses) and `lift`. Exit status is non-zero on any error.
 
