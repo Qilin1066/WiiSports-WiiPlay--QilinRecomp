@@ -391,6 +391,8 @@ const Hle kReplacements[] = {
 
 }  // namespace
 
+void nand_init() { init_root(); }
+
 std::span<const rt::Provided> nand_replacements() {
     static const auto list = resolve(kReplacements);
     return list;
