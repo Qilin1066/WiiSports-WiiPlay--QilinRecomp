@@ -24,6 +24,7 @@
 
 #include "qilin/host/paths.hpp"
 #include "qilin/host/vulkan.hpp"
+#include "qilin/program_name.hpp"
 #include "shaders.inc"
 
 namespace qilin::host {
@@ -80,7 +81,7 @@ VkShaderModule module(const Gpu& gpu, const uint32_t* words, size_t bytes) {
 void say(const char* format, ...) {
     va_list a;
     va_start(a, format);
-    std::fputs("wiiplay: ", stderr);
+    std::fprintf(stderr, "%s: ", g_program_name);
     std::vfprintf(stderr, format, a);
     std::fputc('\n', stderr);
     va_end(a);
@@ -402,7 +403,7 @@ struct Display::Impl {
         if (!can) die("%s can't show the window any more (it is on a display another graphics adapter drives?)", gpu.name.c_str());
         need_rebuild = true;
         waitable_id = 0;
-        std::fprintf(stderr, "wiiplay: the window's surface was lost: made again\n");
+        std::fprintf(stderr, "%s: the window's surface was lost: made again\n", g_program_name);
     }
 
     // Minimised, nothing is shown and a present returns at once: wait as a

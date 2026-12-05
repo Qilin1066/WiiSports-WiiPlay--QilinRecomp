@@ -20,6 +20,7 @@
 #include "qilin/host/paths.hpp"
 #include "qilin/host/vulkan.hpp"
 #include "qilin/path.hpp"
+#include "qilin/program_name.hpp"
 
 // Calls fn(arg) with the stack pointer at `top` (rounded down to 16 bytes),
 // and puts the caller's back after it. The frame pointer chain runs on into
@@ -116,14 +117,14 @@ void start(const char* log_name, const char* old_log_name) {
 const std::filesystem::path& log_file() { return g_log_file; }
 
 void tell(const char* title, const char* text) {
-    std::fprintf(stderr, "wiiplay: %s: %s\n", title, text);
+    std::fprintf(stderr, "%s: %s: %s\n", g_program_name, title, text);
     if (self_test()) return;
     if (!SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, title, text, nullptr))
-        std::fprintf(stderr, "wiiplay: can't show the message: %s\n", SDL_GetError());
+        std::fprintf(stderr, "%s: can't show the message: %s\n", g_program_name, SDL_GetError());
 }
 
 bool ask(const char* title, const char* text, const char* yes, const char* no) {
-    std::fprintf(stderr, "wiiplay: %s: %s\n", title, text);
+    std::fprintf(stderr, "%s: %s: %s\n", g_program_name, title, text);
     if (self_test()) return false;
     const SDL_MessageBoxButtonData buttons[] = {
         {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, yes},
@@ -137,7 +138,7 @@ bool ask(const char* title, const char* text, const char* yes, const char* no) {
     box.buttons = buttons;
     int pressed = 0;
     if (!SDL_ShowMessageBox(&box, &pressed)) {
-        std::fprintf(stderr, "wiiplay: can't show the message: %s\n", SDL_GetError());
+        std::fprintf(stderr, "%s: can't show the message: %s\n", g_program_name, SDL_GetError());
         return false;
     }
     return pressed == 1;
@@ -150,9 +151,9 @@ void show_fatal(const char* message) {
     showing = true;
     std::string text = message;
     if (!g_log_file.empty())
-        text += "\n\nThe log is in the Files app: On My iPad, Wii Play, qilin, wiiplay, " + utf8_path(g_log_file.filename()) + ".";
-    if (!SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Wii Play stopped", text.c_str(), nullptr))
-        std::fprintf(stderr, "wiiplay: can't show the message: %s\n", SDL_GetError());
+        text += "\n\nThe log is in the Files app: On My iPad, Wii Play, qilin, " + std::string(g_program_name) + ", " + utf8_path(g_log_file.filename()) + ".";
+    if (!SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, (std::string(app_title()) + " stopped").c_str(), text.c_str(), nullptr))
+        std::fprintf(stderr, "%s: can't show the message: %s\n", g_program_name, SDL_GetError());
 }
 
 int run_on_big_stack(int (*body)(void*), void* arg, size_t bytes) {

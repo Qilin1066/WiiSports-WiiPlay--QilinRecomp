@@ -1,6 +1,7 @@
 #include "qilin/host/audio.hpp"
 #include "qilin/host/paths.hpp"
 #include "qilin/host/vulkan.hpp"
+#include "qilin/program_name.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -41,7 +42,7 @@ void AudioOut::close() {
 }
 
 void AudioOut::unavailable(const char* reason) {
-    if (!warned_) std::fprintf(stderr, "wiiplay: sound unavailable: %s: %s (retrying)\n", reason, SDL_GetError());
+    if (!warned_) std::fprintf(stderr, "%s: sound unavailable: %s: %s (retrying)\n", g_program_name, reason, SDL_GetError());
     warned_ = true;
     open_failures_.fetch_add(1, std::memory_order_relaxed);
     retry_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
@@ -51,7 +52,7 @@ void AudioOut::mark_failed(const char* reason) {
     // SDL errors are thread-local: report them on the callback/producer that
     // saw the failure, before the next producer schedules reopening.
     if (!failed_.exchange(true, std::memory_order_acq_rel))
-        std::fprintf(stderr, "wiiplay: sound stream failure: %s: %s\n", reason, SDL_GetError());
+        std::fprintf(stderr, "%s: sound stream failure: %s: %s\n", g_program_name, reason, SDL_GetError());
 }
 
 bool AudioOut::try_open() {
@@ -80,7 +81,7 @@ bool AudioOut::try_open() {
     }
     if (paused_) (void)SDL_PauseAudioStreamDevice(stream_);  // opened while paused: stays quiet
     if (warned_) {
-        std::fprintf(stderr, "wiiplay: sound output recovered\n");
+        std::fprintf(stderr, "%s: sound output recovered\n", g_program_name);
         recoveries_.fetch_add(1, std::memory_order_relaxed);
         warned_ = false;
     }
