@@ -52,7 +52,24 @@ constexpr uint16_t kButtonZ = 0x2000, kButtonC = 0x4000;
 constexpr uint8_t kMplsOff = 0, kMplsAlone = 4, kMplsNunchuk = 5, kMplsClassic = 7, kMplsCheck = 0x80;
 constexpr uint64_t kSampleTicks = kTimerHz / 200;  // the remote reports at 200 Hz
 // KPAD's aiming height: the pointer's middle sits this far up the camera's picture (bar below the screen) or down (above).
-double sensor_height() { return console_settings().sensor_bar_top ? -0.2 : 0.2; }
+// The games set their own (KPADSetSensorHeight: RP's engine asks 0.35 with the bar below, -0.15 above), and the pose that
+// puts the pointer where the player points has to use the same: it is read from KPAD's channel (the level KPADSetSensorHeight
+// keeps, negated, after the zero it keeps for x), else the console's usual 0.2.
+double sensor_height(uint32_t ch) {
+    struct Kpad {
+        const char* id;
+        uint32_t base, stride, offset;
+    };
+    static constexpr Kpad kKpad[] = {{"RSPE01", 0x8040E158u, 1316, 188}, {"RHAE01", 0x803A2BD8u, 1316, 188},
+                                     {"RZTE01", 0x8076A018u, 1640, 296}};
+    if (rt::guest_base())
+        for (const Kpad& k : kKpad)
+            if (std::strcmp(game().id, k.id) == 0) {
+                const float h = std::bit_cast<float>(rt::peek32(k.base + ch * k.stride + k.offset));
+                if (std::isfinite(h) && std::fabs(h) < 0.7f) return h;
+            }
+    return console_settings().sensor_bar_top ? -0.2 : 0.2;
+}
 
 struct Channel {
     uint32_t connect_cb = 0, extension_cb = 0, sampling_cb = 0;
@@ -177,7 +194,7 @@ void make_sample(Cpu& c, uint32_t ch) {
             bodies[k]->unwind();
         }
     }
-    const m::Pose target = in.sideways ? m::sideways(in.twist) : m::aim(in.point_x, -in.point_y, in.twist, sensor_height());
+    const m::Pose target = m::hold(in.point_x, -in.point_y, in.twist, in.tilt, sensor_height(ch), in.sideways);
     m::Body::Real real;
     if (in.real) real = {true, p.last_real.force_g, p.last_real.rate};
     const m::Pose& pose = p.remote.step(target, real);
@@ -185,10 +202,8 @@ void make_sample(Cpu& c, uint32_t ch) {
     m::accelerometer_body(p.remote.force_g(), m::kAccOneG, s.acc);
     s.dots = in.pointer_on ? m::camera(pose) : std::array<m::Dot, 4>{};
     m::gyroscope(p.remote.rate(), s.gyro, s.gyro_slow);
-    // The Nunchuk: held level in the other hand, pointing ahead.
-    m::Pose nunchuk_rest;
-    nunchuk_rest.pos = {-0.25, -1.9, -0.2};
-    p.nunchuk_body.step(nunchuk_rest, {});
+    // The Nunchuk: in the other hand, pointing ahead (level unless the player tilts or twists it).
+    p.nunchuk_body.step(m::nunchuk_hold(in.nunchuk_twist, in.nunchuk_tilt), {});
     m::accelerometer_body(p.nunchuk_body.force_g(), m::kNunchukOneG, s.nunchuk_acc);
     s.stick[0] = static_cast<int8_t>(std::lround(std::clamp(in.stick_x, -1.0f, 1.0f) * 82));
     s.stick[1] = static_cast<int8_t>(std::lround(std::clamp(in.stick_y, -1.0f, 1.0f) * 82));
