@@ -28,6 +28,9 @@ constexpr uint32_t bit(Control c) { return 1u << c; }
 constexpr double kDeg = motion::kPi / 180;
 constexpr float kPointerPerRadian = 4.0f;  // a motion controller's turn to the pointer: the screen is half a radian across
 
+// Whether a guest pointer is to MEM1 or MEM2 (with room for what is read there).
+bool guest_pointer(uint32_t p) { return (p >= 0x80000000u && p < 0x817FFFE0u) || (p >= 0x90000000u && p < 0x93FFFFE0u); }
+
 // The scene the game is in: RPSysSceneMgr's current scene's ID (+0x18), the manager's pointer at
 // 0x804BF4D8 in Wii Sports and 0x8043C468 in Wii Play; -1 elsewhere, or before it's made.
 int scene() {
@@ -35,7 +38,7 @@ int scene() {
     const uint32_t at = &game() == &games::wii_sports ? 0x804BF4D8u : &game() == &games::wii_play ? 0x8043C468u : 0;
     if (!at) return -1;
     const uint32_t mgr = rt::peek32(at);
-    return mgr >= 0x80000000u && mgr < 0x817FFFE0u ? static_cast<int>(rt::peek32(mgr + 0x18)) : -1;
+    return guest_pointer(mgr) ? static_cast<int>(rt::peek32(mgr + 0x18)) : -1;
 }
 // Wii Play's Charge! (scene 0x15) is played with the remote held sideways. The game itself can't
 // tell the holds apart (held level, both read (0, -1, 0)) and says nothing about it: the hold
@@ -43,14 +46,17 @@ int scene() {
 bool in_charge() { return &game() == &games::wii_play && scene() == 0x15; }
 // Wii Sports wants the Nunchuk in Boxing (scene 7) and, Boxing chosen, at the player and Nunchuk
 // checks before it (scenes 1 and 2), and out of the way elsewhere: the other sports stop at
-// "Unplug the extension controller" until it is. The sport chosen is at +4 of the object at
-// 0x804BF708 (3: Boxing; the Nunchuk check's next scene, 0x801E34B4, comes from it).
+// "Unplug the extension controller" until it is. The scene to come after the checks is the one
+// the Nunchuk check goes on to (0x801E34B4): with the object at 0x804BF708's +8 at 2 (as the main
+// menu leaves it), +8 of the object at 0x804BF4F8; otherwise the sport at its +4 (3: Boxing).
 bool sports_nunchuk() {
     const int s = scene();
     if (s == 7) return true;
     if (s != 1 && s != 2) return false;
-    const uint32_t chosen = rt::peek32(0x804BF708);
-    return chosen >= 0x80000000u && chosen < 0x817FFFF0u && rt::peek32(chosen + 4) == 3;
+    const uint32_t chosen = rt::peek32(0x804BF708), next = rt::peek32(0x804BF4F8);
+    if (!guest_pointer(chosen)) return false;
+    if (rt::peek32(chosen + 8) == 2) return guest_pointer(next) && rt::peek32(next + 8) == 7;
+    return rt::peek32(chosen + 4) == 3;
 }
 
 double host_seconds() {
