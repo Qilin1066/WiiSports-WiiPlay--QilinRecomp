@@ -547,6 +547,9 @@ void test_safe_points(Cpu& c) {
            {"looping", "handler-done", "high 9", "loop-done"});
 }
 
+// When the program started, near when the time base took the PC's clock.
+const std::time_t g_test_start = std::time(nullptr);
+
 // OSTicksToCalendarTime and OSGetTime: dates from the time base, which
 // counts from 1 January 2000 local time as on the console.
 std::string calendar(Cpu& c, int64_t ticks) {
@@ -584,19 +587,22 @@ void test_calendar(Cpu& c) {
             "2024-02-29 13:45:30.250128 wday 4 yday 59", "2026-11-19 00:00:00.000000 wday 4 yday 322", "2001-02-01"});
 
     // The time base is the PC's local date and time.
-    // To the minute, read between two host clock readings: a slow run (TSan)
-    // can cross a minute's edge between them, and either side is right.
+    // To the minute. The time base starts from the PC's clock when the program
+    // starts and then runs on the guest's own clock, so on a slow runner (TSan,
+    // a busy CI machine) it may lag the PC: any minute from the program's start
+    // to now is right.
     const auto local_minute = [](std::time_t t) {
         char text[32];
         std::strftime(text, sizeof text, "%Y-%m-%d %H:%M", std::localtime(&t));
         return std::string(text);
     };
-    const std::string before = local_minute(std::time(nullptr));
     rt::call(c, kGetTime);
     const int64_t now = static_cast<int64_t>(uint64_t(c.r[3]) << 32 | c.r[4]);
     const std::string got = calendar(c, now).substr(0, 16);
-    const std::string after = local_minute(std::time(nullptr));
-    note(got == before || got == after ? "today" : got + " but it's " + after);
+    const std::time_t until = std::time(nullptr);
+    // "YYYY-MM-DD HH:MM" compares as the times do.
+    const bool today = got >= local_minute(g_test_start) && got <= local_minute(until);
+    note(today ? "today" : got + " but it's " + local_minute(until));
     expect("OSGetTime is the local date and time", {"today"});
 }
 
