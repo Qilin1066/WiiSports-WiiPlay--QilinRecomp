@@ -70,9 +70,11 @@ void GXLoadPosMtxImm(Cpu& c) {
 std::span<const rt::Provided> replacements() {
     static rt::Provided loader[1];
     const Program& p = game().main_program();
-    if (!p.gx_load_pos_mtx_imm || p.matrix_sites.empty()) return {};
+    if (!p.gx_load_pos_mtx_imm) return {};
+    // The plan replaces the loader in every game: without tagged sites it
+    // loads every matrix untagged, and pictures between frames aren't offered.
     loader[0] = {p.gx_load_pos_mtx_imm, "GXLoadPosMtxImm", GXLoadPosMtxImm};
-    g_installed.store(true, std::memory_order_relaxed);
+    g_installed.store(!p.matrix_sites.empty(), std::memory_order_relaxed);
     return loader;
 }
 bool installed() { return g_installed.load(std::memory_order_relaxed); }

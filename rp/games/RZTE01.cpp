@@ -15,6 +15,11 @@ constexpr Program kPrograms[] = {
         .dol = "sys/main.dol",
         .sha256 = "95d273a31ebe1ef50fd1a1b847f75082525db970195126305dc967c119d8890e",
         // entry 80006310; text1 800071C0 + 6,606,304 B; BSS 806F3E00 + 928,632 B
+        // From __start (80006310), __init_registers (80006480) and __init_data (80006510).
+        .boot = {.stack_top = 0x807E6978u, .sda_base = 0x806F8120u, .sda2_base = 0x806FE080u,
+                 .rom_copy_info = 0x80006624u, .bss_init_info = 0x800066B4u, .init_user = 0x800523F0u,
+                 .main = 0x8022E3A8u, .exit = 0x80052460u, .db_init = 0x800999A0u, .os_init = 0x80044460u},
+        .gx_load_pos_mtx_imm = 0x80039AE0u,  // GXLoadPosMtxImm
     },
     {
         // The MotionPlus introduction movie: a program of its own, with its

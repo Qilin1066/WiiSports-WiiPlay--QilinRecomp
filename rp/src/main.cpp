@@ -457,6 +457,7 @@ int main(int argc, char** argv) {
     rt::provide(wiiplay::wpad_replacements());
     rt::provide(wiiplay::nand_replacements());
     rt::provide(wiiplay::nwc24_replacements());
+    rt::provide(wiiplay::exec_replacements());
     rt::provide(wiiplay::mtxtag::replacements());  // the tagged matrix loader: pictures between frames (interp.hpp)
     rt::provide(wiiplay::game().main_program().hooks);  // the game's own (game.hpp)
     wiiplay::init_hardware();
@@ -524,6 +525,7 @@ int main(int argc, char** argv) {
     if (!wiiplay::apply_save_restore(qilin::host::user_folder(), restore_error))
         rt::fatal(nullptr, "save recovery: %s", restore_error.c_str());
     wiiplay::load_game(qilin::native_path(folder));
+    wiiplay::nand_init();  // the flash and the shared Miis: the games open NAND files without NANDInit
     if (check_speaker) std::_Exit(check_speaker_decoder());
 
     const std::filesystem::path data = qilin::host::user_folder();

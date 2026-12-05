@@ -2,10 +2,15 @@
 // a USA console's SYSCONF holds, with the aspect ratio, language, sound and
 // the Wii Remote's settings from the settings file. Nothing is read from a
 // SYSCONF file; SCInit's load of it finishes at once.
+#include <cstdio>
+#include <system_error>
+
 #include "boot.hpp"
 #include "game.hpp"
 #include "sc.hpp"
 #include "sdk.hpp"
+#include "qilin/host/paths.hpp"
+#include "qilin/rt/file.hpp"
 
 namespace wiiplay {
 namespace rt = qilin::rt;
@@ -80,6 +85,17 @@ void set_console(unsigned language, bool widescreen, unsigned sound) {
 std::span<const rt::Provided> sc_replacements() {
     static const auto list = resolve(kReplacements);
     return list;
+}
+
+namespace {
+std::filesystem::path mpls_movie_mark() { return qilin::host::user_folder() / "mpls_movie_seen"; }
+}  // namespace
+bool mpls_movie_seen() {
+    std::error_code ec;
+    return std::filesystem::exists(mpls_movie_mark(), ec);
+}
+void set_mpls_movie_seen() {
+    if (FILE* f = rt::open_file(mpls_movie_mark(), "wb")) std::fclose(f);
 }
 
 }  // namespace wiiplay

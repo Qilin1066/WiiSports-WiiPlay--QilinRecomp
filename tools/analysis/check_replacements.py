@@ -64,6 +64,26 @@ def main() -> int:
     provided = set()
     for source in pathlib.Path(args.sources).glob("*.cpp"):
         provided.update(int(m, 16) for m in re.findall(r"\{0x(8[0-9A-Fa-f]{7})u?,\s*\"", source.read_text()))
+    # Replacements by the SDK's name ({"name", fn} in an Hle table), at
+    # the game's addresses from sdk_symbols.inc.
+    column = ["sports", "play", "resort"].index(args.game)
+    addresses = {}
+    for name, *cols in re.findall(r'\{"(\w+)",\s*\{(0x[0-9A-Fa-f]+)u?,\s*(0x[0-9A-Fa-f]+)u?,\s*(0x[0-9A-Fa-f]+)u?\}\}',
+                                  (pathlib.Path(args.sources) / "sdk_symbols.inc").read_text()):
+        addresses[name] = int(cols[column], 16)
+    wrong = []
+    for source in sorted(pathlib.Path(args.sources).glob("*.cpp")):
+        for table in re.findall(r"(?:const|constexpr) Hle \w+\[\] = \{(.*?)\n\};", source.read_text(), re.S):
+            for name in re.findall(r'\{"(\w+)",', table):
+                a = addresses.get(name, 0)
+                if not a:
+                    continue  # not in this game
+                provided.add(a)
+                if decide(a)[0] != "replace":
+                    wrong.append(f"  {a:08X}  {name} ({source.name}): {decide(a)[0]}: {decide(a)[1]}")
+    if wrong:
+        print(f"{len(wrong)} replacements by name are at addresses the plan doesn't replace")
+        print("\n".join(wrong))
 
     missing = {}
     for f in json.load(open(args.cfg))["functions"]:
@@ -79,7 +99,7 @@ def main() -> int:
     for callee, (library, callers) in sorted(missing.items()):
         print(f"  {callee:08X}  {library}: called from {' '.join(f'{c:08X}' for c in sorted(callers))}")
     pointed = check_pointers(args, decide, provided) if args.dol else {}
-    return 1 if missing or pointed else 0
+    return 1 if missing or pointed or wrong else 0
 
 
 def check_pointers(args, decide, provided):

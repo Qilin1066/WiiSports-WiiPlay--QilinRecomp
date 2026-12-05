@@ -2,8 +2,8 @@
 // runtime uses sits in each game (Wii Sports from the ogws symbol map, CC0; Wii Play and
 // Wii Sports Resort by matching Wii Sports' code). 0: not in that game, or not found.
 // name, Wii Sports (RSPE01 rev 1), Wii Play (RHAE01 rev 1), Wii Sports Resort (RZTE01 rev 1)
-{"DBInit", {0x80138A18u, 0x80138400u, 0x00000000u}},
-{"OSInit", {0x800EC818u, 0x800EC4A0u, 0x00000000u}},
+{"DBInit", {0x80138A18u, 0x80138400u, 0x800999A0u}},
+{"OSInit", {0x800EC818u, 0x800EC4A0u, 0x80044460u}},
 {"OSRegisterVersion", {0x800ED040u, 0x800ECCC8u, 0x80044E20u}},
 {"OSGetConsoleType", {0x800EBF1Cu, 0x800EBBA4u, 0x00000000u}},
 {"InitializeUART", {0x800D78A8u, 0x800D7E70u, 0x00000000u}},
@@ -214,6 +214,9 @@
 {"SIGetType", {0x801413A8u, 0x80140FF0u, 0x00000000u}},
 {"ESP_ReadContentFile", {0x80141BF0u, 0x80141838u, 0x00000000u}},
 {"ESP_SeekContentFile", {0x80141C90u, 0x801418D8u, 0x00000000u}},
+{"OSExecl", {0x00000000u, 0x00000000u, 0x80048DF0u}},
+{"PADControlMotor", {0x00000000u, 0x800CA884u, 0x00000000u}},
+{"DVDCheckDiskAsync", {0x00000000u, 0x8013DC58u, 0x00000000u}},
 {"WPADInit", {0x800CC2D8u, 0x800CC8A0u, 0x00000000u}},
 {"WPADStartSimpleSync", {0x800CC32Cu, 0x800CC8F4u, 0x00000000u}},
 {"WPADStopSimpleSync", {0x800CC334u, 0x800CC8FCu, 0x00000000u}},

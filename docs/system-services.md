@@ -83,6 +83,26 @@ Its layouts and sounds are on each disc: `homeBtn_ENG/FRA/SPA.arc` in the
 static `local.carc` archives, `HomeButtonSe` and `homeBtnIcon.bti` in the
 static `common.carc`.
 
+## The system font
+
+The console's boot ROM holds a font (OSInitFont); the RP engine loads it into
+nw4r's RomFont at start-up and writes its "Now Loading" line with it
+(RPSysSystem::loadFrameWork, through RPSysTextWriter). There is no boot ROM
+here: OSInitFont fills the game's buffer with a font in the ROM's ANSI format
+(an OSFontHeader, a width per character, one I4 sheet of 16x16 cells), made at
+start-up from font8x8 (Daniel Hepper, public domain), drawn at twice its size
+and spaced proportionally; Latin-1's accented small letters carry their accent
+(`rom_font.hpp`). OSGetFontTexture and OSGetFontWidth answer from it.
+
+## Wii Sports Resort's MotionPlus movie
+
+Resort hands the console over to a second program on the disc,
+`files/sys/mpls_movie/player.dol`, with `OSExecl`: the MotionPlus introduction
+movie, which marks SYSCONF's `MPLS.MOVIE` and starts the game again. The movie
+isn't lifted: `OSExecl` (`exec.cpp`) marks the setting (kept as
+`mpls_movie_seen` in the data folder, `sc.hpp`) and starts the program again,
+as the console does when the movie ends.
+
 ## WiiConnect24
 
 The games post letters to the Wii Message Board (RPSysNWC24Manager). There is

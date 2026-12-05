@@ -22,6 +22,12 @@ struct ConsoleSettings {
 void set_console_settings(const ConsoleSettings& settings);
 const ConsoleSettings& console_settings();
 
+// SYSCONF's MPLS.MOVIE (Wii Sports Resort): whether the MotionPlus
+// introduction movie has been shown on this console. The movie's program sets
+// it; here OSExecl does (os.cpp), and it is kept in the data folder.
+bool mpls_movie_seen();
+void set_mpls_movie_seen();
+
 // Fixed, as the console reports them: a USA console (SC_PRODUCT_AREA_USA),
 // 60 Hz with progressive scan on and a component cable connected, so the
 // games pick their 480p mode without asking.
