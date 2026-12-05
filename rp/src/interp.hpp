@@ -31,8 +31,8 @@
 namespace wiiplay::mtxtag {
 // The matrix loader, natively (mtxtag.cpp): for rt::provide, with the plan
 // marking GXLoadPosMtxImm replaced. Empty when the game's description has no
-// loader address or no tagged sites (game.hpp); asking for it, when it has,
-// is what says it is in (installed()).
+// loader address (game.hpp); asking for it, when it has tagged sites too, is
+// what says it is in (installed()).
 std::span<const qilin::rt::Provided> replacements();
 bool installed();
 }  // namespace wiiplay::mtxtag

@@ -19,6 +19,7 @@ constexpr Program kPrograms[] = {
         .boot = {.stack_top = 0x804D6A20u, .sda_base = 0x804C5380u, .sda2_base = 0x804C7A20u,
                  .rom_copy_info = 0x80006420u, .bss_init_info = 0x800064B0u, .init_user = 0x800F6F50u,
                  .main = 0x80183EE4u, .exit = 0x800F6FB8u, .db_init = 0x80138A18u, .os_init = 0x800EC818u},
+        .gx_load_pos_mtx_imm = 0x800E327Cu,  // GXLoadPosMtxImm
     },
 };
 
