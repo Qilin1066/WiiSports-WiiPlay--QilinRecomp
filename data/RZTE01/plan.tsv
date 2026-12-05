@@ -94,3 +94,4 @@
 8001A888	8001A8F0	replace	MetroTRK: __TRK_write_console, called by MSL's __write_console
 8001A820	8001A888	replace	MetroTRK: __read_console (stdin's read procedure)
 80039AE0	80039B30	replace	revolution/gx: GXLoadPosMtxImm, natively with a tag for pictures between frames (mtxtag.cpp)
+8001CD60	8001CDB8	lift	revolution/wbc: the Balance Board library's dummy (every call answers 0)

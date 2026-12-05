@@ -170,6 +170,10 @@ EXCEPTIONS = [
     # recorder knows who loaded each matrix (pictures between frames, rp/src/mtxtag.cpp).
     ("GXLoadPosMtxImm", "GXLoadPosMtxImm", "replace",
      "revolution/gx: GXLoadPosMtxImm, natively with a tag for pictures between frames (mtxtag.cpp)"),
+    # Wii Sports Resort links the Balance Board library's dummy (each function `li r3,0; blr`: no
+    # board) just after WPAD's first functions, as Punch-Out!! linked the real one: pure code, lifted.
+    ("WBCSetupCalibration", "WBCGetTGCWeight", "lift", "revolution/wbc: the Balance Board library's dummy (every call answers 0)",
+     ("resort",)),
 ]
 
 PRIVILEGED = {"rfi", "mfmsr", "mtmsr", "mtsr", "mtsrin", "mfsr", "mfsrin", "tlbie", "tlbsync", "dcbi"}
@@ -564,7 +568,7 @@ def analyse(qilin, dol_path, game, refs=()):
                     fine.setdefault(i, lib)
                     source[i] = "size"
                 if name and i not in names:
-                    names[i] = name
+                    names[i] = name + "?"  # a guess from sizes alone: confirm by reading the code
                     how["by size sequence"] += 1
         for i, cls in rtti_classes(dol, funcs):
             lib = class_library(cls, learned)
@@ -643,13 +647,17 @@ def analyse(qilin, dol_path, game, refs=()):
     for i in range(len(funcs)):
         lib = labels[i]
         f = fine.get(i)
+        if lib.startswith(".init"):  # one word per library in the lists
+            lib = "Runtime" if "EABI" in lib else "MetroTRK" if "debugger" in lib else "RVL/OS"
         symbol_lib.append(f if f and group(f) == lib else lib)
 
     exceptions = []
     by_name = collections.defaultdict(list)
     for i, n in names.items():
-        by_name[n].append(i)
-    for first, last, plan, note in EXCEPTIONS:
+        by_name[n.rstrip("?")].append(i)
+    for first, last, plan, note, *only in EXCEPTIONS:
+        if only and game not in only[0]:
+            continue
         a, b = by_name.get(first, []), by_name.get(last, [])
         if len(a) == 1 and len(b) == 1 and funcs[a[0]][0] <= funcs[b[0]][0]:
             exceptions.append((funcs[a[0]][0], funcs[b[0]][1], plan, note))
@@ -747,7 +755,8 @@ def main():
         with open(args.names_out, "w", newline="\n") as f:
             f.write(f"# {g['title']}, disc {g['id']} revision {g['revision']}: every function qilin cfg finds.\n"
                     f"# Written by tools/analysis/identify_libraries.py --game {g['key']} --names-out (derived from the game:\n"
-                    "# keep out of git). ADDRESS SIZE NAME LIBRARY (hex address and size; fn_<address> where nothing names it)\n")
+                    "# keep out of git). ADDRESS SIZE NAME LIBRARY (hex address and size; fn_<address> where nothing names it;\n"
+                    "# a name ending in ? is a guess from function sizes alone, to confirm by reading the code)\n")
             for i, (s, e) in enumerate(funcs):
                 f.write(f"{s:08X} {e - s:X} {names.get(i, f'fn_{s:08X}')} {r['symbol_lib'][i]}\n")
     return 1 if problems else 0
