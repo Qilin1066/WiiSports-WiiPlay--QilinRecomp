@@ -31,7 +31,6 @@
 #include "guest_clock.hpp"
 #include "priority.hpp"
 #include "rom_font.hpp"
-#include "sc.hpp"
 #include "sdk.hpp"
 #include "qilin/rt/report.hpp"
 
@@ -322,23 +321,6 @@ void OSGetFontWidth(Cpu& c) {
 void OSReturnToMenu(Cpu&) { leave("the Wii Menu"); }
 void OSReturnToDataManager(Cpu&) { leave("Data Management"); }
 void OSShutdownSystem(Cpu&) { leave("to power off"); }
-// OSExecl(dol, arg0, ..., NULL): hand the console over to another program on
-// the disc. Wii Sports Resort starts its MotionPlus introduction movie this
-// way (files/sys/mpls_movie/player.dol, game.hpp); the movie marks the
-// console's MPLS.MOVIE setting and starts the game again. The movie isn't
-// part of this port: the setting is marked and the game starts again at once,
-// as it does once the movie ends.
-void OSExecl(Cpu& c) {
-    const std::string dol = reinterpret_cast<const char*>(rt::guest_ptr(c.r[3]));
-    for (const Program& p : game().programs)
-        if (!p.built && std::string("files/") + dol == p.dol) {
-            rt::log("OSExecl(%s): the %s program isn't part of this port; the game starts again as after it", dol.c_str(), p.name);
-            set_mpls_movie_seen();
-            std::fflush(nullptr);
-            restart_program();
-        }
-    rt::fatal(&c, "OSExecl(%s): no such program here", dol.c_str());
-}
 void OSRestart(Cpu&) {  // (reset code): the game starts again
     rt::log("the game chose to reset: starting again");
     std::fflush(nullptr);
@@ -408,7 +390,6 @@ const Hle kReplacements[] = {
     {"OSReturnToDataManager", OSReturnToDataManager},
     {"OSShutdownSystem", OSShutdownSystem},
     {"OSRestart", OSRestart},
-    {"OSExecl", OSExecl},
 };
 
 }  // namespace

@@ -457,6 +457,7 @@ int main(int argc, char** argv) {
     rt::provide(wiiplay::wpad_replacements());
     rt::provide(wiiplay::nand_replacements());
     rt::provide(wiiplay::nwc24_replacements());
+    rt::provide(wiiplay::exec_replacements());
     rt::provide(wiiplay::mtxtag::replacements());  // the tagged matrix loader: pictures between frames (interp.hpp)
     rt::provide(wiiplay::game().main_program().hooks);  // the game's own (game.hpp)
     wiiplay::init_hardware();
