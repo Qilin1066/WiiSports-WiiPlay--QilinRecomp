@@ -16,6 +16,17 @@
 namespace qilin::host {
 
 namespace {
+const char* g_folder = "qilin-game";
+const char* g_title = "QilinRecomp";
+}  // namespace
+
+void set_app(const char* folder, const char* title) {
+    g_folder = folder;
+    g_title = title;
+}
+const char* app_title() { return g_title; }
+
+namespace {
 std::filesystem::path user_data_base() {
 #if defined(_WIN32)
     // Wide: a narrow getenv gives it in the ANSI code page, which can't hold
@@ -61,7 +72,7 @@ std::filesystem::path user_folder() {
         } else {
             const std::filesystem::path base = user_data_base();
             if (base.empty()) die("can't find a folder for saves: no LOCALAPPDATA, HOME or XDG_DATA_HOME");
-            p = base / "qilin" / "wiiplay";
+            p = base / "qilin" / g_folder;
             const std::filesystem::path before = old_folder();
             if (!before.empty() && std::filesystem::is_directory(before, ec)) {
                 if (std::filesystem::is_empty(before, ec)) {

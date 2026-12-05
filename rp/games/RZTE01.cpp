@@ -1,0 +1,43 @@
+// Wii Sports Resort (USA), disc RZTE01 revision 1: the description the shared
+// runtime reads (game.hpp). Addresses are found by reading the game's own
+// code; docs/runtime.md says how and where to add them.
+#include "game.hpp"
+
+namespace wiiplay::games {
+
+namespace {
+
+constexpr uint8_t kLanguages[] = {1, 3, 4};  // English, French, Spanish
+
+constexpr Program kPrograms[] = {
+    {
+        .name = "main",
+        .dol = "sys/main.dol",
+        .sha256 = "95d273a31ebe1ef50fd1a1b847f75082525db970195126305dc967c119d8890e",
+        // entry 80006310; text1 800071C0 + 6,606,304 B; BSS 806F3E00 + 928,632 B
+    },
+    {
+        // The MotionPlus introduction movie: a program of its own, with its
+        // RELs and HomeButton2 data beside it, that the game hands over to.
+        .name = "mpls_movie",
+        .dol = "files/sys/mpls_movie/player.dol",
+        .sha256 = "",
+        .built = false,
+    },
+};
+
+}  // namespace
+
+const Game wii_sports_resort = {
+    .id = "RZTE01",
+    .revision = 1,
+    .exe = "wiisportsresort",
+    .title = "Wii Sports Resort",
+    .region = "USA",
+    .plan = "data/RZTE01/plan.tsv",
+    .sdk = Sdk::rvl_2009,
+    .languages = kLanguages,
+    .programs = kPrograms,
+};
+
+}  // namespace wiiplay::games

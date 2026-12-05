@@ -18,6 +18,7 @@
 #include <unistd.h>
 #endif
 
+#include "game.hpp"
 #include "os.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/system.hpp"
@@ -49,7 +50,7 @@ void restart_program() {
     // the start). Said before the app closes.
     std::error_code ec;
     const bool restoring = std::filesystem::exists(qilin::host::user_folder() / "restore-save.txt", ec);
-    qilin::host::ios::tell("Wii Play", restoring ? "The save you chose is restored when the game starts again. It closes now: open it "
+    qilin::host::ios::tell(game().title, restoring ? "The save you chose is restored when the game starts again. It closes now: open it "
                                                       "again from the Home Screen."
                                                     : "The game asked to start again. It closes now: open it again from the Home Screen.");
     std::fflush(nullptr);

@@ -1,24 +1,33 @@
 #!/bin/sh
-# Builds Wii Play from your own disc and starts it: Linux (the Raspberry
-# Pi 4 included) and macOS. The Windows counterparts are "Play Wii Play.bat"
-# and "Update Wii Play.bat".
+# Builds one of the games from your own disc and starts it: Linux (the
+# Raspberry Pi 4 included) and macOS. The Windows counterparts are the
+# "Play <game>.bat" files and "Update.bat".
 #
-#   ./rp.sh                    start the game; build it first if it isn't built
-#   ./rp.sh update             get the latest code (git pull), rebuild what changed, start
-#   ./rp.sh build              build (or rebuild what changed) without starting
-#   ./rp.sh --disc <folder>    use this extracted disc (remembered for next time)
+#   ./rp.sh <game>                    start it; build it first if it isn't built
+#   ./rp.sh <game> update             get the latest code (git pull), rebuild what changed, start
+#   ./rp.sh <game> build              build (or rebuild what changed) without starting
+#   ./rp.sh <game> --disc <folder>    use this extracted disc (remembered for next time)
 #
-# The disc folder is the one with sys/ and files/ (Dolphin: right-click the
-# game, Extract Entire Disc). The build is optimised for this machine's own
-# CPU (QILIN_NATIVE) and runs as many compiles at once as the memory allows
-# (about 1.5 GB each: a 4 GB Pi 4 runs two), so the first build takes 10 to
-# 20 minutes on a desktop and about an hour on a Pi 4.
+# <game> is sports (Wii Sports, RSPE01), play (Wii Play, RHAE01) or resort
+# (Wii Sports Resort, RZTE01): USA discs, revision 1. The disc folder is the
+# one with sys/ and files/ (Dolphin: right-click the game, Extract Entire
+# Disc). The build is optimised for this machine's own CPU (QILIN_NATIVE) and
+# runs as many compiles at once as the memory allows (about 1.5 GB each: a 4 GB
+# Pi 4 runs two), so a first build takes 10 to 20 minutes on a desktop and
+# about an hour on a Pi 4.
 set -eu
 root=$(cd "$(dirname "$0")" && pwd)
 build="$root/build-game"
-disc_file="$build/disc-folder.txt"
 mode=play
 disc=""
+case "${1:-}" in
+    sports|wiisports) exe_name=wiisports; title="Wii Sports"; dol_variable=QILIN_SPORTS_DOL ;;
+    play|wiiplay) exe_name=wiiplay; title="Wii Play"; dol_variable=QILIN_PLAY_DOL ;;
+    resort|wiisportsresort) exe_name=wiisportsresort; title="Wii Sports Resort"; dol_variable=QILIN_RESORT_DOL ;;
+    -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "which game? ./rp.sh sports|play|resort [update|build] [--disc <folder>] (see ./rp.sh --help)" >&2; exit 2 ;;
+esac
+shift
 while [ $# -gt 0 ]; do
     case "$1" in
         update) mode=update ;;
@@ -31,16 +40,17 @@ while [ $# -gt 0 ]; do
     shift
 done
 stop() { printf '\nStopped: %s\n' "$1" >&2; exit 1; }
+disc_file="$build/disc-$exe_name.txt"
 
 # The disc: given, or the one used last.
 if [ -z "$disc" ] && [ -f "$disc_file" ]; then disc=$(cat "$disc_file"); fi
-[ -n "$disc" ] || stop "which disc? Run ./rp.sh --disc <the extracted disc's folder> (the one with sys/ and files/)"
+[ -n "$disc" ] || stop "which disc? Run ./rp.sh $exe_name --disc <the extracted disc's folder> (the one with sys/ and files/)"
 disc=$(cd "$disc" 2>/dev/null && pwd) || stop "the disc folder isn't there"
 [ -d "$disc/files" ] || stop "$disc has no files folder: extract the whole disc"
 [ -f "$disc/sys/fst.bin" ] || stop "$disc has no sys/fst.bin: extract the whole disc"
 [ -f "$disc/sys/main.dol" ] || stop "$disc has no sys/main.dol: extract the whole disc (Dolphin: Extract Entire Disc)"
 
-exe="$build/wiiplay"
+exe="$build/$exe_name"
 if [ "$mode" = play ] && [ -x "$exe" ] && [ -f "$disc_file" ] && [ "$(cat "$disc_file")" = "$disc" ]; then
     exec "$exe" "$disc"
 fi
@@ -96,10 +106,10 @@ if [ -r /proc/meminfo ]; then
 fi
 
 mkdir -p "$build"
-echo "Building Wii Play with $CXX, $jobs at a time (the first build lifts the whole game to C++)."
-cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release -DQILIN_NATIVE=ON -DQILIN_GAME_DOL="$disc/sys/main.dol" >/dev/null ||
+echo "Building $title with $CXX, $jobs at a time (the first build lifts the whole game to C++)."
+cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release -DQILIN_NATIVE=ON "-D$dol_variable=$disc/sys/main.dol" >/dev/null ||
     stop "CMake couldn't configure the build (its messages are above)"
-cmake --build "$build" --target wiiplay --parallel "$jobs" || stop "the build failed (its messages are above)"
+cmake --build "$build" --target "$exe_name" --parallel "$jobs" || stop "the build failed (its messages are above)"
 # Remember only a successfully built disc. A failed change of disc must not
 # make the fast path launch the old executable against the new disc next time.
 printf '%s' "$disc" > "$disc_file.tmp"

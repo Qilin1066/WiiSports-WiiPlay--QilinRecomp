@@ -15,6 +15,7 @@
 #include <system_error>
 #include <vector>
 
+#include "game.hpp"
 #include "interp.hpp"
 #include "os.hpp"
 #include "save_history.hpp"
@@ -389,9 +390,10 @@ void Menu::finish_capture() {
     for (size_t i = 0; i < frames_.size(); ++i)
         tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", frames_[i].data(), frames_[i].size());
     const std::string settings = settings_text(s_);
-    tar.add(name + "/wiiplay.ini", settings.data(), settings.size());
-    tar.add_file(name + "/wiiplay.log", folder_ / "wiiplay.log");  // (main.cpp; on iPadOS too, host/src/ios.cpp)
-    std::string info = std::string("Wii Play QilinRecomp ") + RP_VERSION + "\n";
+    const std::string exe = game().exe;
+    tar.add(name + "/" + exe + ".ini", settings.data(), settings.size());
+    tar.add_file(name + "/" + exe + ".log", folder_ / (exe + ".log"));  // (main.cpp; on iPadOS too, host/src/ios.cpp)
+    std::string info = std::string(game().title) + " QilinRecomp " + RP_VERSION + "\n";
     info += "graphics device: " + display_.device_name() + "\n";
     info += "internal resolution: " + std::to_string(running_scale_) + "x\n";
     const host::FrameTimes::Summary ft = display_.frame_times().summary();
@@ -473,7 +475,7 @@ void Menu::draw_menu() {
     ImGui::SetNextWindowSize(size);
     ImGui::SetNextWindowBgAlpha(0.88f);
     ImGui::Begin("Settings", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
-    ImGui::TextUnformatted("Wii Play - settings (the game is paused)");
+    ImGui::Text("%s - settings (the game is paused)", game().title);
     // Close and Quit, top right on every page (Quit was at the bottom of the Game page, easy to miss).
     const ImGuiStyle& st = ImGui::GetStyle();
     const float buttons = ImGui::CalcTextSize("Close (Esc)").x + ImGui::CalcTextSize("Quit the game").x + 4 * st.FramePadding.x + st.ItemSpacing.x;
@@ -652,7 +654,7 @@ void Menu::display_page() {
 
     ImGui::SeparatorText("Picture");
     {
-        // The picture's shape: a fight widened to it (enhance.hpp), as Mario Kart's menu has it.
+        // The picture's shape: a 3D scene widened to it (enhance.hpp), as Mario Kart's menu has it.
         struct Shape {
             unsigned w, h;
             bool automatic;
@@ -674,7 +676,7 @@ void Menu::display_page() {
         static constexpr const char* kHud[] = {"At the screen's edges", "In the middle (as on the console's shape)", "Stretched (as the game draws it)"};
         int hud = int(s_.hud);
         if (ImGui::Combo("HUD (wider than the console's)", &hud, kHud, 3)) s_.hud = Hud(hud);
-        ImGui::TextDisabled("(wider: more at the sides of the 3D; flat screens keep the console's shape; any width:height in wiiplay.ini)");
+        ImGui::TextDisabled("(wider: more at the sides of the 3D; flat screens keep the console's shape; any width:height in the settings file)");
     }
     int mode = int(s_.scaling);
     ImGui::RadioButton("Whole multiples (sharpest)", &mode, int(host::Scaling::integer));
@@ -806,10 +808,10 @@ void Menu::game_page() {
     }
     if (!restore_note_.empty()) ImGui::TextWrapped("%s", restore_note_.c_str());
     ImGui::SeparatorText("The Wii's own settings (read the next time the game starts)");
-    const int lang = std::clamp(int(s_.language), 1, 5);  // the PAL disc's languages
+    const int lang = std::clamp(int(s_.language), 1, 5);  // (the disc's own: game.hpp)
     if (ImGui::BeginCombo("Language", kLanguages[lang])) {
-        for (int i = 1; i <= 5; ++i)
-            if (ImGui::Selectable(kLanguages[i], i == lang)) s_.language = unsigned(i);
+        for (const uint8_t i : game().languages)
+            if (i >= 1 && i <= 5 && ImGui::Selectable(kLanguages[i], i == lang)) s_.language = i;
         ImGui::EndCombo();
     }
     ImGui::Checkbox("Widescreen (16:9; off: 4:3)", &s_.widescreen);
@@ -818,8 +820,8 @@ void Menu::game_page() {
     if (ImGui::Combo("Sound", &sound, kSound, 2)) s_.sound = unsigned(sound);
 
     ImGui::SeparatorText("About");
-    ImGui::TextWrapped("Wii Play QilinRecomp %s: a static recompilation, the game's own code compiled for this computer.",
-                       RP_VERSION);
+    ImGui::TextWrapped("%s QilinRecomp %s: a static recompilation, the game's own code compiled for this computer.",
+                       game().title, RP_VERSION);
     ImGui::TextWrapped("Graphics: Vulkan. Window, sound and input: SDL3 (zlib). Menu: Dear ImGui (MIT).");
     ImGui::TextWrapped("Settings file: %s", qilin::utf8_path(settings_file(folder_)).c_str());
     ImGui::TextWrapped("Saves and the pipeline cache: %s", qilin::utf8_path(folder_).c_str());
