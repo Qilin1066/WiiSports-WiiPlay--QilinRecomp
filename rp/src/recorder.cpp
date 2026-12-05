@@ -939,7 +939,7 @@ void state_changed() { g_dirty = true, g_parts = kPartAll; }
 void matrix_loaded(uint32_t address, const uint32_t* words, uint32_t tag, const float* view, uint32_t id, uint8_t context) {
     Frame& f = *g_frame;
     if (view) {
-        // The frame's views, each once: a handful (the fight's camera, and whatever else is drawn under).
+        // The frame's views, each once: a handful (the scene's camera, and whatever else is drawn under).
         uint16_t found = kNoView;
         if (g_view != kNoView && std::memcmp(f.views[g_view].m, view, 48) == 0) found = g_view;
         for (size_t i = 0; found == kNoView && i < f.views.size(); ++i)

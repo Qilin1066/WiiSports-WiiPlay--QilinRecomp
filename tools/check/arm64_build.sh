@@ -3,7 +3,7 @@
 # Cortex-A72) on an x86-64 Linux machine, the code lifted from the disc
 # included when a main.dol is given, and runs the unit tests under qemu:
 #
-#   tools/check/arm64_build.sh [<extracted disc>/sys/main.dol] [build folder]
+#   tools/check/arm64_build.sh [<extracted Wii Play disc>/sys/main.dol] [build folder]
 #
 # Needs g++-14-aarch64-linux-gnu and qemu-user (Debian/Ubuntu:
 # apt install g++-14-aarch64-linux-gnu qemu-user). The lifter itself runs
@@ -21,7 +21,7 @@ if [ -d "$deps/sdl3-src" ]; then
 fi
 [ -n "${IMGUI_DIR:-}" ] && fetched="$fetched -DFETCHCONTENT_SOURCE_DIR_IMGUI=$IMGUI_DIR"
 game=""
-[ -n "$dol" ] && game="-DQILIN_GAME_DOL=$dol"
+[ -n "$dol" ] && game="-DQILIN_PLAY_DOL=$dol"
 # shellcheck disable=SC2086
 cmake -S . -B "$out" -G Ninja -DCMAKE_TOOLCHAIN_FILE=tools/pi/aarch64-cross.cmake -DCMAKE_BUILD_TYPE=Release -DQILIN_WERROR=ON \
       -DSDL_UNIX_CONSOLE_BUILD=ON -DSDL_WAYLAND=OFF -DSDL_X11=OFF -DSDL_KMSDRM=OFF -DSDL_PIPEWIRE=OFF -DSDL_PULSEAUDIO=OFF \
@@ -30,6 +30,6 @@ cmake --build "$out" --parallel
 # The tests that need no GPU, window or disc, under qemu (not the restart
 # test: it runs itself again, as an ARM program, which only works with qemu
 # registered with the kernel's binfmt_misc).
-ctest --test-dir "$out" --output-on-failure -R "qilin_tests|qilin_frame_times_test|wiiplay_threads_test|wiiplay_settings_test" \
-      -E wiiplay_threads_test_restart
+ctest --test-dir "$out" --output-on-failure -R "qilin_tests|qilin_frame_times_test|rp_threads_test|rp_settings_test" \
+      -E rp_threads_test_restart
 echo "ARM64 (Cortex-A72) build: ok ($out)"

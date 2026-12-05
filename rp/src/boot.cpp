@@ -1,14 +1,15 @@
 // Booting the game: main.dol into MEM1, the boot information the disc loader
 // leaves in low memory, then what __start does, natively (the plan replaces
-// the start-up code: docs/code-analysis.md).
+// the start-up code: docs/code-analysis.md). Which game, and where its
+// start-up code is, come from its description (game.hpp).
 #include "qilin/rt/report.hpp"
 #include "boot.hpp"
 
 #include <cstdio>
 #include <vector>
 
-#include "build.hpp"
 #include "dol.hpp"
+#include "game.hpp"
 #include "os.hpp"
 #include "threads.hpp"
 #include "qilin/path.hpp"
@@ -51,7 +52,7 @@ void write_boot_info(std::span<const uint8_t> disc_header) {
     rt::poke32(0x800000F4u, 0);            // BI2: none (no debugger, no arguments)
     rt::poke32(0x800000F8u, 0x0E7BE2C0u);  // bus clock, 243 MHz
     rt::poke32(0x800000FCu, 0x2B73A840u);  // CPU clock, 729 MHz
-    rt::poke32(0x800000CCu, 1);            // video: PAL (the IPL's VI set-up)
+    rt::poke32(0x800000CCu, 0);            // video: NTSC (the IPL's VI set-up; the games are USA discs)
     rt::poke32(0x800030D8u, 0xFFFFFFFFu);
     rt::poke16(0x800030E0u, 0);            // PADInit
     rt::poke16(0x800030E6u, 0x8201);
@@ -82,32 +83,36 @@ void write_boot_info(std::span<const uint8_t> disc_header) {
 }  // namespace
 
 void load_game(const std::filesystem::path& folder) {
+    const Game& g = game();
+    const Program& program = g.main_program();
     set_game_folder(folder);
-    const auto dol_path = folder / "sys" / "main.dol";
+    const auto dol_path = folder / program.dol;
     auto dol = qilin::Dol::load(dol_path);
     if (!dol) rt::fatal(nullptr, "%s: %s", qilin::utf8_path(dol_path).c_str(), dol.error().c_str());
-    const qilin::KnownBuild* known = qilin::known_build(dol->sha256);
-    if (!known || known->disc_id != "R7PP01")
-        rt::fatal(nullptr, "%s isn't the supported build (Wii Play PAL Rev 1, R7PP01): SHA-256 %s",
-                  qilin::utf8_path(dol_path).c_str(), dol->sha256.c_str());
+    if (dol->sha256 != program.sha256)
+        rt::fatal(nullptr, "%s isn't the supported build (%s, %s, %s revision %u): SHA-256 %s", qilin::utf8_path(dol_path).c_str(), g.title,
+                  g.region, g.id, unsigned(g.revision), dol->sha256.c_str());
     // The image covers every section and the BSS; bytes outside the sections are zero.
     std::memcpy(rt::guest_ptr(dol->base()), dol->image().data(), dol->image().size());
 
     const std::vector<uint8_t> boot = read_file(folder / "sys" / "boot.bin");
-    if (boot.size() < 0x20 || std::memcmp(boot.data(), "R7PP01", 6) != 0)
-        rt::fatal(nullptr, "%s isn't Wii Play's PAL disc header", qilin::utf8_path(folder / "sys" / "boot.bin").c_str());
+    if (boot.size() < 0x20 || std::memcmp(boot.data(), g.id, 6) != 0)
+        rt::fatal(nullptr, "%s isn't %s's disc header (%s)", qilin::utf8_path(folder / "sys" / "boot.bin").c_str(), g.title, g.id);
     write_boot_info(std::span(boot).first(0x20));
 }
 
 [[noreturn]] void start_game() {
-    namespace b = build;
+    const BootAddresses& b = game().main_program().boot;
+    if (!b.known() || !b.db_init || !b.os_init)
+        rt::fatal(nullptr, "%s: the start-up addresses of main.dol aren't in the game's description yet (rp/games/%s.cpp, BootAddresses)",
+                  game().title, game().id);
     rt::Cpu c = rt::new_cpu();
     rt::set_thread_cpu(&c);  // for a crash report's call stack
     init_threads(c);
     // __init_registers: the stack and the two small-data bases.
-    c.r[1] = b::kStackTop;
-    c.r[2] = b::kSdaBase2;
-    c.r[13] = b::kSdaBase;
+    c.r[1] = b.stack_top;
+    c.r[2] = b.sda2_base;
+    c.r[13] = b.sda_base;
     // __init_hardware (FP on, paired singles on, FPRs and caches cleared) has
     // nothing left to do: the Cpu starts zeroed, with both on.
     // The outermost frame: a back chain and LR of -1 end the stack.
@@ -116,22 +121,22 @@ void load_game(const std::filesystem::path& folder) {
     rt::poke32(c.r[1] + 4, 0xFFFFFFFFu);
     // __init_data: copy each ROM section to its address (none moves in a DOL),
     // zero each BSS range.
-    for (uint32_t e = b::kRomCopyInfo; rt::peek32(e + 8) != 0; e += 12) {
+    for (uint32_t e = b.rom_copy_info; rt::peek32(e + 8) != 0; e += 12) {
         const uint32_t rom = rt::peek32(e), to = rt::peek32(e + 4), size = rt::peek32(e + 8);
         if (rom != to) std::memmove(rt::guest_ptr(to), rt::guest_ptr(rom), size);
     }
-    for (uint32_t e = b::kBssInitInfo; rt::peek32(e + 4) != 0; e += 8)
+    for (uint32_t e = b.bss_init_info; rt::peek32(e + 4) != 0; e += 8)
         std::memset(rt::guest_ptr(rt::peek32(e)), 0, rt::peek32(e + 4));
     rt::poke32(0x80000044u, 0);  // the debugger's exception mask
     // DBInit, OSInit: native (os.cpp). No debugger, so no MetroTRK.
-    rt::call(c, 0x801E17F8u);  // DBInit
-    rt::call(c, 0x801FF230u);  // OSInit
+    rt::call(c, b.db_init);
+    rt::call(c, b.os_init);
     // __check_pad3 resets when the buttons that ask for it are held at boot: none are.
-    rt::call(c, b::kInitUser);  // static constructors
-    c.r[3] = 0;                 // argc
-    c.r[4] = 0;                 // argv
-    rt::call(c, b::kMain);
-    rt::call(c, b::kExit);  // exit(main's result)
+    rt::call(c, b.init_user);  // static constructors
+    c.r[3] = 0;                // argc
+    c.r[4] = 0;                // argv
+    rt::call(c, b.main);
+    rt::call(c, b.exit);  // exit(main's result)
     rt::fatal(&c, "exit returned");
 }
 

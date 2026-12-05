@@ -4,7 +4,8 @@
 The renderer remembers every pipeline the game used in pipelines.keys (beside
 the settings) and compiles them all as the game starts. The seed is the same
 records built into the game, so a first run starts with the ones seen while
-making this build. It holds no game data beyond GX register values.
+making this build. One seed serves all three games' programs; it holds no game data beyond
+GX register values.
 
   make_pipeline_seed.py <out.inc> <pipelines.keys>...
 

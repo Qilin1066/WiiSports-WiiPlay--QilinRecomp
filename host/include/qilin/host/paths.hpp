@@ -7,8 +7,15 @@
 
 namespace qilin::host {
 
+// The game this program is (one project builds several): the name of its
+// data folder ("wiiplay") and what the system calls it ("Wii Play": the sound
+// mixer, the window's application name). Set first thing in main, before
+// user_folder() is asked.
+void set_app(const char* folder, const char* title);
+const char* app_title();
+
 // The game's data folder, as the other Qilin recomps keep theirs:
-// qilin/wiiplay in the platform's per-user application data (Windows:
+// qilin/<folder> (set_app) in the platform's per-user application data (Windows:
 // %LOCALAPPDATA%; macOS: ~/Library/Application Support; iPadOS and iOS: the
 // app's Documents, which the Files app shows; elsewhere $XDG_DATA_HOME or
 // ~/.local/share), or RP_SAVE_DIR if set. Created

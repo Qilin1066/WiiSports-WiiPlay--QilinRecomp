@@ -10,7 +10,7 @@ import unittest
 
 class LauncherTest(unittest.TestCase):
     def test_disc_change_is_committed_only_after_success(self):
-        with tempfile.TemporaryDirectory(prefix="wiiplay launcher ") as tmp:
+        with tempfile.TemporaryDirectory(prefix="rp launcher ") as tmp:
             root = Path(tmp)
             shutil.copyfile(Path(__file__).resolve().parents[2] / "rp.sh", root / "rp.sh")
             tools = root / "tools"
@@ -37,12 +37,12 @@ if "--build" in sys.argv:
                 (disc / "sys" / "main.dol").touch()
                 (disc / "sys" / "fst.bin").touch()
             def run(*args, fail=False):
-                return subprocess.run(["sh", str(root / "rp.sh"), *map(str, args)],
+                return subprocess.run(["sh", str(root / "rp.sh"), "play", *map(str, args)],
                                       env=dict(env, FAIL_CMAKE="1") if fail else env,
                                       capture_output=True, text=True, timeout=15)
             result = run("build", "--disc", discs[0])
             self.assertEqual(result.returncode, 0, result.stderr)
-            record = root / "build-game" / "disc-folder.txt"
+            record = root / "build-game" / "disc-wiiplay.txt"
             self.assertEqual(record.read_text(), str(discs[0]))
             result = run("build", "--disc", discs[1], fail=True)
             self.assertNotEqual(result.returncode, 0)

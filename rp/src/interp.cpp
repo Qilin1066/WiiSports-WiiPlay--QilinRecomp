@@ -1,5 +1,5 @@
 // Pictures between two frames (interp.hpp): the pairing and the maths. Mario
-// Kart's interp.cpp, with the frame's states as one array (Wii Play's recorder
+// Kart's interp.cpp, with the frame's states as one array (this recorder
 // keeps them whole) and the game's 60 Hz tick.
 //
 // Matrices are three rows of four (GX's Mtx), a point's rotation and scale in
@@ -587,7 +587,7 @@ void Blender::states(const gx::Frame& cur, float phase, gx::State* out) {
 namespace {
 std::atomic<uint8_t> g_rate{uint8_t(FrameRate::original)};
 std::atomic<double> g_display_hz{0.0};
-constexpr double kTickNs = 1e9 / 60.0;  // the game's tick: the retrace's 60 a second (EuRGB60, vi.cpp)
+constexpr double kTickNs = 1e9 / 60.0;  // the game's tick: the retrace's 60 a second (NTSC, vi.cpp)
 }  // namespace
 
 bool supported() { return mtxtag::installed(); }

@@ -12,7 +12,7 @@ if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 10.15 CACHE STRING "oldest macOS the runtime runs on")
 endif()
 # The single source of the version number (see CHANGELOG.md for the scheme).
-project(WiiPlayQilinRecomp VERSION 0.24.0 LANGUAGES C CXX)
+project(WiiSportsWiiPlayQilinRecomp VERSION 0.1.0 LANGUAGES C CXX)
 
 # ---- Language: C++23 everywhere (recompiler, runtime, generated code) ----
 set(CMAKE_CXX_STANDARD 23)
@@ -281,39 +281,39 @@ if(QILIN_HOST)
     set_tests_properties(qilin_padtest PROPERTIES SKIP_RETURN_CODE 77)
     # The game's renderer end to end, without the game: GX register writes through
     # the recorder and renderer, the frame read back (skipped without Vulkan 1.3).
-    add_executable(wiiplay_render_test rp/tests/render_test.cpp rp/src/recorder.cpp rp/src/hud.cpp rp/src/texture.cpp
+    add_executable(rp_render_test rp/tests/render_test.cpp rp/src/recorder.cpp rp/src/hud.cpp rp/src/texture.cpp
                    rp/src/renderer.cpp rp/src/interp.cpp rp/src/priority.cpp)
-    target_include_directories(wiiplay_render_test PRIVATE rp/src)
-    target_link_libraries(wiiplay_render_test PRIVATE qilin_host qilin_rt qilin_warnings)
-    qilin_tool(wiiplay_render_test)
+    target_include_directories(rp_render_test PRIVATE rp/src)
+    target_link_libraries(rp_render_test PRIVATE qilin_host qilin_rt qilin_warnings)
+    qilin_tool(rp_render_test)
     if(NOT MSVC)  # Vulkan structures written {sType}, as in the host layer
         set_source_files_properties(rp/tests/render_test.cpp rp/src/renderer.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
     endif()
-    add_test(NAME wiiplay_render_test COMMAND wiiplay_render_test)
+    add_test(NAME rp_render_test COMMAND rp_render_test)
     # (25 minutes each: under ASan with lavapipe, CI's sanitizer job, they take many times a plain run.)
-    set_tests_properties(wiiplay_render_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500)
+    set_tests_properties(rp_render_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500)
     # The same checks on each pixel shader path: the ubershader alone, and
     # every draw specialised to its shape (compiled as it's needed).
-    add_test(NAME wiiplay_render_test_ubershader COMMAND wiiplay_render_test)
-    set_tests_properties(wiiplay_render_test_ubershader PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500 ENVIRONMENT "RP_UBERSHADER=1")
-    add_test(NAME wiiplay_render_test_specialized COMMAND wiiplay_render_test)
-    set_tests_properties(wiiplay_render_test_specialized PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500 ENVIRONMENT "RP_SPECIALIZE_SYNC=1")
+    add_test(NAME rp_render_test_ubershader COMMAND rp_render_test)
+    set_tests_properties(rp_render_test_ubershader PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500 ENVIRONMENT "RP_UBERSHADER=1")
+    add_test(NAME rp_render_test_specialized COMMAND rp_render_test)
+    set_tests_properties(rp_render_test_specialized PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500 ENVIRONMENT "RP_SPECIALIZE_SYNC=1")
     # And with every vertex in the full layout (the compact one is the default).
-    add_test(NAME wiiplay_render_test_full_vertices COMMAND wiiplay_render_test)
-    set_tests_properties(wiiplay_render_test_full_vertices PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500 ENVIRONMENT "RP_FULL_VERTICES=1")
-    add_test(NAME wiiplay_pack_test COMMAND wiiplay_render_test --pack-test)  # (texture packs: names, PNG files, dumps, replacements; no GPU)
-    set_tests_properties(wiiplay_pack_test PROPERTIES TIMEOUT 60)
+    add_test(NAME rp_render_test_full_vertices COMMAND rp_render_test)
+    set_tests_properties(rp_render_test_full_vertices PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500 ENVIRONMENT "RP_FULL_VERTICES=1")
+    add_test(NAME rp_pack_test COMMAND rp_render_test --pack-test)  # (texture packs: names, PNG files, dumps, replacements; no GPU)
+    set_tests_properties(rp_pack_test PROPERTIES TIMEOUT 60)
 
     # More environment for the tests that open a Vulkan device (VAR=value;...): CI's LeakSanitizer
     # run preloads the driver, so the loader's dlclose at vkDestroyInstance doesn't unmap it before
     # the leak check, which then can't name (or suppress) what the driver keeps.
     set(QILIN_GRAPHICS_TEST_ENV "" CACHE STRING "Extra environment for the tests that draw (VAR=value;...)")
     if(QILIN_GRAPHICS_TEST_ENV)
-        set_property(TEST qilin_vktest qilin_padtest wiiplay_render_test wiiplay_render_test_ubershader
-                     wiiplay_render_test_specialized wiiplay_render_test_full_vertices APPEND PROPERTY ENVIRONMENT ${QILIN_GRAPHICS_TEST_ENV})
+        set_property(TEST qilin_vktest qilin_padtest rp_render_test rp_render_test_ubershader
+                     rp_render_test_specialized rp_render_test_full_vertices APPEND PROPERTY ENVIRONMENT ${QILIN_GRAPHICS_TEST_ENV})
     endif()
 
-    # The downloads' launcher, `Play Wii Play` (Windows: .exe; macOS: the
+    # The downloads' launcher, `Play <game>` (Windows: .exe; macOS: the
     # app's program), which reads kit/game.txt (tools/player-kit/launcher).
     find_package(Threads REQUIRED)
     qilin_launcher_program(IMGUI_DIR ${imgui_SOURCE_DIR} LIBRARIES qilin_imgui qilin_volk SDL3::SDL3-static Threads::Threads)
@@ -372,52 +372,52 @@ add_test(NAME qilin_frame_times_test COMMAND qilin_frame_times_test)
 
 # The thread model (the game's scheduler and interrupt layer) with guest
 # functions written in C++: no game files needed.
-add_executable(wiiplay_threads_test rp/tests/threads_test.cpp rp/src/threads.cpp rp/src/os.cpp rp/src/restart.cpp rp/src/priority.cpp)
-target_include_directories(wiiplay_threads_test PRIVATE rp/src)
-target_link_libraries(wiiplay_threads_test PRIVATE qilin_rt qilin_warnings)
-qilin_tool(wiiplay_threads_test)
-add_test(NAME wiiplay_threads_test COMMAND wiiplay_threads_test)
-set_tests_properties(wiiplay_threads_test PROPERTIES TIMEOUT 30)
-add_test(NAME wiiplay_threads_test_shutdown COMMAND wiiplay_threads_test)
-set_tests_properties(wiiplay_threads_test_shutdown PROPERTIES TIMEOUT 30 ENVIRONMENT THREADS_TEST_LEAVE=shutdown
+add_executable(rp_threads_test rp/tests/threads_test.cpp rp/src/threads.cpp rp/src/os.cpp rp/src/restart.cpp rp/src/priority.cpp)
+target_include_directories(rp_threads_test PRIVATE rp/src)
+target_link_libraries(rp_threads_test PRIVATE rp_test_game qilin_rt qilin_warnings)
+qilin_tool(rp_threads_test)
+add_test(NAME rp_threads_test COMMAND rp_threads_test)
+set_tests_properties(rp_threads_test PROPERTIES TIMEOUT 30)
+add_test(NAME rp_threads_test_shutdown COMMAND rp_threads_test)
+set_tests_properties(rp_threads_test_shutdown PROPERTIES TIMEOUT 30 ENVIRONMENT THREADS_TEST_LEAVE=shutdown
                      PASS_REGULAR_EXPRESSION "the game chose to power off: closing")
-add_test(NAME wiiplay_threads_test_restart COMMAND wiiplay_threads_test)
-set_tests_properties(wiiplay_threads_test_restart PROPERTIES TIMEOUT 30 ENVIRONMENT THREADS_TEST_LEAVE=restart
+add_test(NAME rp_threads_test_restart COMMAND rp_threads_test)
+set_tests_properties(rp_threads_test_restart PROPERTIES TIMEOUT 30 ENVIRONMENT THREADS_TEST_LEAVE=restart
                      PASS_REGULAR_EXPRESSION "OSRestart started the program again(.|\n)*all passed")
 
 # The guest's clock: pauses and host stops (sleep, a debugger) left out of the time base.
-add_executable(wiiplay_guest_clock_test rp/tests/guest_clock_test.cpp)
-target_include_directories(wiiplay_guest_clock_test PRIVATE rp/src)
-target_link_libraries(wiiplay_guest_clock_test PRIVATE qilin_warnings)
-qilin_tool(wiiplay_guest_clock_test)
-add_test(NAME wiiplay_guest_clock_test COMMAND wiiplay_guest_clock_test)
-set_tests_properties(wiiplay_guest_clock_test PROPERTIES TIMEOUT 30)
+add_executable(rp_guest_clock_test rp/tests/guest_clock_test.cpp)
+target_include_directories(rp_guest_clock_test PRIVATE rp/src)
+target_link_libraries(rp_guest_clock_test PRIVATE qilin_warnings)
+qilin_tool(rp_guest_clock_test)
+add_test(NAME rp_guest_clock_test COMMAND rp_guest_clock_test)
+set_tests_properties(rp_guest_clock_test PROPERTIES TIMEOUT 30)
 
 # The settings file's reader and writer.
-add_executable(wiiplay_settings_test rp/tests/settings_test.cpp rp/src/settings.cpp)
-target_include_directories(wiiplay_settings_test PRIVATE rp/src host/include)
-target_link_libraries(wiiplay_settings_test PRIVATE qilin_rt qilin_warnings)
-qilin_tool(wiiplay_settings_test)
-add_test(NAME wiiplay_settings_test COMMAND wiiplay_settings_test)
+add_executable(rp_settings_test rp/tests/settings_test.cpp rp/src/settings.cpp)
+target_include_directories(rp_settings_test PRIVATE rp/src host/include)
+target_link_libraries(rp_settings_test PRIVATE rp_test_game qilin_rt qilin_warnings)
+qilin_tool(rp_settings_test)
+add_test(NAME rp_settings_test COMMAND rp_settings_test)
 
 # The wider picture without the game (hud.cpp, enhance.cpp): frames recorded through the real
 # recorder from GX register writes, unwidened and widened, their cameras and flat parts compared.
 # (The recorder's texture packs read and write PNG files through the host layer.)
 if(TARGET qilin_host)
-    add_executable(wiiplay_enhance_test rp/tests/enhance_test.cpp rp/src/recorder.cpp rp/src/hud.cpp
+    add_executable(rp_enhance_test rp/tests/enhance_test.cpp rp/src/recorder.cpp rp/src/hud.cpp
                    rp/src/enhance.cpp rp/src/texture.cpp rp/src/priority.cpp)
-    target_include_directories(wiiplay_enhance_test PRIVATE rp/src host/include)
-    target_link_libraries(wiiplay_enhance_test PRIVATE qilin_host qilin_rt qilin_warnings)
-    qilin_tool(wiiplay_enhance_test)
-    add_test(NAME wiiplay_enhance_test COMMAND wiiplay_enhance_test)
+    target_include_directories(rp_enhance_test PRIVATE rp/src host/include)
+    target_link_libraries(rp_enhance_test PRIVATE qilin_host qilin_rt qilin_warnings)
+    qilin_tool(rp_enhance_test)
+    add_test(NAME rp_enhance_test COMMAND rp_enhance_test)
 endif()
 # Pictures between frames without a window, GPU or game (interp.cpp): pairing and blending on
 # frames made by hand, with the wider picture's placing (Mario Kart's mkdd_interp_test).
-add_executable(wiiplay_interp_test rp/tests/interp_test.cpp rp/src/interp.cpp rp/src/hud.cpp)
-target_include_directories(wiiplay_interp_test PRIVATE rp/src host/include runtime/include)
-target_link_libraries(wiiplay_interp_test PRIVATE qilin_warnings)
-qilin_tool(wiiplay_interp_test)
-add_test(NAME wiiplay_interp_test COMMAND wiiplay_interp_test)
+add_executable(rp_interp_test rp/tests/interp_test.cpp rp/src/interp.cpp rp/src/hud.cpp)
+target_include_directories(rp_interp_test PRIVATE rp/src host/include runtime/include)
+target_link_libraries(rp_interp_test PRIVATE qilin_warnings)
+qilin_tool(rp_interp_test)
+add_test(NAME rp_interp_test COMMAND rp_interp_test)
 
 # The lifter's differential test: random encodings of every instruction in the
 # slice, lifted at build time, run against an independent reference interpreter.
@@ -478,25 +478,93 @@ if(Python3_FOUND)
              $<TARGET_FILE:qilin_fp_eval> --cases 40000)
 endif()
 
-# The game's runtime: everything in wiiplay but the code lifted from main.dol.
-set(wiiplay_runtime_sources rp/src/save_history.cpp rp/src/main.cpp rp/src/boot.cpp rp/src/os.cpp rp/src/dvd.cpp rp/src/vi.cpp rp/src/threads.cpp rp/src/sc.cpp rp/src/gpu.cpp rp/src/video.cpp rp/src/wpad.cpp rp/src/nand.cpp rp/src/hw.cpp rp/src/dsp.cpp rp/src/ax.cpp rp/src/recorder.cpp rp/src/hud.cpp rp/src/enhance.cpp rp/src/interp.cpp rp/src/mtxtag.cpp rp/src/texture.cpp rp/src/renderer.cpp rp/src/settings.cpp rp/src/restart.cpp rp/src/profile.cpp rp/src/menu.cpp rp/src/priority.cpp)
+# ---- The shared runtime: everything a game's program has but its lifted code ----
+# Compiled once, as the static library rp_runtime: the RP runtime (rp/src) and
+# every game's description (rp/games/<id>.cpp, game.hpp). Each game's program
+# links it with its own lifted code and rp_game_<exe>, the one small file
+# that says which game it is (rp/games/select.cpp, -DRP_GAME=<name>).
+set(rp_runtime_sources rp/src/save_history.cpp rp/src/main.cpp rp/src/boot.cpp rp/src/os.cpp rp/src/dvd.cpp rp/src/vi.cpp
+    rp/src/threads.cpp rp/src/sc.cpp rp/src/gpu.cpp rp/src/video.cpp rp/src/wpad.cpp rp/src/nand.cpp rp/src/hw.cpp rp/src/dsp.cpp
+    rp/src/ax.cpp rp/src/recorder.cpp rp/src/hud.cpp rp/src/enhance.cpp rp/src/interp.cpp rp/src/mtxtag.cpp rp/src/texture.cpp
+    rp/src/renderer.cpp rp/src/settings.cpp rp/src/restart.cpp rp/src/profile.cpp rp/src/menu.cpp rp/src/priority.cpp)
+# The games' descriptions (game.hpp): data only, in the runtime and in the tests.
+set(rp_game_descriptions rp/games/RSPE01.cpp rp/games/RHAE01.cpp rp/games/RZTE01.cpp)
+# The games: program name, the name of its description in wiiplay::games, its
+# disc ID, its title, how many files its lifted code is split into (by its
+# size: Resort's main.dol is about twice the others'), and the cache variable
+# naming the player's main.dol.
+set(rp_games wiisports wiiplay wiisportsresort)
+set(rp_game_wiisports_args wii_sports RSPE01 "Wii Sports" 32 QILIN_SPORTS_DOL)
+set(rp_game_wiiplay_args wii_play RHAE01 "Wii Play" 32 QILIN_PLAY_DOL)
+set(rp_game_wiisportsresort_args wii_sports_resort RZTE01 "Wii Sports Resort" 64 QILIN_RESORT_DOL)
+set(QILIN_SPORTS_DOL "" CACHE FILEPATH "Wii Sports (USA, RSPE01, revision 1) main.dol: builds the wiisports program")
+set(QILIN_PLAY_DOL "" CACHE FILEPATH "Wii Play (USA, RHAE01, revision 1) main.dol: builds the wiiplay program")
+set(QILIN_RESORT_DOL "" CACHE FILEPATH "Wii Sports Resort (USA, RZTE01, revision 1) main.dol: builds the wiisportsresort program")
 
-# ---- The game: built only from the player's own main.dol ----
-# cmake -DQILIN_GAME_DOL=<extracted disc>/sys/main.dol: qilin lift turns it
-# into C++ at build time (into the build tree, never the source tree), with the
-# library plan in data/R7PP01, and the wiiplay executable is built from that.
-set(QILIN_GAME_DOL "" CACHE FILEPATH "Wii Play (PAL, Rev 1) main.dol: builds the wiiplay executable")
-if(QILIN_GAME_DOL)
+# The tests' game: the descriptions, with Wii Play's chosen (settings file names and the like).
+add_library(rp_test_game STATIC ${rp_game_descriptions} rp/games/select.cpp)
+target_include_directories(rp_test_game PUBLIC rp/src)
+target_compile_definitions(rp_test_game PRIVATE RP_GAME=wii_play)
+target_link_libraries(rp_test_game PUBLIC qilin_rt PRIVATE qilin_warnings)
+qilin_tool(rp_test_game)
+
+if(QILIN_HOST)
+    add_library(rp_runtime STATIC ${rp_runtime_sources} ${rp_game_descriptions})
+    target_include_directories(rp_runtime PUBLIC rp/src)
+    target_link_libraries(rp_runtime PUBLIC qilin_rt qilin_dol qilin_host qilin_imgui SDL3::SDL3-static PRIVATE qilin_warnings)
+    target_compile_definitions(rp_runtime PRIVATE RP_VERSION="${PROJECT_VERSION}")
+    if(WIN32)
+        target_link_libraries(rp_runtime PUBLIC winmm)  # timeBeginPeriod (main.cpp)
+    endif()
+    if(MSVC)
+        target_link_options(rp_runtime INTERFACE /STACK:16777216)  # lifted calls nest as deeply as the guest's
+    endif()
+    if(NOT MSVC)  # Vulkan structures written {sType}, as in the host layer
+        set_source_files_properties(rp/src/renderer.cpp rp/src/menu.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
+    endif()
+endif()
+
+# One game: its selector (rp_game_<exe>, always), and, given its main.dol and
+# its library plan (data/<id>/plan.tsv), its program <exe>: qilin lift turns
+# the main.dol into C++ at build time, into the build tree (generated/<exe>),
+# never the source tree. Without a main.dol, <exe>_link_check links the
+# runtime with the selector and empty tables (tools/player-kit/link_check.cpp),
+# so every compiler checks that each game's program is complete.
+#
+# A game with more than one program (Wii Sports Resort's MotionPlus movie,
+# files/sys/mpls_movie/player.dol: game.hpp's Program, `built` false) gets
+# each further program lifted here into a namespace of its own and linked into
+# the same executable, once the runtime can hand over to it.
+function(rp_game exe description id title lift_files dol_variable)
+    add_library(rp_game_${exe} STATIC rp/games/select.cpp)
+    target_include_directories(rp_game_${exe} PRIVATE rp/src runtime/include)
+    target_compile_definitions(rp_game_${exe} PRIVATE RP_GAME=${description})
+    target_link_libraries(rp_game_${exe} PRIVATE qilin_warnings)
+    if(NOT QILIN_HOST)
+        if(${dol_variable})
+            message(FATAL_ERROR "${title} needs the host platform layer: configure with QILIN_HOST=ON")
+        endif()
+        return()
+    endif()
+    set(dol "${${dol_variable}}")
+    set(plan "${CMAKE_CURRENT_SOURCE_DIR}/data/${id}/plan.tsv")
+    if(dol AND NOT EXISTS "${plan}")
+        message(WARNING "${dol_variable} is set but there is no library plan for ${title} (data/${id}/plan.tsv): ${exe} isn't built")
+        set(dol "")
+    endif()
+    if(NOT dol)
+        if(NOT QILIN_IOS)
+            add_executable(${exe}_link_check tools/player-kit/link_check.cpp)
+            target_link_libraries(${exe}_link_check PRIVATE rp_game_${exe} rp_runtime)
+        endif()
+        return()
+    endif()
     if(QILIN_IOS)
         message(FATAL_ERROR "iOS builds make the iOS kit only: the game is linked by its Xcode project (tools/player-kit/ios)")
     endif()
-    if(NOT QILIN_HOST)
-        message(FATAL_ERROR "the game needs the host platform layer: configure with QILIN_HOST=ON")
-    endif()
-    set(QILIN_LIFT_FILES 32)
-    set(gen ${CMAKE_CURRENT_BINARY_DIR}/generated)
+    set(gen ${CMAKE_CURRENT_BINARY_DIR}/generated/${exe})
     set(gen_sources ${gen}/table.cpp ${gen}/replaced.cpp)
-    math(EXPR last "${QILIN_LIFT_FILES} - 1")
+    math(EXPR last "${lift_files} - 1")
     foreach(i RANGE ${last})
         string(LENGTH "${i}" len)
         if(len EQUAL 1)
@@ -508,177 +576,75 @@ if(QILIN_GAME_DOL)
     endforeach()
     add_custom_command(
         OUTPUT ${gen}/functions.hpp ${gen_sources}
-        COMMAND qilin lift ${QILIN_GAME_DOL} -o ${gen} --plan ${CMAKE_CURRENT_SOURCE_DIR}/data/R7PP01/plan.tsv
-                --files ${QILIN_LIFT_FILES}
-        DEPENDS qilin ${QILIN_GAME_DOL} ${CMAKE_CURRENT_SOURCE_DIR}/data/R7PP01/plan.tsv
-        COMMENT "Lifting the game's main.dol to C++")
-    add_executable(wiiplay ${wiiplay_runtime_sources} ${gen_sources})
-    target_include_directories(wiiplay PRIVATE rp/src ${gen})
-    target_link_libraries(wiiplay PRIVATE qilin_rt qilin_dol qilin_host qilin_imgui SDL3::SDL3-static)
-    if(WIN32)
-        target_link_libraries(wiiplay PRIVATE winmm)  # timeBeginPeriod (main.cpp)
-    endif()
-    target_compile_definitions(wiiplay PRIVATE RP_VERSION="${PROJECT_VERSION}")
-    # Our own sources get the warning set; the lifter's output doesn't (unused labels and locals).
-    set_source_files_properties(rp/src/main.cpp rp/src/boot.cpp rp/src/os.cpp rp/src/dvd.cpp rp/src/vi.cpp rp/src/threads.cpp rp/src/sc.cpp rp/src/gpu.cpp rp/src/video.cpp rp/src/wpad.cpp rp/src/nand.cpp rp/src/hw.cpp rp/src/dsp.cpp rp/src/ax.cpp rp/src/recorder.cpp rp/src/hud.cpp rp/src/enhance.cpp rp/src/interp.cpp rp/src/mtxtag.cpp rp/src/texture.cpp rp/src/settings.cpp
-        PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4;/permissive-,-Wall;-Wextra;-Wpedantic;-Wshadow>")
-    # The renderer writes Vulkan structures {sType} with the rest zeroed, as the host layer does.
-    set_source_files_properties(rp/src/renderer.cpp rp/src/menu.cpp
-        PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4;/permissive-,-Wall;-Wextra;-Wpedantic;-Wshadow;-Wno-missing-field-initializers>")
+        COMMAND qilin lift ${dol} -o ${gen} --plan ${plan} --files ${lift_files}
+        DEPENDS qilin ${dol} ${plan}
+        COMMENT "Lifting ${title}'s main.dol to C++"
+        VERBATIM)
+    add_executable(${exe} ${gen_sources})
+    target_include_directories(${exe} PRIVATE ${gen})
+    target_link_libraries(${exe} PRIVATE rp_game_${exe} rp_runtime)
+    # The lifter's output isn't held to our warning set (unused labels and locals).
     if(MSVC)
         set_source_files_properties(${gen_sources} PROPERTIES COMPILE_OPTIONS "/w;/bigobj")
-        # Lifted code calls nest as deeply as the guest's: a large host stack.
-        target_link_options(wiiplay PRIVATE /STACK:16777216)
         # MSBuild compiles one project's files one at a time without this: the lifted files take long
         # (cmake --build --parallel runs projects side by side, not one project's files).
         # Bounded: a lifted file's compiler takes up to about 1 GB, and unbounded /MP with several
         # builds at once ran a 32 GB PC out of memory (Mario Kart's and Simpsons' measurement).
-        set(QILIN_MSVC_MP 6 CACHE STRING "Files of the game MSVC compiles at once (/MP<n>)")
         if(CMAKE_GENERATOR MATCHES "Visual Studio")
-            target_compile_options(wiiplay PRIVATE /MP${QILIN_MSVC_MP})
+            target_compile_options(${exe} PRIVATE /MP${QILIN_MSVC_MP})
         endif()
+    elseif(QILIN_SANITIZE AND NOT QILIN_SANITIZE_LIFTED)
+        set_source_files_properties(${gen_sources} PROPERTIES COMPILE_OPTIONS "-w;-fno-sanitize=all;-g0")
     else()
-        if(QILIN_SANITIZE AND NOT QILIN_SANITIZE_LIFTED)
-            set_source_files_properties(${gen_sources} PROPERTIES COMPILE_OPTIONS "-w;-fno-sanitize=all;-g0")
-        else()
-            set_source_files_properties(${gen_sources} PROPERTIES COMPILE_OPTIONS "-w")
-        endif()
+        set_source_files_properties(${gen_sources} PROPERTIES COMPILE_OPTIONS "-w")
     endif()
-endif()
+    message(STATUS "${title}: ${exe} is built from ${dol}")
+endfunction()
+set(QILIN_MSVC_MP 6 CACHE STRING "Files of a game MSVC compiles at once (/MP<n>)")
+foreach(exe IN LISTS rp_games)
+    rp_game(${exe} ${rp_game_${exe}_args})
+endforeach()
 
-# ---- The player kit: everything wiiplay needs but the code lifted from main.dol ----
-# For the downloads (tools/player-kit), as Toy Commander's: the game's
-# runtime and every library it links (the host layer, SDL3, Dear ImGui,
-# volk) in one archive (kit/lib/libwiiplay_kit.a), the headers the lifted
-# code includes (kit/include), qilin, the library plan (kit/plan.tsv), and
-# kit/build-flags.txt: how the launcher (tools/player-kit/launcher, build.cpp)
+# ---- The player kits: per game, everything its program needs but the code lifted from main.dol ----
+# For the downloads (tools/player-kit, kit.cmake): per game, the shared
+# runtime, the game's selector and every library they link (the host layer,
+# SDL3, Dear ImGui, volk) in one archive, <exe>_kit (kit/<exe>/lib<exe>_kit.a),
+# with qilin, the game's library plan and build-flags.txt: how the launcher
 # compiles and links the code it lifts from the player's own main.dol.
-# Windows: cross-compiled on Linux with llvm-mingw (package.sh). Linux: built
-# with the zig the download bundles, so the archive's libc++ is the one the
-# player's compiles link with (package-linux.sh). macOS: universal, with
-# Apple's clang (package-macos.sh, tools/player-kit/macos.cmake).
-option(QILIN_PLAYER_KIT "Build the player kit (tools/player-kit): the game's runtime as one archive, for the downloads" OFF)
-# What the lifted code is compiled with, in build-flags.txt: as the wiiplay
-# target's (CMake's Release flags, and -ffp-contract=off from above).
+option(QILIN_PLAYER_KIT "Build the player kits (tools/player-kit): each game's runtime as one archive, for the downloads" OFF)
+# What the lifted code is compiled with, in build-flags.txt: as the game
+# programs' (CMake's Release flags, and -ffp-contract=off from above).
 set(QILIN_LIFTED_OPTIONS -ffp-contract=off)
 if(QILIN_PLAYER_KIT)
     if(NOT QILIN_HOST OR NOT TARGET SDL3-static)
         message(FATAL_ERROR "the player kit needs the host layer with SDL3 built statically (QILIN_HOST=ON)")
     endif()
-    add_library(wiiplay_kit_main STATIC ${wiiplay_runtime_sources})
-    target_include_directories(wiiplay_kit_main PRIVATE rp/src)
-    target_link_libraries(wiiplay_kit_main PRIVATE qilin_rt qilin_dol qilin_host qilin_imgui SDL3::SDL3-static qilin_warnings)
-    target_compile_definitions(wiiplay_kit_main PRIVATE RP_VERSION="${PROJECT_VERSION}")
-    if(NOT MSVC)  # Vulkan structures written {sType}, as in the host layer
-        set_source_files_properties(rp/src/renderer.cpp rp/src/menu.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
-    endif()
-    set(kit_libraries wiiplay_kit_main qilin_rt qilin_dol qilin_host qilin_imgui qilin_volk SDL3-static)
-    set(kit_archive "${CMAKE_BINARY_DIR}/kit/libwiiplay_kit.a")
-    string(JOIN " " lifted_text ${QILIN_LIFTED_OPTIONS})
-    if(QILIN_IOS)
-        qilin_player_kit_ios()  # tools/player-kit/ios.cmake: lib/libwiiplay_ios_kit.a, MoltenVK in it
-    elseif(APPLE)
-        qilin_player_kit_macos()  # tools/player-kit/macos.cmake
-    else()
-        set(mri "CREATE ${kit_archive}\n")
-        foreach(library IN LISTS kit_libraries)
-            string(APPEND mri "ADDLIB $<TARGET_FILE:${library}>\n")
-        endforeach()
-        string(APPEND mri "SAVE\nEND\n")
-        file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/kit/wiiplay_kit.mri" CONTENT "${mri}")
-        add_custom_command(OUTPUT "${kit_archive}"
-            COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/kit"
-            COMMAND "${CMAKE_COMMAND}" "-DAR=${CMAKE_AR}" "-DMRI=${CMAKE_BINARY_DIR}/kit/wiiplay_kit.mri" "-DOUT=${kit_archive}"
-                    -P "${CMAKE_SOURCE_DIR}/tools/player-kit/merge.cmake"
-            DEPENDS ${kit_libraries} "${CMAKE_BINARY_DIR}/kit/wiiplay_kit.mri"
-            COMMENT "Merging the player kit's libraries" VERBATIM)
-        add_custom_target(wiiplay_kit ALL DEPENDS "${kit_archive}")
-        if(WIN32)
-            # The system libraries SDL3 and the runtime need (MinGW names).
-            # Lifted calls nest as deeply as the guest's: a 16 MB main stack,
-            # as MSVC's /STACK.
-            set(kit_system_libraries -lm -lkernel32 -luser32 -lgdi32 -lwinmm -limm32 -lole32 -loleaut32 -lversion -luuid -ladvapi32
-                -lsetupapi -lshell32 -ldinput8 -lwinspool -lcomdlg32)
-            set(kit_ldflags "-static -O2 -Wl,--stack,16777216")
-            set(kit_icon " $kit/lib/icon.o")
-            set(kit_native "")  # the launcher's default, -march=native (FMA for the Wii's fused multiply-adds)
-        elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-            # SDL3 loads X11, Wayland, the sound servers and Vulkan at run
-            # time: the game links only glibc's own libraries (and zig's libc++).
-            # Lifted calls nest deeply: the main thread's stack is the
-            # system's (8 MB by default), as the wiiplay target's.
-            set(kit_system_libraries -lm -ldl -lpthread -lrt)
-            set(kit_ldflags "-O2")
-            set(kit_icon "")
-            # For the player's processor: x86-64's -march, ARM's -mcpu.
-            if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
-                set(kit_native "native = -mcpu=native\n")
-            else()
-                set(kit_native "native = -march=native\n")
-            endif()
-        else()
-            message(FATAL_ERROR "no player kit for ${CMAKE_SYSTEM_NAME} yet")
-        endif()
-        string(JOIN " " kit_system_text ${kit_system_libraries})
-        # Read by the launcher (tools/player-kit/launcher/build.cpp): `name = value`
-        # lines, $kit the kit's folder.
-        file(WRITE "${CMAKE_BINARY_DIR}/kit/build-flags.txt"
-            "# Written by CMake for the player kit (QILIN_PLAYER_KIT).\n"
-            "cxxflags = -O2 -DNDEBUG -std=c++23 -w ${lifted_text} -I$kit/include\n"
-            "${kit_native}"
-            "ldflags = ${kit_ldflags}\n"
-            "libs = $kit/lib/libwiiplay_kit.a${kit_icon} ${kit_system_text}\n")
-        # Linked with stand-ins for the lifted code: the kit is complete.
-        add_executable(wiiplay_kit_link_check tools/player-kit/link_check.cpp)
-        target_include_directories(wiiplay_kit_link_check PRIVATE runtime/include)
-        target_link_libraries(wiiplay_kit_link_check PRIVATE "${kit_archive}" ${kit_system_libraries})
-        add_dependencies(wiiplay_kit_link_check wiiplay_kit)
-        if(WIN32)
-            # The game's icon (the launcher's), linked into it on the player's PC.
-            add_dependencies(wiiplay_kit qilin_game_icon)
-            install(FILES $<TARGET_OBJECTS:qilin_game_icon> DESTINATION kit/lib RENAME icon.o COMPONENT wiiplay)
-        endif()
-        install(TARGETS qilin RUNTIME DESTINATION kit COMPONENT wiiplay)
-        install(FILES "${kit_archive}" DESTINATION kit/lib COMPONENT wiiplay)
-        install(FILES "${CMAKE_BINARY_DIR}/kit/build-flags.txt" DESTINATION kit COMPONENT wiiplay)
-    endif()
-    install(FILES data/R7PP01/plan.tsv DESTINATION kit COMPONENT wiiplay)
-    file(GLOB kit_headers runtime/include/qilin/rt/*.hpp)
-    install(FILES ${kit_headers} DESTINATION kit/include/qilin/rt COMPONENT wiiplay)
+    include(tools/player-kit/kit.cmake)
+    foreach(exe IN LISTS rp_games)
+        list(GET rp_game_${exe}_args 1 id)
+        qilin_player_kit(GAME ${exe} PLAN ${CMAKE_SOURCE_DIR}/data/${id}/plan.tsv
+                         LIBRARIES rp_game_${exe} rp_runtime qilin_rt qilin_dol qilin_host qilin_imgui qilin_volk SDL3-static)
+    endforeach()
 endif()
 
-# Compile/link the complete runtime without distributing or requiring game data.
-if(QILIN_HOST AND NOT QILIN_GAME_DOL AND NOT QILIN_PLAYER_KIT)
-    add_executable(wiiplay_runtime_check ${wiiplay_runtime_sources} tools/player-kit/link_check.cpp)
-    target_include_directories(wiiplay_runtime_check PRIVATE rp/src)
-    target_link_libraries(wiiplay_runtime_check PRIVATE qilin_rt qilin_dol qilin_host qilin_imgui SDL3::SDL3-static qilin_warnings)
-    target_compile_definitions(wiiplay_runtime_check PRIVATE RP_VERSION="${PROJECT_VERSION}")
-    if(WIN32)
-        target_link_libraries(wiiplay_runtime_check PRIVATE winmm)
-    endif()
-    if(NOT MSVC)
-        set_source_files_properties(rp/src/renderer.cpp rp/src/menu.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
-    endif()
-endif()
+add_executable(rp_save_history_test rp/tests/save_history_test.cpp rp/src/save_history.cpp)
+target_include_directories(rp_save_history_test PRIVATE rp/src)
+target_link_libraries(rp_save_history_test PRIVATE qilin_rt qilin_warnings)
+qilin_tool(rp_save_history_test)
+add_test(NAME rp_save_history_test COMMAND rp_save_history_test)
 
-add_executable(wiiplay_save_history_test rp/tests/save_history_test.cpp rp/src/save_history.cpp)
-target_include_directories(wiiplay_save_history_test PRIVATE rp/src)
-target_link_libraries(wiiplay_save_history_test PRIVATE qilin_rt qilin_warnings)
-qilin_tool(wiiplay_save_history_test)
-add_test(NAME wiiplay_save_history_test COMMAND wiiplay_save_history_test)
-
-add_executable(wiiplay_nand_test rp/tests/nand_test.cpp rp/src/nand.cpp rp/src/save_history.cpp)
-target_include_directories(wiiplay_nand_test PRIVATE rp/src host/include)
-target_link_libraries(wiiplay_nand_test PRIVATE qilin_rt qilin_warnings)
-qilin_tool(wiiplay_nand_test)
-add_test(NAME wiiplay_nand_test COMMAND wiiplay_nand_test)
+add_executable(rp_nand_test rp/tests/nand_test.cpp rp/src/nand.cpp rp/src/save_history.cpp)
+target_include_directories(rp_nand_test PRIVATE rp/src host/include)
+target_link_libraries(rp_nand_test PRIVATE qilin_rt qilin_warnings)
+qilin_tool(rp_nand_test)
+add_test(NAME rp_nand_test COMMAND rp_nand_test)
 
 # The DSP's and AI's registers and the audio DMA's clock, without a microcode or a sound device.
-add_executable(wiiplay_audio_dma_test rp/tests/audio_dma_test.cpp rp/src/dsp.cpp)
-target_include_directories(wiiplay_audio_dma_test PRIVATE rp/src)
-target_link_libraries(wiiplay_audio_dma_test PRIVATE qilin_rt qilin_warnings)
-qilin_tool(wiiplay_audio_dma_test)
-add_test(NAME wiiplay_audio_dma_test COMMAND wiiplay_audio_dma_test)
+add_executable(rp_audio_dma_test rp/tests/audio_dma_test.cpp rp/src/dsp.cpp)
+target_include_directories(rp_audio_dma_test PRIVATE rp/src)
+target_link_libraries(rp_audio_dma_test PRIVATE qilin_rt qilin_warnings)
+qilin_tool(rp_audio_dma_test)
+add_test(NAME rp_audio_dma_test COMMAND rp_audio_dma_test)
 
 add_executable(qilin_analog_test host/tests/analog_test.cpp)
 target_include_directories(qilin_analog_test PRIVATE host/include)
@@ -694,13 +660,13 @@ if(QILIN_HOST)
 endif()
 
 if(Python3_FOUND)
-    add_test(NAME wiiplay_timing_check_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/timing_check_test.py)
+    add_test(NAME rp_timing_check_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/timing_check_test.py)
 endif()
 if(Python3_FOUND AND UNIX)
-    add_test(NAME wiiplay_launcher_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/launcher_test.py)
+    add_test(NAME rp_launcher_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/launcher_test.py)
 endif()
 find_program(QILIN_POWERSHELL NAMES pwsh powershell)
 if(QILIN_POWERSHELL)
-    add_test(NAME wiiplay_powershell_syntax_test COMMAND ${QILIN_POWERSHELL} -NoProfile -ExecutionPolicy Bypass
+    add_test(NAME rp_powershell_syntax_test COMMAND ${QILIN_POWERSHELL} -NoProfile -ExecutionPolicy Bypass
              -File ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/powershell_syntax_test.ps1)
 endif()

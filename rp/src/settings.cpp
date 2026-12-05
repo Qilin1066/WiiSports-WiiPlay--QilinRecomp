@@ -6,6 +6,7 @@
 #include <sstream>
 #include <system_error>
 
+#include "game.hpp"
 #include "qilin/host/pad.hpp"
 #include "qilin/rt/system.hpp"
 #include "qilin/rt/file.hpp"
@@ -453,8 +454,8 @@ std::string settings_text(const Settings& s) {
         for (char ch : v) out += ch == '"' ? std::string("\"\"") : std::string(1, ch);
         return out + "\"";
     };
-    std::string t =
-        "# Wii Play QilinRecomp settings. The settings menu (F1 or Esc in the game) changes these and saves\n"
+    std::string t = std::string("# ") + game().title + " QilinRecomp settings."
+        " The settings menu (F1 or Esc in the game) changes these and saves\n"
         "# them here; any text editor works too. Delete the file to get the defaults back.\n"
         "# Each line is name = value; # starts a comment. A value with a # in it is written in double\n"
         "# quotes (monitor = \"Monitor #2\"), and a quote inside those twice.\n"
@@ -468,7 +469,7 @@ std::string settings_text(const Settings& s) {
         "monitor = " + q(s.monitor) + "\n"
         "# The picture's shape: console (the Wii's own: 16:9, or 4:3 with [console] widescreen off), auto\n"
         "# (the screen's), or width:height from 4:3 to 4:1 (21:9, 32:9). Wider than the console's shows more\n"
-        "# at the sides in a fight (menus and movies keep the console's shape); the game still decides what\n"
+        "# at the sides in a 3D scene (menus and movies keep the console's shape); the game still decides what\n"
         "# it draws by the console's, so something at the far sides may be missing. hud: where the game's HUD\n"
         "# goes on a wider picture: edges, middle (where the console's picture would be) or stretched.\n"
         "aspect = " + (s.aspect_auto ? std::string("auto") : s.aspect_w && s.aspect_h ? std::to_string(s.aspect_w) + ":" + std::to_string(s.aspect_h) : std::string("console")) + "\n"
@@ -489,7 +490,7 @@ std::string settings_text(const Settings& s) {
         "# Texture filtering at an angle: 1 (the console's), 2, 4, 8 or 16.\n"
         "anisotropy = " + std::to_string(s.anisotropy) + "\n"
         "# Colour depth: true, 24-bit colour (smooth gradients); false, the console's 18 bits with its dither\n"
-        "# pattern, as on a Wii (the game draws fights that way).\n"
+        "# pattern, as on a Wii.\n"
         "true_color = " + b(s.true_color) + "\n"
         "# vsync: true, no tearing; false, the lowest latency.\n"
         "vsync = " + b(s.vsync) + "\n"
@@ -556,7 +557,7 @@ std::string settings_text(const Settings& s) {
     t += "\n"
          "[console]\n"
          "# What the game reads as the Wii's own settings, from the next start.\n"
-         "# language: 1 English, 2 German, 3 French, 4 Spanish, 5 Italian.\n"
+         "# language: 1 English, 2 German, 3 French, 4 Spanish, 5 Italian (a USA disc has 1, 3 and 4).\n"
          "language = " + std::to_string(s.language) + "\n"
          "# widescreen: 16:9; false, 4:3.\n"
          "widescreen = " + b(s.widescreen) + "\n"
@@ -565,7 +566,7 @@ std::string settings_text(const Settings& s) {
     return t;
 }
 
-std::filesystem::path settings_file(const std::filesystem::path& folder) { return folder / "wiiplay.ini"; }
+std::filesystem::path settings_file(const std::filesystem::path& folder) { return folder / (std::string(game().exe) + ".ini"); }
 
 bool save_settings(const std::filesystem::path& folder, const Settings& s) {
     const std::filesystem::path file = settings_file(folder);
@@ -622,7 +623,7 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
             qilin::rt::log("settings: read %s", qilin::utf8_path(file).c_str());
             return s;
         }
-        // The file as it was is kept beside it as wiiplay.ini.bad, and a clean one written.
+        // The file as it was is kept beside it as <exe>.ini.bad, and a clean one written.
         std::filesystem::path bad = file;
         bad += ".bad";
         std::error_code ec;
@@ -643,7 +644,7 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
     if (!save_settings(folder, s)) {
         qilin::rt::log("settings: %s can't be written (a read-only or full folder?): playing with %s, and changes made in the menu "
                        "won't be kept", qilin::utf8_path(file).c_str(), text.empty() ? "the defaults" : "the old file's settings");
-        if (problems) problems->push_back("wiiplay.ini can't be written: changes made in the menu won't be kept");
+        if (problems) problems->push_back(std::string(game().exe) + ".ini can't be written: changes made in the menu won't be kept");
         return s;
     }
     if (!text.empty()) {

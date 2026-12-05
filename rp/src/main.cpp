@@ -1,6 +1,8 @@
-// wiiplay: the recompiled game.
+// The recompiled game: wiisports, wiiplay or wiisportsresort, one program per
+// game, each this file and the shared runtime with its own lifted code and its
+// game's description (game.hpp).
 //
-//   wiiplay [--headless | --offscreen] <folder with the extracted disc: sys/main.dol, sys/boot.bin, files/>
+//   <exe> [--headless | --offscreen] <folder with the extracted disc: sys/main.dol, sys/boot.bin, files/>
 //
 // The guest runs on threads of its own (threads.cpp); this thread owns the
 // window and the GPU: it handles the window's events, draws the frames the
@@ -8,7 +10,7 @@
 // --headless runs without a window, GPU or sound; --offscreen draws without a
 // window (with RP_DUMP=<folder>, every 60th frame shown is saved there as
 // PPM; RP_DUMP_EVERY=n changes the 60).
-// wiiplay.ini in the game's data folder holds the settings (settings.hpp),
+// <exe>.ini in the game's data folder (qilin/<exe>) holds the settings (settings.hpp),
 // which the settings menu (F1 or Esc, menu.hpp) changes; RP_SCALE
 // overrides the internal resolution.
 // RP_INPUT presses buttons on a schedule, for runs without a player:
@@ -47,7 +49,7 @@
 #include "settings.hpp"
 #include "save_history.hpp"
 #include "speaker.hpp"
-#include "build.hpp"
+#include "game.hpp"
 #include "qilin/command_line.hpp"
 #include "qilin/host/paths.hpp"
 #include "qilin/path.hpp"
@@ -326,7 +328,13 @@ static void report_timing(qilin::host::Display* display, wiiplay::Menu* menu, qi
 // there (wherever the SDK keeps them). No game runs: only that one function.
 static int check_speaker_decoder() {
     namespace rt = qilin::rt;
-    constexpr uint32_t kEncode = 0x802166B4u, kState = 0x80F00000u, kPcm = 0x80F00100u, kOut = 0x80F00200u;
+    const wiiplay::Program& program = wiiplay::game().main_program();
+    const uint32_t kEncode = program.wenc_get_encode_data;
+    constexpr uint32_t kState = 0x80F00000u, kPcm = 0x80F00100u, kOut = 0x80F00200u;
+    if (!kEncode || !program.boot.known()) {
+        std::printf("--check-speaker: the game's description has no WENC encoder or start-up addresses yet (game.hpp)\n");
+        return 2;
+    }
     rt::Cpu c = rt::new_cpu();
     rt::set_thread_cpu(&c);
     unsigned blocks = 0, exact = 0;
@@ -349,7 +357,7 @@ static int check_speaker_decoder() {
                 pcm[i] = static_cast<int16_t>(std::clamp(v, -32768.0, 32767.0));
                 rt::poke16(kPcm + 2 * uint32_t(i), static_cast<uint16_t>(pcm[i]));
             }
-            c.r[1] = wiiplay::build::kStackTop - 0x100, c.r[2] = wiiplay::build::kSdaBase2, c.r[13] = wiiplay::build::kSdaBase;
+            c.r[1] = program.boot.stack_top - 0x100, c.r[2] = program.boot.sda2_base, c.r[13] = program.boot.sda_base;
             c.r[3] = kState, c.r[4] = block == 0 ? 0 : 1, c.r[5] = kPcm, c.r[6] = 40, c.r[7] = kOut;
             rt::call(c, kEncode);
             int16_t out[40];
@@ -386,6 +394,7 @@ static int run(int argc, char** argv) {  // (main is at the end: the disc from D
 int main(int argc, char** argv) {
 #endif
     namespace rt = qilin::rt;
+    qilin::host::set_app(wiiplay::game().exe, wiiplay::game().title);  // the data folder, qilin/<exe>
     // Windows: the arguments in UTF-8 from the UTF-16 command line, not the
     // ANSI code page (a disc folder named in Japanese, or one with accents on a Japanese system).
     const qilin::CommandLine command_line(argc, argv);
@@ -431,13 +440,14 @@ int main(int argc, char** argv) {
         else if (!folder) folder = argv[i];
         else folder = nullptr, i = argc;  // too many: usage
     }
+    const char* exe = wiiplay::game().exe;
     if (!folder) {
-        std::fprintf(stderr, "usage: wiiplay [--headless | --offscreen] <folder with the extracted disc: sys/main.dol, sys/boot.bin, files/>\n"
-                             "       wiiplay --bench-record <file.dff> [times] | --render-dff <file.dff> <out.ppm> [loops]\n"
-                             "       wiiplay --check-speaker <folder>\n");
+        std::fprintf(stderr, "usage: %s [--headless | --offscreen] <folder with the extracted disc: sys/main.dol, sys/boot.bin, files/>\n"
+                             "       %s --bench-record <file.dff> [times] | --render-dff <file.dff> <out.ppm> [loops]\n"
+                             "       %s --check-speaker <folder>\n", exe, exe, exe);
         return 2;
     }
-    // The log, beside the settings: wiiplay.log for this run, wiiplay.old.log
+    // The log, beside the settings: <exe>.log for this run, <exe>.old.log
     // the run before. On Windows the console closes with the game, so after
     // a crash the file is what's left to read (or send).
     rt::install_crash_handler();
@@ -446,21 +456,21 @@ int main(int argc, char** argv) {
     qilin::host::set_fatal_handler([](const char* message) { rt::fatal(nullptr, "%s", message); });
 #if defined(QILIN_IOS)
     // stderr is the log already (ios::start: in the data folder as on the
-    // desktops, wiiplay.log, and the start before's wiiplay.old.log).
+    // desktops, <exe>.log, and the start before's <exe>.old.log).
     static const std::string ios_log_path = qilin::utf8_path(qilin::host::ios::log_file());
     if (!ios_log_path.empty()) rt::set_log_path(ios_log_path.c_str());
 #else
     if (!bench_dff && !render_dff) {  // (a benchmark or a replay leaves the game's log alone)
-        const std::filesystem::path dir = qilin::host::user_folder(), log = dir / "wiiplay.log";
+        const std::filesystem::path dir = qilin::host::user_folder(), log = dir / (std::string(exe) + ".log");
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
-        std::filesystem::rename(log, dir / "wiiplay.old.log", ec);
+        std::filesystem::rename(log, dir / (std::string(exe) + ".old.log"), ec);
         static const std::string log_path = qilin::utf8_path(log);
         if (std::FILE* f = rt::open_file(log, "w")) {
             rt::set_log_file(f);  // open until the process ends
             rt::set_log_path(log_path.c_str());
         } else {
-            std::fprintf(stderr, "wiiplay: the log %s can't be written: only here\n", log_path.c_str());
+            std::fprintf(stderr, "%s: the log %s can't be written: only here\n", exe, log_path.c_str());
         }
     }
 #endif
@@ -474,6 +484,7 @@ int main(int argc, char** argv) {
     rt::provide(wiiplay::wpad_replacements());
     rt::provide(wiiplay::nand_replacements());
     rt::provide(wiiplay::mtxtag::replacements());  // the tagged matrix loader: pictures between frames (interp.hpp)
+    rt::provide(wiiplay::game().main_program().hooks);  // the game's own (game.hpp)
     wiiplay::init_hardware();
     if (bench_dff) {  // then out at once: the GPU thread is waiting, and exit's destructors would wait for it
         const int code = wiiplay::bench_recording(bench_dff, bench_times);
@@ -486,7 +497,7 @@ int main(int argc, char** argv) {
         // draws from the same file (tools/check/picture_check.py compares the two), starting as
         // the player starts and looping as it loops (replay_dff).
         qilin::host::Display::Options o;
-        o.title = "Wii Play";
+        o.title = wiiplay::game().title;
         o.headless = true;
         o.picture.scaling = qilin::host::Scaling::integer;  // a pixel for a pixel
         o.picture.smooth = false;
@@ -570,7 +581,7 @@ int main(int argc, char** argv) {
     if (!headless) {
         qilin::host::Gpu::prefer(settings.gpu);
         qilin::host::Display::Options o;
-        o.title = "Wii Play";
+        o.title = wiiplay::game().title;
         o.headless = offscreen;
         o.fullscreen = settings.fullscreen;
         o.monitor = settings.monitor;
@@ -642,7 +653,7 @@ int main(int argc, char** argv) {
                 int key = -1;
                 if (b.kind == wiiplay::Binding::kKey && display && (key = display->key_code(b.key.c_str())) < 0) {
                     // (A key this keyboard layout or SDL version doesn't name: left out, not a reason to stop.)
-                    rt::log("wiiplay.ini: %s = key:%s, but there's no key called '%s' here: left out",
+                    rt::log("%s.ini: %s = key:%s, but there's no key called '%s' here: left out", exe,
                             wiiplay::control_name(static_cast<wiiplay::Control>(c)), b.key.c_str(), b.key.c_str());
                     continue;
                 }
@@ -1079,7 +1090,7 @@ namespace fs = std::filesystem;
 // The game's data on iPadOS. There's no command line: it's the one extracted
 // disc in the app's Documents, where the Mac app's "Play on iPad" copies the
 // folder the player chose (as Documents/<its name>/...) and the Files app
-// shows it (On My iPad, Wii Play). A folder is one if `qilin identify` would
+// shows it (On My iPad, the game's name). A folder is one if `qilin identify` would
 // take it: sys/main.dol in it. Also taken: the folder of a disc's partitions
 // (DATA/sys/main.dol inside: Dolphin's "Extract Entire Disc" makes one), and
 // the disc's own sys and files copied straight into Documents. Names
@@ -1112,6 +1123,8 @@ std::string disc_in_documents() {
             return rel.empty() || rel == "." ? std::string("the app's own folder") : qilin::utf8_path(rel);
         };
         std::string title, text;
+        const wiiplay::Game& g = wiiplay::game();
+        const std::string app = std::string("On My iPad, ") + g.title;
         if (found.size() == 1) {
             const fs::path& disc = found[0];
             std::error_code e1, e2, e3;
@@ -1120,19 +1133,20 @@ std::string disc_in_documents() {
                 return qilin::utf8_path(disc);
             title = "The disc isn't all there";
             text = shown(disc) + " has the game's main.dol but not the rest of the disc (sys/boot.bin, sys/fst.bin and files). Copy "
-                   "the whole folder you extracted the disc into (the Files app: On My iPad, Wii Play; a copy may still be on its "
+                   "the whole folder you extracted the disc into (the Files app: " + app + "; a copy may still be on its "
                    "way), then press Check again.";
         } else if (found.empty()) {
             title = "No game data";
-            text = "No extracted disc here yet. Wii Play is built from your own disc (Europe/Australia, R7PP01, revision 1): the "
-                   "folder you extracted it into with Dolphin, the one holding sys and files, goes in this app's folder. The Mac "
-                   "app's \"Play on iPad\" copies it there; or use the Files app (On My iPad, Wii Play). Then press Check again.";
+            text = std::string("No extracted disc here yet. ") + g.title + " is built from your own disc (" + g.region + ", " + g.id +
+                   ", revision " + std::to_string(g.revision) + "): the folder you extracted it into with Dolphin, the one holding sys "
+                   "and files, goes in this app's folder. The Mac app's \"Play on iPad\" copies it there; or use the Files app (" + app +
+                   "). Then press Check again.";
         } else {
             title = "More than one disc";
             text = "There's more than one extracted disc in this app's folder:";
             for (const fs::path& f : found) text += " " + shown(f) + ",";
             text.back() = '.';
-            text += " Leave only one there (the Files app: On My iPad, Wii Play), then press Check again.";
+            text += " Leave only one there (the Files app: " + app + "), then press Check again.";
         }
         if (qilin::host::ios::self_test()) {
             std::fprintf(stderr, "QILIN_IOS_SELFTEST: no game data: %s\n", text.c_str());
@@ -1151,7 +1165,9 @@ char* g_args[3];
 }  // namespace
 
 int main(int argc, char** argv) {
-    qilin::host::ios::start("wiiplay.log", "wiiplay.old.log");
+    qilin::host::set_app(wiiplay::game().exe, wiiplay::game().title);
+    static const std::string log_name = std::string(wiiplay::game().exe) + ".log", old_log_name = std::string(wiiplay::game().exe) + ".old.log";
+    qilin::host::ios::start(log_name.c_str(), old_log_name.c_str());
     qilin::rt::on_fatal(qilin::host::ios::show_fatal);
     g_disc = disc_in_documents();
     if (qilin::host::ios::self_test()) {
@@ -1164,7 +1180,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "QILIN_IOS_SELFTEST: guest memory: can't reserve 4 GB of address space\n");
         qilin::host::ios::self_test_display();
     }
-    g_program = argc > 0 && argv[0] ? argv[0] : "wiiplay";
+    g_program = argc > 0 && argv[0] ? argv[0] : wiiplay::game().exe;
     g_args[0] = g_program.data(), g_args[1] = g_disc.data(), g_args[2] = nullptr;
     // On a stack as large as Windows gives the desktop game (iOS gives the
     // main thread 1 MB): the renderer, the menu and MoltenVK's shader

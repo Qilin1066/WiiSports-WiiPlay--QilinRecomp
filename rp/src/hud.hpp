@@ -26,7 +26,7 @@ void set_place(Place p);
 void set_widening_source(float (*source)());
 
 // Whether a flat draw follows something in the 3D scene (a mark over a
-// boxer): such a part is squeezed about its own centre wherever it is. The
+// player): such a part is squeezed about its own centre wherever it is. The
 // recorder's matrix tags could answer this; without a source, nothing does.
 void set_follows_world(bool (*source)(const gx::Frame&, const gx::Draw&));
 
