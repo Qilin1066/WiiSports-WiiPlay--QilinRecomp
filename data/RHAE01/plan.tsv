@@ -1,0 +1,60 @@
+# The library plan for Wii Play (USA) (RHAE01 revision 1): which code is lifted,
+# replaced or dropped (docs/code-analysis.md).
+# Written by tools/analysis/identify_libraries.py --game play --plan-out; read by qilin lift --plan.
+# start	end	plan	library
+80004000	80004134	lift	.init: EABI runtime (memcpy, __fill_mem, memset)
+80004134	800060BC	drop	.init: debugger stub and interrupt vectors
+800060BC	80006420	replace	.init: OS start-up
+80007800	80083528	lift	NW4R (NintendoWare for Revolution: ut, ef, math, snd, g3d, lyt)
+80083528	800B1BD4	lift	EGG (Nintendo's EGG framework, under the RP engine)
+800B1BD4	800B2918	lift	Runtime (EABI runtime: save/restore helpers, C++ support)
+800B2918	800C15E4	lift	MSL (EABI MSL (C library))
+800C15E4	800C6D20	drop	MetroTRK (debugger stub)
+800C6D20	800C77E0	drop	NdevExi2A (development-kit link)
+800C77E0	800CA884	lift	RVL/KPAD (Wii Remote processing (pointer, acceleration, MotionPlus) over WPAD's data)
+800CA884	800CA998	replace	RVL/PAD (GameCube controller)
+800CA998	800D7D74	replace	RVL/WPAD (Wii Remote (with MotionPlus and the Nunchuk))
+800D7D74	800D80E4	replace	RVL/EUART (USB debug serial port over EXI: no such hardware)
+800D80E4	800D9E38	replace	RVL/EXI
+800D9E38	800DB448	replace	RVL/FS (IOS file system, under NAND)
+800DB448	800E3D00	lift	RVL/GX (its command stream is the boundary: the runtime decodes the FIFO)
+800E3D00	800E5B6C	replace	RVL/IPC (IOS calls)
+800E5B6C	800E7380	lift	RVL/MEM (heaps)
+800E7380	800E8798	lift	RVL/MTX
+800E8798	800EBA10	replace	RVL/NAND (saves and the Mii database on the host)
+800EBA10	800F69EC	replace	RVL/OS
+800F69EC	800F89AC	replace	RVL/SC (console settings)
+800F89AC	800F9A4C	replace	RVL/USB (under the Bluetooth stack: unused once WPAD is)
+800F9A4C	800FE46C	replace	RVL/VI
+800FE46C	80102F84	replace	RVL/WUD (Wii Remote device management under WPAD: unused once WPAD is)
+80102F84	801034B8	lift	RVL/AI (its DMA and registers are emulated, with the DSP)
+801034B8	80103E38	lift	RVL/ARC (U8 archives)
+80103E38	80106FD0	lift	RVL/AX (NW4R's sound player drives it unchanged; the DSP runs its microcode at a high level)
+80106FD0	8010A400	lift	RVL/AXFX (reverb, chorus, delay on the CPU)
+8010A400	8010A570	replace	RVL/BASE (CPU registers: HID, MMCR ...)
+8010A570	80138400	replace	RVL/BTE (Bluetooth stack under WPAD: unused once WPAD is)
+80138400	801384E8	replace	RVL/DB (debugger hooks: no debugger)
+801384E8	80139008	lift	RVL/DSP (the mailboxes and the task protocol are emulated)
+80139008	80140178	replace	RVL/DVD (disc reads from the extracted files)
+80140178	80141284	replace	RVL/SI
+80141284	801413B8	lift	RVL/TPL (texture files)
+801413B8	80141690	lift	RVL/WENC (Wii Remote speaker ADPCM encoder, pure code)
+80141690	80141838	lift	RVL/CNT (NAND content files: code over ESP and NAND, both replaced)
+80141838	80141964	replace	RVL/ESP (e-ticket services (IOS))
+80141964	80141A50	lift	RVL/NET (two helpers (the calendar, a version string))
+80141A50	8014AA8C	replace	RVL/NWC24 (WiiConnect24 (IOS): answers as a console with WiiConnect24 off)
+8014AA8C	80167774	lift	RVL/VF (a FAT file system in NAND files: code over NAND, which is replaced)
+80167774	80177124	lift	RFL (RVLFaceLibrary (Miis); its database comes through the replaced NAND)
+80177124	801827F4	lift	HBM (HOME Button Menu (homebuttonMiniLib, with its own nw4hbm))
+801827F4	80183B1C	lift	RP (the RP engine (RPKernel, RPSystem, RPGraphics, RPAudio, RPUtility))
+80183B1C	80183BA0	lift	Game (the game's own code)
+80183BA0	801A567C	lift	RP (the RP engine (RPKernel, RPSystem, RPGraphics, RPAudio, RPUtility))
+801A567C	801A6228	lift	NW4R (NintendoWare for Revolution: ut, ef, math, snd, g3d, lyt)
+801A6228	801C28DC	lift	RP (the RP engine (RPKernel, RPSystem, RPGraphics, RPAudio, RPUtility))
+801C28DC	802E9CAC	lift	Game (the game's own code)
+# Exceptions: narrower ranges that override the library they sit in.
+800ED528	800ED8C4	lift	revolution/os: OSAlloc (heaps) and OSArena (arena bounds), no hardware access
+800F6938	800F69EC	lift	revolution/os: __init_user, __init_cpp and exit (the EABI's constructors and destructors)
+800C5D70	800C5E2C	replace	MetroTRK: __TRK_write_console, called by MSL's __write_console
+800C5E2C	800C5EE8	replace	MetroTRK: __read_console (stdin's read procedure)
+800E3004	800E3054	replace	revolution/gx: GXLoadPosMtxImm, natively with a tag for pictures between frames (mtxtag.cpp)

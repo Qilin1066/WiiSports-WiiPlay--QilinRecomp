@@ -13,6 +13,7 @@
 #include <print>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 #include "cfg.hpp"
@@ -136,7 +137,16 @@ void test_dol() {
     CHECK(dol->file_size == 0x400);
     CHECK(dol->sha256 == sha256_hex(s.bytes));
     CHECK(known_build(dol->sha256) == nullptr);
-    CHECK(known_build("6ae3388ff644758f030bb28de28f898885dc7c2da76bff082faae9eb60e66137") != nullptr);
+    // The three games, each by its title (the launcher's game.txt matches these), and not Punch-Out!!.
+    for (const auto& [sha, id, title] : {std::tuple{"dd68fe55d6c3d558ecb5a648457ca050dda9c1f6e403c02626017c729a575354", "RSPE01", "Wii Sports (USA)"},
+                                         std::tuple{"ef8a9e3069168ac2f6f664ab5258a320dd4b748ff46d0f6142435801c1d49447", "RHAE01", "Wii Play (USA)"},
+                                         std::tuple{"95d273a31ebe1ef50fd1a1b847f75082525db970195126305dc967c119d8890e", "RZTE01",
+                                                    "Wii Sports Resort (USA)"}}) {
+        const KnownBuild* b = known_build(sha);
+        CHECK(b && b->disc_id == id && b->revision == 1 && b->title == title);
+    }
+    CHECK(known_builds().size() == 3);
+    CHECK(known_build("6ae3388ff644758f030bb28de28f898885dc7c2da76bff082faae9eb60e66137") == nullptr);
     bool threw = false;
     try {
         (void)dol->u32(0x80007000);
@@ -412,9 +422,11 @@ void test_command_line(const std::filesystem::path& qilin_exe) {
     const fs::path out = disc.dir / u8"identify \u00e9.json";
 
     // The fixture's headers name the supported disc; its main.dol is no known one: exit 3, read through.
-    CHECK(run_program(qilin_exe, {"identify", disc.dir, "--json", "--build", "Wii Play (Europe, Australia)"}, out) == 3);
+    disc.header("sys/boot.bin", "RHAE01", 0, "Fixture");
+    disc.header("disc/header.bin", "RHAE01", 1, "Fixture");
+    CHECK(run_program(qilin_exe, {"identify", disc.dir, "--json", "--build", "Wii Play (USA)"}, out) == 3);
     const std::string json = file_text(out);
-    CHECK(json.find("\"id\": \"R7PP01\"") != std::string::npos);
+    CHECK(json.find("\"id\": \"RHAE01\"") != std::string::npos);
     CHECK(json.find("\"version\": \"1\"") != std::string::npos);
     CHECK(json.find("If your disc is revision 1, extract it again.") != std::string::npos);
     if (failures) std::println(stderr, "  qilin identify said: {}", json);
@@ -1366,6 +1378,26 @@ void test_cfg_switches() {
         const auto g = run_switch(d);
         CHECK(g && (g->jtabs.empty() || !g->jtabs[0].proven));
     }
+    // The bound check scheduled far above the bctr (35 instructions, as in Wii
+    // Sports' 802FD318, among floating-point stores).
+    {
+        SwitchCase c{{{0x80003260, 0x28030001}}, {0x800032F0, 0x800032F8}};  // cmplwi r3,1
+        for (uint32_t a = 0x80003264; a < 0x800032D4; a += 4) c.code.push_back({a, 0x90810008});  // stw r4,8(r1)
+        for (const auto& w : std::initializer_list<std::pair<uint32_t, uint32_t>>{
+                 {0x800032D4, P::bc(0x800032D4, 12, 1, 0x800032F4)},  // bgt default
+                 {0x800032D8, 0x3C808000},                            // lis r4,0x8000
+                 {0x800032DC, 0x5460103A},                            // slwi r0,r3,2
+                 {0x800032E0, 0x38845040},                            // addi r4,r4,0x5040
+                 {0x800032E4, 0x7C04002E},                            // lwzx r0,r4,r0
+                 {0x800032E8, mtctr_r0},
+                 {0x800032EC, bctr},
+                 {0x800032F0, P::li(3, 0)},
+                 {0x800032F4, blr},
+                 {0x800032F8, P::li(3, 1)},
+                 {0x800032FC, blr}})
+            c.code.push_back(w);
+        CHECK(proven_two(run_switch(c), 0x800032F0, 0x800032F8));
+    }
     // A loop whose table base is set (lis r31) after an earlier, unrelated use
     // of r31: constant from the loop's head on.
     const std::vector<std::pair<uint32_t, uint32_t>> loop_base = {
@@ -1392,6 +1424,50 @@ void test_cfg_switches() {
         c.code.push_back({0x80003290, 0x3BE00000});  // case 1 rewrites r31 inside the loop
         const auto f = run_switch(c);
         CHECK(f && (f->jtabs.empty() || !f->jtabs[0].proven));
+    }
+    // Two switches in one loop, both table bases set before it (lis r31, lis
+    // r30): each table points into the other's region, from inside it, which
+    // must not count against either proof (nw4r::ef::ParticleManager::Calc).
+    {
+        const SwitchCase c{{{0x80003260, 0x9421FFF0},                            // stwu r1,-16(r1)
+                            {0x80003264, P::li(31, 0)},                          // an earlier use of r31
+                            {0x80003268, 0x3FE08000},                            // lis r31,0x8000 (the region's head)
+                            {0x8000326C, 0x3FC08000},                            // lis r30,0x8000
+                            {0x80003270, P::b(0x80003270, 0x800032BC)},          // b latch: the loop is entered at its test
+                            {0x80003274, 0x28040001},                            // cmplwi r4,1 (loop top)
+                            {0x80003278, P::bc(0x80003278, 12, 1, 0x800032BC)},  // bgt latch
+                            {0x8000327C, 0x5480103A},                            // slwi r0,r4,2
+                            {0x80003280, 0x38BF5040},                            // addi r5,r31,0x5040
+                            {0x80003284, 0x7CA5002E},                            // lwzx r5,r5,r0
+                            {0x80003288, 0x7CA903A6},                            // mtctr r5
+                            {0x8000328C, bctr},
+                            {0x80003290, P::li(3, 0)},
+                            {0x80003294, P::b(0x80003294, 0x8000329C)},
+                            {0x80003298, P::li(3, 1)},
+                            {0x8000329C, 0x28030001},                            // cmplwi r3,1 (the second switch)
+                            {0x800032A0, P::bc(0x800032A0, 12, 1, 0x800032BC)},  // bgt latch
+                            {0x800032A4, 0x5460103A},                            // slwi r0,r3,2
+                            {0x800032A8, 0x38DE5050},                            // addi r6,r30,0x5050
+                            {0x800032AC, 0x7CC6002E},                            // lwzx r6,r6,r0
+                            {0x800032B0, 0x7CC903A6},                            // mtctr r6
+                            {0x800032B4, bctr},
+                            {0x800032B8, P::li(7, 0)},
+                            {0x800032BC, 0x38840001},                            // addi r4,r4,1 (latch)
+                            {0x800032C0, 0x2C040004},                            // cmpwi r4,4
+                            {0x800032C4, P::bc(0x800032C4, 12, 0, 0x80003274)},  // blt loop top
+                            {0x800032C8, blr},
+                            {0x800032CC, P::li(7, 1)},
+                            {0x800032D0, P::b(0x800032D0, 0x800032BC)}},
+                           {0x80003290, 0x80003298},
+                           {{0x80005050, 0x800032B8}, {0x80005054, 0x800032CC}}};  // the second switch's table
+        const auto f = run_switch(c);
+        CHECK(f && f->jtabs.size() == 2 && std::ranges::all_of(f->jtabs, [](const JumpTable& t) { return t.proven; }));
+        // ... but a pointer into the first switch's region from anywhere else
+        // still fails its proof (the second's base needs no region).
+        SwitchCase d = c;
+        d.extra_data.push_back({0x80005060, 0x80003298});
+        const auto g = run_switch(d);
+        CHECK(g && std::ranges::none_of(g->jtabs, [](const JumpTable& t) { return t.at == 0x8000328C && t.proven; }));
     }
     // A loop with a strength-reduced index: the table is indexed by r19 (+4 a
     // turn) and bounds-checked on r24 (+1 a turn).

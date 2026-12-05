@@ -1,103 +1,131 @@
-# main.dol: analysis (roadmap step 1)
+# main.dol: analysis
 
-Last updated 2026-11-18 (v0.1.0: the PAL `main.dol` run through every tool: hash, sections, instruction profile, decoder cross-check, functions and coverage; what's linked in, from the SDK's own strings).
+The three games' `main.dol`s run through every tool: hash, sections, what's linked in, instructions, functions and coverage. Where each library starts and ends, and what happens to it, is in `code-analysis.md`.
 
 ## Getting main.dol
 
-The tools read `main.dol` from the game's data partition. Nothing from the game goes into git (`.gitignore` covers it). To extract it with Dolphin: right-click the game → **Properties** → **Filesystem** → right-click the data partition → **Extract System Data**. That writes `sys/main.dol` (and `sys/boot.bin`, `sys/apploader.img`, `sys/fst.bin`). **Extract Entire Disc** gives the `files/` the runtime will read later. Wiimms ISO Tools (`wit extract`) does the same from a WBFS image.
+The tools read `main.dol` from the game's data partition. Nothing from the games goes into git (`.gitignore` covers it). With Dolphin: right-click the game → **Properties** → **Filesystem** → right-click the disc → **Extract Entire Disc**. That writes `sys/main.dol` (with `sys/boot.bin`, `sys/fst.bin`, `sys/apploader.img`) and the `files/` the runtime reads; `qilin identify <folder> --json` says which game the folder is.
 
 ```sh
-build/qilin info    path/to/main.dol            # SHA-256, supported build, entry point, sections, BSS (JSON)
-build/qilin profile path/to/main.dol            # instruction profile of the text sections
-build/qilin insns   path/to/main.dol -o main.insns.txt
-build/qilin cfg     path/to/main.dol --json cfg.json   # functions, jump tables, summary
+build/qilin info     path/to/main.dol                  # SHA-256, known build, entry point, sections, BSS (JSON)
+build/qilin profile  path/to/main.dol                  # instruction profile of the text sections
+build/qilin cfg      path/to/main.dol --json cfg.json  # functions, jump tables, summary
 build/qilin coverage path/to/main.dol --list           # every word: code, padding, dead or unknown
-build/qilin suspects path/to/main.dol                  # and the rejected starts
-python3 tools/check/verify_decoder.py --qilin build/qilin --dol path/to/main.dol
+build/qilin suspects path/to/main.dol                   # and the rejected starts
 ```
 
-## The supported build
+## The supported builds
 
-| | |
-|---|---|
-| Disc | `R7PP01`, **revision 1**: *Wii Play*, Europe/Australia (`sys/boot.bin` and the disc header start `R7PP01`; the header's revision byte is 1). Redump: "Wii Play (Europe, Australia) (En,Fr,De,Es,It) (Rev 1)", ISO MD5 `19807f20a3866ed657c8cfeb3734b238` |
-| `main.dol` SHA-256 | `6ae3388ff644758f030bb28de28f898885dc7c2da76bff082faae9eb60e66137` ✅ the user's copy (v0.1.0) |
-| `main.dol` size | 3,605,792 bytes |
-| Entry point | `0x80006124` (`__start`) |
+All three are the USA release, disc revision 1 (`sys/boot.bin` and `disc/header.bin` both carry revision byte 1). `recomp/src/dol.cpp` knows them by `main.dol`'s SHA-256; the titles are what the launcher's `game.txt` names.
+
+| | Wii Sports | Wii Play | Wii Sports Resort |
+|---|---|---|---|
+| Disc | `RSPE01` rev 1 ("SPORTS PACK for REVOLUTION") | `RHAE01` rev 1 ("PARTY PACK for REVOLUTION") | `RZTE01` rev 1 ("WSP2 US(P)") |
+| `main.dol` SHA-256 | `dd68fe55…a575354` | `ef8a9e30…1d49447` | `95d273a3…c119d8890e` |
+| `main.dol` SHA-1 (the decomps' check) | `8bb42297…7b46637` | `0da5e7e5…83569bb9` | — |
+| Size | 3,995,168 bytes | 3,544,832 bytes | 7,336,576 bytes |
+| Entry point (`__start`) | `0x80006124` | `0x80006124` | `0x80006310` |
+| Decompilation of this build | [ogws](https://github.com/kiwi515/ogws) `RSPE01_01` | [Rhae](https://github.com/akiramusic000/Rhae) `RHAE01_01` | none |
+
+The full hashes are in `dol.cpp`; the decomps' symbols and splits are in `third_party/ogws` and `third_party/rhae` (CC0, with the commit they were taken at).
 
 ## Sections
 
-From `qilin info`. The names are CodeWarrior's usual layout, confirmed by `__init_data`'s own tables (below): its ROM copy table lists exactly these ten sections, in this order, and its BSS table the three BSS ranges.
+From `qilin info`. CodeWarrior's usual layout, as the decomps name it: `.init`, `extab`, `extabindex`, `.text`, `.ctors`, `.dtors`, `.rodata`, `.data`, `.sdata`, `.sdata2` (data6 to data8 hold `.data`, `.sdata` and `.sdata2`), and BSS from the header's range, which spans `.bss`, `.sbss` and `.sbss2` with the small-data sections inside it.
 
-| Slot | Address | Size (bytes) | Section |
+| Slot | Wii Sports | Wii Play | Wii Sports Resort |
 |---|---|---|---|
-| text0 | `0x80004000` | 9,440 | `.init`: start-up code, the debugger stub's entry, `memcpy`/`memset`, `__init_data`'s tables |
-| data0 | `0x800064E0` | 1,408 | `extab` (C++ exception actions) |
-| data1 | `0x80006A60` | 2,080 | `extabindex` (function → exception table) |
-| text1 | `0x80007280` | 3,187,360 | `.text` |
-| data2 | `0x80311520` | 1,536 | `.ctors` (static initialisers) |
-| data3 | `0x80311B20` | 32 | `.dtors` |
-| data4 | `0x80311B40` | 49,280 | `.rodata` |
-| data5 | `0x8031DBC0` | 329,664 | `.data` |
-| BSS | `0x8036E380` | 667,360 | `.bss` |
-| data6 | `0x80411260` | 12,448 | `.sdata` (small data, addressed from `r13`) |
-| BSS | `0x80414300` | 8,112 | `.sbss` |
-| data7 | `0x804162C0` | 12,288 | `.sdata2` (small constants, addressed from `r2`) |
-| BSS | `0x804192C0` | 36 | `.sbss2`, up to `0x804192E4` |
+| text0 `.init` | `80004000` + 9,440 | `80004000` + 9,440 | `80004000` + 9,952 |
+| data0 `extab` | `800064E0` + 1,856 | `800064E0` + 1,984 | `800066E0` + 1,120 |
+| data1 `extabindex` | `80006C20` + 2,752 | `80006CA0` + 2,912 | `80006B40` + 1,664 |
+| text1 `.text` | `800076E0` + 3,463,584 | `80007800` + 3,024,064 | `800071C0` + 6,606,304 |
+| data2 `.ctors` | `80355080` + 480 | `802E9CC0` + 384 | `80653FA0` + 1,440 |
+| data3 `.dtors` | `80355260` + 32 | `802E9E40` + 32 | `80654540` + 32 |
+| data4 | `80355280` + 132,352 | `802E9E60` + 132,352 | `80654560` + 4,384 |
+| data5 `.rodata` | `80375780` + 123,648 | `8030A380` + 127,328 | `80655680` + 225,984 |
+| data6 `.data` | `80393A80` + 226,432 | `803294E0` + 222,272 | `8068C940` + 407,520 |
+| data7 `.sdata` | `804BD380` + 5,728 | `8043AAC0` + 3,744 | `806F0120` + 15,584 |
+| data8 `.sdata2` | `804BFA20` + 28,608 | `8043CB00` + 20,064 | `806F6080` + 62,336 |
+| BSS (header) | `803CAF00` + 1,030,940 | `8035F980` + 925,868 | `806F3E00` + 928,632 |
 
-The header's BSS range is `0x8036E380`, 700,260 bytes: it spans `.bss`, `.sdata`, `.sbss`, `.sdata2` and `.sbss2`, and the loader keeps the two small-data sections' bytes inside it. (Beat the Beat's linker put `.sbss` first; this one puts `.bss` first. Nothing depends on the order.)
-
-Compared with Beat the Beat, `.text` is 56% larger (3.19 MB against 2.04 MB) and `.rodata` is a twentieth of the size: Wii Play keeps its data on disc, in Next Level Games' resource files.
+Wii Sports and Wii Play both carry a 132,352-byte data4 (`.BINARY` in the decomps: data linked into the executable, such as Wii Sports' static sound archive `rp_Static_sound.brsar`).
 
 ## What's linked in
 
-The SDK libraries print their build banners into `.rodata`. All carry the SDK revision `0x4199_60831`:
+The SDK libraries print their build banners into `.rodata`. **Wii Sports and Wii Play link the same SDK builds, byte for byte** (code compared with addresses masked: every SDK function the two share is the same), SDK revision `0x4199_60831`:
 
 | Library | Built | | Library | Built |
 |---|---|---|---|---|
-| AI, AX, DSP, DVD, EXI, SC, SI, WBC | 30 Jul 2008 | | OS | 2 Oct 2008 |
-| GX, KPAD, NAND, VI, WPAD | 11 Sep 2008 | | HBM (HOME Button Menu) | 16 Jun 2008 |
-| THP (movies) | 30 Jul 2008 | | RFL (Mii) | 6 Mar 2008 |
+| AI, DSP, EXI, GX, NAND, SC, SI, VI | 30 Nov 2006 | | OS, DVD | 24 Apr 2007 |
+| AX | 18 Dec 2006 | | WPAD | 17 May 2007 |
+| KPAD | 5 Jun 2007 | | NWC24 | 10 May 2007 |
+| RFL (Miis) | 9 Jun 2007 | | HBM (HOME Button Menu) | 7 May 2007 (`0x4199_60726`) |
 
-Other code, from its strings and class names:
-- **MSL and the PowerPC EABI runtime** ("Metrowerks CW runtime library initializing default heap").
-- **MetroTRK**, the debugger stub ("MetroTRK for Revolution v0.1", "Metrowerks Target Resident Kernel for PowerPC").
-- **The HOME Button Menu** (`homebutton::…`) with its private copy of NW4R's layout and font code (`nw4hbm::lyt`, `nw4hbm::ut`). There is no NW4R proper: no sound sequencer, g3d or layout in the game itself.
-- **Audiokinetic Wwise** (`AK::…`, `CAk…`): the sound engine, with its stream manager, plug-in interfaces and Wii Remote speaker support. The disc's `art/wwiseaudio/` has 60 soundbanks and 2,382 streamed files.
-- **Next Level Games' engine**: `nl*` (resources: `nlReadAsync`; events: `nlEventRegistry`, `nlEventGroups`), a scripting language (`SlScriptManager`, `ScriptModule`, `ScriptClass`), the front end (`FESceneManager`), animation blending (`TransitionBlenderNode`, `ScaleBlenderNode`), particle emission, and material techniques (`NLG_CELLRAMP`, `NLG_RIMLIGHTMAP`, `NLG_NORMALMAP` …).
+**Wii Sports Resort's SDK is from 2009** (revision `0x4302_145`): AI, AX, DSP, DVD, EXI, GX, NAND, OS, SI, VI 27 Feb 2009; WPAD and KPAD 25 Mar 2009 (with MotionPlus); SC 19 Mar 2009; NCD and NWC24 20 Feb 2009 (NWC24 twice, one "UNOFFICIAL"); HBM 3 Mar 2009 (`0x4201_142`); RFL 10 Nov 2008. Its IOS interface is "RevoEX-2.3" (the 2007 games': "RevoEX-1.0plus2").
 
-Where each of these starts and ends in `.text`, and what happens to it, is in `code-analysis.md`.
+Other code (the decomps' source files, and strings): MSL and the PowerPC EABI runtime; MetroTRK, the debugger stub, with the development kit's EXI link (NdevExi2A); **NintendoWare for Revolution** (`nw4r::ut`, `ef`, `math`, `snd`, `g3d`, `lyt`); **EGG** (Nintendo's framework: `EGG::Heap`, `Scene`, the `gfxe` post effects, audio); the **RP engine** both 2007 games share (`RPKernel`, `RPSystem`, `RPGraphics`, `RPAudio`, `RPUtility`: scenes, Mii avatars, layouts, sound, save data); and each game's own code (`RPSports` in Wii Sports; Wii Play's after the engine). Wii Sports Resort has the same parts, newer and larger, in another order (the libraries first, the engine and the game last).
 
 ## Instructions
 
-`qilin profile`: 799,200 words in the text sections, 172 distinct instructions. The most common are `addi` (17.0%), `lwz` (14.1%), `b` (10.5%), `stw` (10.3%) and `bc` (7.7%). 54,785 floating-point instructions, of which 4,005 are paired singles (`psq_l`/`psq_st` 3,280, the rest arithmetic). 159 privileged instructions (`mfmsr` 58, `rfi` 39, `mtmsr` 27, `mtsr`/`mfsr` 16 each …), in the SDK's OS and the debugger stub, which are replaced or dropped. `mftb` appears 6 times, `sc` 3 times, `dcbz_l` once.
+`qilin profile`:
 
-**Decoder cross-check** (`tools/check/verify_decoder.py --dol`): all 799,200 words agree with GNU objdump; 795,109 valid and identical, 3,895 invalid for both, and the only known-difference classes are `mfcr`'s printed field (190) and `mftb` (6). Of the 3,895 invalid words, 3,876 are zero padding; the other 19 are data in `.init` (15) and four `lmw r0,0(r3)`, an invalid form the debugger stub's hand-written register restore uses. The debugger stub isn't lifted. (These 19 are the same as in Beat the Beat.)
+| | Wii Sports | Wii Play | Wii Sports Resort |
+|---|---|---|---|
+| Words in the text sections | 868,256 | 758,376 | 1,654,064 |
+| Distinct instructions | 169 | 167 | 174 |
+| `psq_l` / `psq_st` | 6,548 / 5,078 | 3,877 / 3,084 | 26,750 / 19,086 |
+
+The most common are `addi`, `lwz`, `b`, `stw`, `bc`. Wii Sports Resort uses paired singles four times as much per word as Wii Sports. Every instruction of all three is in the lifter's slice (`qilin lift` reports no stubs), and `qilin_difftest` and `qilin_seqtest` cover that slice (`recompiler-core.md`).
 
 ## Functions and coverage
 
-`qilin cfg` (1.9 s): **13,487 functions** (1 entry, 7,566 call targets, 344 reached only by tail calls, 670 only through `lis`/`addi` pointers, 4,858 only through pointers in data such as vtables, 48 found in gaps), 794,194 reachable instructions, **187 jump tables, all proven** by their bound check, 6,815 indirect calls, 353 indirect tail calls, 1,406 tail calls, and 33 functions that fall into the next one (the runtime's register save/restore chains).
+`qilin cfg`:
 
-The share of functions reached only through data (36%, against 26% in Beat the Beat) and the number of indirect calls (6,815 against 2,560) say this is a C++ engine built on virtual calls: Wwise, the engine's classes and the script runtime.
+| | Wii Sports | Wii Play | Wii Sports Resort |
+|---|---|---|---|
+| Functions | 14,172 | 13,120 | 34,218 |
+| … called / tail-called only | 8,527 / 379 | 7,810 / 310 | 20,631 / 991 |
+| … through `lis`/`addi` / through data only | 553 / 4,664 | 494 / 4,456 | 676 / 11,685 |
+| … found in gaps | 48 | 49 | 234 |
+| Reachable instructions | 865,972 | 756,116 | 1,643,036 |
+| Jump tables (all proven by their bound check) | 213 | 168 | 203 |
+| Indirect calls / indirect tail calls | 5,862 / 260 | 6,504 / 297 | 8,811 / 799 |
 
-Four switch shapes this game has and Beat the Beat didn't needed new CFG rules (`recompiler-core.md`). Without them, a 416-case switch (`0x8000E44C`, the script interpreter's opcode dispatch, by its shape) broke into 286 false functions, and four other switches went unproven.
+Against the decomps' function lists: of Wii Sports' 14,122 decomp functions, qilin finds all but 11 starts (functions entered only by falling through from the one before, merged with it, and MetroTRK entries), and finds 61 more (the register save/restore chains' entries, the debugger stub's vectors). 273 functions are 4 bytes shorter than the decomp has them: the `blr` CodeWarrior leaves after a final tail call, which qilin counts as dead code. Wii Play: 9 and 62, the same kinds.
 
-**One suspect:** the debugger stub's second exception entry (`0x801C95E8`, called directly) reaches the `lmw` invalid form. That's `lmw r0,0(r3)`, MetroTRK restoring every register from its save area at `0x803ACCA8`, which loads r3 while addressing through it. It's harmless here (checked in v0.13.7): MetroTRK is dropped, and the entry's only caller is `__start`, which the runtime replaces. **Three starts rejected** by validation: `__init_data`'s two tables and the debugger stub's first exception entry.
+Two switch shapes in these games needed CFG work (`recompiler-core.md`): two switches in one loop of `nw4r::ef::ParticleManager::Calc` (880 words unknown without it), and a bound check scheduled 35 instructions above its `bctr` (Wii Sports, `802FD318`).
+
+**One suspect in each**: MetroTRK's `InitMetroTRK_BBA` reaches its hand-written register restore (`lmw r0`, an invalid form). MetroTRK is dropped. **Rejected starts**: `__init_data`'s two tables and MetroTRK's first exception entry (and in Wii Sports Resort, OS's `__OSDBJump` template and one more word of it).
 
 `qilin coverage`, by word:
 
-| Section | Code | Padding | Dead | Unknown |
+| | Code | Padding | Dead | Unknown |
 |---|---|---|---|---|
-| `.init` (2,360 words) | 679 | 1,632 | 1 | 48 |
-| `.text` (796,840 words) | 793,515 (99.58%) | 2,561 | 711 | 53 |
+| Wii Sports `.init` (2,360) | 679 | 1,629 | 1 | 51 |
+| Wii Sports `.text` (865,896) | 865,293 (99.93%) | 4 | 546 | 53 |
+| Wii Play `.init` (2,360) | 679 | 1,629 | 1 | 51 |
+| Wii Play `.text` (756,016) | 755,437 (99.92%) | 8 | 518 | 53 |
+| Wii Sports Resort `.init` (2,488) | 794 | 1,642 | 1 | 51 |
+| Wii Sports Resort `.text` (1,651,576) | 1,642,242 (99.44%) | 8,612 | 668 | 54 |
 
-Padding is zero words and `nop`s that nothing reaches. Dead code is 712 words the compiler left unreachable: inside functions (typically a `b` right after another unconditional branch, or a switch case nothing selects), and just past a function's end (the `blr` CodeWarrior keeps after a final tail call, the epilogue after a final call through `bctr`). Nothing branches to them and no pointer in data points into them. **The 101 unknown words are all identified, and none of them is code we lift:**
+Wii Sports Resort's padding is its compiler aligning every function to 16 bytes. **The unknown words are all identified, and none of them is lifted code:**
 
-| Where | Words | What |
+| Where (Sports / Play / Resort) | Words | What |
 |---|---|---|
-| `0x80004054` | 12 | The string "Metrowerks Target Resident Kernel for PowerPC" (the debugger stub) |
-| `0x80006420` | 30 | `__init_data`'s ROM copy table: ten (source, destination, size) entries, source = destination |
-| `0x800064A4` | 6 | `__init_data`'s BSS table: three (address, size) ranges |
-| `0x801C9550`, `0x801C9640` | 53 | The debugger stub's exception entries and register restore (`stmw r0`, `lmw r0`) |
+| `80004188` / `80004188` / `80004380` | 12 | The string "Metrowerks Target Resident Kernel for PowerPC" (the debugger stub) |
+| `80006420` / `80006420` / `80006624` | 33 | `__init_data`'s ROM copy table |
+| `800064B0` / `800064B0` / `800066B4` | 6 | `__init_data`'s BSS table |
+| `800C59D8` / `800C5EE8` / `80017B0C` | 53 | MetroTRK's `InitMetroTRK` and `InitMetroTRK_BBA` (dropped) |
+| — / — / `80044C70` | 1 | OS's `__OSDBJump` (`bla 0x60`), a template copied to low memory for the debugger |
 
-`qilin coverage` exits with status 3 while any word is unknown, and these 101 keep it there by design: they're data and debugger code, accounted for here rather than hidden by the tool.
+`qilin coverage` exits with status 3 while any word is unknown, and these keep it there by design: they're data and debugger code, accounted for here rather than hidden by the tool.
+
+## Wii Sports Resort's second program: the MotionPlus movie player
+
+`files/sys/mpls_movie/player.dol` (1,674,752 bytes, SHA-256 `ae64a564…f9fb57`, entry `0x80004050`, text `80006780` + 1,313,120 bytes, 6,266 functions) is a separate program: the Wii MotionPlus introduction movies. Resort starts it with the SDK's `OSExecl("sys/mpls_movie/player.dol", "", "", "ASPECT_RATIO_AUTO", NULL)` (the call at `802378A0`, in `fn_80237764`; `OSExecl` is `80048DF0`), which reboots into the other DOL from the disc. The player has `OSExecl` too, called from `80008F90`. It has:
+
+- the same 2009 SDK as Resort (but WPAD and KPAD built 30 Apr 2010, and an older SC), NW4R, EGG, the HOME Button Menu (`HomeButton2`, its own icon), and a sound archive (`Sound/MotionPlusMovieSound.brsar`): about half its functions are the same code as Resort's;
+- a movie decoder of its own (`MOOpen`, `MOGetYUVImage`, `MOGetAudioPacket` …: the movies are `dat/movie1-4_{us,fu,su}.dat`, 5–21 MB each), not THP;
+- a small scene framework that loads seven REL modules (`rels/d_s_bootNP.rel`, `d_s_selectNP`, `d_s_stageNP`, `d_profileNP`, `d_roomNP`, `d_cameraNP`, `d_a_sampleNP`: `%s/%sNP.rel`, 0.8–2.5 KB each, relocation format version 3).
+
+Lifting it would take: `qilin` support for a second DOL per game (its own plan, its own `gen` namespace so its functions don't collide with Resort's at the same addresses), REL loading and relocation (lifted ahead of time against the addresses the runtime would place them at, as the RELs are tiny), the movie decoder lifted (it is CPU code) with its file and audio paths on the replaced DVD and AX, and the runtime switching programs on `OSExecl` (a fresh guest memory and boot, keeping the host side). A cheaper choice is to answer the `OSExecl` as if the movie had been watched (the player's only job is the introduction), which needs none of this.

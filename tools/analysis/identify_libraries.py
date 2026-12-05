@@ -1,39 +1,45 @@
 #!/usr/bin/env python3
-"""Find the libraries in Wii Play's main.dol and where each one starts and ends.
+"""Find the libraries in one of the three games' main.dol, where each starts
+and ends, and what happens to each (the library plan, data/<ID>/plan.tsv).
 
-There is no decomp of Wii Play, so each piece of evidence below labels
-some functions (`qilin cfg`'s), and the text is then cut into contiguous
-segments, one library each:
+Every function `qilin cfg` finds gets a library:
 
-  1. Size sequences against the Rhythm Heaven Fever decomp (third_party/rhf,
-     CC0), library by library: its functions' sizes, in link order, are
-     voted into place by runs of three equal sizes, then aligned with
-     difflib inside that window. A match inside a run of at least three
-     equal sizes ("anchored") labels the function and gives it the decomp's
-     name. Each library keeps only its largest cluster of anchors, so a
-     coincidental run elsewhere doesn't count. NW4R isn't linked by this
-     game: its matches count only inside the HOME Button Menu, which carries
-     a private copy (nw4hbm).
-  2. C++ RTTI: each vtable starts with a pointer to its class's type info,
-     whose first word points at the class name. Wwise's classes (AK::, CAk,
-     Ak, IAk) and the HOME Button Menu's (homebutton::, nw4hbm::) label
-     their virtual functions.
-  3. SDK version banners ("<< RVL_SDK - THP ..."): each library's init
-     function loads its __XXXVersion pointer, which names the library.
-  4. A few strings that name their library (file names in asserts, device
-     paths, the debugger stub's banner), each a whole string, not a pointer
-     into the middle of one.
+  * Wii Sports and Wii Play: from their decompilations' splits
+    (third_party/ogws, third_party/rhae: exactly these builds), as
+    game_symbols.py does. No evidence is needed.
+  * Wii Sports Resort (no decomp): each piece of evidence below labels some
+    functions, and the text is then cut into contiguous segments, one library
+    each:
+      1. Code (--ref): a function with the same size and the same code, with
+         addresses masked out, as one of Wii Sports' or Wii Play's
+         (game_symbols.py's lists) is in that function's library.
+      2. Size sequences against the decomps (Rhythm Heaven Fever's 2008 SDK
+         first, then Wii Sports' and Wii Play's), library by library: runs of
+         three equal sizes vote a window into place, difflib aligns inside it,
+         and each library keeps its largest cluster of anchors.
+      3. C++ RTTI: each vtable starts with a pointer to its class's type info,
+         whose first word points at the class name. nw4r::, EGG:: and the HOME
+         Button Menu's homebutton:: and nw4hbm:: name their library; other
+         classes take the library they are in in Wii Sports or Wii Play.
+      4. SDK version banners ("<< RVL_SDK - NCD ..."): each library's init
+         function loads its __XXXVersion pointer, which names the library.
+      5. A few strings that name their library (file names in asserts, device
+         paths, the debugger stub's banner).
+    Between two labelled functions of different libraries, the boundary goes
+    where the unlabelled functions' calls agree best (each prefers the side
+    its callers and callees are on).
 
-Between two labelled functions of different libraries, the boundary goes
-where the unlabelled functions' calls agree best (each prefers the side its
-callers and callees are on). Code before the first label is the game and its
-engine. `.init` is split by the decomp's names, as in RhythmHeavenFever--QilinRecomp.
+`.init` is split the same way for all three: the debugger stub's code and
+vectors, the start-up code, and the EABI runtime's memcpy, __fill_mem, memset.
+Narrower exceptions (EXCEPTIONS: by function name, so they hold in each game)
+override the library they sit in.
 
 Usage:
-  identify_libraries.py --qilin build/qilin --dol main.dol [--names-out pal_names.txt]
+  identify_libraries.py --qilin build/qilin --game sports --dol <disc>/sys/main.dol
+      [--plan-out data/RSPE01/plan.tsv] [--names-out symbols-sports.txt] [--ref list=main.dol ...]
 
-Prints the library table (Markdown) and the boundary checks. The names file is
-derived from the game binary: keep it out of git.
+Prints the library table (Markdown) and the checks. The names file is derived
+from the game binary: keep it out of git.
 """
 import argparse
 import bisect
@@ -47,96 +53,127 @@ import subprocess
 import sys
 import tempfile
 
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-RHF = os.path.join(ROOT, "third_party", "rhf", "SOME01")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import game_symbols as gs  # noqa: E402
+import games  # noqa: E402
 
-SYMBOL = re.compile(r"^(\S+) = (\.init|\.text):0x([0-9A-Fa-f]+); // type:function size:0x([0-9A-Fa-f]+)")
-SPLIT_TEXT = re.compile(r"^\s+(\.init|\.text)\s+start:0x([0-9A-Fa-f]+) end:0x([0-9A-Fa-f]+)")
-
-GAME = "game and Next Level Games' engine"
+ROOT = games.ROOT
 NEAR = 0x4000  # callers this close are the same client module
-WWISE = "Audiokinetic Wwise"
+GAME = "Game"
 
-# What each library is, and what happens to it (the boundary RhythmHeavenFever--QilinRecomp fixed, with
-# the libraries this game adds). lift: recompiled with the game; replace: native at its API;
-# drop: never runs.
-PLAN = {
+# The decomps whose size sequences are evidence for a game without its own, nearest SDK first.
+SIZE_DECOMPS = [os.path.join(ROOT, "third_party", "rhf", "SOME01"),
+                os.path.join(ROOT, "third_party", "ogws", "RSPE01_01"),
+                os.path.join(ROOT, "third_party", "rhae", "RHAE01_01")]
+
+# What each library is and what happens to it. lift: recompiled with the game; replace: native at its
+# API (rp/src); drop: never runs. docs/code-analysis.md gives the reasons at length.
+LIBS = {
     ".init: OS start-up": ("replace", "the runtime starts the game"),
     ".init: EABI runtime (memcpy, __fill_mem, memset)": ("lift", ""),
     ".init: debugger stub and interrupt vectors": ("drop", "MetroTRK's entry, and templates it copies to low memory"),
-    GAME: ("lift", ""),
-    WWISE: ("lift", "sound engine on AX"),
-    "Wwise plug-in: silence source": ("lift", ""),
-    "MetroTRK (debugger stub)": ("drop", ""),
-    "EABI MSL (C library)": ("lift", ""),
-    "EABI runtime": ("lift", ""),
-    "revolution/ai": ("lift", "its DMA and registers are emulated, with the DSP (v0.12.0)"),
-    "revolution/arc (U8 archives)": ("lift", ""),
-    "revolution/ax": ("lift", "Wwise drives it unchanged; the DSP runs its microcode at a high level (v0.12.0)"),
-    "revolution/axfx (reverb, chorus, delay on the CPU)": ("lift", ""),
-    "revolution/base (CPU registers: HID, MMCR …)": ("replace", ""),
-    "revolution/db (debugger hooks)": ("replace", "no debugger"),
-    "revolution/dsp": ("lift", "the mailboxes and the task protocol are emulated (v0.12.0)"),
-    "revolution/dvd": ("replace", ""),
-    "revolution/esp (e-ticket services)": ("replace", ""),
-    "revolution/exi": ("replace", ""),
-    "revolution/fs": ("replace", ""),
-    "revolution/gx": ("lift", "its command stream is the boundary: the runtime decodes the FIFO, as the engine writes it directly too"),
-    "revolution/ipc": ("replace", ""),
-    "revolution/kpad (Wii Remote processing over WPAD)": ("lift", ""),
-    "revolution/mem (heaps)": ("lift", ""),
-    "revolution/mtx": ("lift", ""),
-    "revolution/os": ("replace", ""),
-    "revolution/pad (GameCube controller)": ("replace", ""),
-    "revolution/si": ("replace", ""),
-    "revolution/thp (movie decoder)": ("lift", "the decoder; its file and audio paths use replaced APIs"),
-    "revolution/tpl (texture files)": ("lift", ""),
-    "revolution/vi": ("replace", ""),
-    "revolution/wbc (Balance Board)": ("lift", "maths over WPAD's data, like KPAD"),
-    "revolution/wpad (Wii Remote)": ("replace", ""),
-    "revolution/bte (Bluetooth stack, under WPAD)": ("replace", "unused once WPAD is"),
-    "revolution/usb (under the Bluetooth stack)": ("replace", "unused once WPAD is"),
-    "revolution/sc (console settings)": ("replace", ""),
-    "revolution/nand": ("replace", ""),
-    "revolution/hbm (HOME Button Menu, with nw4hbm)": ("lift", ""),
-    "RVLFaceLibrary (Miis)": ("lift", ""),
-    "NdevExi2A (development-kit link)": ("drop", ""),
+    "Runtime": ("lift", "EABI runtime: save/restore helpers, C++ support"),
+    "MSL": ("lift", "EABI MSL (C library)"),
+    "MetroTRK": ("drop", "debugger stub"),
+    "NdevExi2A": ("drop", "development-kit link"),
+    "NW4R": ("lift", "NintendoWare for Revolution: ut, ef, math, snd, g3d, lyt"),
+    "EGG": ("lift", "Nintendo's EGG framework, under the RP engine"),
+    "RP": ("lift", "the RP engine (RPKernel, RPSystem, RPGraphics, RPAudio, RPUtility)"),
+    GAME: ("lift", "the game's own code"),
+    "HBM": ("lift", "HOME Button Menu (homebuttonMiniLib, with its own nw4hbm)"),
+    "RFL": ("lift", "RVLFaceLibrary (Miis); its database comes through the replaced NAND"),
+    "RVL/AI": ("lift", "its DMA and registers are emulated, with the DSP"),
+    "RVL/ARC": ("lift", "U8 archives"),
+    "RVL/AX": ("lift", "NW4R's sound player drives it unchanged; the DSP runs its microcode at a high level"),
+    "RVL/AXFX": ("lift", "reverb, chorus, delay on the CPU"),
+    "RVL/BASE": ("replace", "CPU registers: HID, MMCR ..."),
+    "RVL/BTE": ("replace", "Bluetooth stack under WPAD: unused once WPAD is"),
+    "RVL/CNT": ("lift", "NAND content files: code over ESP and NAND, both replaced"),
+    "RVL/CX": ("lift", "decompression, pure code"),
+    "RVL/DB": ("replace", "debugger hooks: no debugger"),
+    "RVL/DSP": ("lift", "the mailboxes and the task protocol are emulated"),
+    "RVL/DVD": ("replace", "disc reads from the extracted files"),
+    "RVL/ESP": ("replace", "e-ticket services (IOS)"),
+    "RVL/EUART": ("replace", "USB debug serial port over EXI: no such hardware"),
+    "RVL/EXI": ("replace", ""),
+    "RVL/FS": ("replace", "IOS file system, under NAND"),
+    "RVL/GX": ("lift", "its command stream is the boundary: the runtime decodes the FIFO"),
+    "RVL/IPC": ("replace", "IOS calls"),
+    "RVL/KPAD": ("lift", "Wii Remote processing (pointer, acceleration, MotionPlus) over WPAD's data"),
+    "RVL/MEM": ("lift", "heaps"),
+    "RVL/MTX": ("lift", ""),
+    "RVL/NAND": ("replace", "saves and the Mii database on the host"),
+    "RVL/NCD": ("replace", "network configuration (IOS): answers as a console offline"),
+    "RVL/NET": ("lift", "two helpers (the calendar, a version string)"),
+    "RVL/NWC24": ("replace", "WiiConnect24 (IOS): answers as a console with WiiConnect24 off"),
+    "RVL/OS": ("replace", ""),
+    "RVL/PAD": ("replace", "GameCube controller"),
+    "RVL/SC": ("replace", "console settings"),
+    "RVL/SI": ("replace", ""),
+    "RVL/TPL": ("lift", "texture files"),
+    "RVL/USB": ("replace", "under the Bluetooth stack: unused once WPAD is"),
+    "RVL/VF": ("lift", "a FAT file system in NAND files: code over NAND, which is replaced"),
+    "RVL/VI": ("replace", ""),
+    "RVL/WENC": ("lift", "Wii Remote speaker ADPCM encoder, pure code"),
+    "RVL/WPAD": ("replace", "Wii Remote (with MotionPlus and the Nunchuk)"),
+    "RVL/WUD": ("replace", "Wii Remote device management under WPAD: unused once WPAD is"),
 }
 
-# The decomp's library directories, as named in the table.
-RHF_LIB = {
-    "PowerPC_EABI_Support/MSL": "EABI MSL (C library)",
-    "PowerPC_EABI_Support/Runtime": "EABI runtime",
-    "PowerPC_EABI_Support/MetroTRK": "MetroTRK (debugger stub)",
-    "NdevExi2A": "NdevExi2A (development-kit link)",
-    "RVLFaceLibrary": "RVLFaceLibrary (Miis)",
-    "revolution/hbm": "revolution/hbm (HOME Button Menu, with nw4hbm)",
-}
-for key in PLAN:
-    if key.startswith("revolution/"):
-        RHF_LIB.setdefault(key.split(" ")[0], key)
+
+def group(lib):
+    """The library a symbol list's library is cut as: the SDK by library, the rest whole."""
+    if lib is None or lib == "-":
+        return None
+    if lib.startswith(("NW4R/", "EGG/", "RP/")):
+        return lib.split("/")[0]
+    if lib.startswith(".init"):
+        return lib
+    return lib if lib in LIBS else None
+
 
 # For the call evidence, a library and the one only it calls count as one: MetroTRK reaches
 # the development kit through NdevExi2A.
-CALL_GROUP = {"NdevExi2A (development-kit link)": "MetroTRK (debugger stub)"}
+CALL_GROUP = {"NdevExi2A": "MetroTRK"}
 
-BANNERS = {"HBM": "revolution/hbm", "RFL": "RVLFaceLibrary"}
+BANNERS = {"HBM": "HBM", "RFL": "RFL"}
 
 # Whole strings that name their library.
 STRINGS = [
-    ("MetroTRK for Revolution", "MetroTRK (debugger stub)"),
-    ("MetroTRK Option", "MetroTRK (debugger stub)"),
-    ("GCN_Mem_Alloc.c", "EABI runtime"),
-    ("arc.c", "revolution/arc (U8 archives)"),
-    ("ARCInitHandle", "revolution/arc (U8 archives)"),
-    ("TPL.c", "revolution/tpl (texture files)"),
-    ("DBExceptionDestination", "revolution/db (debugger hooks)"),
-    ("DSP is booting task", "revolution/dsp"),
-    ("(doTransactionCallback)", "revolution/esp (e-ticket services)"),
-    ("/shared2/test2/nanderr.log", "revolution/nand"),
-    ("Illegal status is detected at %s()", "revolution/nand"),
-    ("BTA_HH", "revolution/bte (Bluetooth stack, under WPAD)"),
-    ("bta_hh", "revolution/bte (Bluetooth stack, under WPAD)"),
+    ("MetroTRK for Revolution", "MetroTRK"),
+    ("MetroTRK Option", "MetroTRK"),
+    ("GCN_Mem_Alloc.c", "Runtime"),
+    ("arc.c", "RVL/ARC"),
+    ("ARCInitHandle", "RVL/ARC"),
+    ("TPL.c", "RVL/TPL"),
+    ("DBExceptionDestination", "RVL/DB"),
+    ("DSP is booting task", "RVL/DSP"),
+    ("(doTransactionCallback)", "RVL/ESP"),
+    ("/shared2/test2/nanderr.log", "RVL/NAND"),
+    ("Illegal status is detected at %s()", "RVL/NAND"),
+    ("BTA_HH", "RVL/BTE"),
+    ("bta_hh", "RVL/BTE"),
+]
+
+# Narrower ranges that override the library they sit in, by function name (first and last function
+# of the range, in address order): each resolves in every game whose names include them.
+EXCEPTIONS = [
+    # Code with no hardware access whose exact behaviour matters more than a native version: the
+    # heap allocator decides the game's memory layout.
+    ("DLInsert", "OSAllocFromMEM1ArenaLo", "lift",
+     "revolution/os: OSAlloc (heaps) and OSArena (arena bounds), no hardware access"),
+    ("__init_user", "exit", "lift", "revolution/os: __init_user, __init_cpp and exit (the EABI's constructors and destructors)"),
+    # MSL's console output goes to the debugger too, after the UART: that one MetroTRK function is
+    # reached in normal running, so it's replaced (by nothing); stdin's read procedure likewise.
+    ("__TRK_write_console", "__TRK_write_console", "replace", "MetroTRK: __TRK_write_console, called by MSL's __write_console"),
+    ("__read_console", "__read_console", "replace", "MetroTRK: __read_console (stdin's read procedure)"),
+    # GX is lifted whole but for its position-matrix loader: native, writing the same bytes, so the
+    # recorder knows who loaded each matrix (pictures between frames, rp/src/mtxtag.cpp).
+    ("GXLoadPosMtxImm", "GXLoadPosMtxImm", "replace",
+     "revolution/gx: GXLoadPosMtxImm, natively with a tag for pictures between frames (mtxtag.cpp)"),
+    # Wii Sports Resort links the Balance Board library's dummy (each function `li r3,0; blr`: no
+    # board) just after WPAD's first functions, as Punch-Out!! linked the real one: pure code, lifted.
+    ("WBCSetupCalibration", "WBCGetTGCWeight", "lift", "revolution/wbc: the Balance Board library's dummy (every call answers 0)",
+     ("resort",)),
 ]
 
 PRIVILEGED = {"rfi", "mfmsr", "mtmsr", "mtsr", "mtsrin", "mfsr", "mfsrin", "tlbie", "tlbsync", "dcbi"}
@@ -148,16 +185,7 @@ def is_float(m):
 
 # ---------------------------------------------------------------- inputs
 
-class Dol:
-    def __init__(self, path):
-        self.data = open(path, "rb").read()
-        d = self.data
-        self.sections = []
-        for i in range(18):
-            off, addr, size = (struct.unpack(">I", d[o + 4 * i:o + 4 * i + 4])[0] for o in (0, 0x48, 0x90))
-            if size:
-                self.sections.append((i < 7, off, addr, size))
-
+class Dol(gs.Dol):
     def u32(self, a):
         for _, off, addr, size in self.sections:
             if addr <= a <= addr + size - 4:
@@ -170,13 +198,6 @@ class Dol:
                 continue
             for k in range(0, size - 3, 4):
                 yield addr + k, struct.unpack(">I", self.data[off + k:off + k + 4])[0]
-
-    def find(self, needle):
-        for text, off, addr, size in self.sections:
-            i = self.data[off:off + size].find(needle)
-            if i >= 0:
-                return addr + i
-        return None
 
     def in_text(self, a):
         return any(t and addr <= a < addr + size for t, _, addr, size in self.sections)
@@ -202,35 +223,19 @@ def run(cmd):
     return r.stdout
 
 
-def load_rhf():
-    funcs = []
-    for line in open(os.path.join(RHF, "symbols.txt")):
-        m = SYMBOL.match(line)
-        if m:
-            funcs.append((int(m[3], 16), int(m[4], 16), m[1]))
-    funcs.sort()
-    units, unit = [], None
-    for line in open(os.path.join(RHF, "splits.txt")):
-        if line[:1] not in ("", " ", "\t") and line.rstrip().endswith(":") and not line.startswith("Sections"):
-            unit = line.rstrip()[:-1]
-        m = SPLIT_TEXT.match(line)
-        if m and unit:
-            units.append((int(m[2], 16), int(m[3], 16), unit))
-    units.sort()
+def load_sizes(path):
+    """A decomp's functions by library, in link order: {library: [(size, name)]}."""
+    names, units = gs.load_decomp(path)
     starts = [u[0] for u in units]
-
-    def library(a):
+    by_lib = collections.defaultdict(list)
+    for a in sorted(names):
+        name, size = names[a]
         i = bisect.bisect_right(starts, a) - 1
         if i < 0 or not units[i][0] <= a < units[i][1]:
-            return None
-        parts = units[i][2].split("/")
-        return "/".join(parts[:2]) if len(parts) > 2 else parts[0]
-
-    by_lib = collections.defaultdict(list)
-    for a, size, name in funcs:
-        lib = library(a)
-        if lib and not lib.startswith("Game"):
-            by_lib[lib].append((size, name))
+            continue
+        lib = units[i][2]
+        if lib in LIBS or group(lib):
+            by_lib[lib].append((size, None if gs.UNNAMED.match(name) else name))
     return by_lib
 
 
@@ -259,14 +264,10 @@ def size_matches(funcs, by_lib):
         keep = [o for o, _ in good if abs(o - median) <= len(s) * 1.5 + 20]
         lo, hi = max(0, min(keep) - 20), min(len(sizes), max(keep) + len(s) + 20)
         matcher = difflib.SequenceMatcher(None, s, sizes[lo:hi], autojunk=False)
-        anchors, pairs = [], []
+        anchors = []
         for block in matcher.get_matching_blocks():
-            run = [(lo + block.b + k, fs[block.a + k][1]) for k in range(block.size)]
             if block.size >= 3:
-                anchors += run
-            elif block.size == 2:
-                pairs += run
-        # The largest cluster of anchors only.
+                anchors += [(lo + block.b + k, fs[block.a + k][1]) for k in range(block.size)]
         anchors.sort()
         clusters, cur = [], []
         for x in anchors:
@@ -276,47 +277,43 @@ def size_matches(funcs, by_lib):
             cur.append(x)
         if cur:
             clusters.append(cur)
-        best = max(clusters, key=len) if clusters else []
-        for i, name in best:
-            out.setdefault(i, (lib, name, "anchored"))
-        # Two equal sizes in a row count near the cluster (40 functions either side): versions differ.
-        if best:
-            first, last = best[0][0] - 40, best[-1][0] + 40
-            for i, name in pairs:
-                if first <= i <= last:
-                    out.setdefault(i, (lib, name, "pair"))
+        for i, name in (max(clusters, key=len) if clusters else []):
+            out.setdefault(i, (lib, name))
     return out
 
 
-def rtti_labels(dol, funcs):
+def rtti_classes(dol, funcs):
+    """[(function index, class name)] for every virtual function of every class with type info."""
     starts = {s: i for i, (s, _) in enumerate(funcs)}
     words = dict(dol.data_words())
     referenced = collections.defaultdict(list)
     for a, v in words.items():
         referenced[v].append(a)
-    out = {}
-    classes = 0
+    out = []
     for ti, name_ptr in words.items():
         name = dol.string(name_ptr, whole=False)
         if not name or not re.match(r"^[A-Za-z_][A-Za-z0-9_:<>, *&]*$", name):
-            continue
-        if name.startswith(("AK::", "CAk", "Ak", "IAk")):
-            lib = WWISE
-        elif name.startswith(("homebutton::", "nw4hbm::")):
-            lib = PLAN_KEY["revolution/hbm"]
-        else:
             continue
         for vt in referenced.get(ti, []):
             k = vt + 8
             if not dol.in_text(words.get(k, 0) or 0):
                 continue
-            classes += 1
             while dol.in_text(words.get(k, 0) or 0):
                 f = words[k]
                 if f in starts:
-                    out.setdefault(starts[f], (lib, name))
+                    out.append((starts[f], name))
                 k += 4
-    return out, classes
+    return out
+
+
+def class_library(name, learned):
+    if name.startswith("nw4r::"):
+        return "NW4R"
+    if name.startswith("EGG::"):
+        return "EGG"
+    if name.startswith(("homebutton::", "nw4hbm::")):
+        return "HBM"
+    return learned.get(name)
 
 
 def string_refs(funcs, insns, dol, r2, r13):
@@ -333,8 +330,10 @@ def string_refs(funcs, insns, dol, r2, r13):
                 hi[rd] = imm << 16
                 continue
             value = None
-            if op in (14, 24) and ra in hi:
-                value = (hi[ra] + sx(imm)) & 0xFFFFFFFF if op == 14 else hi[ra] | imm
+            if op == 14 and ra in hi:
+                value = (hi[ra] + sx(imm)) & 0xFFFFFFFF
+            elif op == 24 and rd in hi:  # ori rA, rS, uimm: rS is in the rD field
+                value = hi[rd] | imm
             elif op in (14, 32) and ra in (2, 13):  # addi or lwz from a small-data base
                 base = (r2 if ra == 2 else r13) + sx(imm)
                 value = base if op == 14 else dol.u32(base)
@@ -342,7 +341,15 @@ def string_refs(funcs, insns, dol, r2, r13):
                 text = dol.string(value)
                 if text:
                     out[i].append(text)
+            # Whatever this writes no longer holds a lis's value (stores and branches write no GPR).
+            if op not in STORES and op not in (16, 18, 19, 11, 10, 3):
+                hi.pop(rd, None)
+                if op in (20, 21, 23, 24, 25, 26, 27, 28, 29, 31):  # rotates, logical immediates, X-form: rA too
+                    hi.pop(ra, None)
     return out
+
+
+STORES = set(range(36, 40)) | {44, 45, 47} | set(range(52, 56)) | {60, 61}
 
 
 def small_data_bases(insns, entry):
@@ -357,59 +364,6 @@ def small_data_bases(insns, entry):
     if 2 not in regs or 13 not in regs:
         sys.exit("couldn't find _SDA_BASE_ and _SDA2_BASE_ in __start")
     return regs[2], regs[13]
-
-
-PLAN_KEY = {key.split(" ")[0]: key for key in PLAN}
-
-
-# Narrower ranges inside a replaced library that are lifted after all: code with
-# no hardware access whose exact behaviour matters more than a native version
-# (the heap allocator decides the game's memory layout). PAL addresses; each
-# range is whole functions. Read by qilin lift --plan, where the narrowest
-# range holding a function decides.
-EXCEPTIONS = [
-    (0x80200520, 0x802008F0, "lift", "revolution/os: OSAlloc (heaps) and OSArena (arena bounds), no hardware access"),
-    (0x80201C50, 0x80201CDC, "lift", "revolution/os: OSReport (formats through MSL's vprintf)"),
-    (0x8020C674, 0x8020C728, "lift", "revolution/os: __init_user, __init_cpp and exit (the EABI's constructors and destructors)"),
-    # The WBC/WPAD boundary the evidence left open (v0.10.0): the seven functions before
-    # __wpadNoAlloc keep WBC's state (r13-12808) and do its calibration maths, so WBC runs on
-    # to 8021698C, and is lifted as planned.
-    (0x8021636C, 0x8021698C, "lift", "revolution/wbc: its API (WBCSetupCalibration, WBCRead ...) before WPAD's first function"),
-    # The NAND/HBM boundary (±3, v0.11.0): the last two functions before the HOME Button
-    # Menu read a compression header and run an LZ decoder, with no calls: the CX library.
-    (0x8025E6C0, 0x8025E840, "lift", "revolution/cx: CXGetUncompressedSize, CXUncompressLZ (pure code after NAND)"),
-    # The MTX/OS boundary: the first three functions of the OS range are vector maths in
-    # paired singles (scale, dot product, ...), MTX's, ending where __OSFPRInit starts.
-    (0x801FE598, 0x801FE770, "lift", "revolution/mtx: vector functions before the OS's first (__OSFPRInit)"),
-    # MSL's __write_console sends console output to the debugger too, after the UART: that
-    # one MetroTRK function is reached in normal running, so it's replaced (by nothing).
-    (0x801C93D8, 0x801C9494, "replace", "MetroTRK: __TRK_write_console, called by MSL's __write_console"),
-    # MSL's fopen (called by the game) opens files on the debugger's host through MetroTRK;
-    # without a debugger that fails (returns 1), so it's replaced by the failure.
-    (0x801C9070, 0x801C91EC, "replace", "MetroTRK: the host-file open behind MSL's fopen"),
-    # The rest of that block (v0.19.0's audit of function pointers): MSL's FILE procedures for
-    # the debugger's host. stdin, stdout and stderr hold __read_console (801C9494) and
-    # __close_console (801C9354) in the data section, which fclose and exit's __close_all
-    # call; MSL's fopen stores the host file's position, read, write and close (801C8F10,
-    # 801C91EC, 801C92A0, 801C8FEC) in a FILE. All return 1 (an I/O error) when no debugger
-    # is connected (each tests 801C68E8's answer first), so they're replaced by that.
-    (0x801C8F10, 0x801C9070, "replace", "MetroTRK: the host file's position and close procedures (MSL FILE)"),
-    (0x801C91EC, 0x801C93D8, "replace", "MetroTRK: the host file's write and read, and __close_console (MSL FILE)"),
-    (0x801C9494, 0x801C9550, "replace", "MetroTRK: __read_console (stdin's read procedure)"),
-    # The VI/WBC boundary (the same audit): VI ends with its retrace handler (8021575C). The
-    # four functions after it are the Balance Board's weight maths in doubles and its two
-    # WPAD callbacks, whose addresses the lifted WBC code passes to WPAD: WBC's, lifted.
-    (0x80215B90, 0x80215FF8, "lift", "revolution/wbc: weight calculation and its WPAD callbacks, after VI's last function"),
-    # GX is lifted whole (v0.8.0), but for its position-matrix loader: native, writing the same
-    # bytes, so the recorder knows who loaded each matrix (pictures between frames, mtxtag.cpp).
-    (0x801F5AF4, 0x801F5B44, "replace", "revolution/gx: GXLoadPosMtxImm, natively with a tag for pictures between frames (mtxtag.cpp)"),
-]
-
-
-def plan_key(rhf_lib):
-    if rhf_lib in RHF_LIB:
-        return RHF_LIB[rhf_lib]
-    return PLAN_KEY.get(rhf_lib)
 
 
 # ---------------------------------------------------------------- segmentation
@@ -433,7 +387,8 @@ def segment(funcs, seeds, source, edges, calls, first_text):
         label[i] = lib
     if label[first_text] is None:
         label[first_text] = GAME
-    # Drop short runs of size-only labels inside another library's labels: coincidences.
+    # Drop short runs of size or code labels inside another library's labels: coincidences
+    # (small functions the same in two libraries, or sizes that happen to line up).
     idx = [i for i in range(n) if label[i]]
     runs = []
     for i in idx:
@@ -442,14 +397,17 @@ def segment(funcs, seeds, source, edges, calls, first_text):
         else:
             runs.append([i])
     for k in range(1, len(runs) - 1):
-        run = runs[k]
-        if len(run) <= 3 and all(source.get(i) == "size" for i in run) and \
-                label[runs[k - 1][0]] == label[runs[k + 1][0]] != label[run[0]]:
-            for i in run:
+        r = runs[k]
+        before, after, this = label[runs[k - 1][0]], label[runs[k + 1][0]], label[r[0]]
+        sdk = [(x or "").startswith("RVL/") or x in ("MetroTRK", "NdevExi2A") for x in (before, after, this)]
+        island = sdk[2] and not sdk[0] and not sdk[1]  # SDK or debugger code amid the engine and the game
+        if len(r) <= (8 if island else 3) and all(source.get(i) in ("size", "code") for i in r) and \
+                (before == after != this or island):
+            for i in r:
                 label[i] = None
     boundaries = []
     assigned = list(label)
-    for round_ in range(3):  # recompute splits with the previous round's labels
+    for _ in range(3):  # recompute splits with the previous round's labels
         boundaries = []
         idx = [i for i in range(n) if label[i]]
         nxt = list(label)
@@ -463,9 +421,8 @@ def segment(funcs, seeds, source, edges, calls, first_text):
 
             near = {}
             for lib in (left, right):
-                users = sorted(funcs[c][0] for t in range(n) if assigned[t] == lib and not a < t < b
-                               for c in callers[t] if not a < c < b and assigned[c] != lib)
-                near[lib] = users
+                near[lib] = sorted(funcs[c][0] for t in range(n) if assigned[t] == lib and not a < t < b
+                                   for c in callers[t] if not a < c < b and assigned[c] != lib)
 
             def used_near(c, lib):
                 users = near[lib]
@@ -508,9 +465,12 @@ def segment(funcs, seeds, source, edges, calls, first_text):
 
 # ---------------------------------------------------------------- main
 
-def analyse(qilin, dol_path):
+def analyse(qilin, dol_path, game, refs=()):
     """Everything the library table is built from, for this script and the others in tools/analysis."""
+    g = games.game(game)
     dol = Dol(dol_path)
+    if dol.sha256 != g["sha256"]:
+        sys.exit(f"{dol_path} isn't {g['title']} ({g['id']} revision {g['revision']}): SHA-256 {dol.sha256}")
     with tempfile.TemporaryDirectory() as tmp:
         cfg_path = os.path.join(tmp, "cfg.json")
         run([qilin, "cfg", dol_path, "--json", cfg_path])
@@ -541,60 +501,117 @@ def analyse(qilin, dol_path):
     init_end = text_sections[0][1]
     first_text = next(i for i, (s, _) in enumerate(funcs) if s >= init_end)
 
-    by_lib = load_rhf()
-    sized = size_matches(funcs, by_lib)
-    names = {}
-    seeds = {}
-    hbm_lo = min((i for i, (lib, *_) in sized.items() if lib == "revolution/hbm"), default=None)
-    hbm_hi = max((i for i, (lib, *_) in sized.items() if lib == "revolution/hbm"), default=None)
-    source = {}
-    for i, (lib, name, kind) in sized.items():
-        if lib.startswith("nw4r/"):
-            if hbm_lo is None or not hbm_lo <= i <= hbm_hi:
+    names, fine, seeds, source = {}, {}, {}, {}
+    how = collections.Counter()
+    # Code: names and libraries from the other games' lists.
+    by_code = collections.defaultdict(set)
+    learned = collections.defaultdict(collections.Counter)  # class name -> its library in the other games
+    for ref in refs:
+        lst, ref_dol_path = ref.split("=", 1)
+        rd = Dol(ref_dol_path)
+        rlist = gs.read_list(lst)
+        for a, size, name, lib in rlist:
+            if not name.startswith("fn_"):
+                by_code[(size, gs.code_hash(rd.words(a, a + size)))].add((name, lib))
+        rfuncs = [(a, a + size) for a, size, _, _ in rlist]
+        rlibs = [lib for _, _, _, lib in rlist]
+        for i, cls in rtti_classes(rd, rfuncs):
+            if group(rlibs[i]):
+                learned[cls][group(rlibs[i])] += 1
+    learned = {c: n.most_common(1)[0][0] for c, n in learned.items() if len(n) == 1}
+
+    if g["decomp"]:
+        dnames, units = gs.load_decomp(g["decomp"])
+        ustarts = [u[0] for u in units]
+        libs = {}
+        for i, (s, e) in enumerate(funcs):
+            if s in dnames and not gs.UNNAMED.match(dnames[s][0]):
+                names[i] = dnames[s][0]
+            k = bisect.bisect_right(ustarts, s) - 1
+            if k >= 0 and units[k][0] <= s < units[k][1]:
+                libs[i] = units[k][2]
+        known = sorted(libs)
+        for a, b in zip(known, known[1:]):
+            for k in range(a + 1, b):
+                libs[k] = libs[a]  # code between source files: the library before (or on both sides)
+        for k in range(known[-1] + 1, len(funcs)):
+            libs[k] = GAME if funcs[k][0] >= units[-1][1] else libs[known[-1]]
+        for i, lib in libs.items():
+            fine[i] = lib
+        labels = [group(libs.get(i)) or GAME for i in range(len(funcs))]
+        boundaries = []
+        how["decomp"] = len(names)
+        for i, (s, e) in enumerate(funcs):  # names the decomp hasn't yet, by code
+            if i not in names and e - s >= gs.MIN_PORT:
+                cands = by_code.get((e - s, gs.code_hash(dol.words(s, e))))
+                if cands and len({n for n, _ in cands}) == 1:
+                    names[i] = next(iter(cands))[0]
+                    how["by code"] += 1
+    else:
+        for i, (s, e) in enumerate(funcs):
+            cands = by_code.get((e - s, gs.code_hash(dol.words(s, e))))
+            if not cands or e - s < gs.MIN_PORT:
                 continue
-            lib = "revolution/hbm"
-        key = plan_key(lib)
-        if key:
-            seeds[i] = key
-            names[i] = name
-            source[i] = "size"
-    rtti, classes = rtti_labels(dol, funcs)
-    for i, (lib, _) in rtti.items():
-        seeds[i] = lib
-        source[i] = "rtti"
+            if len({n for n, _ in cands}) == 1:
+                names[i] = next(iter(cands))[0]
+                how["by code"] += 1
+            libset = {lib for _, lib in cands}
+            if len(libset) == 1 and group(next(iter(libset))):
+                lib = next(iter(libset))
+                fine[i] = lib
+                seeds[i] = group(lib)
+                source[i] = "code"
+        for path in SIZE_DECOMPS:
+            for i, (lib, name) in size_matches(funcs, load_sizes(path)).items():
+                if i not in seeds and group(lib):
+                    seeds[i] = group(lib)
+                    fine.setdefault(i, lib)
+                    source[i] = "size"
+                if name and i not in names:
+                    names[i] = name + "?"  # a guess from sizes alone: confirm by reading the code
+                    how["by size sequence"] += 1
+        for i, cls in rtti_classes(dol, funcs):
+            lib = class_library(cls, learned)
+            if lib and source.get(i) != "code":
+                seeds[i] = lib
+                source[i] = "rtti"
     r2, r13 = small_data_bases(insns, struct.unpack(">I", dol.data[0xE0:0xE4])[0])
-    refs = string_refs(funcs, insns, dol, r2, r13)
+    refs_ = string_refs(funcs, insns, dol, r2, r13)
     banner = re.compile(r"^<< RVL_SDK - (\w+)")
-    for i, texts in refs.items():
+    banner_libs = {}
+    for i, texts in refs_.items():
         for t in texts:
             m = banner.match(t)
             if m:
-                lib = BANNERS.get(m[1], "revolution/" + m[1].lower())
-                key = plan_key(lib)
-                if key:
-                    seeds[i] = key
+                lib = BANNERS.get(m[1], "RVL/" + m[1])
+                banner_libs[i] = lib
+                if lib in LIBS and not g["decomp"]:
+                    seeds[i] = lib
                     source[i] = "banner"
-            for needle, key in STRINGS:
-                if t.startswith(needle):
-                    seeds[i] = key
+            for needle, lib in STRINGS:
+                if t.startswith(needle) and not g["decomp"]:
+                    seeds[i] = lib
                     source[i] = "string"
-    # The silence source plug-in is Wwise's, linked with the game's code.
-    for i, (lib, cls) in rtti.items():
-        if funcs[i][0] < funcs[first_text][0] + 0x200000 and "Silence" in cls:
-            seeds[i] = "Wwise plug-in: silence source"
+    if not g["decomp"]:
+        labels, boundaries = segment(funcs, {i: v for i, v in seeds.items() if i >= first_text}, source, edges, calls,
+                                     first_text)
+    else:
+        # The decomp's libraries, checked against the banners.
+        for i, lib in banner_libs.items():
+            if lib in LIBS and labels[i] != lib:
+                print(f"CHECK: {funcs[i][0]:08X} loads {lib}'s banner but the decomp puts it in {labels[i]}")
 
-    labels, boundaries = segment(funcs, {i: v for i, v in seeds.items() if i >= first_text}, source, edges, calls, first_text)
-
-    # .init: first the debugger stub's code, its name string and its interrupt vectors (each
-    # ends in rfi); then the start-up code, with the EABI runtime's memcpy (a byte copy, forwards
-    # or backwards), __fill_mem and memset (the decomp's sizes, 0xB4 and 0x30, in a row).
+    # .init: the debugger stub's code, its name string and its interrupt vectors (each ends in
+    # rfi), then the start-up code; and anywhere in it (at its very start in these games) the
+    # EABI runtime's memcpy (a byte copy, forwards or backwards), __fill_mem and memset (0xB4 and
+    # 0x30 bytes, in a row), which lifted code calls.
     vectors_end = max((e for s, e in funcs[:first_text]
                        if any(insns.get(a, (0, ""))[1] == "rfi" for a in range(s, e, 4))), default=0)
     for i in range(first_text):
         labels[i] = ".init: debugger stub and interrupt vectors" if funcs[i][0] < vectors_end else ".init: OS start-up"
     runtime = ".init: EABI runtime (memcpy, __fill_mem, memset)"
-    for i in range(first_text - 1):
-        if funcs[i][1] - funcs[i][0] == 0xB4 and funcs[i + 1][1] - funcs[i + 1][0] == 0x30 and labels[i] == ".init: OS start-up":
+    for i in range(1, first_text - 1):
+        if funcs[i][1] - funcs[i][0] == 0xB4 and funcs[i + 1][1] - funcs[i + 1][0] == 0x30:
             labels[i] = labels[i + 1] = runtime
             mnemonics = [insns.get(a, (0, ""))[1] for a in range(*funcs[i - 1])]
             if "lbzu" in mnemonics and "stbu" in mnemonics:
@@ -624,9 +641,32 @@ def analyse(qilin, dol_path):
         seg["matched"] = sum(1 for i in seg["funcs"] if i in names)
         seg["evidence"] = sum(1 for i in seg["funcs"] if i in seeds)
 
+    # Each function's library for the symbol list: the cut's, refined by the evidence's own (NW4R/g3d
+    # rather than NW4R) where both agree.
+    symbol_lib = []
+    for i in range(len(funcs)):
+        lib = labels[i]
+        f = fine.get(i)
+        if lib.startswith(".init"):  # one word per library in the lists
+            lib = "Runtime" if "EABI" in lib else "MetroTRK" if "debugger" in lib else "RVL/OS"
+        symbol_lib.append(f if f and group(f) == lib else lib)
+
+    exceptions = []
+    by_name = collections.defaultdict(list)
+    for i, n in names.items():
+        by_name[n.rstrip("?")].append(i)
+    for first, last, plan, note, *only in EXCEPTIONS:
+        if only and game not in only[0]:
+            continue
+        a, b = by_name.get(first, []), by_name.get(last, [])
+        if len(a) == 1 and len(b) == 1 and funcs[a[0]][0] <= funcs[b[0]][0]:
+            exceptions.append((funcs[a[0]][0], funcs[b[0]][1], plan, note))
+        else:
+            exceptions.append((None, None, plan, f"{note} (not found: {first} {len(a)}, {last} {len(b)})"))
+
     return dict(dol=dol, insns=insns, fdefs=fdefs, funcs=funcs, labels=labels, segs=segs, names=names, seeds=seeds,
-                unknown=unknown, boundaries=boundaries, sized=sized, classes=classes, refs=refs, banner=banner,
-                first_text=first_text, edges=edges, calls=calls)
+                unknown=unknown, boundaries=boundaries, refs=refs_, banner=banner, first_text=first_text, edges=edges,
+                calls=calls, symbol_lib=symbol_lib, exceptions=exceptions, how=how, game=g)
 
 
 def segment_of(result, address):
@@ -637,55 +677,66 @@ def segment_of(result, address):
     return None
 
 
+def describe(lib):
+    note = LIBS.get(lib, ("?", ""))[1]
+    return f"{lib} ({note})" if note and not lib.startswith(".init") else lib
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--qilin", required=True)
+    ap.add_argument("--game", required=True, choices=list(games.GAMES))
     ap.add_argument("--dol", required=True)
-    ap.add_argument("--names-out", help="write the decomp names matched to PAL addresses (derived from the game: keep out of git)")
+    ap.add_argument("--ref", nargs="*", default=[], help="list=main.dol of another game (game_symbols.py's), for names by code")
+    ap.add_argument("--names-out", help="write the symbol list: ADDRESS SIZE NAME LIBRARY (derived from the game: keep out of git)")
     ap.add_argument("--plan-out", help="write the library plan for qilin lift --plan (start, end, plan, library; tab-separated)")
     args = ap.parse_args()
-    r = analyse(args.qilin, args.dol)
-    if args.plan_out:
-        with open(args.plan_out, "w", newline="\n") as f:
-            f.write("# The library plan: which code is lifted, replaced or dropped (docs/code-analysis.md).\n"
-                    "# Written by tools/analysis/identify_libraries.py --plan-out; read by qilin lift --plan.\n"
-                    "# start\tend\tplan\tlibrary\n")
-            for seg in r["segs"]:
-                f.write(f"{seg['start']:08X}\t{seg['end']:08X}\t{PLAN.get(seg['lib'], ('?',))[0]}\t{seg['lib']}\n")
-            f.write("# Exceptions: narrower ranges that override the library they sit in.\n")
-            for lo, hi, plan, note in EXCEPTIONS:
-                if not any(lo == fs for fs, _ in r["funcs"]) or not any(hi == fe for _, fe in r["funcs"]):
-                    raise SystemExit(f"exception {lo:08X}-{hi:08X} doesn't start and end at function boundaries")
-                f.write(f"{lo:08X}\t{hi:08X}\t{plan}\t{note}\n")
+    r = analyse(args.qilin, args.dol, args.game, args.ref)
+    g = r["game"]
     segs, funcs, names, seeds, unknown, boundaries = r["segs"], r["funcs"], r["names"], r["seeds"], r["unknown"], r["boundaries"]
-    sized, classes, refs, banner = r["sized"], r["classes"], r["refs"], r["banner"]
+
+    problems = 0
+    if args.plan_out:
+        os.makedirs(os.path.dirname(os.path.abspath(args.plan_out)), exist_ok=True)
+        with open(args.plan_out, "w", newline="\n") as f:
+            f.write(f"# The library plan for {g['title']} ({g['id']} revision {g['revision']}): which code is lifted,\n"
+                    "# replaced or dropped (docs/code-analysis.md).\n"
+                    f"# Written by tools/analysis/identify_libraries.py --game {g['key']} --plan-out; read by qilin lift --plan.\n"
+                    "# start\tend\tplan\tlibrary\n")
+            for seg in segs:
+                f.write(f"{seg['start']:08X}\t{seg['end']:08X}\t{LIBS.get(seg['lib'], ('?',))[0]}\t{describe(seg['lib'])}\n")
+            f.write("# Exceptions: narrower ranges that override the library they sit in.\n")
+            for lo, hi, plan, note in r["exceptions"]:
+                if lo is None:
+                    print(f"CHECK: exception not placed: {note}")
+                    problems += 1
+                    continue
+                f.write(f"{lo:08X}\t{hi:08X}\t{plan}\t{note}\n")
 
     plan_words = collections.Counter()
-    print("| Library | PAL range | Functions | Decomp names | Words | fp | ps | priv | Plan |")
+    print(f"{g['title']}: {len(funcs)} functions; names: " + ", ".join(f"{k} {v}" for k, v in r["how"].items()))
+    print()
+    print("| Library | Range | Functions | Named | Words | fp | ps | priv | Plan |")
     print("|---|---|---|---|---|---|---|---|---|")
     for seg in segs:
-        plan = PLAN.get(seg["lib"], ("?", ""))
+        plan = LIBS.get(seg["lib"], ("?", ""))
         plan_words[plan[0]] += seg["words"]
-        note = f" ({plan[1]})" if plan[1] else ""
-        print(f"| {seg['lib']} | `{seg['start']:08X}`–`{seg['end']:08X}` | {len(seg['funcs']):,} | {seg['matched']:,} | "
-              f"{seg['words']:,} | {seg['fp']:,} | {seg['ps']:,} | {seg['priv']} | {plan[0]}{note} |")
+        print(f"| {describe(seg['lib'])} | `{seg['start']:08X}`–`{seg['end']:08X}` | {len(seg['funcs']):,} | {seg['matched']:,} | "
+              f"{seg['words']:,} | {seg['fp']:,} | {seg['ps']:,} | {seg['priv']} | {plan[0]} |")
     total = sum(plan_words.values())
     print()
     print("Totals: " + ", ".join(f"{k} {v:,} words ({100 * v / total:.0f}%)" for k, v in plan_words.most_common()))
-    print(f"Evidence: {len(sized)} anchored size matches, {classes} vtables, "
-          f"{sum(1 for t in refs.values() for x in t if banner.match(x))} banner loads, {len(seeds)} labelled functions of {len(funcs)}")
-
-    open_ = [(a, l, r, w) for a, l, r, w in boundaries if w]
+    if not g["decomp"]:
+        print(f"Evidence: {len(seeds)} labelled functions of {len(funcs)}")
+    open_ = [(a, lft, rgt, w) for a, lft, rgt, w in boundaries if w]
     if open_:
         print("Boundaries the calls leave open (positions): " +
-              ", ".join(f"{a:08X} {l.split(' ')[0]}|{r.split(' ')[0]} ±{w}" for a, l, r, w in open_))
+              ", ".join(f"{a:08X} {lft}|{rgt} ±{w}" for a, lft, rgt, w in open_))
 
-    # Checks.
-    problems = 0
     for seg in segs:
-        plan = PLAN.get(seg["lib"], ("?", ""))[0]
+        plan = LIBS.get(seg["lib"], ("?", ""))[0]
         if plan == "lift" and seg["priv"]:
-            print(f"CHECK: {seg['priv']} privileged instructions in lifted {seg['lib']}")
+            print(f"CHECK: {seg['priv']} privileged instructions in lifted {seg['lib']} {seg['start']:08X}-{seg['end']:08X}")
             problems += 1
         for lo, hi in unknown:
             if plan == "lift" and seg["start"] < hi and lo < seg["end"]:
@@ -696,14 +747,18 @@ def main():
             problems += 1
     seen = collections.Counter(seg["lib"] for seg in segs)
     for lib, n in seen.items():
-        if n > 1 and not lib.startswith(".init"):  # .init interleaves start-up and runtime code
-            print(f"CHECK: {lib} is in {n} pieces")
+        if n > 1 and not lib.startswith(".init") and LIBS.get(lib, ("?",))[0] != "lift":
+            print(f"note: {lib} is in {n} pieces")
     print("checks: " + ("all passed" if not problems else f"{problems} problems"))
 
     if args.names_out:
-        with open(args.names_out, "w") as f:
-            for i in sorted(names):
-                f.write(f"{funcs[i][0]:08X} {funcs[i][1] - funcs[i][0]:X} {names[i]}\n")
+        with open(args.names_out, "w", newline="\n") as f:
+            f.write(f"# {g['title']}, disc {g['id']} revision {g['revision']}: every function qilin cfg finds.\n"
+                    f"# Written by tools/analysis/identify_libraries.py --game {g['key']} --names-out (derived from the game:\n"
+                    "# keep out of git). ADDRESS SIZE NAME LIBRARY (hex address and size; fn_<address> where nothing names it;\n"
+                    "# a name ending in ? is a guess from function sizes alone, to confirm by reading the code)\n")
+            for i, (s, e) in enumerate(funcs):
+                f.write(f"{s:08X} {e - s:X} {names.get(i, f'fn_{s:08X}')} {r['symbol_lib'][i]}\n")
     return 1 if problems else 0
 
 
