@@ -483,10 +483,10 @@ endif()
 # every game's description (rp/games/<id>.cpp, game.hpp). Each game's program
 # links it with its own lifted code and rp_game_<exe>, the one small file
 # that says which game it is (rp/games/select.cpp, -DRP_GAME=<name>).
-set(rp_runtime_sources rp/src/save_history.cpp rp/src/main.cpp rp/src/boot.cpp rp/src/os.cpp rp/src/nwc24.cpp rp/src/dvd.cpp rp/src/vi.cpp
+set(rp_runtime_sources rp/src/save_history.cpp rp/src/mii_db.cpp rp/src/main.cpp rp/src/boot.cpp rp/src/os.cpp rp/src/nwc24.cpp rp/src/dvd.cpp rp/src/vi.cpp
     rp/src/threads.cpp rp/src/sc.cpp rp/src/gpu.cpp rp/src/video.cpp rp/src/wpad.cpp rp/src/nand.cpp rp/src/hw.cpp rp/src/dsp.cpp
     rp/src/ax.cpp rp/src/recorder.cpp rp/src/hud.cpp rp/src/enhance.cpp rp/src/interp.cpp rp/src/mtxtag.cpp rp/src/texture.cpp
-    rp/src/renderer.cpp rp/src/settings.cpp rp/src/restart.cpp rp/src/profile.cpp rp/src/menu.cpp rp/src/priority.cpp
+    rp/src/renderer.cpp rp/src/settings.cpp rp/src/restart.cpp rp/src/profile.cpp rp/src/menu.cpp rp/src/mii_editor.cpp rp/src/priority.cpp
     rp/src/motion.cpp rp/src/controls.cpp)
 # The games' descriptions (game.hpp): data only, in the runtime and in the tests.
 set(rp_game_descriptions rp/games/RSPE01.cpp rp/games/RHAE01.cpp rp/games/RZTE01.cpp)
@@ -634,11 +634,18 @@ target_link_libraries(rp_save_history_test PRIVATE qilin_rt qilin_warnings)
 qilin_tool(rp_save_history_test)
 add_test(NAME rp_save_history_test COMMAND rp_save_history_test)
 
-add_executable(rp_nand_test rp/tests/nand_test.cpp rp/src/nand.cpp rp/src/save_history.cpp)
+add_executable(rp_nand_test rp/tests/nand_test.cpp rp/src/nand.cpp rp/src/mii_db.cpp rp/src/save_history.cpp)
 target_include_directories(rp_nand_test PRIVATE rp/src host/include)
 target_link_libraries(rp_nand_test PRIVATE rp_test_game qilin_rt qilin_warnings)
 qilin_tool(rp_nand_test)
 add_test(NAME rp_nand_test COMMAND rp_nand_test)
+
+# The Mii database: its build and CRC, the starter Miis against RFL's checks, edits, sharing between the games.
+add_executable(rp_mii_test rp/tests/mii_test.cpp rp/src/mii_db.cpp rp/src/save_history.cpp)
+target_include_directories(rp_mii_test PRIVATE rp/src host/include)
+target_link_libraries(rp_mii_test PRIVATE qilin_rt qilin_warnings)
+qilin_tool(rp_mii_test)
+add_test(NAME rp_mii_test COMMAND rp_mii_test)
 
 # The DSP's and AI's registers and the audio DMA's clock, without a microcode or a sound device.
 add_executable(rp_audio_dma_test rp/tests/audio_dma_test.cpp rp/src/dsp.cpp)

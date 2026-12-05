@@ -36,6 +36,12 @@ int main() {
     // as a player's own %LOCALAPPDATA% can be: every save goes through it.
     folder = fs::temp_directory_path() / u8"wiiplay-nand-セーブ-Ærøskøbing-";
     folder += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    // The shared Mii database in the test's own folder (<RP_SAVE_DIR>/miis), not beside it.
+#if defined(_WIN32)
+    _wputenv_s(L"RP_SAVE_DIR", folder.c_str());
+#else
+    setenv("RP_SAVE_DIR", folder.c_str(), 1);
+#endif
     rt::init({{}, {}});
     // The tests' game is Wii Play (home 52484145); every NAND function at a
     // made-up address (the test calls them by name), whether or not it links it.
@@ -162,12 +168,13 @@ int main() {
               rt::peek16(banner + 0x62) == 0 && rt::peek32(banner + 0xF09C) == 0,
           "NANDInitBanner fills the banner");
 
-    // The Mii database: NANDInit made an empty one that RFL takes.
-    std::vector<uint8_t> db;
+    // The Mii database: NANDInit made the shared one, with the starter Miis, and copied it into the flash.
+    std::vector<uint8_t> db, shared_db;
     std::string why;
     check(wiiplay::mii::read_all(folder / "nand/shared2/menu/FaceLib/RFL_DB.dat", db) && wiiplay::mii::valid_database(db, why) &&
-              wiiplay::mii::count_miis(db) == 0,
-          "an empty, valid Mii database is made at start");
+              wiiplay::mii::count_miis(db) == 8 && wiiplay::mii::read_all(folder / "miis/database/RFL_DB.dat", shared_db) &&
+              shared_db == db,
+          "a valid Mii database with the starter Miis is made at start, shared, and copied into the flash");
 
     // Importing a player's database: a damaged one is refused, a good one
     // replaces it (the one before kept in the save history), and the dropped
@@ -175,27 +182,40 @@ int main() {
     namespace mii = wiiplay::mii;
     std::vector<std::string> said;
     const auto log = [&](const std::string& line) { said.push_back(line); };
-    const fs::path nand = folder / "nand", drop = folder / "RFL_DB.dat";
+    const fs::path nand = folder / "nand", drop = folder / "RFL_DB.dat", shared = folder / "miis";
     std::vector<uint8_t> mine = mii::empty_database();
     for (int k = 0; k < 8; ++k) mine[4 + 0x4A * 2 + 0x18 + k] = uint8_t(0x80 + k);  // a Mii in slot 2
-    mine[mii::kDatabaseSize - 2] = mine[mii::kDatabaseSize - 1] = 0;
-    const uint16_t crc = mii::crc16(mine);
-    mine[mii::kDatabaseSize - 2] = uint8_t(crc >> 8), mine[mii::kDatabaseSize - 1] = uint8_t(crc);
+    mii::seal(mine);
     std::vector<uint8_t> broken = mine;
     broken[100] ^= 1;
     check(mii::write_all(drop, broken), "damaged database dropped");
-    mii::prepare(nand, folder, log);
+    mii::prepare(nand, folder, shared, log);
     check(fs::exists(drop) && !said.empty() && said.back().find("checksum") != std::string::npos &&
-              mii::read_all(nand / mii::kDatabasePath, db) && mii::count_miis(db) == 0,
-          "a damaged database is refused and the empty one stays");
+              mii::read_all(nand / mii::kDatabasePath, db) && mii::count_miis(db) == 8,
+          "a damaged database is refused and the starter Miis stay");
     check(mii::write_all(drop, mine), "good database dropped");
-    mii::prepare(nand, folder, log);
+    mii::prepare(nand, folder, shared, log);
     check(!fs::exists(drop) && fs::exists(folder / "RFL_DB.dat.imported") && mii::read_all(nand / mii::kDatabasePath, db) &&
               db == mine && mii::count_miis(db) == 1,
           "a good database is imported, and the dropped file renamed");
-    check(fs::is_directory(folder / "save-backups/shared2/menu/FaceLib/RFL_DB.dat.history"), "the database before is in the save history");
-    mii::prepare(nand, folder, log);
+    check(fs::is_directory(shared / "save-backups/RFL_DB.dat.history"), "the database before is in the save history");
+    mii::prepare(nand, folder, shared, log);
     check(mii::read_all(nand / mii::kDatabasePath, db) && db == mine, "the next start keeps the imported Miis");
+
+    // RFL writing the database through NAND (open, write, close): its hidden part reaches the shared one.
+    std::vector<uint8_t> written = db;
+    written[mii::kHiddenAt + 8] = 0x80, written[mii::kHiddenAt + 15] = 0x42;  // a hidden entry's create ID
+    mii::seal(written);
+    constexpr uint32_t whole_db = 0x80200000;
+    std::memcpy(rt::guest_ptr(whole_db), written.data(), mii::kDatabaseSize);
+    std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(path)), "/shared2/menu/FaceLib/RFL_DB.dat");
+    check(call("NANDOpen", path, info, 2) == 0 && call("NANDWrite", info, whole_db, mii::kDatabaseSize) == int32_t(mii::kDatabaseSize) &&
+              call("NANDClose", info) == 0,
+          "the game writes the Mii database");
+    std::vector<uint8_t> now;
+    check(mii::read_all(mii::shared_file(shared), now) && mii::valid_database(now, why) && now[mii::kHiddenAt + 8] == 0x80 &&
+              now[mii::kHiddenAt + 15] == 0x42 && mii::count_miis(now) == 1,
+          "the game's write of the Mii database is shared");
     fs::remove_all(folder);
     return failures ? 1 : 0;
 }
