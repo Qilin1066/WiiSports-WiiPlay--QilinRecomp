@@ -15,16 +15,20 @@ reported too: such a function needs a replace range in the plan
 (identify_libraries.py's overrides) and a replacement.
 
   qilin cfg <main.dol> --json cfg.json
-  tools/analysis/check_replacements.py cfg.json [--plan data/R7PP01/plan.tsv]
+  tools/analysis/check_replacements.py cfg.json --game sports|play|resort [--dol main.dol]
 
 The narrowest plan range holding an address decides it, as in qilin lift.
 Exit status 1 if any are missing.
 """
 import argparse
 import json
+import os
 import pathlib
 import re
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import games  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 
@@ -32,14 +36,16 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cfg", help="qilin cfg --json output")
-    ap.add_argument("--plan", default=str(ROOT / "data/R7PP01/plan.tsv"))
+    ap.add_argument("--game", required=True, choices=list(games.GAMES))
+    ap.add_argument("--plan", help="the plan (default: the game's, data/<ID>/plan.tsv)")
     ap.add_argument("--sources", default=str(ROOT / "rp/src"))
     ap.add_argument("--dol", help="main.dol: also check function pointers (addresses built by lifted code, data words)")
     ap.add_argument("--internal", action="append",
-                    default=["revolution/bte", "revolution/wpad", "revolution/os", "revolution/vi", "revolution/nand",
-                             "revolution/dvd", ".init"],
+                    default=["RVL/BTE", "RVL/WUD", "RVL/USB", "RVL/WPAD", "RVL/OS", "RVL/VI", "RVL/NAND", "RVL/DVD",
+                             "RVL/NWC24", "RVL/NCD", ".init"],
                     help="a library (prefix) whose data tables only its own replaced code reads")
     args = ap.parse_args()
+    args.plan = args.plan or games.game(args.game)["plan"]
 
     plan = []
     for line in open(args.plan):
@@ -103,7 +109,7 @@ def check_pointers(args, decide, provided):
         for o in range(0, size - 3, 4):
             a, w = address + o, struct.unpack_from(">I", dol, offset + o)[0]
             if not text:
-                if unanswered(w) and not any(decide(w)[1].startswith(lib) for lib in args.internal) and "debugger stub" not in decide(w)[1]:
+                if unanswered(w) and not any(decide(w)[1].startswith(lib) for lib in args.internal) and not decide(w)[1].startswith("MetroTRK"):
                     found.setdefault(w, []).append(f"data {a:08X}")
                 continue
             op = w >> 26

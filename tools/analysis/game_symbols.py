@@ -48,18 +48,22 @@ def library_of_unit(unit):
     p = unit.split("/")
     top = p[0]
     if top == "revolution":
-        return "NdevExi2A" if p[1].startswith("NdevExi2A") else "RVL/" + p[1]
+        if p[1].startswith("NdevExi2A"):
+            return "NdevExi2A"
+        return "HBM" if p[1] == "hbm" else "RVL/" + p[1].upper()
     if top == "nw4r":
         return "NW4R/" + p[1]
     if top == "egg":
         return "EGG/" + p[1]
+    if top == "NdevExi2A":
+        return "NdevExi2A"
     if top in ("MSL", "MSL_C") or unit.startswith("PowerPC_EABI_Support/MSL"):
         return "MSL"
     if top == "runtime" or unit.startswith("PowerPC_EABI_Support/Runtime"):
         return "Runtime"
     if top == "MetroTRK" or unit.startswith("PowerPC_EABI_Support/MetroTRK"):
         return "MetroTRK"
-    if top == "RVLFaceLib":
+    if top in ("RVLFaceLib", "RVLFaceLibrary"):
         return "RFL"
     if top == "homebuttonMiniLib":
         return "HBM"
@@ -110,6 +114,8 @@ class Dol:
 # D-form instructions whose 16-bit field can be an address (or an offset that moves between builds).
 D_FORM = set(range(32, 56)) | {14, 15, 24, 25}
 PSQ = {56, 57, 60, 61}
+# Functions shorter than this (a getter, `li r3,1; blr`) are the same code under many names: none is ported.
+MIN_PORT = 0x10
 
 
 def code_hash(words):
@@ -212,7 +218,7 @@ def main():
             if not name.startswith("fn_"):
                 by_code[(size, code_hash(rd.words(a, a + size)))].add((name, lib))
     for s, e in funcs:
-        if s in names:
+        if s in names or e - s < MIN_PORT:
             continue
         cands = by_code.get((e - s, hashes[s]))
         if cands and len({n for n, _ in cands}) == 1:
