@@ -175,10 +175,7 @@ void make_sample(Cpu& c, uint32_t ch) {
         }
         while (q.size() > 8) q.pop_front();  // (more than 40 ms behind: catch up)
     }
-    if (in.nunchuk != p.nunchuk) {
-        p.nunchuk = in.nunchuk;
-        if (!motion_plus_dev(p.dev)) announce_extension(c, ch);
-    }
+    p.nunchuk = in.nunchuk;
     // The strokes: drawn back while held, struck when let go.
     m::Body* bodies[2] = {&p.remote, &p.nunchuk_body};
     for (size_t k = 0; k < 2; ++k) {
@@ -208,6 +205,8 @@ void make_sample(Cpu& c, uint32_t ch) {
     s.stick[0] = static_cast<int8_t>(std::lround(std::clamp(in.stick_x, -1.0f, 1.0f) * 82));
     s.stick[1] = static_cast<int8_t>(std::lround(std::clamp(in.stick_y, -1.0f, 1.0f) * 82));
     p.buttons = static_cast<uint16_t>(in.buttons | (in.c ? kButtonC : 0) | (in.z ? kButtonZ : 0));
+    // The extension callback can read this report before the sampling callback runs.
+    if (device_for(p) != p.dev) announce_extension(c, ch);
 }
 
 void poll_remotes() {
