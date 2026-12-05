@@ -110,7 +110,7 @@ void init_root() {
             fs::remove(e.path(), ec);
         }
     rt::log("saves: %s", qilin::utf8_path(g_root).c_str());
-    mii::prepare(g_root, qilin::host::user_folder(), [](const std::string& line) { rt::log("%s", line.c_str()); });
+    mii::prepare(g_root, qilin::host::user_folder(), mii::shared_folder(), [](const std::string& line) { rt::log("%s", line.c_str()); });
 }
 
 void reply(Cpu& c, int32_t result) { c.r[3] = static_cast<uint32_t>(result); }
@@ -188,7 +188,11 @@ int32_t do_close(Cpu& c, uint32_t info) {
     g_files[fd] = nullptr;
     rt::poke32(info, 0xFFFFFFFFu);
     if (target.empty()) {
-        return std::fclose(f) == 0 && !g_write_failed[fd] ? kOk : kAccess;
+        const bool ok = std::fclose(f) == 0 && !g_write_failed[fd];
+        // The Mii database written (its hidden part): shared with the other games (mii_db.hpp).
+        if (ok && g_dirty[fd] && g_paths[fd].lexically_normal() == (g_root / mii::kDatabasePath).lexically_normal())
+            mii::game_wrote([](const std::string& line) { rt::log("%s", line.c_str()); });
+        return ok ? kOk : kAccess;
     }
     // A safe write: on the disk first, then one rename makes it the save.
     const fs::path copy = safe_copy(target, fd);
@@ -207,6 +211,8 @@ int32_t do_close(Cpu& c, uint32_t info) {
         fs::remove(copy, ec);
         return kAccess;
     }
+    if (target.lexically_normal() == (g_root / mii::kDatabasePath).lexically_normal())
+        mii::game_wrote([](const std::string& line) { rt::log("%s", line.c_str()); });
     return kOk;
 }
 int32_t do_read(Cpu& c, uint32_t info, uint32_t buf, uint32_t len) {
