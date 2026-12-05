@@ -33,13 +33,41 @@ Play hash to 0x347112BA, Wii Sports Resort to 0x4CC52064 (Dolphin's hash,
 RFL reads `/shared2/menu/FaceLib/RFL_DB.dat` from the flash. Its face parts,
 `RFL_Res.dat`, come from each game's own disc (`Common/Kokeshi/common.carc`,
 the same 0xA7924 bytes in all three), passed to `RFLInitRes`, so RFL never
-opens the console's copy. With no database the games offer their guest Miis;
-the runtime writes a valid empty one at the first start, as the Wii Menu would
-(`mii_db.hpp`). To bring your own Miis, copy an `RFL_DB.dat` (from a Wii's NAND
-backup, or Dolphin's `%APPDATA%\Dolphin Emulator\Wii\shared2\menu\FaceLib\`)
-into the game's data folder: at the next start it is checked (RFL's CRC),
-imported (the database before kept in the save history), and renamed
-`RFL_DB.dat.imported`.
+opens the console's copy.
+
+One database serves all three games, as on a Wii: `qilin/miis/database/RFL_DB.dat`
+beside the games' data folders (`<RP_SAVE_DIR>/miis` when that is set), copied
+into the game's flash at each start (`mii_db.hpp`). The first start makes it
+with eight starter Miis (originals, the same on every install), so nobody has
+to bring Miis; a database left with none gets them back at the next start.
+The games themselves change only its hidden part (Miis met on other players'
+Wii Remotes): when RFL writes the file, that part is copied back to the shared
+one, whose Miis stay as they are.
+
+What the games keep per Mii: each save holds 100 player records, one per
+database slot, tagged with the Mii's create ID (`RPSysPlayer`, the ogws
+decompilation). Wii Sports keeps skill levels and their history, play counts,
+training medals and best scores, handedness and the fitness test's history;
+Wii Play each game's medal and five best scores. Guest Miis get records for
+the session only. A Mii keeps its records while it keeps its slot and create
+ID, so editing keeps them and deleting ends them.
+
+The settings menu's Miis page (F1, `mii_editor.cpp`) is a Mii maker: it
+lists the Miis; makes (a random face, as RFL's own random faces are made),
+copies, deletes and gives a new face; and edits the name, creator, gender,
+birthday, favourite colour, height, weight and every face part by number within
+the ranges RFL accepts, saying whether the games take the Mii (the checks of
+`RFLiGetCharData` and `RFLiCheckValidInfo`, the same instructions in all three
+games). Saved changes reach a game the next time it starts: RFL reads the
+database once, at start. Each save keeps the one before in
+`qilin/miis/save-backups`.
+
+To bring your own Miis, put an `RFL_DB.dat` (from a Wii's NAND backup, or
+Dolphin's `%APPDATA%\Dolphin Emulator\Wii\shared2\menu\FaceLib\`) in
+`qilin/miis` or the game's data folder: at the next start (or with Import now
+on the Miis page) it is checked (RFL's CRC), replaces the shared Miis (the ones
+before kept in the save history), and is renamed `RFL_DB.dat.imported`. Export
+writes `qilin/miis/export/RFL_DB.dat`, a whole database a Wii or Dolphin takes.
 
 ## Console settings
 
