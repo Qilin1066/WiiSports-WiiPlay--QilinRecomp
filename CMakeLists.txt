@@ -531,6 +531,16 @@ if(QILIN_HOST)
     if(NOT MSVC)  # Vulkan structures written {sType}, as in the host layer
         set_source_files_properties(rp/src/renderer.cpp rp/src/menu.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
     endif()
+    # The GPU's front end (gpu.cpp) on its own thread, fed GX's commands and registers: no game, no window.
+    # (The selector is compiled in: rp_runtime calls game(), and GNU ld reads static libraries in order.)
+    if(NOT QILIN_IOS)
+        add_executable(rp_gpu_test rp/tests/gpu_test.cpp rp/games/select.cpp)
+        target_include_directories(rp_gpu_test PRIVATE rp/src runtime/include)
+        target_compile_definitions(rp_gpu_test PRIVATE RP_GAME=wii_play)
+        target_link_libraries(rp_gpu_test PRIVATE rp_runtime qilin_warnings)
+        add_test(NAME rp_gpu_test COMMAND rp_gpu_test)
+        set_tests_properties(rp_gpu_test PROPERTIES TIMEOUT 30)
+    endif()
 endif()
 
 # One game: its selector (rp_game_<exe>, always), and, given its main.dol and
