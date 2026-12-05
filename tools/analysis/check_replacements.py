@@ -64,7 +64,7 @@ def main() -> int:
     provided = set()
     for source in pathlib.Path(args.sources).glob("*.cpp"):
         provided.update(int(m, 16) for m in re.findall(r"\{0x(8[0-9A-Fa-f]{7})u?,\s*\"", source.read_text()))
-    # Replacements by the SDK's name ({"name", fn} in a `const Hle` table), at
+    # Replacements by the SDK's name ({"name", fn} in an Hle table), at
     # the game's addresses from sdk_symbols.inc.
     column = ["sports", "play", "resort"].index(args.game)
     addresses = {}
@@ -73,7 +73,7 @@ def main() -> int:
         addresses[name] = int(cols[column], 16)
     wrong = []
     for source in sorted(pathlib.Path(args.sources).glob("*.cpp")):
-        for table in re.findall(r"const Hle \w+\[\] = \{(.*?)\n\};", source.read_text(), re.S):
+        for table in re.findall(r"(?:const|constexpr) Hle \w+\[\] = \{(.*?)\n\};", source.read_text(), re.S):
             for name in re.findall(r'\{"(\w+)",', table):
                 a = addresses.get(name, 0)
                 if not a:
