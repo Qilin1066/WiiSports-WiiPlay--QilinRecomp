@@ -44,7 +44,9 @@ constexpr int32_t kOk = 0, kAccess = -1, kExists = -6, kInvalid = -8, kMaxFd = -
 // The game's home directory.
 std::string home_dir() {
     char dir[40];
-    std::snprintf(dir, sizeof dir, "/title/00010000/%08x/data", game_info().title_lo);
+    const char* id = game().id;
+    std::snprintf(dir, sizeof dir, "/title/00010000/%02x%02x%02x%02x/data", unsigned(id[0]), unsigned(id[1]), unsigned(id[2]),
+                  unsigned(id[3]));
     return dir;
 }
 

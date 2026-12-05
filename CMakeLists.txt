@@ -635,7 +635,7 @@ add_test(NAME rp_save_history_test COMMAND rp_save_history_test)
 
 add_executable(rp_nand_test rp/tests/nand_test.cpp rp/src/nand.cpp rp/src/save_history.cpp)
 target_include_directories(rp_nand_test PRIVATE rp/src host/include)
-target_link_libraries(rp_nand_test PRIVATE qilin_rt qilin_warnings)
+target_link_libraries(rp_nand_test PRIVATE rp_test_game qilin_rt qilin_warnings)
 qilin_tool(rp_nand_test)
 add_test(NAME rp_nand_test COMMAND rp_nand_test)
 
