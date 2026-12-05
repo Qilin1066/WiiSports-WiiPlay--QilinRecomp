@@ -6,7 +6,7 @@
 
 #include "qilin/rt/system.hpp"
 
-namespace wiiplay {
+namespace rp {
 
 struct MmioRange {
     uint32_t begin, end;  // [begin, end)
@@ -20,4 +20,4 @@ void map_mmio(const MmioRange& range);
 // Map every device's registers and route the runtime's hardware accesses here.
 void init_hardware();
 
-}  // namespace wiiplay
+}  // namespace rp

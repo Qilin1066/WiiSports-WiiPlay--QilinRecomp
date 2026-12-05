@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-namespace wiiplay::gx {
+namespace rp::gx {
 
 // One vertex, every attribute GX can send, decoded to floats (the formats
 // and fixed-point scales are the vertex attribute table's). What the vertex
@@ -312,4 +312,4 @@ void recycle_frame(std::unique_ptr<Frame> frame);
 // The renderer is there to take frames (else they're dropped: --headless).
 void set_rendering(bool on);
 
-}  // namespace wiiplay::gx
+}  // namespace rp::gx

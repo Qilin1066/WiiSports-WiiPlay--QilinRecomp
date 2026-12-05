@@ -36,7 +36,7 @@
 #include "qilin/rt/system.hpp"
 #include "video.hpp"
 
-namespace wiiplay {
+namespace rp {
 namespace {
 
 constexpr size_t kRing = 1u << 20;  // samples between flushes (5 s at 1 kHz is 5,000 per thread)
@@ -135,7 +135,7 @@ void start_profiler() {
     qilin::rt::log("profiling to %s (SIGPROF, 1 kHz of CPU time)", path);
 }
 
-}  // namespace wiiplay
+}  // namespace rp
 
 #else
 
@@ -143,11 +143,11 @@ void start_profiler() {
 
 #include "qilin/rt/system.hpp"
 
-namespace wiiplay {
+namespace rp {
 void start_profiler() {
     if (const char* path = std::getenv("RP_PROFILE"); path && *path)
         qilin::rt::fatal(nullptr, "RP_PROFILE works on Linux (x86-64, ARM64) only");
 }
-}  // namespace wiiplay
+}  // namespace rp
 
 #endif

@@ -10,7 +10,7 @@
 #include <bit>
 #include <cstring>
 
-namespace wiiplay::rom_font {
+namespace rp::rom_font {
 
 namespace {
 
@@ -222,4 +222,4 @@ void write(uint8_t* buffer) {
     }
 }
 
-}  // namespace wiiplay::rom_font
+}  // namespace rp::rom_font

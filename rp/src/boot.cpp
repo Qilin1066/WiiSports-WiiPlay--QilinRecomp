@@ -16,7 +16,7 @@
 #include "qilin/rt/file.hpp"
 #include "qilin/rt/system.hpp"
 
-namespace wiiplay {
+namespace rp {
 namespace rt = qilin::rt;
 
 namespace {
@@ -140,4 +140,4 @@ void load_game(const std::filesystem::path& folder) {
     rt::fatal(&c, "exit returned");
 }
 
-}  // namespace wiiplay
+}  // namespace rp

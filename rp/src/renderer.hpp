@@ -9,7 +9,7 @@
 #include "interp.hpp"
 #include "qilin/host/vulkan.hpp"
 
-namespace wiiplay {
+namespace rp {
 
 class Renderer {
 public:
@@ -63,4 +63,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace wiiplay
+}  // namespace rp

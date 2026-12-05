@@ -14,7 +14,7 @@
 
 namespace rt = qilin::rt;
 namespace {
-std::vector<wiiplay::MmioRange> ranges;
+std::vector<rp::MmioRange> ranges;
 std::vector<std::function<void(rt::Cpu&)>> pending;
 std::vector<std::pair<std::function<void()>, std::function<uint64_t()>>> sources;
 std::vector<int16_t> played;
@@ -52,10 +52,10 @@ void advance(rt::Cpu& c, uint64_t ticks) {  // each event at its own time
     }
     now = end;
 }
-uint64_t ms(uint64_t n) { return n * wiiplay::kTimerHz / 1000; }
+uint64_t ms(uint64_t n) { return n * rp::kTimerHz / 1000; }
 }  // namespace
 
-namespace wiiplay {
+namespace rp {
 void map_mmio(const MmioRange& range) { ranges.push_back(range); }
 void post_interrupt(std::function<void(rt::Cpu&)> work) { pending.push_back(std::move(work)); }
 void add_timer_source(std::function<void()> poll, std::function<uint64_t()> deadline) {
@@ -74,13 +74,13 @@ bool known(uint32_t) { return false; }
 void start(uint32_t) {}
 void mail(rt::Cpu&, uint32_t) {}
 }  // namespace ax
-}  // namespace wiiplay
+}  // namespace rp
 
 int main() {
     rt::init({{}, {}});
     auto c = rt::new_cpu();
-    wiiplay::init_audio();
-    wiiplay::set_audio_sink([](const int16_t* lr, size_t frames, unsigned rate, void*) {
+    rp::init_audio();
+    rp::set_audio_sink([](const int16_t* lr, size_t frames, unsigned rate, void*) {
         check(rate == 32000 && frames == 160, "DMA delivers a 5 ms stereo buffer at 32 kHz");
         played.insert(played.end(), lr, lr + 2 * frames);
     }, nullptr);

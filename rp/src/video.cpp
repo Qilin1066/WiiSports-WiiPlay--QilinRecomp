@@ -13,7 +13,7 @@
 
 #include "qilin/rt/system.hpp"
 
-namespace wiiplay {
+namespace rp {
 namespace rt = qilin::rt;
 
 namespace {
@@ -84,4 +84,4 @@ bool take_frame(uint64_t* sequence, unsigned timeout_ms, std::vector<uint8_t>& r
     return true;
 }
 
-}  // namespace wiiplay
+}  // namespace rp

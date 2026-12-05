@@ -8,7 +8,7 @@
 #include <cmath>
 #include <cstdio>
 
-using namespace wiiplay::motion;
+using namespace rp::motion;
 
 namespace {
 
@@ -96,11 +96,11 @@ void test_rest() {
     check(c[0] == 0 && c[1] == 0 && c[2] == kAccOneG, "flat and still: 1 g out of the face");
     const Vec3 a = Kpad::acc(c, kAccOneG);
     check(near(a.x, 0, 1e-9) && near(a.y, -1, 1e-9) && near(a.z, 0, 1e-9), "KPAD reads (0, -1, 0), its reset value");
-    // Pointing straight up: 1 g along Y.
+    // Pointing straight up: 1 g along Y, towards its back.
     Pose up;
     up.q = Quat::axis_angle({1, 0, 0}, kPi / 2);
     accelerometer(up, {}, kAccOneG, c);
-    check(c[1] == kAccOneG && c[2] == 0, "pointing up: 1 g along its length");
+    check(c[1] == -kAccOneG && c[2] == 0, "pointing up: 1 g along its length");
     check(Kpad::vertical_x(Kpad::acc(c, kAccOneG)) < 0.7, "and KPAD stops trusting the pointer");
     accelerometer(flat, {0, 0, 50 * kGravity}, kAccOneG, c);
     check(c[2] == kAccMax, "a hard push saturates at the 10-bit top");
@@ -162,8 +162,9 @@ void test_sideways() {
     accelerometer(p, {}, kAccOneG, c);
     check(c[2] == kAccOneG && c[0] == 0 && c[1] == 0, "sideways and level: still 1 g out of the face");
     accelerometer(sideways(0.5), {}, kAccOneG, c);
-    // Turned clockwise like a wheel: the pointing end (on the left) rises, so gravity pulls it back along -Y.
-    check(c[1] > 40 && c[0] == 0, "steered right: the pointing end rises");
+    // Turned clockwise like a wheel: the pointing end (on the left) rises, so the push holding it up
+    // has a part along its length, towards the front: -Y.
+    check(c[1] < -40 && c[0] == 0, "steered right: the pointing end rises");
 }
 
 void test_gyroscope() {
@@ -220,7 +221,7 @@ void test_gestures() {
     const Pose rest = aim(0, 0, 0, 0.2);
     b.reset(rest);
     b.strike({Gesture::swing, 1, 0, 1});
-    double peak = 0, min_y = 0, yaw_peak = 0;
+    double peak = 0, max_y = 0, yaw_peak = 0;
     int steps = 0;
     while (b.busy() && steps < 400) {
         b.step(rest, {});
@@ -229,7 +230,7 @@ void test_gestures() {
         accelerometer_body(b.force_g(), kAccOneG, c);
         const Vec3 a = Kpad::acc(c, kAccOneG);
         peak = std::max(peak, a.length());
-        min_y = std::min(min_y, double(c[1]));
+        max_y = std::max(max_y, double(c[1]));
         uint16_t g[3];
         bool sl[3];
         gyroscope(b.rate(), g, sl);
@@ -238,7 +239,7 @@ void test_gestures() {
     std::printf("  swing: %d reports, peak %.2f g, yaw %.0f degrees a second\n", steps, peak, yaw_peak);
     check(steps > 80 && steps < 250, "a tapped swing: the stroke at once and an unhurried recovery, under a second and a quarter");
     check(peak > 3.4, "a strong swing saturates KPAD's 3.4 g, as a real one does");
-    check(min_y < -300, "pulled hard towards the elbow along its length (the arc's inward pull)");
+    check(max_y > 300, "pulled hard towards the elbow along its length, +Y (the arc's inward pull)");
     check(yaw_peak > 900 && yaw_peak < 1800, "the stroke turns nose right at a real swing's speed, in MotionPlus's fast range");
     for (int i = 0; i < 10; ++i) b.step(rest, {});
     check(near(b.force_g().length(), 1, 0.02) && b.rate().length() < 0.01, "and comes back to rest: gravity alone, not turning");

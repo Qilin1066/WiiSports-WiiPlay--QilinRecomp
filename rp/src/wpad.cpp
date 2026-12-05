@@ -33,7 +33,7 @@
 #include "sdk.hpp"
 #include "speaker.hpp"
 
-namespace wiiplay {
+namespace rp {
 namespace rt = qilin::rt;
 using rt::Cpu;
 namespace m = motion;
@@ -591,4 +591,4 @@ std::span<const rt::Provided> wpad_replacements() {
     return provided();
 }
 
-}  // namespace wiiplay
+}  // namespace rp

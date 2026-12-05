@@ -25,7 +25,7 @@
 #include <cstdint>
 #include <mutex>
 
-namespace wiiplay {
+namespace rp {
 
 class GuestClock {
 public:
@@ -121,4 +121,4 @@ private:
     std::mutex lock_;                   // freeze, thaw and closing a gap
 };
 
-}  // namespace wiiplay
+}  // namespace rp

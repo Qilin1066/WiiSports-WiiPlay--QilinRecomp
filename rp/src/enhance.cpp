@@ -16,7 +16,7 @@
 
 #include "hud.hpp"
 
-namespace wiiplay::enhance {
+namespace rp::enhance {
 
 namespace {
 std::atomic<float> g_widening{1.0f};
@@ -31,4 +31,4 @@ void set_aspect(float aspect, float console, Hud hud) {
 
 float widening() { return wanted(); }
 
-}  // namespace wiiplay::enhance
+}  // namespace rp::enhance

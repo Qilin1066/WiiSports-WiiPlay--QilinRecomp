@@ -9,6 +9,7 @@
 
 #include "qilin/host/vulkan.hpp"
 #include "qilin/path.hpp"
+#include "qilin/program_name.hpp"
 #if defined(QILIN_IOS)
 #include "qilin/host/ios.hpp"
 #endif
@@ -22,6 +23,7 @@ const char* g_title = "QilinRecomp";
 
 void set_app(const char* folder, const char* title) {
     g_folder = folder;
+    g_program_name = folder;
     g_title = title;
 }
 const char* app_title() { return g_title; }
@@ -82,10 +84,10 @@ std::filesystem::path user_folder() {
                     std::filesystem::create_directories(p.parent_path(), ec);
                     std::filesystem::rename(before, p, ec);
                     if (ec)
-                        std::fprintf(stderr, "wiiplay: can't move %s to %s (%s): your saves are still in the old place\n",
+                        std::fprintf(stderr, "%s: can't move %s to %s (%s): your saves are still in the old place\n", g_program_name,
                                      utf8_path(before).c_str(), utf8_path(p).c_str(), ec.message().c_str());
                     else
-                        std::fprintf(stderr, "wiiplay: moved %s to %s\n", utf8_path(before).c_str(), utf8_path(p).c_str());
+                        std::fprintf(stderr, "%s: moved %s to %s\n", g_program_name, utf8_path(before).c_str(), utf8_path(p).c_str());
                     ec.clear();
                     if (std::filesystem::is_empty(before.parent_path(), ec)) std::filesystem::remove(before.parent_path(), ec);
                     ec.clear();

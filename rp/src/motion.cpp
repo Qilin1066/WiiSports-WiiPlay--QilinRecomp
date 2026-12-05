@@ -2,7 +2,7 @@
 
 #include <algorithm>
 
-namespace wiiplay::motion {
+namespace rp::motion {
 
 Quat Quat::axis_angle(Vec3 a, double angle) {
     const double s = std::sin(angle / 2);
@@ -82,7 +82,7 @@ std::array<Dot, 4> camera(const Pose& p) {
 
 void accelerometer_body(Vec3 force_g, int one_g, int16_t out[3]) {
     out[0] = counts(-force_g.x, one_g);  // X: the remote's left
-    out[1] = counts(force_g.y, one_g);
+    out[1] = counts(-force_g.y, one_g);  // Y: the remote's back
     out[2] = counts(force_g.z, one_g);
 }
 
@@ -228,6 +228,9 @@ double stroke_seconds(const GestureCommand& g) {
 double swing_through(const GestureCommand& g) { return (50 + 40 * std::clamp(g.strength, 0.0, 1.0)) * kDeg; }
 double thrust_reach(const GestureCommand& g) { return 0.15 + 0.2 * std::clamp(g.strength, 0.0, 1.0); }
 constexpr double kRecover = 0.5;  // back to rest after a swing or a thrust, unhurried
+// A thrust's path: along where it points, dipping a quarter as far as it goes (a punch lands a
+// little low; Wii Sports Boxing takes a punch whose pull doesn't turn upwards for a straight one).
+Vec3 thrust_move(Vec3 f, double d) { return f * d + Vec3{0, 0, -0.25 * d}; }
 
 Offset arc(Vec3 axis, Vec3 f, double radius, double angle) {
     Offset o;
@@ -253,7 +256,7 @@ Offset wound_at(const GestureCommand& g, Vec3 f, double wound) {
     const double w = smooth(std::clamp(wound, 0.0, 1.0));
     Offset o;
     if (g.kind == Gesture::swing) o = arc(swing_axis(g, f), f, kSwingRadius, -kSwingBack * w);
-    else if (g.kind == Gesture::thrust) o.move = f * (-kThrustBack * w);
+    else if (g.kind == Gesture::thrust) o.move = thrust_move(f, -kThrustBack * w);
     return o;
 }
 
@@ -272,7 +275,7 @@ Offset gesture_at(const GestureCommand& g, Vec3 f, double t) {
         case Gesture::thrust: {
             const double start = -kThrustBack * smooth(from), reach = thrust_reach(g);
             const double d = t < ts ? start + (reach - start) * smooth(t / ts) : reach * (1 - smooth((t - ts) / kRecover));
-            o.move = f * d;
+            o.move = thrust_move(f, d);
             break;
         }
         case Gesture::flick: {
@@ -362,4 +365,4 @@ const Pose& Body::step(const Pose& target, const Real& real) {
     return pose_;
 }
 
-}  // namespace wiiplay::motion
+}  // namespace rp::motion

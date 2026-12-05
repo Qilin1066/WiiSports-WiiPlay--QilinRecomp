@@ -28,16 +28,16 @@
 #include "qilin/rt/system.hpp"
 #include "settings.hpp"
 
-namespace wiiplay::mtxtag {
+namespace rp::mtxtag {
 // The matrix loader, natively (mtxtag.cpp): for rt::provide, with the plan
 // marking GXLoadPosMtxImm replaced. Empty when the game's description has no
 // loader address (game.hpp); asking for it, when it has tagged sites too, is
 // what says it is in (installed()).
 std::span<const qilin::rt::Provided> replacements();
 bool installed();
-}  // namespace wiiplay::mtxtag
+}  // namespace rp::mtxtag
 
-namespace wiiplay::interp {
+namespace rp::interp {
 
 // ---- pacing (main.cpp)
 
@@ -129,4 +129,4 @@ private:
 // and translation apart (three rows of four).
 void blend_matrix(const float a[12], const float b[12], float t, float out[12]);
 
-}  // namespace wiiplay::interp
+}  // namespace rp::interp

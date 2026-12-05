@@ -44,7 +44,7 @@
 #include "qilin/rt/report.hpp"
 #include "sdk.hpp"
 
-namespace wiiplay {
+namespace rp {
 namespace rt = qilin::rt;
 using rt::Cpu;
 
@@ -853,4 +853,4 @@ void finish_thread(Cpu& c, uint32_t value) {
     block(c, true);  // the guest CPU belongs to another thread now; this host thread ends
 }
 
-}  // namespace wiiplay
+}  // namespace rp

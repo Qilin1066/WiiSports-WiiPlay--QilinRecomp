@@ -37,7 +37,7 @@
 #include "hw.hpp"
 #include "os.hpp"
 
-namespace wiiplay {
+namespace rp {
 namespace rt = qilin::rt;
 using rt::Cpu;
 
@@ -433,4 +433,4 @@ void set_audio_sink(AudioSink sink, void* user) {
 }
 const AudioStats& audio_stats() { return g_stats; }
 
-}  // namespace wiiplay
+}  // namespace rp

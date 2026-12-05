@@ -34,7 +34,7 @@
 #include "sdk.hpp"
 #include "qilin/rt/report.hpp"
 
-namespace wiiplay {
+namespace rp {
 namespace rt = qilin::rt;
 using rt::Cpu;
 
@@ -825,4 +825,4 @@ std::filesystem::path g_folder;
 const std::filesystem::path& game_folder() { return g_folder; }
 void set_game_folder(std::filesystem::path folder) { g_folder = std::move(folder); }
 
-}  // namespace wiiplay
+}  // namespace rp

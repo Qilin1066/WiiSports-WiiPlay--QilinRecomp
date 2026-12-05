@@ -19,7 +19,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace wiiplay {
+namespace rp {
 
 // Yamaha 4-bit ADPCM: each code is a sign and three bits of magnitude against
 // a step that grows after large codes and shrinks after small ones.
@@ -116,4 +116,4 @@ private:
 inline Speaker g_speakers[4];  // (one for each remote, wpad.cpp)
 inline std::atomic<bool> g_speakers_on{true};  // the settings': heard at all (the main thread sets it)
 
-}  // namespace wiiplay
+}  // namespace rp

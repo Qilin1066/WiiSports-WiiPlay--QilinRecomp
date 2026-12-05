@@ -13,7 +13,7 @@
 #include "qilin/host/display.hpp"
 #include "qilin/rt/system.hpp"
 
-namespace wiiplay {
+namespace rp {
 namespace host = qilin::host;
 namespace rt = qilin::rt;
 
@@ -28,6 +28,37 @@ constexpr uint32_t bit(Control c) { return 1u << c; }
 constexpr double kDeg = motion::kPi / 180;
 constexpr float kPointerPerRadian = 4.0f;  // a motion controller's turn to the pointer: the screen is half a radian across
 
+// Whether a guest pointer is to MEM1 or MEM2 (with room for what is read there).
+bool guest_pointer(uint32_t p) { return (p >= 0x80000000u && p < 0x817FFFE0u) || (p >= 0x90000000u && p < 0x93FFFFE0u); }
+
+// The scene the game is in: RPSysSceneMgr's current scene's ID (+0x18), the manager's pointer at
+// 0x804BF4D8 in Wii Sports and 0x8043C468 in Wii Play; -1 elsewhere, or before it's made.
+int scene() {
+    if (!rt::guest_base()) return -1;
+    const uint32_t at = &game() == &games::wii_sports ? 0x804BF4D8u : &game() == &games::wii_play ? 0x8043C468u : 0;
+    if (!at) return -1;
+    const uint32_t mgr = rt::peek32(at);
+    return guest_pointer(mgr) ? static_cast<int>(rt::peek32(mgr + 0x18)) : -1;
+}
+// Wii Play's Charge! (scene 0x15) is played with the remote held sideways. The game itself can't
+// tell the holds apart (held level, both read (0, -1, 0)) and says nothing about it: the hold
+// follows the scene.
+bool in_charge() { return &game() == &games::wii_play && scene() == 0x15; }
+// Wii Sports wants the Nunchuk in Boxing (scene 7) and, Boxing chosen, at the player and Nunchuk
+// checks before it (scenes 1 and 2), and out of the way elsewhere: the other sports stop at
+// "Unplug the extension controller" until it is. The scene to come after the checks is the one
+// the Nunchuk check goes on to (0x801E34B4): with the object at 0x804BF708's +8 at 2 (as the main
+// menu leaves it), +8 of the object at 0x804BF4F8; otherwise the sport at its +4 (3: Boxing).
+bool sports_nunchuk() {
+    const int s = scene();
+    if (s == 7) return true;
+    if (s != 1 && s != 2) return false;
+    const uint32_t chosen = rt::peek32(0x804BF708), next = rt::peek32(0x804BF4F8);
+    if (!guest_pointer(chosen)) return false;
+    if (rt::peek32(chosen + 8) == 2) return guest_pointer(next) && rt::peek32(next + 8) == 7;
+    return rt::peek32(chosen + 4) == 3;
+}
+
 double host_seconds() {
     using namespace std::chrono;
     static const auto t0 = steady_clock::now();
@@ -37,7 +68,9 @@ double host_seconds() {
 }  // namespace
 
 Controls::Controls() {
-    // RP_INPUT="A@12,Start@20.5": each pad button held for a fifth of a second at that many seconds of game time.
+    // RP_INPUT="A@12,Start@20.5": each pad button held for a fifth of a second at that many seconds of game time;
+    // "B@12+1.5" holds it a second and a half. A Wii Remote control by its settings name ("swing_up@14+0.3",
+    // "thrust@20", "sideways@3") is held as if its binding were: a stroke drawn back while held, struck when let go.
     const auto presses = [](const char* text) {
         static constexpr struct {
             const char* name;
@@ -54,8 +87,18 @@ Controls::Controls() {
             const size_t end = std::min(all.find(',', at), all.size());
             const std::string item = all.substr(at, end - at);
             const size_t sep = item.find('@');
+            if (sep == std::string::npos) rt::fatal(nullptr, "RP_INPUT: expected name@seconds at \"%s\"", item.c_str());
+            const std::string name = item.substr(0, sep);
+            char* rest = nullptr;
+            Press p{std::strtod(item.c_str() + sep + 1, &rest), 0.2, 0, 0};
+            if (*rest == '+') p.length = std::strtod(rest + 1, &rest);
+            if (*rest) rt::fatal(nullptr, "RP_INPUT: unexpected \"%s\" in \"%s\"", rest, item.c_str());
             for (const auto& n : kNames)
-                if (sep != std::string::npos && item.substr(0, sep) == n.name) out.push_back({std::atof(item.c_str() + sep + 1), n.bit});
+                if (name == n.name) p.button = n.bit;
+            for (unsigned c = 0; c < kControlCount; ++c)
+                if (name == control_name(static_cast<Control>(c))) p.controls = bit(static_cast<Control>(c));
+            if (!p.button && !p.controls) rt::fatal(nullptr, "RP_INPUT: no pad button or control called \"%s\"", name.c_str());
+            out.push_back(p);
             at = end + 1;
         }
         return out;
@@ -149,10 +192,16 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
     else if (mode == 1) place[0] = 0, place[1] = 1, place[2] = 2, place[3] = 3;
     else place[1] = 0, place[2] = 1, place[3] = 2;
 
+    // Into Charge! the remotes turn sideways, and back out of it (the sideways control still switches).
+    const bool charge = in_charge();
+    if (charge != charge_)
+        for (Player& p : players_) p.sideways = charge;
+    charge_ = charge;
+
     const double now = host_seconds();
     const float dt = last_seconds_ < 0 ? 0.0f : static_cast<float>(std::clamp(now - last_seconds_, 0.0, 0.05));
     last_seconds_ = now;
-    const bool nunchuk = s.nunchuk == 1 || (s.nunchuk == 0 && &game() != &games::wii_play);
+    const bool nunchuk = s.nunchuk == 1 || (s.nunchuk == 0 && (&game() == &games::wii_sports ? sports_nunchuk() : &game() != &games::wii_play));
     const uint32_t all = display ? display->buttons() : 0;
     const uint32_t mouse = all & (host::kPadClick | host::kPadMouseRight | host::kPadMouseMiddle);
     float mx = 0, my = 0;
@@ -173,11 +222,12 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         r.nunchuk = nunchuk;
         uint32_t pad = ps.buttons;
         if (nunchuk) pad &= ~ps.stick_buttons;  // (the left stick is the Nunchuk's)
+        uint32_t scripted = 0;
         if (i < 2)
             for (const Press& p : presses_[i])
-                if (seconds >= p.at && seconds < p.at + 0.2) pad |= p.button;
+                if (seconds >= p.at && seconds < p.at + p.length) pad |= p.button, scripted |= p.controls;
         if (keyboard) pad |= mouse;
-        uint32_t held = controls_held(bindings_, pad, display, keyboard);
+        uint32_t held = controls_held(bindings_, pad, display, keyboard) | scripted;
         any_held |= held;
         if (wait_release_) held = 0;
         const uint32_t pressed = held & ~pl.held_before;  // (pressed since the last update)
@@ -327,4 +377,4 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
     }
 }
 
-}  // namespace wiiplay
+}  // namespace rp

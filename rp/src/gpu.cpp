@@ -45,7 +45,7 @@
 #include "recorder.hpp"
 #include "video.hpp"
 
-namespace wiiplay {
+namespace rp {
 namespace rt = qilin::rt;
 using rt::Cpu;
 
@@ -977,4 +977,4 @@ Stats gpu_stats() {
     return g_gpu_threaded ? g_stats_seen : g_stats;
 }
 
-}  // namespace wiiplay
+}  // namespace rp

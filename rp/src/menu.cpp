@@ -28,7 +28,7 @@
 #define RP_VERSION "?"
 #endif
 
-namespace wiiplay {
+namespace rp {
 namespace host = qilin::host;
 
 namespace {
@@ -437,7 +437,7 @@ void Menu::draw_frame_times() {
         ImGui::Text("worst %.1f ms", s.worst_ms);
         // The game draws 60 frames a second, as on the Wii; a faster display
         // shows each one more than once, with less wait before it's seen.
-        const double hz = wiiplay::g_display_hz.load(std::memory_order_relaxed);
+        const double hz = rp::g_display_hz.load(std::memory_order_relaxed);
         if (hz > 0) {
             const double k = hz / 60.0;
             if (std::fabs(k - std::round(k)) * 60.0 <= 0.3 && std::round(k) >= 2)
@@ -848,4 +848,4 @@ void Menu::game_page() {
     ImGui::TextWrapped("Saves and the pipeline cache: %s", qilin::utf8_path(folder_).c_str());
 }
 
-}  // namespace wiiplay
+}  // namespace rp

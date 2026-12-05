@@ -3,7 +3,7 @@
 // code; docs/runtime.md says how and where to add them.
 #include "game.hpp"
 
-namespace wiiplay::games {
+namespace rp::games {
 
 namespace {
 
@@ -45,4 +45,4 @@ const Game wii_sports_resort = {
     .programs = kPrograms,
 };
 
-}  // namespace wiiplay::games
+}  // namespace rp::games

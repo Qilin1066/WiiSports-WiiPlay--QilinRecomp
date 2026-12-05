@@ -13,7 +13,7 @@
 #include <ctime>
 #include <thread>
 
-namespace wiiplay {
+namespace rp {
 namespace fs = std::filesystem;
 namespace {
 constexpr size_t kKeep = 5;
@@ -213,4 +213,4 @@ bool apply_save_restore(const fs::path& folder, std::string& error) {
     }
     return false;
 }
-}  // namespace wiiplay
+}  // namespace rp
