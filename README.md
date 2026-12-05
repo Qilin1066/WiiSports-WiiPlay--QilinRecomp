@@ -12,7 +12,7 @@ Each is turned into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Window
 
 ## Status
 
-Wii Sports and Wii Play boot, create saves, and load sports and minigames from their menus. Wii Sports Resort boots through MotionPlus calibration and the skydive to its main menu. The player downloads below describe the planned release.
+Wii Sports plays Bowling, Wii Play plays Find Mii, and Wii Sports Resort reaches interactive Swordplay Duel practice with simulated MotionPlus. The player downloads below describe the planned release.
 
 | Part | State |
 |---|---|
@@ -20,7 +20,7 @@ Wii Sports and Wii Play boot, create saves, and load sports and minigames from t
 | GX front end and Vulkan renderer, OS, DVD, NAND, VI, AX/DSP sound, input, settings menu | ✅ in the runtime, from the family's Wii recompilations |
 | Wii Sports (`RSPE01`) | Boots and loads sports. The runtime simulates swings, throws, bowling, and Wii Remote and Nunchuk motion for Boxing. |
 | Wii Play (`RHAE01`) | Boots and loads minigames. The runtime provides pointer, twist, sideways steering, Fishing, and Billiards input. |
-| Wii Sports Resort (`RZTE01`) | Boots to the main menu with simulated MotionPlus. |
+| Wii Sports Resort (`RZTE01`) | Boots through the skydive and plays Swordplay Duel practice with simulated MotionPlus. |
 | Input: pointer, twist, motion (real from motion-sensing pads, or made from buttons, sticks and the mouse), Nunchuk, MotionPlus, four players | ✅ in the runtime; 🔧 tuning to each sport |
 | Miis: one collection for the three games with eight starter Miis, a Mii maker in the menu, import and export | ✅ |
 | Player downloads: launcher, Windows, Linux (x86-64, ARM64), macOS, iPad | ✅ packaging: one download per system, the three games in it |
