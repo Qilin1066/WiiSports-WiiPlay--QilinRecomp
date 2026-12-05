@@ -140,7 +140,7 @@ Totals: lifts 1,509,786 words (92%), replaces 127,485 (8%), drops 6,184. Where a
 - **Every privileged instruction is on the replaced or dropped side** in all three games (`identify_libraries.py` checks it: none in lifted code).
 - **No unknown word (`qilin coverage`) is in lifted code**: MetroTRK's name string and entries, `__init_data`'s tables and OS's `__OSDBJump` (`dol-analysis.md`).
 - **The replacement checker** follows direct calls, tail calls and fall-throughs from lifted code. With `--dol`, it also checks statically identifiable pointers. Pass the output of `qilin coverage --list` with `--coverage` to check the remaining words against the plan and the embedded data ranges in [the DOL analysis](dol-analysis.md).
-- **Every discovered function is assigned to lift, replace or drop**. `qilin lift --plan` lifts 100% of the instructions outside replacement and drop ranges with zero stubs. Wii Sports has 12,327 lifted functions, 1,659 in replacement ranges and 186 dropped. Wii Play has 11,272, 1,662 and 186. Wii Sports Resort has 32,190, 1,850 and 178. The replacement ranges include internal hardware routines that run behind their native library entry points.
+- **Every discovered function is assigned to lift, replace or drop**. `qilin lift --plan` lifts 100% of the instructions outside replacement and drop ranges with zero stubs. Wii Sports has 12,327 lifted functions, 1,659 in replacement ranges and 186 dropped. Wii Play has 11,272, 1,662 and 186. Wii Sports Resort has 32,190, 1,850 and 178. Replacement ranges cover the SDK hardware libraries. The runtime implements the guest-facing entry points used by lifted code.
 
 ## Why each library is lifted, replaced or dropped
 
