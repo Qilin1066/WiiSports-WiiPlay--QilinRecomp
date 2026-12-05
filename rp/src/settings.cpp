@@ -583,7 +583,7 @@ std::string settings_text(const Settings& s) {
         "#   first controller   player one has the keyboard and mouse, the controller is the second Wii Remote\n"
         "second_player = " + std::string(s.second_player == 1 ? "second controller" : s.second_player == 2 ? "first controller" : "off") + "\n"
         "#                      (players three and four: the next controllers to have a button pressed)\n"
-        "# A Nunchuk in each Wii Remote: game (Wii Sports and Wii Sports Resort: yes; Wii Play: no), always, never.\n"
+        "# A Nunchuk in each Wii Remote: game (Wii Sports: for Boxing; Wii Sports Resort: yes; Wii Play: no), always, never.\n"
         "nunchuk = " + std::string(s.nunchuk == 1 ? "always" : s.nunchuk == 2 ? "never" : "game") + "\n"
         "# A controller with motion sensors (DualSense, DualShock 4, Switch Pro, Joy-Con) is the Wii Remote's\n"
         "# accelerometer and MotionPlus, and points by turning it.\n"

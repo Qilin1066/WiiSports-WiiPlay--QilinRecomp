@@ -28,14 +28,29 @@ constexpr uint32_t bit(Control c) { return 1u << c; }
 constexpr double kDeg = motion::kPi / 180;
 constexpr float kPointerPerRadian = 4.0f;  // a motion controller's turn to the pointer: the screen is half a radian across
 
-// Whether Wii Play is in Charge!, played with the remote held sideways: its scene (0x15) is the
-// scene manager's current one (RPSysSceneMgr, its pointer at 0x8043C468, the scene's ID at +0x18).
-// The game itself can't tell the holds apart (held level, both read (0, -1, 0)), so it says
-// nothing about it: the hold follows the scene.
-bool in_charge() {
-    if (&game() != &games::wii_play || !rt::guest_base()) return false;
-    const uint32_t mgr = rt::peek32(0x8043C468);
-    return mgr >= 0x80000000u && mgr < 0x817FFFE0u && rt::peek32(mgr + 0x18) == 0x15;
+// The scene the game is in: RPSysSceneMgr's current scene's ID (+0x18), the manager's pointer at
+// 0x804BF4D8 in Wii Sports and 0x8043C468 in Wii Play; -1 elsewhere, or before it's made.
+int scene() {
+    if (!rt::guest_base()) return -1;
+    const uint32_t at = &game() == &games::wii_sports ? 0x804BF4D8u : &game() == &games::wii_play ? 0x8043C468u : 0;
+    if (!at) return -1;
+    const uint32_t mgr = rt::peek32(at);
+    return mgr >= 0x80000000u && mgr < 0x817FFFE0u ? static_cast<int>(rt::peek32(mgr + 0x18)) : -1;
+}
+// Wii Play's Charge! (scene 0x15) is played with the remote held sideways. The game itself can't
+// tell the holds apart (held level, both read (0, -1, 0)) and says nothing about it: the hold
+// follows the scene.
+bool in_charge() { return &game() == &games::wii_play && scene() == 0x15; }
+// Wii Sports wants the Nunchuk in Boxing (scene 7) and, Boxing chosen, at the player and Nunchuk
+// checks before it (scenes 1 and 2), and out of the way elsewhere: the other sports stop at
+// "Unplug the extension controller" until it is. The sport chosen is at +4 of the object at
+// 0x804BF708 (3: Boxing; the Nunchuk check's next scene, 0x801E34B4, comes from it).
+bool sports_nunchuk() {
+    const int s = scene();
+    if (s == 7) return true;
+    if (s != 1 && s != 2) return false;
+    const uint32_t chosen = rt::peek32(0x804BF708);
+    return chosen >= 0x80000000u && chosen < 0x817FFFF0u && rt::peek32(chosen + 4) == 3;
 }
 
 double host_seconds() {
@@ -180,7 +195,7 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
     const double now = host_seconds();
     const float dt = last_seconds_ < 0 ? 0.0f : static_cast<float>(std::clamp(now - last_seconds_, 0.0, 0.05));
     last_seconds_ = now;
-    const bool nunchuk = s.nunchuk == 1 || (s.nunchuk == 0 && &game() != &games::wii_play);
+    const bool nunchuk = s.nunchuk == 1 || (s.nunchuk == 0 && (&game() == &games::wii_sports ? sports_nunchuk() : &game() != &games::wii_play));
     const uint32_t all = display ? display->buttons() : 0;
     const uint32_t mouse = all & (host::kPadClick | host::kPadMouseRight | host::kPadMouseMiddle);
     float mx = 0, my = 0;
