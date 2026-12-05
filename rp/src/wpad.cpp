@@ -50,6 +50,7 @@ constexpr uint32_t kStateSetup = 3;
 constexpr uint16_t kButtonZ = 0x2000, kButtonC = 0x4000;
 // MotionPlus's modes (WPADiControlMpls) and its status byte.
 constexpr uint8_t kMplsOff = 0, kMplsAlone = 4, kMplsNunchuk = 5, kMplsClassic = 7, kMplsCheck = 0x80;
+constexpr uint64_t kMplsCompletionQueued = UINT64_MAX;
 constexpr uint64_t kSampleTicks = kTimerHz / 200;  // the remote reports at 200 Hz
 // KPAD's aiming height: the pointer's middle sits this far up the camera's picture (bar below the screen) or down (above).
 // The games set their own (KPADSetSensorHeight: RP's engine asks 0.35 with the bar below, -0.15 above), and the pose that
@@ -154,10 +155,12 @@ void disconnect(uint32_t ch) {
     post_interrupt([ch](Cpu& c) {
         Channel& p = g_ch[ch];
         if (!p.connected) return;
+        const uint32_t mpls_cb = p.mpls_cb;
         p.connected = false;
         p.dpd = 0, p.speaker = false, p.mpls = kMplsOff, p.mpls_cb = 0, p.mpls_due = 0;
         g_rumble[ch].store(false, std::memory_order_relaxed);
         if (p.connect_cb) guest_callback(c, p.connect_cb, ch, kErrNoController);
+        if (mpls_cb) guest_callback(c, mpls_cb, ch, kErrNoController);
     });
 }
 
@@ -223,13 +226,16 @@ void poll_remotes() {
     for (uint32_t ch = 0; ch < kRemotes; ++ch) {
         Channel& p = g_ch[ch];
         if (!p.connected) continue;
-        if (p.mpls_due && now >= p.mpls_due) {  // MotionPlus's change of mode, done
-            p.mpls_due = 0;
-            const uint32_t cb = p.mpls_cb;
-            const uint8_t to = p.mpls_to;
-            p.mpls_cb = 0;
-            post_interrupt([ch, cb, to](Cpu& c) {
-                g_ch[ch].mpls = to;
+        if (p.mpls_due && now >= p.mpls_due) {
+            // Keep the request pending until delivery. A disconnect queued ahead of it can cancel it.
+            p.mpls_due = kMplsCompletionQueued;
+            post_interrupt([ch](Cpu& c) {
+                Channel& remote = g_ch[ch];
+                if (remote.mpls_due != kMplsCompletionQueued) return;
+                const uint32_t cb = remote.mpls_cb;
+                remote.mpls_cb = 0;
+                remote.mpls_due = 0;
+                remote.mpls = remote.mpls_to;
                 announce_extension(c, ch);
                 if (cb) guest_callback(c, cb, ch, kErrNone);
             });
