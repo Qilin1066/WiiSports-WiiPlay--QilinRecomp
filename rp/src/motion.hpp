@@ -36,7 +36,7 @@
 #include <cmath>
 #include <cstdint>
 
-namespace wiiplay::motion {
+namespace rp::motion {
 
 struct Vec3 {
     double x = 0, y = 0, z = 0;
@@ -230,4 +230,4 @@ private:
     Vec3 force_{0, 0, 1}, rate_;
 };
 
-}  // namespace wiiplay::motion
+}  // namespace rp::motion

@@ -6,7 +6,7 @@
 
 #include "qilin/rt/cpu.hpp"
 
-namespace wiiplay {
+namespace rp {
 
 namespace gx {
 struct Frame;
@@ -47,4 +47,4 @@ int bench_recording(const char* dff_path, unsigned times);
 void replay_dff(const char* dff_path, unsigned loops, const std::function<void(gx::Frame&)>& draw);
 
 
-}  // namespace wiiplay
+}  // namespace rp

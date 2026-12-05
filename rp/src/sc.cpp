@@ -12,7 +12,7 @@
 #include "qilin/host/paths.hpp"
 #include "qilin/rt/file.hpp"
 
-namespace wiiplay {
+namespace rp {
 namespace rt = qilin::rt;
 using rt::Cpu;
 
@@ -98,4 +98,4 @@ void set_mpls_movie_seen() {
     if (FILE* f = rt::open_file(mpls_movie_mark(), "wb")) std::fclose(f);
 }
 
-}  // namespace wiiplay
+}  // namespace rp

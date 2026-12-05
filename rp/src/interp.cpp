@@ -15,7 +15,7 @@
 #include <cstring>
 #include <unordered_map>
 
-namespace wiiplay::interp {
+namespace rp::interp {
 
 namespace {
 
@@ -610,6 +610,6 @@ double phase(uint64_t arrived_ns, uint64_t now_ns) {
     return std::clamp(p, 1.0 / 64.0, 1.0);
 }
 
-}  // namespace wiiplay::interp
+}  // namespace rp::interp
 
 

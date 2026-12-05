@@ -32,7 +32,7 @@
 #include "qilin/host/paths.hpp"
 #include "sdk.hpp"
 
-namespace wiiplay {
+namespace rp {
 namespace rt = qilin::rt;
 using rt::Cpu;
 namespace fs = std::filesystem;
@@ -398,4 +398,4 @@ std::span<const rt::Provided> nand_replacements() {
     return list;
 }
 
-}  // namespace wiiplay
+}  // namespace rp

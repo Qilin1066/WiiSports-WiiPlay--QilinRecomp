@@ -15,7 +15,7 @@ Wii Sports, Wii Play and Wii Sports Resort share Nintendo's RP engine and the Re
 CMake targets (`CMakeLists.txt`, `rp_game()`):
 
 - **`rp_runtime`**: a static library, compiled once: every `rp/src` source and every game's description. It links the host layer, Dear ImGui, SDL3, the DOL loader and the guest machine.
-- **`rp_game_<exe>`**: one small file, `rp/games/select.cpp` compiled with `-DRP_GAME=<name>`, which defines `wiiplay::game()` as that game's description. It is all that tells the programs apart.
+- **`rp_game_<exe>`**: one small file, `rp/games/select.cpp` compiled with `-DRP_GAME=<name>`, which defines `rp::game()` as that game's description. It is all that tells the programs apart.
 - **`<exe>`**: the game's program, built when its cache path names the player's `main.dol` and its plan is in `data/<id>/`: `qilin lift` writes the game's C++ into `build/generated/<exe>` (32 files; Wii Sports Resort, about twice the size, 64), compiled with `/MP6` under MSVC (`QILIN_MSVC_MP`) and linked with `rp_game_<exe>` and `rp_runtime`.
 - **`<exe>_link_check`**: without that `main.dol`, the runtime and the selector linked with empty tables (`tools/player-kit/link_check.cpp`), so every compiler checks each program is complete.
 - **`wii_kit`**, **`<exe>_kit_link_check`** (with `QILIN_PLAYER_KIT`, `tools/player-kit/kit.cmake`): the player kit's shared archive, `rp_runtime` and what it links merged into one (`kit/lib/libwii_kit.a`; iOS: `wii_ios_kit`), with each game's `rp_game_<exe>` beside it as `lib<exe>.a`; the link check links each game's program from the two with empty tables.

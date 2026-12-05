@@ -6,7 +6,7 @@
 
 #include "qilin/rt/system.hpp"
 
-namespace wiiplay {
+namespace rp {
 
 // The game's main.dol (checked against its description's build, game.hpp)
 // into MEM1, and the boot information in low memory. `folder` holds the extracted disc: sys/, files/.
@@ -30,4 +30,4 @@ void nand_init();
 std::span<const qilin::rt::Provided> exec_replacements();   // OSExecl: Resort's MotionPlus movie (exec.cpp)
 std::span<const qilin::rt::Provided> nwc24_replacements();  // WiiConnect24, offline (nwc24.cpp)
 
-}  // namespace wiiplay
+}  // namespace rp

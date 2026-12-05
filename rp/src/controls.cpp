@@ -13,7 +13,7 @@
 #include "qilin/host/display.hpp"
 #include "qilin/rt/system.hpp"
 
-namespace wiiplay {
+namespace rp {
 namespace host = qilin::host;
 namespace rt = qilin::rt;
 
@@ -377,4 +377,4 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
     }
 }
 
-}  // namespace wiiplay
+}  // namespace rp

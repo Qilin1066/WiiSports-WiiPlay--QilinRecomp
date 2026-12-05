@@ -25,7 +25,7 @@ namespace qilin::host {
 class Display;
 }
 
-namespace wiiplay {
+namespace rp {
 
 class Controls {
 public:
@@ -87,4 +87,4 @@ private:
     uint32_t controls_held(const std::vector<Input>* b, uint32_t pad_buttons, const qilin::host::Display* display, bool keys) const;
 };
 
-}  // namespace wiiplay
+}  // namespace rp

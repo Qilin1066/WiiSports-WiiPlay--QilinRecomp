@@ -12,7 +12,7 @@
 
 #include "gx.hpp"
 
-namespace wiiplay::hud {
+namespace rp::hud {
 
 // Where flat parts go: kept at the nearer side of their view (a part in the
 // middle third goes with the middle), all in the middle of the console's
@@ -40,4 +40,4 @@ float place(gx::Frame& frame);
 // fills the view's width, or the HUD is stretched).
 bool anchor_of(Place p, float left, float right, float x0, float x1, bool follows_world, float& anchor);
 
-}  // namespace wiiplay::hud
+}  // namespace rp::hud

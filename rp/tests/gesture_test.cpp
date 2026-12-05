@@ -9,7 +9,7 @@
 #include <cstdio>
 #include <vector>
 
-using namespace wiiplay::motion;
+using namespace rp::motion;
 
 namespace {
 

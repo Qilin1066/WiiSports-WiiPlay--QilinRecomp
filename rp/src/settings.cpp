@@ -13,7 +13,7 @@
 #include "qilin/path.hpp"
 #include <set>
 
-namespace wiiplay {
+namespace rp {
 namespace host = qilin::host;
 
 namespace {
@@ -710,4 +710,4 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
     return s;
 }
 
-}  // namespace wiiplay
+}  // namespace rp

@@ -2,7 +2,7 @@
 
 #include <algorithm>
 
-namespace wiiplay::motion {
+namespace rp::motion {
 
 Quat Quat::axis_angle(Vec3 a, double angle) {
     const double s = std::sin(angle / 2);
@@ -365,4 +365,4 @@ const Pose& Body::step(const Pose& target, const Real& real) {
     return pose_;
 }
 
-}  // namespace wiiplay::motion
+}  // namespace rp::motion

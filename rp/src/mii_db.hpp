@@ -46,7 +46,7 @@
 #include <string_view>
 #include <vector>
 
-namespace wiiplay::mii {
+namespace rp::mii {
 
 inline constexpr uint32_t kDatabaseSize = 0x1F1E0;  // what RFL reads, checks and writes as the database
 inline constexpr uint32_t kFileSize = 0xBE6C0;      // the file as RFLiFormatAsync makes it (with the hidden Miis)
@@ -186,4 +186,4 @@ bool save_shared(const std::filesystem::path& shared_dir, std::span<const uint8_
 // or Dolphin takes (Dolphin: Wii/shared2/menu/FaceLib/RFL_DB.dat).
 bool export_shared(const std::filesystem::path& shared_dir, std::filesystem::path& written, std::string& error);
 
-}  // namespace wiiplay::mii
+}  // namespace rp::mii

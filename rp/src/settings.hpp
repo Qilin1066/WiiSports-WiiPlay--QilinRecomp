@@ -18,7 +18,7 @@
 
 #include "qilin/host/picture.hpp"
 
-namespace wiiplay {
+namespace rp {
 
 // What the player can do with a Wii Remote (controls.cpp): its buttons (the
 // cross pad as the player sees it: held sideways, the remote's own is turned
@@ -146,4 +146,4 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
 bool save_settings(const std::filesystem::path& folder, const Settings& s);
 std::filesystem::path settings_file(const std::filesystem::path& folder);
 
-}  // namespace wiiplay
+}  // namespace rp

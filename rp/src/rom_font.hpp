@@ -11,7 +11,7 @@
 
 #include <cstdint>
 
-namespace wiiplay::rom_font {
+namespace rp::rom_font {
 
 // The bytes write() fills, from a 32-byte aligned buffer. Smaller than the
 // buffer the SDK asks for (OS_FONT_SIZE_ANSI, 0x20120).
@@ -29,4 +29,4 @@ void write(uint8_t* buffer);
 // or the invalid character's.
 uint32_t cell(uint32_t code);
 
-}  // namespace wiiplay::rom_font
+}  // namespace rp::rom_font

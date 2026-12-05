@@ -9,7 +9,7 @@
 
 #include "settings.hpp"
 
-namespace wiiplay::enhance {
+namespace rp::enhance {
 
 // A picture `aspect` wide (width over height) where the console's own is
 // `console` (16:9 or 4:3): frames with a 3D scene across the screen (a sport,
@@ -22,4 +22,4 @@ void set_aspect(float aspect, float console, Hud hud);
 // (1 to 3).
 float widening();
 
-}  // namespace wiiplay::enhance
+}  // namespace rp::enhance

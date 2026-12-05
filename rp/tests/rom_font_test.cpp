@@ -17,7 +17,7 @@ uint32_t get32(const uint8_t* p) { return get16(p) << 16 | get16(p + 2); }
 }  // namespace
 
 int main(int argc, char** argv) {
-    using namespace wiiplay::rom_font;
+    using namespace rp::rom_font;
     std::vector<uint8_t> buffer(0x20120, 0xCD);  // OS_FONT_SIZE_ANSI, as the game allocates
     write(buffer.data());
     const uint8_t* h = buffer.data();

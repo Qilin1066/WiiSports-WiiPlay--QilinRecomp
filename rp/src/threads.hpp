@@ -6,7 +6,7 @@
 
 #include "qilin/rt/system.hpp"
 
-namespace wiiplay {
+namespace rp {
 
 // The main thread: the OS's default thread, running on `main_cpu`.
 void init_threads(qilin::rt::Cpu& main_cpu);
@@ -25,4 +25,4 @@ void run_on_host_thread(void (*fn)(void*), void* arg);
 // CPU on. Returns once another thread runs; its host thread then ends.
 void finish_thread(qilin::rt::Cpu& c, uint32_t value);
 
-}  // namespace wiiplay
+}  // namespace rp

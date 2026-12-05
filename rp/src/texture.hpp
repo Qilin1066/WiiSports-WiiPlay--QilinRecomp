@@ -10,7 +10,7 @@
 
 #include "gx.hpp"
 
-namespace wiiplay::gx {
+namespace rp::gx {
 
 // BP 0x65: copy `bytes` of palette from guest memory into TMEM.
 void load_tlut(uint32_t source, uint32_t tmem_address, uint32_t bytes);
@@ -89,4 +89,4 @@ struct PackStats {
 };
 PackStats texture_pack_stats();
 
-}  // namespace wiiplay::gx
+}  // namespace rp::gx

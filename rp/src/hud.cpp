@@ -47,7 +47,7 @@
 #include <numeric>
 #include <vector>
 
-namespace wiiplay::hud {
+namespace rp::hud {
 namespace {
 
 std::atomic<Place> g_place{Place::edges};
@@ -361,4 +361,4 @@ float place(gx::Frame& f) {
     return shown;
 }
 
-}  // namespace wiiplay::hud
+}  // namespace rp::hud

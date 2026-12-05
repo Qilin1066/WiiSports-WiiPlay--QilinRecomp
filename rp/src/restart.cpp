@@ -27,7 +27,7 @@
 #include "qilin/host/paths.hpp"
 #endif
 
-namespace wiiplay {
+namespace rp {
 namespace {
 std::vector<std::string> g_args;  // argv, with argv[0] made absolute if it was a path
 }
@@ -77,4 +77,4 @@ void restart_program() {
 #endif
 }
 
-}  // namespace wiiplay
+}  // namespace rp

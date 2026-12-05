@@ -12,9 +12,9 @@
 // Runs on the main thread, inside the menu's ImGui window. Runtime code: no std::format.
 #pragma once
 
-namespace wiiplay {
+namespace rp {
 
 // Draws the page (in an open tab item).
 void mii_page();
 
-}  // namespace wiiplay
+}  // namespace rp

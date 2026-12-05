@@ -20,7 +20,7 @@
 #include <unistd.h>
 #endif
 
-namespace wiiplay {
+namespace rp {
 
 #if defined(_WIN32)
 namespace {
@@ -93,4 +93,4 @@ bool display_vblank(uint64_t& vblank_ns, uint64_t& period_ns) {
 #endif
 }
 
-}  // namespace wiiplay
+}  // namespace rp

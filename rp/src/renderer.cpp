@@ -40,7 +40,7 @@
 #include "shaders.inc"
 #include "pipeline_seed.inc"  // kPipelineSeed: pipelines.keys as this build's runs left it
 
-namespace wiiplay {
+namespace rp {
 namespace host = qilin::host;
 namespace rt = qilin::rt;
 using host::Buffer;
@@ -1994,4 +1994,4 @@ const host::Image* Renderer::xfb(uint32_t address) const {
     return it == impl_->xfbs.end() ? nullptr : &it->second;
 }
 
-}  // namespace wiiplay
+}  // namespace rp

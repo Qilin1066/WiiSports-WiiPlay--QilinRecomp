@@ -498,7 +498,7 @@ set(rp_runtime_sources rp/src/save_history.cpp rp/src/mii_db.cpp rp/src/main.cpp
     rp/src/motion.cpp rp/src/controls.cpp rp/src/rom_font.cpp rp/src/exec.cpp)
 # The games' descriptions (game.hpp): data only, in the runtime and in the tests.
 set(rp_game_descriptions rp/games/RSPE01.cpp rp/games/RHAE01.cpp rp/games/RZTE01.cpp)
-# The games: program name, the name of its description in wiiplay::games, its
+# The games: program name, the name of its description in rp::games, its
 # disc ID, its title, how many files its lifted code is split into (by its
 # size: Resort's main.dol is about twice the others'), and the cache variable
 # naming the player's main.dol.

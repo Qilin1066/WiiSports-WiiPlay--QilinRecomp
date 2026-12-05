@@ -12,7 +12,7 @@
 #include "qilin/rt/file.hpp"
 #include "save_history.hpp"
 
-namespace wiiplay::mii {
+namespace rp::mii {
 namespace fs = std::filesystem;
 
 uint16_t crc16(std::span<const uint8_t> data) {
@@ -694,4 +694,4 @@ bool export_shared(const fs::path& shared_dir, fs::path& written, std::string& e
     return true;
 }
 
-}  // namespace wiiplay::mii
+}  // namespace rp::mii

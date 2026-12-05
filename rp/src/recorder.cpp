@@ -30,7 +30,7 @@
 #include "qilin/rt/system.hpp"
 #include "texture.hpp"
 
-namespace wiiplay::gx {
+namespace rp::gx {
 namespace rt = qilin::rt;
 
 namespace {
@@ -1311,4 +1311,4 @@ ShapeWords shape_words(uint32_t id) {
     return g_shapes[id];
 }
 
-}  // namespace wiiplay::gx
+}  // namespace rp::gx

@@ -8,7 +8,7 @@
 #include <cmath>
 #include <cstdio>
 
-using namespace wiiplay::motion;
+using namespace rp::motion;
 
 namespace {
 

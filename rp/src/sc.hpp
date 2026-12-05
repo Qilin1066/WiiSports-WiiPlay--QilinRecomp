@@ -6,7 +6,7 @@
 
 #include <cstdint>
 
-namespace wiiplay {
+namespace rp {
 
 struct ConsoleSettings {
     bool widescreen = true;       // SCGetAspectRatio: 16:9 (the games widen their pictures) or 4:3
@@ -35,4 +35,4 @@ inline constexpr uint32_t kProductAreaUsa = 1;
 inline constexpr uint32_t kProgressive = 1;
 inline constexpr uint32_t kEuRgb60 = 0;  // a PAL console's setting: none on an NTSC one
 
-}  // namespace wiiplay
+}  // namespace rp

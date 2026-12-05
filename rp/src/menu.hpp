@@ -29,7 +29,7 @@
 #include "settings.hpp"
 #include "save_history.hpp"
 
-namespace wiiplay {
+namespace rp {
 
 class Menu {
 public:
@@ -116,4 +116,4 @@ private:
     bool capture_stuck_ = false;
 };
 
-}  // namespace wiiplay
+}  // namespace rp

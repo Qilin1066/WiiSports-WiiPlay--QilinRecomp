@@ -8,7 +8,7 @@
 
 #include "game.hpp"
 
-namespace wiiplay::build {
+namespace rp::build {
 
 inline const BootAddresses& boot() { return game().main_program().boot; }
 
@@ -26,4 +26,4 @@ inline const uint32_t& kArenaHiMem2 = boot().arena_hi_mem2;  // s_mem2ArenaHi
 // is attached (OSInit); MEM2's comes from IOS (0x80003124).
 inline const uint32_t kArenaLoMem1Value = (boot().stack_top + 31) & ~31u;
 
-}  // namespace wiiplay::build
+}  // namespace rp::build

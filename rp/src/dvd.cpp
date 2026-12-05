@@ -25,7 +25,7 @@
 #include "os.hpp"
 #include "sdk.hpp"
 
-namespace wiiplay {
+namespace rp {
 namespace rt = qilin::rt;
 using rt::Cpu;
 
@@ -311,4 +311,4 @@ std::span<const rt::Provided> dvd_replacements() {
     return list;
 }
 
-}  // namespace wiiplay
+}  // namespace rp

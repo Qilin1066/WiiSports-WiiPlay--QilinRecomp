@@ -34,7 +34,7 @@
 #include "audio.hpp"
 #include "qilin/host/paths.hpp"
 
-namespace wiiplay::ax {
+namespace rp::ax {
 namespace rt = qilin::rt;
 using rt::Cpu;
 
@@ -741,4 +741,4 @@ void mail(Cpu& c, uint32_t m) {
     }
 }
 
-}  // namespace wiiplay::ax
+}  // namespace rp::ax

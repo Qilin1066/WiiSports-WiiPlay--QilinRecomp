@@ -114,7 +114,7 @@ struct VblankSteer {
 } g_vbl;
 void steer_to_vblank() {
     uint64_t vblank = 0, period = 0;
-    if (!g_display_locked || !wiiplay::display_vblank(vblank, period)) return;
+    if (!g_display_locked || !rp::display_vblank(vblank, period)) return;
     const auto now = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     const double dt = g_vbl.last ? double(now - g_vbl.last) : 0;
@@ -144,7 +144,7 @@ void steer_to_vblank() {
     const double es = g_vbl.mean / 1e9, dts = dt / 1e9;
     g_vbl.integral = std::clamp(g_vbl.integral + 0.25 * es * dts, -0.001, 0.001);
     g_vbl.delta = std::clamp(-(1.0 * es + g_vbl.integral), -0.002, 0.002);
-    if (g_vbl.frames % 4 == 0) wiiplay::set_retrace_speed(1.0 + g_vbl.delta);
+    if (g_vbl.frames % 4 == 0) rp::set_retrace_speed(1.0 + g_vbl.delta);
 }
 
 // The retrace rate for the display the window is on (video.hpp's
@@ -173,11 +173,11 @@ void match_retrace_to_display(qilin::host::Display& display) {
         }
     }
     g_display_locked = matched;
-    wiiplay::g_display_hz.store(display_hz > 0 ? display_hz : 0, std::memory_order_relaxed);
+    rp::g_display_hz.store(display_hz > 0 ? display_hz : 0, std::memory_order_relaxed);
     const uint64_t key = uint64_t(num) << 32 | den;
     if (key == chosen) return;
     chosen = key;
-    wiiplay::set_retrace_rate(num, den);
+    rp::set_retrace_rate(num, den);
     if (num == 60 && den == 1)
         rt::log("retraces at 60 Hz%s", display_hz > 0 ? " (the display's refresh isn't near a multiple of 60 Hz)" : "");
     else
@@ -195,15 +195,15 @@ static std::atomic<uint64_t> g_main_passes{0};
 static void start_watchdog() {
     std::thread([] {
         namespace rt = qilin::rt;
-        wiiplay::set_this_thread_priority(wiiplay::Priority::background);
+        rp::set_this_thread_priority(rp::Priority::background);
         rt::set_thread_role("the watchdog");
-        uint32_t frames = wiiplay::frame_count();
+        uint32_t frames = rp::frame_count();
         uint64_t passes = g_main_passes.load(std::memory_order_relaxed);
         unsigned game_still = 0, main_still = 0;
         for (;;) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
-            const uint32_t f = wiiplay::frame_count();
-            if (f != frames || wiiplay::game_parked()) {
+            const uint32_t f = rp::frame_count();
+            if (f != frames || rp::game_parked()) {
                 if (game_still >= 10) rt::log("watchdog: the game draws again, after %u s without a new frame", game_still);
                 frames = f, game_still = 0;
             } else if (++game_still == 10) {
@@ -221,7 +221,7 @@ static void start_watchdog() {
 }
 
 // The F3 readout's details (each second) and the timing log (each 5 s).
-static void report_timing(qilin::host::Display* display, wiiplay::Menu* menu, qilin::host::AudioOut* audio) {
+static void report_timing(qilin::host::Display* display, rp::Menu* menu, qilin::host::AudioOut* audio) {
     namespace rt = qilin::rt;
     using clock = std::chrono::steady_clock;
     static auto next = clock::now() + std::chrono::seconds(1);
@@ -234,7 +234,7 @@ static void report_timing(qilin::host::Display* display, wiiplay::Menu* menu, qi
     struct Totals {
         uint64_t frames, record, rendered, render, gpu_ns, gpu_timed;
     };
-    const wiiplay::gx::RecorderStats& g = wiiplay::gx::recorder_stats();
+    const rp::gx::RecorderStats& g = rp::gx::recorder_stats();
     const auto rd = [](const std::atomic<uint64_t>& v) { return v.load(std::memory_order_relaxed); };
     const Totals now{rd(g.frames), rd(g.record_ns), rd(g.rendered), rd(g.render_ns), rd(g.gpu_ns), rd(g.gpu_timed)};
     static Totals last = now;
@@ -301,7 +301,7 @@ static void report_timing(qilin::host::Display* display, wiiplay::Menu* menu, qi
 // there (wherever the SDK keeps them). No game runs: only that one function.
 static int check_speaker_decoder() {
     namespace rt = qilin::rt;
-    const wiiplay::Program& program = wiiplay::game().main_program();
+    const rp::Program& program = rp::game().main_program();
     const uint32_t kEncode = program.wenc_get_encode_data;
     constexpr uint32_t kState = 0x80F00000u, kPcm = 0x80F00100u, kOut = 0x80F00200u;
     if (!kEncode || !program.boot.known()) {
@@ -314,7 +314,7 @@ static int check_speaker_decoder() {
     double worst = 0;
     int where_signal = -1, where_step = -1;
     for (int signal = 0; signal < 5; ++signal) {
-        wiiplay::SpeakerDecoder d;
+        rp::SpeakerDecoder d;
         std::memset(rt::guest_ptr(kState), 0, 0x100);
         uint32_t noise = 12345;
         for (int block = 0; block < 400; ++block) {
@@ -367,22 +367,22 @@ static int run(int argc, char** argv) {  // (main is at the end: the disc from D
 int main(int argc, char** argv) {
 #endif
     namespace rt = qilin::rt;
-    qilin::host::set_app(wiiplay::game().exe, wiiplay::game().title);  // the data folder, qilin/<exe>
+    qilin::host::set_app(rp::game().exe, rp::game().title);  // the data folder, qilin/<exe>
     // Windows: the arguments in UTF-8 from the UTF-16 command line, not the
     // ANSI code page (a disc folder named in Japanese, or one with accents on a Japanese system).
     const qilin::CommandLine command_line(argc, argv);
     argc = command_line.count();
     argv = command_line.values();
-    wiiplay::set_command_line(argc, argv);  // for the game's reset
-    wiiplay::start_profiler();              // RP_PROFILE, for development
+    rp::set_command_line(argc, argv);  // for the game's reset
+    rp::start_profiler();              // RP_PROFILE, for development
 #if defined(_WIN32)
     // Windows' timers tick every 15.6 ms unless a program asks for finer: then a
     // sleep to a retrace could end a whole frame late. Ended with the process.
     timeBeginPeriod(1);
 #endif
-    wiiplay::tune_process();  // Windows 11: no throttling when the window is hidden or covered
+    rp::tune_process();  // Windows 11: no throttling when the window is hidden or covered
     // The main loop presents frames: ahead of shader compiles and cache saves.
-    wiiplay::set_this_thread_priority(wiiplay::Priority::high);
+    rp::set_this_thread_priority(rp::Priority::high);
     bool headless = false, offscreen = false;
     const char* folder = nullptr;
     // --bench-record <file.dff> [times]: time the recorder on a captured frame (gpu.hpp).
@@ -413,7 +413,7 @@ int main(int argc, char** argv) {
         else if (!folder) folder = argv[i];
         else folder = nullptr, i = argc;  // too many: usage
     }
-    const char* exe = wiiplay::game().exe;
+    const char* exe = rp::game().exe;
     if (!folder) {
         std::fprintf(stderr, "usage: %s [--headless | --offscreen] <folder with the extracted disc: sys/main.dol, sys/boot.bin, files/>\n"
                              "       %s --bench-record <file.dff> [times] | --render-dff <file.dff> <out.ppm> [loops]\n"
@@ -449,20 +449,20 @@ int main(int argc, char** argv) {
 #endif
     rt::init({std::span(qilin::gen::kFunctions, qilin::gen::kFunctionCount),
               std::span(qilin::gen::kReplaced, qilin::gen::kReplacedCount)});
-    rt::provide(wiiplay::os_replacements());
-    rt::provide(wiiplay::dvd_replacements());
-    rt::provide(wiiplay::vi_replacements());
-    rt::provide(wiiplay::thread_replacements());
-    rt::provide(wiiplay::sc_replacements());
-    rt::provide(wiiplay::wpad_replacements());
-    rt::provide(wiiplay::nand_replacements());
-    rt::provide(wiiplay::nwc24_replacements());
-    rt::provide(wiiplay::exec_replacements());
-    rt::provide(wiiplay::mtxtag::replacements());  // the tagged matrix loader: pictures between frames (interp.hpp)
-    rt::provide(wiiplay::game().main_program().hooks);  // the game's own (game.hpp)
-    wiiplay::init_hardware();
+    rt::provide(rp::os_replacements());
+    rt::provide(rp::dvd_replacements());
+    rt::provide(rp::vi_replacements());
+    rt::provide(rp::thread_replacements());
+    rt::provide(rp::sc_replacements());
+    rt::provide(rp::wpad_replacements());
+    rt::provide(rp::nand_replacements());
+    rt::provide(rp::nwc24_replacements());
+    rt::provide(rp::exec_replacements());
+    rt::provide(rp::mtxtag::replacements());  // the tagged matrix loader: pictures between frames (interp.hpp)
+    rt::provide(rp::game().main_program().hooks);  // the game's own (game.hpp)
+    rp::init_hardware();
     if (bench_dff) {  // then out at once: the GPU thread is waiting, and exit's destructors would wait for it
-        const int code = wiiplay::bench_recording(bench_dff, bench_times);
+        const int code = rp::bench_recording(bench_dff, bench_times);
         std::fflush(nullptr);
         std::_Exit(code);
     }
@@ -472,14 +472,14 @@ int main(int argc, char** argv) {
         // draws from the same file (tools/check/picture_check.py compares the two), starting as
         // the player starts and looping as it loops (replay_dff).
         qilin::host::Display::Options o;
-        o.title = wiiplay::game().title;
+        o.title = rp::game().title;
         o.headless = true;
         o.picture.scaling = qilin::host::Scaling::integer;  // a pixel for a pixel
         o.picture.smooth = false;
         qilin::host::Display display(o);
         unsigned scale = 1;
         if (const char* e = std::getenv("RP_SCALE")) scale = static_cast<unsigned>(std::clamp(std::atoi(e), 1, 8));
-        wiiplay::Renderer renderer(display.gpu(), scale, 1);
+        rp::Renderer renderer(display.gpu(), scale, 1);
         renderer.set_true_color(std::getenv("RP_TRUE_COLOR") != nullptr);  // (the console's 18 bits unless asked)
         // Shown at its own size, a pixel for a pixel (4:3 for a 640x480 picture, in the middle of
         // the 1280x720 read back), and written so: Dolphin dumps the same pixels at its raw
@@ -492,13 +492,13 @@ int main(int argc, char** argv) {
             unsigned aw = 0, ah = 0;
             char hud[16] = "edges";
             if (std::sscanf(a, "%u:%u,%15s", &aw, &ah, hud) < 2 || !aw || !ah) rt::fatal(nullptr, "RP_ASPECT: expected w:h[,hud], got %s", a);
-            const wiiplay::Hud place = std::strcmp(hud, "middle") == 0 ? wiiplay::Hud::middle
-                                        : std::strcmp(hud, "stretched") == 0 ? wiiplay::Hud::stretched : wiiplay::Hud::edges;
+            const rp::Hud place = std::strcmp(hud, "middle") == 0 ? rp::Hud::middle
+                                        : std::strcmp(hud, "stretched") == 0 ? rp::Hud::stretched : rp::Hud::edges;
             wide_shape = float(aw) / float(ah);
-            wiiplay::enhance::set_aspect(wide_shape, 16.0f / 9.0f, place);
+            rp::enhance::set_aspect(wide_shape, 16.0f / 9.0f, place);
         }
         uint32_t shown_w = 0, shown_h = 0;
-        wiiplay::replay_dff(render_dff, render_loops, [&](wiiplay::gx::Frame& f) {
+        rp::replay_dff(render_dff, render_loops, [&](rp::gx::Frame& f) {
             f.captured = true;  // (RP_PROBE follows a pixel through a replayed frame too)
             renderer.render(f);
             for (const auto& c : f.copies)
@@ -522,46 +522,46 @@ int main(int argc, char** argv) {
         std::_Exit(0);
     }
     std::string restore_error;
-    if (!wiiplay::apply_save_restore(qilin::host::user_folder(), restore_error))
+    if (!rp::apply_save_restore(qilin::host::user_folder(), restore_error))
         rt::fatal(nullptr, "save recovery: %s", restore_error.c_str());
-    wiiplay::load_game(qilin::native_path(folder));
-    wiiplay::nand_init();  // the flash and the shared Miis: the games open NAND files without NANDInit
+    rp::load_game(qilin::native_path(folder));
+    rp::nand_init();  // the flash and the shared Miis: the games open NAND files without NANDInit
     if (check_speaker) std::_Exit(check_speaker_decoder());
 
     const std::filesystem::path data = qilin::host::user_folder();
     std::vector<std::string> settings_problems;
-    wiiplay::Settings settings = wiiplay::load_settings(data, &settings_problems);
-    wiiplay::set_console(settings.language, settings.widescreen, settings.sound);
+    rp::Settings settings = rp::load_settings(data, &settings_problems);
+    rp::set_console(settings.language, settings.widescreen, settings.sound);
     // The console's own shape, as it tells the game (sc.cpp); a frame with a scene is shown wider
     // where the settings ask (enhance.hpp): each frame buffer keeps the shape of the frame copied to it.
-    const float console_shape = wiiplay::console_aspect(settings);
-    wiiplay::enhance::set_aspect(wiiplay::aspect_ratio(settings, console_shape), console_shape, settings.hud);
+    const float console_shape = rp::console_aspect(settings);
+    rp::enhance::set_aspect(rp::aspect_ratio(settings, console_shape), console_shape, settings.hud);
     std::unordered_map<uint32_t, float> xfb_widening;
     const auto aspect_for = [&](uint32_t xfb) {
         const auto it = xfb_widening.find(xfb & 0x1FFFFFFFu);
         return console_shape * (it == xfb_widening.end() ? 1.0f : it->second);
     };
     std::unique_ptr<qilin::host::Display> display;
-    std::unique_ptr<wiiplay::Renderer> renderer;
-    std::unique_ptr<wiiplay::Menu> menu;
+    std::unique_ptr<rp::Renderer> renderer;
+    std::unique_ptr<rp::Menu> menu;
     // Texture packs (texture.hpp): textures/load and textures/dump in the data folder, as the settings
     // say; told again only when they change or `again` (the menu's Reload): telling reads the load folder again.
     auto apply_texture_packs = [&, told = -1](bool again = false) mutable {
         const int now = (settings.texture_load ? 1 : 0) | (settings.texture_dump ? 2 : 0);
         if (!renderer || (now == told && !again)) return;
         told = now;
-        wiiplay::gx::set_texture_packs(settings.texture_load ? data / "textures" / "load" : std::filesystem::path{},
+        rp::gx::set_texture_packs(settings.texture_load ? data / "textures" / "load" : std::filesystem::path{},
                                         settings.texture_dump ? data / "textures" / "dump" : std::filesystem::path{});
     };
     unsigned renderer_scale = 1;
     if (!headless) {
         qilin::host::Gpu::prefer(settings.gpu);
         qilin::host::Display::Options o;
-        o.title = wiiplay::game().title;
+        o.title = rp::game().title;
         o.headless = offscreen;
         o.fullscreen = settings.fullscreen;
         o.monitor = settings.monitor;
-        o.picture = wiiplay::picture_of(settings);
+        o.picture = rp::picture_of(settings);
         display = std::make_unique<qilin::host::Display>(o);
         if (!display->mode_note().empty()) rt::log("%s", display->mode_note().c_str());
         if (auto* w = static_cast<SDL_Window*>(display->sdl_window()))
@@ -583,17 +583,17 @@ int main(int argc, char** argv) {
             rt::log("internal resolution auto: %ux for a screen %d pixels high", scale, h);
         }
         if (const char* e = std::getenv("RP_SCALE")) scale = static_cast<unsigned>(std::clamp(std::atoi(e), 1, 8));
-        renderer = std::make_unique<wiiplay::Renderer>(display->gpu(), scale, settings.anisotropy);
-        static wiiplay::Renderer* saving = nullptr;  // what was compiled since the last save, kept for next time
+        renderer = std::make_unique<rp::Renderer>(display->gpu(), scale, settings.anisotropy);
+        static rp::Renderer* saving = nullptr;  // what was compiled since the last save, kept for next time
         saving = renderer.get();
-        wiiplay::g_before_exit = [] { saving->save_now(); };
-        wiiplay::gx::set_rendering(true);
+        rp::g_before_exit = [] { saving->save_now(); };
+        rp::gx::set_rendering(true);
         rt::log("drawing with %s, the EFB at %ux%s%s", display->device_name().c_str(), scale,
                 display->gpu().dynamic_blend ? "; blend state set per draw (no pipeline to build for a new one)" : "",
                 display->gpu().present_wait ? "; waits for each frame to reach the screen" : "");
         renderer_scale = scale;
         if (!offscreen) {
-            menu = std::make_unique<wiiplay::Menu>(*display, settings, data);
+            menu = std::make_unique<rp::Menu>(*display, settings, data);
             menu->set_running_scale(scale);
             if (!settings_problems.empty()) {  // (said on screen: the log is where few players look)
                 std::string text;
@@ -609,14 +609,14 @@ int main(int argc, char** argv) {
         // (With no window nothing reads SDL's events, so SDL mustn't turn Ctrl+C or a kill into one.)
         if (headless) SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
         audio = std::make_unique<qilin::host::AudioOut>();
-        wiiplay::set_audio_sink([](const int16_t* lr, size_t frames, unsigned rate, void* out) {
+        rp::set_audio_sink([](const int16_t* lr, size_t frames, unsigned rate, void* out) {
             static_cast<qilin::host::AudioOut*>(out)->push(lr, frames, rate);
         }, audio.get());
     }
-    wiiplay::run_on_host_thread([](void*) { wiiplay::start_game(); }, nullptr);
+    rp::run_on_host_thread([](void*) { rp::start_game(); }, nullptr);
 
     // The players' controls (controls.hpp), with each key's name looked up once (again when the menu changes them).
-    wiiplay::Controls controls;
+    rp::Controls controls;
     controls.look_up(settings, display.get());
 
     const char* dump = offscreen ? std::getenv("RP_DUMP") : nullptr;
@@ -648,7 +648,7 @@ int main(int argc, char** argv) {
     uint32_t vi_xfb = 0, vi_h = 0;
     bool was_between = false, was_unlimited = false;
     double shown_phase = 1.0;
-    std::unique_ptr<wiiplay::gx::Frame> waiting_frame;  // taken while waiting to present, drawn next pass
+    std::unique_ptr<rp::gx::Frame> waiting_frame;  // taken while waiting to present, drawn next pass
     std::vector<uint8_t> rgba;
     // F9's pictures (menu.hpp): the picture last shown, as the display was given it: the XFB's
     // image read back, or the frame drawn on the processor (rgba, until the next).
@@ -673,7 +673,7 @@ int main(int argc, char** argv) {
         if (audio) audio->set_volume(settings.volume, settings.mute_unfocused && display && display->sdl_window() && !display->focused());
         if (display && !display->poll()) {
             rt::log("window closed");
-            wiiplay::before_exit();
+            rp::before_exit();
             std::fflush(nullptr);
             std::_Exit(0);  // guest threads are parked on host threads: no static destructors
         }
@@ -688,7 +688,7 @@ int main(int argc, char** argv) {
         if (display && display->in_background()) {
             if (!parked_for_background) {
                 parked_for_background = true;
-                wiiplay::request_background_pause(true);
+                rp::request_background_pause(true);
                 controls.release_all(display.get());
                 if (audio) audio->set_paused(true);
             }
@@ -697,20 +697,20 @@ int main(int argc, char** argv) {
         }
         if (parked_for_background) {
             parked_for_background = false;
-            wiiplay::request_background_pause(false);
+            rp::request_background_pause(false);
             if (audio) audio->set_paused(false);
         }
 #endif
         // Full screen as last left (F11, Alt+Enter), kept for the next start.
         if (display && display->take_fullscreen_changed() && display->fullscreen() != settings.fullscreen) {
             settings.fullscreen = display->fullscreen();
-            if (!wiiplay::save_settings(data, settings)) rt::log("the settings can't be saved");
+            if (!rp::save_settings(data, settings)) rt::log("the settings can't be saved");
         }
         if (menu) {
             menu->tick();
             if (menu->quit_requested()) {
                 rt::log("quit from the settings menu");
-                wiiplay::before_exit();
+                rp::before_exit();
                 std::fflush(nullptr);
                 std::_Exit(0);
             }
@@ -729,15 +729,15 @@ int main(int argc, char** argv) {
         if (display) {  // the picture's shape and the HUD's place, as they are now (auto: the window's own)
             int ww = 0, wh = 0;
             if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) SDL_GetWindowSizeInPixels(w, &ww, &wh);
-            wiiplay::enhance::set_aspect(wiiplay::aspect_ratio(settings, wh > 0 ? float(ww) / float(wh) : console_shape), console_shape, settings.hud);
+            rp::enhance::set_aspect(rp::aspect_ratio(settings, wh > 0 ? float(ww) / float(wh) : console_shape), console_shape, settings.hud);
         }
-        wiiplay::g_speakers_on = settings.speaker;  // (read by the guest's sound thread: a bool, set from here alone)
+        rp::g_speakers_on = settings.speaker;  // (read by the guest's sound thread: a bool, set from here alone)
         // The players' Wii Remotes (without a display, --headless: the scripted presses and pointer alone).
-        controls.update(settings, display.get(), wiiplay::frame_count() / 60.0);  // (game time: see the top)
+        controls.update(settings, display.get(), rp::frame_count() / 60.0);  // (game time: see the top)
         if (!renderer) {  // headless: nothing shows the frames, so they're only waited for, not converted
             if (audio) report_timing(nullptr, nullptr, audio.get());  // (RP_AUDIO: the sound queue's numbers)
             uint32_t xfb, w, h;
-            wiiplay::take_xfb(&sequence, 10, xfb, w, h);
+            rp::take_xfb(&sequence, 10, xfb, w, h);
             continue;
         }
         // RP_SPECIALIZE_FROM=<seconds of game time>: the ubershader until
@@ -746,35 +746,35 @@ int main(int argc, char** argv) {
             const char* t = std::getenv("RP_SPECIALIZE_FROM");
             return t ? std::atof(t) : -1.0;
         }();
-        if (specialize_from >= 0) renderer->set_specialization(wiiplay::frame_count() / 60.0 >= specialize_from);
+        if (specialize_from >= 0) renderer->set_specialization(rp::frame_count() / 60.0 >= specialize_from);
         // The frame rate (interp.hpp): the game's own, or pictures between its frames at the
         // display's rate (or as fast as they draw, without vsync). The display's refresh as last
         // looked at (below), or RP_PRESENT_HZ's stand-in.
-        const double present_hz = present_hz_override > 0 ? present_hz_override : wiiplay::g_display_hz.load(std::memory_order_relaxed);
-        if (wiiplay::interp::supported()) wiiplay::interp::set_frame_rate(settings.frame_rate, present_hz);
+        const double present_hz = present_hz_override > 0 ? present_hz_override : rp::g_display_hz.load(std::memory_order_relaxed);
+        if (rp::interp::supported()) rp::interp::set_frame_rate(settings.frame_rate, present_hz);
         // (At the display's rate on a display no faster than the game there is nothing to put
         // between: the frames as they come, with no tick of latency added.)
-        const bool between = wiiplay::interp::between_frames() && (wiiplay::interp::unlimited() || present_hz > 60.5);
+        const bool between = rp::interp::between_frames() && (rp::interp::unlimited() || present_hz > 60.5);
         if (between != was_between) {
             renderer->discard_held();
             arrived_ns = next_present_ns = 0;
             rt::log(between ? "frame rate: pictures between the game's frames (%s)" : "frame rate: the game's own%s",
-                    !between ? "" : wiiplay::interp::unlimited() ? "unlimited, no vsync" : "the display's refresh rate");
+                    !between ? "" : rp::interp::unlimited() ? "unlimited, no vsync" : "the display's refresh rate");
             was_between = between;
         }
-        if (display->sdl_window() && wiiplay::interp::unlimited() && display->picture().vsync) {  // unlimited presents without waiting for the retrace
+        if (display->sdl_window() && rp::interp::unlimited() && display->picture().vsync) {  // unlimited presents without waiting for the retrace
             qilin::host::Picture p = display->picture();
             p.vsync = false;
             display->set_picture(p);
             was_unlimited = true;
-        } else if (!wiiplay::interp::unlimited() && was_unlimited) {  // and back to the settings' own
-            display->set_picture(wiiplay::picture_of(settings));
+        } else if (!rp::interp::unlimited() && was_unlimited) {  // and back to the settings' own
+            display->set_picture(rp::picture_of(settings));
             was_unlimited = false;
         }
         bool frame_came = false;
         // Draw what the guest recorded, then show what VI shows.
         for (int i = 0; i < 2; ++i)  // what's queued (two at most), then on to showing
-            if (auto f = waiting_frame ? std::move(waiting_frame) : wiiplay::gx::next_frame(between ? 0 : i == 0 ? 4 : 0)) {
+            if (auto f = waiting_frame ? std::move(waiting_frame) : rp::gx::next_frame(between ? 0 : i == 0 ? 4 : 0)) {
                 for (const auto& c : f->copies)
                     if (c.to_xfb) xfb_widening[c.dest & 0x1FFFFFFFu] = f->widening;
                 if (between) {  // drawn as ever, and kept: the pictures until the next one are blended towards it
@@ -800,7 +800,7 @@ int main(int argc, char** argv) {
                             }
                         }
                 }
-                wiiplay::gx::recycle_frame(std::move(f));
+                rp::gx::recycle_frame(std::move(f));
             }
             else break;
         // Every second: the retrace rate follows the display (it may have moved, or changed mode).
@@ -815,35 +815,35 @@ int main(int argc, char** argv) {
         // 5 s, the log has it with how evenly frames reached the screen.
         if (display) report_timing(display.get(), menu.get(), audio.get());
         uint32_t xfb, w, h;
-        const bool vi_new = wiiplay::take_xfb(&sequence, 0, xfb, w, h);
+        const bool vi_new = rp::take_xfb(&sequence, 0, xfb, w, h);
         if (vi_new) vi_xfb = xfb, vi_h = h;
         // Pictures between frames (Mario Kart's pacing): one a pass, each at the phase of the
         // moment it will be seen, from the frame before (just above 0) to the newest (1, a tick
         // after it came). Not while VI shows nothing or before a frame is held: then, and at the
         // game's own rate, the path below, which shows each frame as VI shows it and nothing else.
-        const wiiplay::gx::Frame* newest = between ? renderer->held() : nullptr;
+        const rp::gx::Frame* newest = between ? renderer->held() : nullptr;
         if (newest && vi_xfb) {
             const bool vsynced = display->sdl_window() && display->picture().vsync;
             uint64_t now = clock_ns(), seen = now;
-            if (wiiplay::interp::unlimited()) {
+            if (rp::interp::unlimited()) {
                 // as fast as they draw
             } else if (vsynced) {
                 // The present itself waits for the display; the picture is seen at the next vblank.
                 uint64_t vblank = 0, period = 0;
-                if (wiiplay::display_vblank(vblank, period) && period) seen = vblank + ((now > vblank ? (now - vblank) / period : 0) + 1) * period;
+                if (rp::display_vblank(vblank, period) && period) seen = vblank + ((now > vblank ? (now - vblank) / period : 0) + 1) * period;
             } else {
                 // No vsync, or no window: a clock at the display's rate (60 if that isn't known).
                 const uint64_t period = static_cast<uint64_t>(1e9 / (present_hz > 0 ? present_hz : 60.0));
                 if (next_present_ns == 0 || now > next_present_ns + 4 * period) next_present_ns = now;  // the start, or after a stall
                 // Until the present: a frame that comes meanwhile is drawn at once (the pass
                 // again, the present still at its time).
-                if (now + 1'000'000 < next_present_ns && (waiting_frame = wiiplay::gx::next_frame(unsigned((next_present_ns - now) / 1'000'000)))) continue;
+                if (now + 1'000'000 < next_present_ns && (waiting_frame = rp::gx::next_frame(unsigned((next_present_ns - now) / 1'000'000)))) continue;
                 now = clock_ns();
                 if (now < next_present_ns) std::this_thread::sleep_for(std::chrono::nanoseconds(next_present_ns - now));
                 seen = next_present_ns;
                 next_present_ns += period;
             }
-            const double phase = wiiplay::interp::phase(arrived_ns, seen);
+            const double phase = rp::interp::phase(arrived_ns, seen);
             const qilin::host::Image* x = phase < 1.0 ? renderer->render_between(float(phase)) : nullptr;
             float picture_aspect = console_shape * newest->widening;
             if (!x) {  // the newest frame itself (its phase has come, or it can't be blended): its own picture
@@ -876,7 +876,7 @@ int main(int argc, char** argv) {
                 steer_to_vblank();
             } else {
                 uint64_t s2 = sequence - 1;
-                if (wiiplay::take_frame(&s2, 0, rgba, w, h)) {
+                if (rp::take_frame(&s2, 0, rgba, w, h)) {
                     if (renderer) renderer->set_shown(nullptr);
                     display->present(w, h, rgba.data(), console_shape, h);
                     shown_image = nullptr, shown_w = w, shown_h = h;
@@ -894,7 +894,7 @@ int main(int argc, char** argv) {
                 dump_index << std::filesystem::path(name).filename().string() << ',' << sequence << '\n';
                 dump_index.flush();
                 if (!dump_index) rt::fatal(nullptr, "capture frame index write failed");
-                rt::log("dumped %s at %.1f s of game time (phase %.3f)", name, wiiplay::frame_count() / 60.0, phase);
+                rt::log("dumped %s at %.1f s of game time (phase %.3f)", name, rp::frame_count() / 60.0, phase);
             };
             char name[512];
             std::snprintf(name, sizeof name, "%s/frame%05llu.ppm", dump, static_cast<unsigned long long>(shown / every));
@@ -902,7 +902,7 @@ int main(int argc, char** argv) {
             // RP_DUMP_BURST=n, with pictures between frames: the same two frames at phases 1/n
             // to n/n as well (whatever the clock says), for comparing a picture between with its
             // neighbours: frame00012_1of4.ppm ... The last is the newest frame itself. (Mario Kart's.)
-            if (const wiiplay::gx::Frame* kept = between && dump_burst > 1 && vi_xfb ? renderer->held() : nullptr) {
+            if (const rp::gx::Frame* kept = between && dump_burst > 1 && vi_xfb ? renderer->held() : nullptr) {
                 for (uint32_t k = 1; k <= dump_burst; ++k) {
                     const double phase = double(k) / double(dump_burst);
                     const qilin::host::Image* x = k < dump_burst ? renderer->render_between(float(phase)) : nullptr;
@@ -966,7 +966,7 @@ std::string disc_in_documents() {
             return rel.empty() || rel == "." ? std::string("the app's own folder") : qilin::utf8_path(rel);
         };
         std::string title, text;
-        const wiiplay::Game& g = wiiplay::game();
+        const rp::Game& g = rp::game();
         const std::string app = std::string("On My iPad, ") + g.title;
         if (found.size() == 1) {
             const fs::path& disc = found[0];
@@ -1008,8 +1008,8 @@ char* g_args[3];
 }  // namespace
 
 int main(int argc, char** argv) {
-    qilin::host::set_app(wiiplay::game().exe, wiiplay::game().title);
-    static const std::string log_name = std::string(wiiplay::game().exe) + ".log", old_log_name = std::string(wiiplay::game().exe) + ".old.log";
+    qilin::host::set_app(rp::game().exe, rp::game().title);
+    static const std::string log_name = std::string(rp::game().exe) + ".log", old_log_name = std::string(rp::game().exe) + ".old.log";
     qilin::host::ios::start(log_name.c_str(), old_log_name.c_str());
     qilin::rt::on_fatal(qilin::host::ios::show_fatal);
     g_disc = disc_in_documents();
@@ -1023,7 +1023,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "QILIN_IOS_SELFTEST: guest memory: can't reserve 4 GB of address space\n");
         qilin::host::ios::self_test_display();
     }
-    g_program = argc > 0 && argv[0] ? argv[0] : wiiplay::game().exe;
+    g_program = argc > 0 && argv[0] ? argv[0] : rp::game().exe;
     g_args[0] = g_program.data(), g_args[1] = g_disc.data(), g_args[2] = nullptr;
     // On a stack as large as Windows gives the desktop game (iOS gives the
     // main thread 1 MB): the renderer, the menu and MoltenVK's shader

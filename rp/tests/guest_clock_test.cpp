@@ -19,7 +19,7 @@ int64_t g_gaps = 0, g_gap_ns = 0;
 }  // namespace
 
 int main() {
-    using wiiplay::GuestClock;
+    using rp::GuestClock;
     constexpr int64_t ms = 1'000'000, s = 1'000'000'000;
     {
         GuestClock c;
