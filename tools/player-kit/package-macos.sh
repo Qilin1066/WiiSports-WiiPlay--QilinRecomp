@@ -1,6 +1,7 @@
 #!/bin/sh
-# Builds a game's macOS download (what package.sh is for Windows), as Toy Commander's:
-#   tools/player-kit/package-macos.sh <wiisports|wiiplay|wiisportsresort> <version> <out.dmg>
+# Builds the macOS download, the three games in one app (what package.sh is
+# for Windows), as Toy Commander's:
+#   tools/player-kit/package-macos.sh <version> <out.dmg>
 #
 # On a Mac with Xcode 16 or newer, universal (arm64 and x86_64), into a disk
 # image holding the app, a link to /Applications and README.txt:
@@ -8,15 +9,16 @@
 #                           MacOS/Play <Title>          the launcher
 #                           Frameworks/libMoltenVK.dylib   Vulkan over Metal
 #                           Resources/AppIcon.icns, LICENSES/
-#                           Resources/kit/  qilin, lib/lib<game>_kit.a, include/,
-#                                           plan.tsv, build-flags.txt, game.txt,
+#                           Resources/kit/  qilin, lib/libwii_kit.a, lib/lib<game>.a,
+#                                           include/, plans/<disc ID>.tsv,
+#                                           build-flags.txt, game.txt, games/<game>.txt,
 #                                           files.txt, VERSION
-#                           Resources/ios-kit/  the iOS kit, for "Play on iPad"
-#                                           (package-ios-kit.sh, README-ios.txt)
+#                           Resources/ios-kit/  the iOS kit, for "Play on iPad" with
+#                                           each game (package-ios-kit.sh, README-ios.txt)
 # No compiler is bundled: Apple's SDK may not be redistributed, so the
 # launcher uses Apple's clang from the Command Line Tools (/usr/bin/clang++)
 # and offers Apple's installer where it's missing. Nothing in it is made from
-# the game: the player's Mac lifts main.dol from their own extracted disc.
+# the games: the player's Mac lifts main.dol from their own extracted disc.
 # The app is signed ad hoc only (Apple silicon runs nothing unsigned): the
 # player allows it once in System Settings, Privacy & Security. The iOS kit
 # in it is what the launcher's "Play on iPad" builds the iPad app from.
@@ -34,14 +36,12 @@
 #   BUILD_DIR         where to build (default build-player-kit-macos)
 #   CMAKE_EXTRA       more cmake arguments (e.g. -DFETCHCONTENT_SOURCE_DIR_IMGUI=...)
 set -eu
-game=$1
-version=$2
-out=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
+version=$1
+out=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 . "$here/games.sh"
 . "$here/licenses.sh"
-EXE=${EXE%.exe}  # no .exe on macOS
 build=${BUILD_DIR:-$root/build-player-kit-macos}
 moltenvk="${MOLTENVK:?set MOLTENVK to the unpacked MoltenVK-macos.tar}/MoltenVK"
 notices=${MOLTENVK_NOTICES:?set MOLTENVK_NOTICES to the folder of MoltenVK contents licences}
@@ -55,16 +55,19 @@ launcher="Play $TITLE"
 # shellcheck disable=SC2086
 cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" \
       -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON ${CMAKE_EXTRA:-}
-cmake --build "$build" --target qilin qilin_launcher "${game}_kit" "${game}_kit_link_check" --parallel
+# shellcheck disable=SC2046
+cmake --build "$build" --target qilin qilin_launcher wii_kit $(for g in $GAMES; do echo "${g}_kit_link_check"; done) --parallel
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources"
-cmake --install "$build" --component "$game" --prefix "$contents/Resources"
+cmake --install "$build" --component kit --prefix "$contents/Resources"
 # The iOS kit: built for iPadOS and iOS (a CMake build of its own), as it is.
 ios_kit=${IOS_KIT:-}
 if [ -z "$ios_kit" ]; then
     ios_kit="$stage/ios-kit"
     "$here/package-ios-kit.sh" "$version" "$ios_kit" device
 fi
-[ -f "$ios_kit/lib/lib${game}_ios_kit.a" ] || { echo "no iOS kit in $ios_kit" >&2; exit 1; }
+for f in libwii_ios_kit.a $(for g in $GAMES; do echo "lib${g}_ios.a"; done); do
+    [ -f "$ios_kit/lib/$f" ] || { echo "no lib/$f in the iOS kit $ios_kit" >&2; exit 1; }
+done
 cp -R "$ios_kit" "$contents/Resources/ios-kit"
 cp "$build/qilin_launcher" "$contents/MacOS/$launcher"
 cp "$moltenvk/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib" "$contents/Frameworks/"
@@ -88,7 +91,7 @@ cat > "$contents/Info.plist" <<EOF
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
-	<string>io.github.qilin1066.$game-qilinrecomp</string>
+	<string>io.github.qilin1066.$DOWNLOAD-qilinrecomp</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
@@ -106,15 +109,15 @@ cat > "$contents/Info.plist" <<EOF
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
-	<string>$TITLE QilinRecomp $version, GPL-3.0. Built from your own disc; no game data included.</string>
+	<string>$TITLE QilinRecomp $version, GPL-3.0. Built from your own discs; no game data included.</string>
 </dict>
 </plist>
 EOF
 plutil -lint "$contents/Info.plist"
 
-# What the launcher needs to know about the game (games.sh), and the
-# compiler: Apple's, from the Command Line Tools.
-write_game_txt "$kit/game.txt" "$EXE" "/usr/bin/clang++"
+# What the launcher needs to know about the games (games.sh), and the
+# compiler: Apple's, from the Command Line Tools. No .exe on macOS.
+write_game_txt "$kit" "" "/usr/bin/clang++"
 fill "$here/README-macos.txt.in" > "$image/README.txt"
 printf '%s\n' "$version" > "$kit/VERSION"
 
@@ -139,7 +142,7 @@ contains SPIRV-Cross and SPIRV-Tools (Apache-2.0), tables from SPIRV-Headers
 and cereal (BSD-3-Clause), at the revisions MoltenVK names in its
 ExternalRevisions folder: their licences are the other files here.
 
-Contents/Resources/ios-kit/lib/lib${game}_ios_kit.a (the iOS kit, for "Play
+Contents/Resources/ios-kit/lib/libwii_ios_kit.a (the iOS kit, for "Play
 on iPad") contains MoltenVK ${MOLTENVK_VERSION} too, built for iPadOS and iOS:
 the static library (MoltenVK.xcframework, ios-arm64) from its release's
 MoltenVK-ios.tar (SHA-256 ${MOLTENVK_IOS_SHA256:?set MOLTENVK_IOS_SHA256}),

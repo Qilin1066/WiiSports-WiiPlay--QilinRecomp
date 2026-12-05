@@ -26,5 +26,7 @@ struct Tidied {
 };
 
 Tidied tidy_folder(const Kit& kit);
+// A download with several games: its folder once, then each game's leftovers.
+Tidied tidy_folder(const std::vector<Kit>& kits);
 
 }  // namespace qilin::launcher

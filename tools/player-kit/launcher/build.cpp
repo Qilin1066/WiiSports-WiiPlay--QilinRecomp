@@ -144,6 +144,8 @@ std::expected<std::string, std::string> build_identity(const Kit& kit) {
         {"compiler", kit.compiler()},
         {"launcher", kit.launcher},
     };
+    // A game of several: its own kit/games/<id>.txt too.
+    if (kit.one_of_several()) parts.emplace_back("games/" + show(kit.definition.filename()), kit.definition);
     for (auto& [rel, path] : files_under(kit.kit / "lib")) parts.emplace_back("lib/" + rel, path);
     for (auto& [rel, path] : files_under(kit.kit / "include")) parts.emplace_back("include/" + rel, path);
     // The kit's other tools the steps run (game.txt's {tool:NAME}, or a
@@ -479,8 +481,11 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     const auto flag_text = read_file(kit.flags_file());
     if (!flag_text) return failed("This download has no kit\\build-flags.txt. Unpack it again.");
     const auto vars = parse_settings(*flag_text);
+    // (work/<game>/ for a game of several: ../../kit.)
     std::error_code same_ec;
-    const std::string kit_dir = fs::equivalent(kit.kit, work.parent_path() / "kit", same_ec) ? "../kit" : show(kit.kit);
+    std::string kit_dir = show(kit.kit);
+    if (fs::equivalent(kit.kit, work.parent_path() / "kit", same_ec)) kit_dir = "../kit";
+    else if (fs::equivalent(kit.kit, work.parent_path().parent_path() / "kit", same_ec)) kit_dir = "../../kit";
     // A universal kit (macOS's) adds each processor's own after the shared
     // ones: `ldflags.arm64` after `ldflags` (host_architecture()).
     const std::string arch = host_architecture();
@@ -488,7 +493,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         std::vector<std::string> out;
         for (const std::string& key : {std::string(name), std::string(name) + "." + arch})
             if (const auto it = vars.find(key); it != vars.end())
-                for (std::string& f : split_flags(it->second, kit_dir)) out.push_back(std::move(f));
+                for (std::string& f : split_flags(it->second, kit_dir, kit.game)) out.push_back(std::move(f));
         return out;
     };
     std::vector<std::string> cxxflags = flags_of("cxxflags");
@@ -498,7 +503,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     auto native = vars.find("native." + arch);
     if (native == vars.end()) native = vars.find("native");
     if (native != vars.end() && options.native == BuildOptions{}.native) {
-        for (std::string& f : split_flags(native->second, kit_dir)) cxxflags.push_back(std::move(f));
+        for (std::string& f : split_flags(native->second, kit_dir, kit.game)) cxxflags.push_back(std::move(f));
     } else if (!options.native.empty()) {
         cxxflags.push_back(options.native);
     }

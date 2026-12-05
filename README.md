@@ -22,7 +22,7 @@ The analysis of the three games and the runtime are under way. **No game starts 
 | Wii Play (`RHAE01`): `main.dol` analysis, library plan, game start-up | 🔧 under way |
 | Wii Sports Resort (`RZTE01`): `main.dol` analysis, library plan, game start-up, MotionPlus | 🔧 under way |
 | Motion and pointer input, Nunchuk, Miis (RFL), HOME Button Menu | 🔧 under way |
-| Player downloads: launcher, Windows, Linux (x86-64, ARM64), macOS, iPad | ✅ packaging for all three games |
+| Player downloads: launcher, Windows, Linux (x86-64, ARM64), macOS, iPad | ✅ packaging: one download per system, the three games in it |
 | CI | ✅ Linux x64 (GCC 14, Clang 19), Linux ARM64, macOS ARM64 and x64, Windows x64, warnings as errors |
 
 ## Features
@@ -55,19 +55,19 @@ What the runtime offers, for every game in the project:
 
 ### The downloads
 
-Each release will have a download for every game and system, `<Game>--QilinRecomp-<version>-<system>` (`WiiSports`, `WiiPlay`, `WiiSportsResort`), on the [releases page](https://github.com/Qilin1066/WiiSports-WiiPlay--QilinRecomp/releases):
+Each release will have one download per system, all three games in it, `WiiSports-WiiPlay--QilinRecomp-<version>-<system>`, on the [releases page](https://github.com/Qilin1066/WiiSports-WiiPlay--QilinRecomp/releases):
 
 | System | Download | Then |
 |---|---|---|
-| Windows 10 or 11, 64-bit | `...-windows-x64.zip` | unzip it, double-click **`Play <game>.exe`** |
-| Linux on x86-64 (glibc 2.35 or later) | `...-linux-x86_64.tar.gz` | unpack it, double-click **`Play <game>`** |
-| Linux on ARM64: Raspberry Pi 4 or 5 (64-bit Raspberry Pi OS, Trixie or later) | `...-linux-arm64.tar.gz` | unpack it, double-click **`Play <game>`** |
-| macOS 14.5 or newer, Apple silicon or Intel | `...-macos.dmg` | drag the game's app onto Applications and open it (the first time: System Settings, Privacy & Security, *Open Anyway*) |
-| iPad, iOS 16 or newer, with a controller | through the Mac download | build the game on the Mac, then **Play on iPad** there (needs Xcode and your Apple ID; a free one works) |
+| Windows 10 or 11, 64-bit | `...-windows-x64.zip` | unzip it, double-click **`Play Wii Sports and Wii Play.exe`** |
+| Linux on x86-64 (glibc 2.35 or later) | `...-linux-x86_64.tar.gz` | unpack it, double-click **`Play Wii Sports and Wii Play`** |
+| Linux on ARM64: Raspberry Pi 4 or 5 (64-bit Raspberry Pi OS, Trixie or later) | `...-linux-arm64.tar.gz` | unpack it, double-click **`Play Wii Sports and Wii Play`** |
+| macOS 14.5 or newer, Apple silicon or Intel | `...-macos.dmg` | drag **Wii Sports and Wii Play** onto Applications and open it (the first time: System Settings, Privacy & Security, *Open Anyway*) |
+| iPad, iOS 16 or newer, with a controller | through the Mac download | build a game on the Mac, then **Play on iPad** beside it (needs Xcode and your Apple ID; a free one works): each game is an app of its own on the iPad |
 
-Download the one for the game you own. First extract the whole disc with Dolphin (right-click the game, *Properties*, the *Filesystem* tab, right-click the disc, *Extract Entire Disc*). In the launcher, choose that folder, the one holding `sys` and `files` (or the `DATA` folder inside it), or drop it onto the window: it says at once whether it is the right game, region and revision. The first start then builds the game from it with the compiler the download carries (LLVM-MinGW on Windows, zig on Linux; on a Mac, Apple's command line tools, which the launcher offers to install), which takes a few minutes on a PC and longer on a Raspberry Pi; after that, Play starts the game at once. The launcher remembers the folder, checks GitHub for updates when asked, and rebuilds only what an update changed. Each download's `README.txt` has the details.
+The launcher lists the three games, each with its state (not set up, building, ready), and builds only the ones you have. First extract each disc with Dolphin (right-click the game, *Properties*, the *Filesystem* tab, right-click the disc, *Extract Entire Disc*). Then click a game's **Choose your extracted disc** and pick that folder, the one holding `sys` and `files` (or the `DATA` folder inside it), or drop any of your folders onto the window: it finds which game it is and sets that one up, and says at once if it is none of the three, or another region or revision, and what is needed. Each game is then built from its folder with the compiler the download carries (LLVM-MinGW on Windows, zig on Linux; on a Mac, Apple's command line tools, which the launcher offers to install), which takes a few minutes on a PC and longer on a Raspberry Pi; one builds at a time. After that, a game's **Play** starts it at once, and a game's shortcut (Windows desktop, Linux menu) starts it straight away. **Remove** frees a game's build and keeps its saves and settings. The launcher remembers each game's folder, checks GitHub for updates when asked, and after an update rebuilds only the games set up, and only what changed. Each download's `README.txt` has the details.
 
-The downloads hold everything prebuilt except the game's own code, which is made on your computer from your copy and never distributed. `tools/player-kit/` builds them (`package.sh`, `package-linux.sh`, `package-macos.sh`, with `games.sh` naming the three games), and `tools/player-kit/launcher/` is the launcher, the same files as in the other QilinRecomp projects (Toy Commander's copy is the master: `ADOPTING.md` there). The launcher serves one game, so each game has a download of its own; all of them are attached to one release, `vX.Y.Z`.
+The downloads hold everything prebuilt except the games' own code, which is made on your computer from your copy and never distributed: the runtime the three share once (`kit/lib/libwii_kit.a`), each game's own small part, plan and description (`kit/games/<game>.txt`). `tools/player-kit/` builds them (`package.sh`, `package-linux.sh`, `package-macos.sh`, with `games.sh` naming the three games), and `tools/player-kit/launcher/` is the launcher, the same files as in the other QilinRecomp projects (Toy Commander's copy is the master: `ADOPTING.md` there, which describes a download with several games).
 
 ### Controls
 

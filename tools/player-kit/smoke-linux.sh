@@ -3,12 +3,13 @@
 # and without starting the launcher's window or the game, as Toy Commander's:
 #   tools/player-kit/smoke-linux.sh <download.tar.gz> [oldest glibc, default 2.35]
 #
-# Unpacks it into an empty folder, then: the layout and kit/files.txt (both
-# ways); the bundled zig runs, and with build-flags.txt as the launcher
-# reads it ($kit, the native line) compiles, links and runs a small C++23
-# program; the kit's library links into a game program with empty function
-# tables (tools/player-kit/link_check.cpp, as the launcher links the lifted
-# code), which started without a folder stops at once with its usage; the
+# Unpacks it into an empty folder, then: the layout, the three games'
+# definitions and kit/files.txt (both ways); the bundled zig runs, and with
+# build-flags.txt as the launcher reads it ($kit, the native line) compiles,
+# links and runs a small C++23 program; the kit's libraries link into each
+# game's program with empty function tables (tools/player-kit/link_check.cpp,
+# as the launcher links the lifted code, $game the game's name), which
+# started without a folder stops at once with its usage; the
 # recompiler starts and answers identify's contract; and the launcher, the
 # recompiler and that program need nothing newer than the given glibc, and
 # no C++ or SDL library from the system.
@@ -27,17 +28,26 @@ set -- "$scratch"/unpacked/*
 top=$1
 kit="$top/kit"
 title=$(sed -n 's/^title=//p' "$kit/game.txt")
-exe=$(sed -n 's/^exe=//p' "$kit/game.txt")
-[ -n "$title" ] && [ -n "$exe" ] || fail "kit/game.txt has no title or exe"
-case $exe in *.exe) fail "game.txt's exe is $exe: no .exe on Linux" ;; esac
+games=$(sed -n 's/^games=//p' "$kit/game.txt" | tr ';' ' ')
+[ -n "$title" ] && [ -n "$games" ] || fail "kit/game.txt has no title or games"
 grep -qx 'compiler=toolchain/zig/zig' "$kit/game.txt" && grep -qx 'compiler_args=c++' "$kit/game.txt" || fail "game.txt doesn't name zig as the compiler"
 grep -qx 'input=folder' "$kit/game.txt" || fail "game.txt's input isn't a folder"
-for f in "Play $title" README.txt kit/qilin kit/plan.tsv kit/build-flags.txt kit/files.txt kit/VERSION kit/icon.png kit/toolchain/zig/zig \
-         kit/include/qilin/rt/system.hpp; do
+for f in "Play $title" README.txt kit/qilin kit/lib/libwii_kit.a kit/build-flags.txt kit/files.txt kit/VERSION kit/icon.png \
+         kit/toolchain/zig/zig kit/include/qilin/rt/system.hpp; do
     [ -f "$top/$f" ] || fail "no $f"
 done
 for f in "Play $title" kit/qilin kit/toolchain/zig/zig; do [ -x "$top/$f" ] || fail "$f isn't executable"; done
-ls "$kit"/lib/lib*_kit.a > /dev/null || fail "no kit/lib/lib<game>_kit.a"
+# Each game: its definition, its own library and its plan.
+for game in $games; do
+    def="$kit/games/$game.txt"
+    [ -f "$def" ] || fail "no kit/games/$game.txt"
+    exe=$(sed -n 's/^exe=//p' "$def")
+    [ "$exe" = "$game" ] || fail "games/$game.txt's exe is $exe, not $game (no .exe on Linux)"
+    [ -f "$kit/lib/lib$game.a" ] || fail "no kit/lib/lib$game.a"
+    plan=$(sed -n 's|^step\.1=.*--plan {kit}/\([^ ]*\).*|\1|p' "$def")
+    [ -n "$plan" ] && [ -f "$kit/$plan" ] || fail "games/$game.txt's plan ($plan) isn't in the kit"
+    grep -q '^title=.' "$def" && grep -q '^build=.' "$def" || fail "games/$game.txt has no title or build"
+done
 [ -n "$(ls "$top/LICENSES")" ] || fail "LICENSES is empty"
 for f in zig/LICENSE zig/lib/libcxx/LICENSE.TXT SDL3/LICENSE.txt "Dear ImGui/LICENSE.txt" volk/LICENSE.md rhf-decomp/LICENSE.txt; do
     [ -s "$top/LICENSES/$f" ] || fail "no LICENSES/$f"
@@ -54,7 +64,8 @@ export ZIG_GLOBAL_CACHE_DIR="$scratch/zig-cache" ZIG_LOCAL_CACHE_DIR="$scratch/z
 zig="$kit/toolchain/zig/zig"
 "$zig" c++ --version | head -1
 
-# build-flags.txt as the launcher reads it (build.cpp): `name = value`, $kit the kit.
+# build-flags.txt as the launcher reads it (build.cpp): `name = value`, $kit
+# the kit ($game, each game's name, below).
 flag() { sed -n "s/^$1[[:space:]]*=[[:space:]]*//p" "$kit/build-flags.txt" | sed "s|\\\$kit|$kit|g"; }
 cxxflags=$(flag cxxflags)
 native=$(flag native)
@@ -89,23 +100,25 @@ cd "$scratch"
 # shellcheck disable=SC2086
 "$zig" c++ $cxxflags $native -c hello.cpp -o hello.o
 # shellcheck disable=SC2086
-"$zig" c++ $ldflags -o hello hello.o $libs
+"$zig" c++ $ldflags -o hello hello.o $(printf '%s' "$libs" | sed 's|\$game|wiisports|g')
 [ "$(./hello)" = "hello 48 odd" ] || fail "the compiled program said: $(./hello)"
 echo "compile, link and run: ok"
 
-# The kit's library with empty function tables: the launcher's link. Started
-# with no folder, the stand-in game stops at once with its usage (exit 2,
-# rp/src/main.cpp), having loaded everything it links.
+# The kit's libraries with empty function tables: the launcher's link, for
+# each game. Started with no folder, the stand-in game stops at once with
+# its usage (exit 2, rp/src/main.cpp), having loaded everything it links.
 # shellcheck disable=SC2086
 "$zig" c++ $cxxflags $native -c "$here/link_check.cpp" -o link_check.o
-# shellcheck disable=SC2086
-"$zig" c++ $ldflags -o "$exe" link_check.o $libs
-set +e
-"./$exe" > run.txt 2>&1
-code=$?
-set -e
-[ "$code" -eq 2 ] && grep -q '^usage: ' run.txt || { cat run.txt; fail "the stand-in game ended with $code, not its usage"; }
-echo "kit link: ok ($(du -h "$exe" | cut -f1))"
+for game in $games; do
+    # shellcheck disable=SC2086
+    "$zig" c++ $ldflags -o "$game" link_check.o $(printf '%s' "$libs" | sed "s|\\\$game|$game|g")
+    set +e
+    "./$game" > run.txt 2>&1
+    code=$?
+    set -e
+    [ "$code" -eq 2 ] && grep -q '^usage: ' run.txt || { cat run.txt; fail "the stand-in $game ended with $code, not its usage"; }
+    echo "kit link ($game): ok ($(du -h "$game" | cut -f1))"
+done
 
 # The recompiler starts and answers the launcher's identify contract: JSON
 # on standard output, exit 2 for what isn't an extracted disc (a file, an
@@ -123,7 +136,7 @@ done
 echo "recompiler: ok"
 
 # Nothing newer than the oldest glibc, and only the system's own libraries.
-for f in "$top/Play $title" "$kit/qilin" "$scratch/$exe"; do
+for f in "$top/Play $title" "$kit/qilin" $(for game in $games; do echo "$scratch/$game"; done); do
     newest=$(objdump -T "$f" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
     [ "$(printf '%s\n%s\n' "$newest" "$floor" | sort -V | tail -1)" = "$floor" ] || fail "$(basename "$f") needs glibc $newest (newer than $floor)"
     needed=$(readelf -d "$f" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | tr '\n' ' ')

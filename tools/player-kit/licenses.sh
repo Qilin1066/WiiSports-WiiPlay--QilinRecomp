@@ -5,7 +5,7 @@
 # texts Windows line ends.
 #   <PACKAGE>/LICENSE.txt      this project (GPL-3.0)
 #   rhf-decomp/                third_party/rhf (CC0 1.0): its symbols named the
-#                              libraries in kit/plan.tsv's ranges
+#                              libraries in kit/plans/*.tsv's ranges
 #   SDL3/, Dear ImGui/, Vulkan-Headers/, volk/
 #                              what the launcher and the game's runtime are built with
 project_licenses() {
@@ -15,8 +15,9 @@ project_licenses() {
     to_text "$root/LICENSE" > "$lic/$PACKAGE/LICENSE.txt"  # GPL-3.0
     to_text "$root/third_party/rhf/LICENSE" > "$lic/rhf-decomp/LICENSE.txt"  # CC0 1.0
     {
-        echo "kit/plan.tsv, the plan of which parts of main.dol are recompiled and which"
-        echo "are replaced, names the libraries in its ranges. They were found with the"
+        echo "kit/plans/*.tsv, each game's plan of which parts of its main.dol are"
+        echo "recompiled and which are replaced, name the libraries in their ranges. They"
+        echo "were found with the"
         echo "symbols and splits of the Rhythm Heaven Fever decompilation"
         echo "(https://github.com/conhlee/rhf, commit 02b140c9e7007e2a4ddd61c80ac3f2eb35251ed7),"
         echo "which the project keeps in third_party/rhf under CC0 1.0: LICENSE.txt here."
