@@ -27,6 +27,7 @@ enum : uint16_t {
 constexpr uint32_t bit(Control c) { return 1u << c; }
 constexpr double kDeg = motion::kPi / 180;
 constexpr float kPointerPerRadian = 4.0f;  // a motion controller's turn to the pointer: the screen is half a radian across
+constexpr double kTiltFull = 85 * kDeg;   // a tilt control held: nose up nearly upright (Boxing's guard), or a deep lean
 
 // Whether a guest pointer is to MEM1 or MEM2 (with room for what is read there).
 bool guest_pointer(uint32_t p) { return (p >= 0x80000000u && p < 0x817FFFE0u) || (p >= 0x90000000u && p < 0x93FFFFE0u); }
@@ -193,6 +194,10 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
     else place[1] = 0, place[2] = 1, place[3] = 2;
 
     // Into Charge! the remotes turn sideways, and back out of it (the sideways control still switches).
+    if (const int now_scene = scene(); now_scene != scene_) {
+        if (now_scene >= 0) rt::log("scene %d (0x%X)", now_scene, static_cast<unsigned>(now_scene));
+        scene_ = now_scene;
+    }
     const bool charge = in_charge();
     if (charge != charge_)
         for (Player& p : players_) p.sideways = charge;
@@ -221,7 +226,9 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         if (!r.present) continue;
         r.nunchuk = nunchuk;
         uint32_t pad = ps.buttons;
-        if (nunchuk) pad &= ~ps.stick_buttons;  // (the left stick is the Nunchuk's)
+        // (The left stick is the Nunchuk's; with none, held sideways, it turns and tilts the remote.)
+        const bool stick_holds = !nunchuk && pl.sideways;
+        if (nunchuk || stick_holds) pad &= ~ps.stick_buttons;
         uint32_t scripted = 0;
         if (i < 2)
             for (const Press& p : presses_[i])
@@ -325,7 +332,8 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         r.pointer_on = (!display || !display->sdl_window() || display->focused()) && std::fabs(pl.point_x) <= 1.1f && std::fabs(pl.point_y) <= 1.1f;
 
         // The twist: a motion controller's own tilt, or the triggers (as far as pressed), the keys, the wheel.
-        if (keyboard) pl.wheel_twist = std::clamp(pl.wheel_twist + wheel * 10.0f * static_cast<float>(kDeg), -1.6f, 1.6f);
+        // (A wheel's notch is 5 degrees: Pose Mii turns the Mii four times the remote's twist, and wants it within 20.)
+        if (keyboard) pl.wheel_twist = std::clamp(pl.wheel_twist + wheel * 5.0f * static_cast<float>(kDeg), -1.6f, 1.6f);
         float twist = pl.wheel_twist;
         const auto analog = [&](Control c, float value) {
             for (const Input& in : bindings_[c])
@@ -335,7 +343,16 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         };
         const float left = on(kCtlTwistLeft) ? 1.0f : analog(kCtlTwistLeft, 0), right = on(kCtlTwistRight) ? 1.0f : analog(kCtlTwistRight, 0);
         twist += (right - left) * static_cast<float>(75 * kDeg);
+        if (stick_holds) twist += ps.left_x * static_cast<float>(75 * kDeg);
         r.twist = pl.real ? pl.real_roll : twist;
+        // The tilt: its keys (all the way, about upright), or the left stick held sideways (Charge!: forward to go).
+        float tilt = 0;
+        if (on(kCtlTiltBack)) tilt += static_cast<float>(kTiltFull);
+        if (on(kCtlTiltForward)) tilt -= static_cast<float>(kTiltFull);
+        if (stick_holds) tilt -= ps.left_y * static_cast<float>(kTiltFull);
+        r.tilt = pl.real ? 0.0f : std::clamp(tilt, static_cast<float>(-kTiltFull), static_cast<float>(kTiltFull));
+        // Wii Sports's Nunchuk hand does as the remote's (Boxing's guard and lean are both hands at once).
+        if (&game() == &games::wii_sports) r.nunchuk_twist = r.twist, r.nunchuk_tilt = r.tilt;
 
         // The strokes: swings and thrusts drawn back while held, struck when let go; a flick and a shake at once.
         const motion::GestureCommand kinds[] = {

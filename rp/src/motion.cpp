@@ -200,6 +200,27 @@ Pose sideways(double roll) {
     return p;
 }
 
+Pose tilted(Pose p, double tilt) {
+    p.q = (Quat::axis_angle({1, 0, 0}, tilt) * p.q).normalized();
+    return p;
+}
+
+Pose hold(double x, double y, double twist, double tilt, double sensor_height, bool side) {
+    if (side) return tilted(sideways(twist), tilt);
+    if (tilt == 0) return aim(x, y, twist, sensor_height);
+    Pose p = tilted(aim(x, y, 0, sensor_height), tilt);
+    p.q = (Quat::axis_angle({0, 1, 0}, twist) * p.q).normalized();
+    return p;
+}
+
+Pose nunchuk_hold(double twist, double tilt) {
+    Pose p;
+    p.pos = {-0.25, -1.9, -0.2};
+    p = tilted(p, tilt);
+    p.q = (Quat::axis_angle({0, 1, 0}, twist) * p.q).normalized();
+    return p;
+}
+
 namespace {
 
 // A swing's arc: about the axis that carries where it points towards the direction given.

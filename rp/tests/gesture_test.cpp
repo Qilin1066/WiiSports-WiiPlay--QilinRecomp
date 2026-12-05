@@ -5,7 +5,10 @@
 #include "motion.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <functional>
+#include <utility>
 #include <cstdio>
 #include <vector>
 
@@ -340,6 +343,234 @@ void test_charge() {
     const std::vector<Vec3> still = stroke(rest, {}, 0, 1.0, 0);
     check(std::fabs(still.back().y + 1) < 0.02 && std::fabs(still.back().x) < 0.02, "Charge!: held sideways and level: (0, -1, 0), no turn, no speed-up");
 }
+
+// The samples a frame (60 a second) reads of the remote's 200: [begin, end), the newest last.
+std::vector<std::pair<size_t, size_t>> frames(size_t samples) {
+    std::vector<std::pair<size_t, size_t>> out;
+    for (size_t f = 0;; ++f) {
+        const size_t b = size_t(double(f) * kSampleHz / 60), e = size_t(double(f + 1) * kSampleHz / 60);
+        if (e > samples) break;
+        out.push_back({b, e});
+    }
+    return out;
+}
+
+// A hold settled: what the remote reports after a second still in `pose`.
+Vec3 held(const Pose& pose, int one_g = kAccOneG) { return stroke(pose, {}, 0, 1.0, 0, one_g).back(); }
+
+// ---- Wii Play Charge!: steering and speed (0x802A5370 and the race's update): the frame's average;
+// only while x*x + y*y stays under 1.44 (1.2 g): steer = atan2(z, |(x, y)|) / 90 degrees (linear, no dead
+// zone), lean = atan2(x, |(y, z)|) / 90 degrees: -0.2 (18 degrees forward) starts it moving, about
+// -0.11 gives full acceleration, -0.5 the full speed cap; leaning back brakes.
+void test_charge_steer() {
+    const auto angles = [](Vec3 a, double& steer, double& lean) {
+        steer = std::atan2(a.z, std::hypot(a.x, a.y)) / (kPi / 2);
+        lean = std::atan2(a.x, std::hypot(a.y, a.z)) / (kPi / 2);
+        return a.x * a.x + a.y * a.y < 1.44;
+    };
+    double steer = 0, lean = 0;
+    bool ok = angles(held(tilted(sideways(0), -85 * kPi / 180)), steer, lean);
+    std::printf("  leaning forward (85 degrees): steer %.2f, lean %.2f\n", steer, lean);
+    check(ok && lean <= -0.5 && std::fabs(steer) < 0.02, "Charge!: tilt forward held sideways: moving, full speed, straight");
+    ok = angles(held(tilted(sideways(0), 85 * kPi / 180)), steer, lean);
+    check(ok && lean > 0.5 && std::fabs(steer) < 0.02, "Charge!: tilt back held sideways: brakes");
+    double steer_r = 0, steer_l = 0;
+    ok = angles(held(tilted(sideways(75 * kPi / 180), -0.4)), steer_r, lean) &&
+         angles(held(tilted(sideways(-75 * kPi / 180), -0.4)), steer_l, lean);
+    std::printf("  twisted 75 degrees each way while leaning on: steer %.2f, %.2f\n", steer_r, steer_l);
+    check(ok && std::fabs(steer_r) > 0.6 && std::fabs(steer_l) > 0.6 && steer_r * steer_l < 0 && lean <= -0.2,
+          "Charge!: twisting held sideways steers both ways, still leaning on, in the steering's range");
+}
+
+// ---- Wii Play Fishing: the pull up (0x8020680C, once a frame while a fish bites): the frame's newest
+// sample's y under -1.4 g and none of the 20 newest over -0.5 g (held level or pointing down before it).
+int fishing_pulls(const std::vector<Vec3>& s) {
+    int pulls = 0;
+    for (const auto& [b, e] : frames(s.size())) {
+        if (!(s[e - 1].y < -1.4) || e < 20) continue;
+        bool low = true;
+        for (size_t i = e - 20; i < e; ++i)
+            if (s[i].y > -0.5) low = false;
+        if (low) ++pulls;
+    }
+    return pulls;
+}
+void test_fishing() {
+    for (const double aim_y : {0.0, -0.6}) {
+        const Pose rest = aim(0, aim_y, 0, 0.35);
+        const int pulls = fishing_pulls(stroke(rest, {Gesture::flick, 0, 0, 1}, 0));
+        std::printf("  flick pointing %.1f down the screen: %d frames pass\n", -aim_y, pulls);
+        check(pulls > 0, "Fishing: a flick pulls up");
+        check(fishing_pulls(stroke(rest, {}, 0, 1.5, 0)) == 0, "Fishing: held still: no pull");
+    }
+}
+
+// ---- Wii Play Billiards: the shot (B pressed on the cue ball: 0x802BF9D4; armed 0x802BF754; the thrust
+// 0x802BE744, a frame at a time): drawn back over 0.1 m from where B was pressed, then pushed in past it
+// with B held. The power is from the 20 newest samples: the distance's steps in (each under 0.03 m)
+// times 7500 by a weight, and the ten hardest pulls away from gravity (forwards) times 40; under 6 is
+// no shot, at most 150. KPAD's distance is from the lights' separation (kp_dist_vv1 / length).
+struct Billiards {
+    int state = 2, shots = 0;
+    double ref = 0, power = 0;
+    Vec3 grav{0, -1, 0};
+};
+double kpad_dist(const Pose& p) {
+    const std::array<Dot, 4> d = camera(p);
+    if (!d[0].size || !d[1].size) return -1;
+    const double vx = (double(d[1].x) - d[0].x) * 2 / 1024, vy = (double(d[1].y) - d[0].y) * 2 / 1024;
+    return (0.2 / kCameraTan) / std::hypot(vx, vy);
+}
+Billiards cue(double wind, double strength) {
+    const Pose rest = aim(0, -0.3, 0, 0.35);
+    Body body;
+    body.reset(rest);
+    Billiards bl;
+    const GestureCommand g{Gesture::thrust, 0, 0, strength};
+    std::vector<Vec3> acc;
+    std::vector<double> dist;
+    const int b_at = 100, wind_at = 140, strike_at = wind_at + int(wind * kSampleHz), end = strike_at + 300;
+    for (int i = 0; i < end; ++i) {
+        if (i >= wind_at && i < strike_at) body.wind(g, (i - wind_at + 1) / kSampleHz);
+        if (i == strike_at) body.strike(g);
+        dist.push_back(kpad_dist(body.step(rest, {})));
+        int16_t c[3];
+        accelerometer_body(body.force_g(), kAccOneG, c);
+        acc.push_back(kpad(c, kAccOneG));
+    }
+    for (const auto& [b, e] : frames(acc.size())) {
+        const size_t n = e - 1;  // the newest
+        const bool b_held = n >= size_t(b_at);
+        if (bl.state == 2 && b_held) bl.state = 3, bl.ref = dist[n];
+        else if (bl.state == 3 && dist[n] > bl.ref + 0.1) bl.state = 4;
+        else if (bl.state == 4) {
+            const Vec3 a = acc[n];
+            const double len = a.length();
+            if (std::fabs(len - 1) < 0.2) bl.grav = bl.grav + a * (0.5 / len), bl.grav = bl.grav * (1 / bl.grav.length());
+            const bool fwd = dist[n] >= 0 && dist[n] < bl.ref;
+            if (!fwd || e <= 21) continue;
+            std::vector<double> steps, v;
+            for (size_t i = 0; i < 20; ++i) {
+                const double d = dist[n - i - 1] - dist[n - i];
+                if (dist[n - i] >= 0 && dist[n - i - 1] >= 0 && d < 0.03) steps.push_back(d);
+                const Vec3 s = acc[n - i];
+                v.push_back((s - bl.grav).length() * (s.z > bl.grav.z ? -1 : 1));
+            }
+            if (steps.size() < 3) continue;
+            const double w = 0.5 + 0.4 * std::clamp((dist[n] - 1) / 1.5, 0.0, 1.0);
+            double mean_d = 0;
+            for (double d : steps) mean_d += d;
+            mean_d /= double(steps.size());
+            std::sort(v.begin(), v.end(), std::greater<>());
+            double top = 0;
+            int hard = 0;
+            for (size_t i = 0; i < 10; ++i) top += v[i], hard += v[i] > 3.4;
+            const double p = (1 - w) * mean_d * 7500 + std::max(0.0, top / 10 * (1 + hard / 10.0) * 40 * w);
+            if (p < 6) {
+                bl.state = 3;
+                continue;
+            }
+            bl.power = std::clamp(p, 10.0, 150.0), ++bl.shots, bl.state = 6;
+        }
+    }
+    return bl;
+}
+void test_billiards() {
+    for (const double strength : {0.2, 0.6, 1.0}) {
+        const Billiards b = cue(0.5, strength);
+        std::printf("  B held, thrust drawn back 0.5 s, strength %.1f: %d shot, power %.0f (10-150)\n", strength, b.shots, b.power);
+        check(b.shots == 1, "Billiards: B on the cue ball, the thrust drawn back and let go: one shot");
+    }
+    check(cue(0.5, 0.2).power < cue(0.5, 1.0).power, "Billiards: a harder thrust is a harder shot");
+    check(cue(0.05, 1.0).shots == 0, "Billiards: not drawn back the game's 10 cm: no shot");
+}
+
+// ---- Wii Sports Baseball: the bat (0x8026D5DC, 0x8025D7D8): a swing starts when a sample other than the
+// frame's newest reads z over 1.2 g; its power (0x80259EF4, 0x8026D570) is 0.3 times the largest step in
+// the x-y pull between frames' newest samples, 0.4 none, 0.9 full. The pitch (0x8026D830): the frame's
+// second newest sample over 2.5 g, its speed by the same steps (0.7 / 0.9 / 1.1 / 1.2 a tier each).
+double frame_steps(const std::vector<Vec3>& s) {
+    double m = 0;
+    const auto f = frames(s.size());
+    for (size_t k = 1; k < f.size(); ++k) {
+        const Vec3 a = s[f[k].second - 1], b = s[f[k - 1].second - 1];
+        m = std::max(m, std::hypot(a.x - b.x, a.y - b.y));
+    }
+    return 0.3 * m;
+}
+void test_baseball() {
+    for (const double tilt : {0.0, 70.0}) {
+        const Pose rest = tilted(aim(0, 0, 0, 0.35), tilt * kPi / 180);
+        for (const double dir : {-1.0, 1.0}) {
+            const std::vector<Vec3> s = stroke(rest, {Gesture::swing, dir, 0, 1}, 0.2);
+            int starts = 0;
+            for (const auto& [b, e] : frames(s.size()))
+                for (size_t i = b; i + 1 < e; ++i)
+                    if (s[i].z > 1.2) {
+                        ++starts;
+                        break;
+                    }
+            const double p = frame_steps(s), power = std::clamp((p - 0.4) / 0.5, 0.0, 1.0);
+            std::printf("  swing %s from %.0f degrees up: %d frames over 1.2 g, power %.2f\n", dir < 0 ? "left" : "right", tilt, starts, power);
+            check(starts > 0 && power > 0.9, "Baseball: a swing starts the bat, at full power");
+        }
+        check(frame_steps(stroke(rest, {}, 0, 1.0, 0)) < 0.4, "Baseball: held still: no power");
+    }
+    const Pose rest = aim(0, 0, 0, 0.35);
+    for (const double strength : {0.4, 1.0}) {
+        const std::vector<Vec3> s = stroke(rest, {Gesture::swing, 0, -1, strength}, 0.3);
+        int over = 0;
+        for (const auto& [b, e] : frames(s.size()))
+            if (e - b >= 2 && s[e - 2].length() > 2.5) ++over;
+        const double p = frame_steps(s);
+        const int tier = p > 1.2 ? 4 : p > 1.1 ? 3 : p > 0.9 ? 2 : p > 0.7 ? 1 : 0;
+        std::printf("  overhead swing at %.1f: %d frames over 2.5 g, speed tier %d of 4\n", strength, over, tier);
+        check(over >= 2, "Baseball: an overhead swing pitches");
+        if (strength == 1.0) check(tier == 4, "Baseball: a full overhead swing is the fastest pitch");
+    }
+}
+
+// ---- Wii Sports Boxing: each glove's height from its hand's gravity (0x802F5D84, 0x802D3CF8): the
+// low-passed pull's direction d, (d.x, d.z, d.y) turned about x by -0.10 pi (the remote) or -0.14 pi
+// (the Nunchuk); height = clamp((z + 0.8) / 1.8, 0, 1) * 2 - 1. A guard is both hands up.
+double glove_height(Vec3 l, double turn) {
+    const Vec3 d = l * (1 / l.length()), v{d.x, d.z, d.y};
+    const double z = v.y * std::sin(turn) + v.z * std::cos(turn);
+    return std::clamp((z + 0.8) / 1.8, 0.0, 1.0) * 2 - 1;
+}
+void test_boxing_guard() {
+    const double up = 85 * kPi / 180;
+    const double level_r = glove_height(held(aim(0, 0, 0, 0.35)), -0.10 * kPi);
+    const double guard_r = glove_height(held(hold(0, 0, 0, up, 0.35, false)), -0.10 * kPi);
+    const double guard_n = glove_height(held(nunchuk_hold(0, up), kNunchukOneG), -0.14 * kPi);
+    std::printf("  glove heights: remote level %.2f, raised %.2f; Nunchuk raised %.2f\n", level_r, guard_r, guard_n);
+    check(level_r < -0.9 && guard_r > 0.15 && guard_n > 0.15, "Boxing: tilt back raises both gloves to the guard");
+    const Vec3 lean_r = held(hold(0, 0, 0.5, up, 0.35, false)), lean_n = held(nunchuk_hold(0.5, up), kNunchukOneG);
+    std::printf("  twisted 0.5 in the guard: remote (%.2f, %.2f, %.2f), Nunchuk (%.2f, %.2f, %.2f)\n", lean_r.x, lean_r.y, lean_r.z,
+                lean_n.x, lean_n.y, lean_n.z);
+    check(lean_r.x * lean_n.x > 0 && std::fabs(lean_r.x) > 0.3, "Boxing: twisted in the guard, both hands lean the same way");
+}
+
+// ---- Wii Play Pose Mii (0x802D67C4, 0x802DFBEC) and Laser Hockey (0x8021E020): the twist is KPAD's
+// horizon from the two lights; Pose Mii turns the Mii 4 times it (and needs both lights), and takes it
+// within 20 degrees: the remote within 5. Laser Hockey turns the paddle 3 times it.
+void test_twist() {
+    double worst = 0;
+    for (int deg = -60; deg <= 60; deg += 5) {
+        const std::array<Dot, 4> d = camera(aim(0.2, -0.1, deg * kPi / 180, 0.35));
+        if (!d[0].size || !d[1].size) {
+            worst = 99;
+            break;
+        }
+        const double vx = double(d[1].x) - d[0].x, vy = double(d[1].y) - d[0].y;
+        // (The lights' line in the picture, y down: turned right, they turn the other way. motion_test checks
+        // KPAD's sign; this, how closely each step comes through.)
+        const double read = std::atan2(vy, vx) * 180 / kPi;
+        worst = std::max(worst, std::fabs(read + deg));
+    }
+    std::printf("  twist read back from the lights, worst %.2f degrees\n", worst);
+    check(worst < 1.25, "Pose Mii: each 5 degree twist is read back to within a quarter of Pose Mii's tolerance");
+}
 }  // namespace
 
 int main() {
@@ -347,6 +578,12 @@ int main() {
     test_boxing();
     test_bowling();
     test_charge();
+    test_charge_steer();
+    test_fishing();
+    test_billiards();
+    test_baseball();
+    test_boxing_guard();
+    test_twist();
     std::printf(failures ? "%d failed\n" : "all passed\n", failures);
     return failures ? 1 : 0;
 }

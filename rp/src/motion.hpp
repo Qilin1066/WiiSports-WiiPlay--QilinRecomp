@@ -153,6 +153,18 @@ Pose aim(double x, double y, double roll, double sensor_height);
 // end on the right; `roll` turns it like a steering wheel (clockwise, the
 // right end down, for more).
 Pose sideways(double roll);
+// A pose tipped about the player's left-right line (the world's x) by `tilt`
+// radians, its top towards the player for more: pointing ahead, the nose
+// lifts; held sideways, it leans back.
+Pose tilted(Pose p, double tilt);
+// The remote as the player holds it: pointing at (x, y) twisted by `twist`
+// (aim), or sideways and turned (sideways), then tilted. Tilted, pointing
+// ahead, the twist is about the line towards the television, so a remote
+// held up still leans left or right (Boxing's guard and its lean).
+Pose hold(double x, double y, double twist, double tilt, double sensor_height, bool sideways);
+// The Nunchuk in the other hand, level and pointing ahead, tilted and twisted
+// as the remote is.
+Pose nunchuk_hold(double twist, double tilt);
 
 // ---- movement
 // What a hand does now and then: a stroke drawn by the remote over a
