@@ -1,28 +1,53 @@
-// What the window's thread knows of the player's input, for the guest (wpad.cpp).
+// What the player does, for the guest's Wii Remotes (wpad.cpp): written by
+// the main thread after each poll (controls.cpp, from the bindings in
+// settings.hpp), read by the remotes' 200-a-second sampling on the guest's
+// side, under one lock.
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
+#include <deque>
+#include <mutex>
+
+#include "motion.hpp"
 
 namespace wiiplay {
 
-// The Wii Remote's buttons held (a bit per wiiplay::Control, settings.hpp),
-// written by the main thread after each poll from the player's bindings; and
-// whether the guest wants the pad to rumble.
-inline std::atomic<uint32_t> g_controls{0};
-inline std::atomic<bool> g_rumble{false};
-// A second player, when the settings give one a controller (settings.hpp,
-// second_player) and that controller is there: a second Wii Remote, with
-// buttons, rumble and a pointer of its own (its controller's right stick).
-inline std::atomic<bool> g_player2{false};
-inline std::atomic<uint32_t> g_controls2{0};
-inline std::atomic<bool> g_rumble2{false};
-inline std::atomic<int32_t> g_pointer2_x{0}, g_pointer2_y{0};
+constexpr unsigned kRemotes = 4;
 
-// Where the player points (the Wii Remote's pointer, from the mouse or the
-// right stick): -1 to 1 across the picture, y up, in thousandths; and
-// whether it's on the picture at all.
-inline std::atomic<int32_t> g_pointer_x{0}, g_pointer_y{0};
-inline std::atomic<bool> g_pointer_on{true};
+// One remote's player.
+struct RemoteInput {
+    bool present = false;            // a player has this remote (the first always does)
+    uint16_t buttons = 0;            // WPAD's core button bits, as the remote's own (the cross pad as it lies in the hand)
+    bool c = false, z = false;       // the Nunchuk's buttons
+    float stick_x = 0, stick_y = 0;  // the Nunchuk's stick, -1 to 1 (y up)
+    float point_x = 0, point_y = 0;  // where it points: -1 to 1 across the picture (y up)
+    bool pointer_on = true;          // at the screen at all
+    float twist = 0;                 // turned about where it points, radians (right side down: positive)
+    bool sideways = false;           // held like a NES pad (twist steers)
+    bool nunchuk = false;            // a Nunchuk plugged in
+    // Strokes: [0] the remote, [1] the Nunchuk. `wind`: one being drawn back
+    // now (its control held; none: nothing); a new `strike_seq` starts
+    // `strike` (from where it was drawn back to, if the same kind).
+    motion::GestureCommand wind[2];
+    motion::GestureCommand strike[2];
+    uint32_t strike_seq[2] = {0, 0};
+    // A controller with motion sensors: its readings (g_real_samples) are
+    // the remote's accelerometer and gyroscope.
+    bool real = false;
+};
+// A motion-sensing controller's reading, in the remote's own axes (motion.hpp
+// Body::Real), queued at the remote's 200 a second.
+struct RealSample {
+    motion::Vec3 force_g, rate;
+};
+
+inline std::mutex g_input_lock;
+inline std::array<RemoteInput, kRemotes> g_remote_input;
+inline std::array<std::deque<RealSample>, kRemotes> g_real_samples;  // (oldest first)
+
+// Whether the guest wants each remote to rumble.
+inline std::array<std::atomic<bool>, kRemotes> g_rumble{};
 
 }  // namespace wiiplay

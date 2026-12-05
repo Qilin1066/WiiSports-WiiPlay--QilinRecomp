@@ -303,7 +303,9 @@ void Menu::tick() {
         capture_held_ &= held;  // let go, a button counts again
         if (fresh) {
             const uint32_t bit = lowest_bit(fresh);
-            bind(bit == host::kPadClick ? Binding{Binding::kMouse, 0, {}} : Binding{Binding::kPad, bit, {}});
+            bind(bit == host::kPadClick ? Binding{Binding::kMouse, 0, {}}
+                 : bit == host::kPadMouseRight || bit == host::kPadMouseMiddle ? Binding{Binding::kMouse, bit, {}}
+                                                                                 : Binding{Binding::kPad, bit, {}});
         } else if (SDL_GetTicks() >= capture_until_) {
             capture_ = -1, wait_release_ = true;
             note_ = "Nothing was pressed: unchanged.";
@@ -530,6 +532,10 @@ void Menu::controls_page() {
     };
     select_pad("Player one controller", s_.controller1, s_.controller2);
     select_pad("Player two controller", s_.controller2, s_.controller1);
+    if (s_.second_player != 0) {
+        select_pad("Player three controller", s_.controller3, s_.controller1);
+        select_pad("Player four controller", s_.controller4, s_.controller1);
+    }
     if (ImGui::Button("Reset automatic player order")) display_.reset_player_order();
     ImGui::TextDisabled("Automatic slots stay reserved while unplugged. Explicit choices are remembered.");
     const auto percent = [](const char* label, unsigned& value, int lo, int hi) {
@@ -546,7 +552,7 @@ void Menu::controls_page() {
     ImGui::SameLine();
     ImGui::Checkbox("Wii Remote speaker", &s_.speaker);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("The sounds the game plays on the remote's own speaker, from the PC's speakers.");
-    // A second player (Head-to-Head): a controller as a second Wii Remote, with the same pad buttons.
+    // More players: each controller a Wii Remote of its own, with the same pad buttons.
     static const char* const kSecond[] = {"None: every controller is player one's", "The second controller to press a button",
                                           "The first controller (player one on the keyboard)"};
     int second = static_cast<int>(std::min(s_.second_player, 2u));
@@ -554,12 +560,20 @@ void Menu::controls_page() {
     if (ImGui::Combo("Second player", &second, kSecond, 3)) s_.second_player = static_cast<unsigned>(second);
     if (s_.second_player == 1)
         ImGui::TextDisabled("Player one: the first controller to have a button pressed, and the keyboard and mouse. "
-                            "Player two: the next controller. Now: %d of 2 have pressed one.", std::min(display_.joined_pads(), 2));
+                            "Players two to four: the next controllers. Now: %d have pressed one.", std::min(display_.joined_pads(), 4));
     else if (s_.second_player == 2)
-        ImGui::TextDisabled("Player one: the keyboard and mouse. Player two: the first controller to have a button pressed%s.",
-                            display_.joined_pads() > 0 ? " (it has)" : "");
+        ImGui::TextDisabled("Player one: the keyboard and mouse. Players two to four: the controllers, in the order each has a "
+                            "button pressed (%d so far).", std::min(display_.joined_pads(), 3));
+    static const char* const kNunchuk[] = {"As the game is played (Wii Sports, Resort: yes; Wii Play: no)", "Always", "Never"};
+    int nunchuk = static_cast<int>(std::min(s_.nunchuk, 2u));
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 22);
+    if (ImGui::Combo("Nunchuk", &nunchuk, kNunchuk, 3)) s_.nunchuk = static_cast<unsigned>(nunchuk);
+    ImGui::Checkbox("Motion controls", &s_.motion_controls);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("A controller with motion sensors (DualSense, DualShock 4, Switch Pro, Joy-Con) is the Wii Remote's "
+                          "accelerometer and MotionPlus, and points where it's turned.");
 
-    ImGui::SeparatorText("The Wii Remote's buttons (held sideways)");
+    ImGui::SeparatorText("The Wii Remote and Nunchuk");
     ImGuiIO& io = ImGui::GetIO();
     if (ImGui::BeginTable("bindings", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
         ImGui::TableSetupColumn("Button", ImGuiTableColumnFlags_WidthStretch, 0.28f);
@@ -615,7 +629,9 @@ void Menu::controls_page() {
         controls_changed_ = true;
         note_.clear();
     }
-    ImGui::TextDisabled("The pointer follows the mouse and the right stick. An input on one button moves there from another.");
+    ImGui::TextDisabled("The pointer follows the mouse and the right stick; a quick flick of the right stick swings that way. "
+                        "Swings and thrusts draw back while held and strike when let go. The mouse wheel twists. "
+                        "An input on one control moves there from another.");
 #if defined(QILIN_IOS)
     ImGui::TextDisabled("Back + Start (a keyboard's F1 or Esc): this menu. A touch works the menu like a click.");
 #else
