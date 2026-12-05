@@ -158,9 +158,10 @@ Pose sideways(double roll);
 // lifts; held sideways, it leans back.
 Pose tilted(Pose p, double tilt);
 // The remote as the player holds it: pointing at (x, y) twisted by `twist`
-// (aim), or sideways and turned (sideways), then tilted. Tilted, pointing
-// ahead, the twist is about the line towards the television, so a remote
-// held up still leans left or right (Boxing's guard and its lean).
+// (aim), or sideways and turned (sideways), then tilted. Tilted back (the
+// nose up), the twist is about the line towards the television, so a remote
+// held up still leans left or right (Boxing's guard and its lean); tilted
+// forward, it turns about where it points (Golf's grip).
 Pose hold(double x, double y, double twist, double tilt, double sensor_height, bool sideways);
 // The Nunchuk in the other hand, level and pointing ahead, tilted and twisted
 // as the remote is.
@@ -184,6 +185,11 @@ struct GestureCommand {
     double dir_x = 0, dir_y = 0;  // swing: the direction it moves, in the screen's plane (x right, y up)
     double strength = 1;          // 0 to 1: slow to as fast as a player swings
     double wound = 0;             // 0 to 1: how far it was drawn back before the stroke
+    // A swing's shape where a game wants its own (0: the usual): how far back it is drawn (radians),
+    // how long drawing it all the way back takes (seconds), how far through it goes (radians), how long
+    // the stroke takes at strength 0 (seconds; at 1 it takes 0.18 s).
+    double back = 0, wind_time = 0, through = 0, slowest = 0;
+    bool by_wound = false;  // struck as hard as it was drawn back (strength times the part drawn back)
 };
 constexpr double kWindSeconds = 0.35;  // to draw all the way back
 

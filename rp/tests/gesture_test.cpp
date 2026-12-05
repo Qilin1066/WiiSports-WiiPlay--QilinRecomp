@@ -571,6 +571,278 @@ void test_twist() {
     std::printf("  twist read back from the lights, worst %.2f degrees\n", worst);
     check(worst < 1.25, "Pose Mii: each 5 degree twist is read back to within a quarter of Pose Mii's tolerance");
 }
+
+// ---- Wii Sports Golf: the swing (0x802B4794 per sample, oldest first; its parts 0x802B4474, 0x802B3BA0,
+// 0x802B2740, 0x802B3FF4, 0x802B36EC, 0x802B34FC, 0x802B2F90; the power 0x802A28DC's vfunc +24). Three
+// filtered copies of the pull (RPSysCoreController's ExStatus: 0.1 and 0.044, 0.05, 1.0); the energy is
+// the largest decaying sum of the filtered pull's changes times its largest size, by club; a model of
+// the club's angle from gravity sets the threshold the energy must pass (higher the further back), and
+// smooth motion along gravity's expected line (a backswing) is held down. The club then swings through
+// by itself; the energy until 75-100 samples after the strike is the power. The cosmetic parts are left out.
+namespace golf {
+double bias(double a, double x) {  // 0x802A3CF4: sign(x) |x|^log2(1/a)
+    if (std::fabs(x) < 0.001 || a <= 0) return 0;
+    const double r = std::exp(std::log(std::fabs(x)) * std::log(1 / a) * 1.4426950216293335);
+    return x < 0 ? -r : r;
+}
+double ibias(double a, double x) {  // 0x802A3BF4
+    if (std::fabs(x) < 0.001) return 0;
+    if (a <= 0) return 1;
+    if (a >= 1) return 0;
+    const double r = std::exp(std::log(std::fabs(x)) / (1.4426950216293335 * std::log(1 / a)));
+    return x < 0 ? -r : r;
+}
+struct Ex {  // RPSysCoreController's CalcAcc
+    double thr, rate, acc[3] = {0, 0, 0}, value = 0, speed = 0;
+    void feed(const double a[3]) {
+        double n[3], sp = 0, v = 0;
+        for (int i = 0; i < 3; ++i) {
+            const double d = a[i] - acc[i], m = std::fabs(d);
+            n[i] = acc[i] + (m >= thr ? 1.0 : std::pow(m / thr, 4)) * rate * d;
+            sp += (acc[i] - n[i]) * (acc[i] - n[i]), v += n[i] * n[i];
+        }
+        for (int i = 0; i < 3; ++i) acc[i] = n[i];
+        speed = std::sqrt(sp), value = std::sqrt(v);
+    }
+};
+constexpr double kScale[] = {0.037, 0.041, 0.045, 0.15}, kLo[] = {0.08, 0.08, 0.08, 0.1}, kKnee[] = {0.2, 0.2, 0.2, 0.15},
+                 kBias[] = {0.6, 0.55, 0.5, 0.42};
+double power(int club, double e) {  // on the fairway
+    const double lo = kLo[club], k = kKnee[club], b = kBias[club];
+    const double yk = lo + (1 - lo) * bias(b, (k - lo) / (1 - lo));
+    const double y = e > k ? lo + (1 - lo) * bias(b, (e - lo) / (1 - lo)) : lo + (yk - lo) * bias(0.2, (e - lo) / (k - lo));
+    return std::clamp(std::max(y, lo), 0.0, 1.25);
+}
+struct Swing {
+    int club;
+    bool p;
+    double k72, k76, k84, k88, k92, k96, k104, k108, k112, k116, k120, k124, k128, k132, k136, k80;
+    Ex ex1{0.1, 0.044}, ex2{0.1, 0.05}, ex3{0.1, 1.0};
+    std::array<std::pair<double, double>, 32> buf{};
+    int idx = 0, cls = 0, cnt = 0, state = 0, n396 = 0, f400 = 0;
+    double a172 = 0, a176 = 0, a180 = 0, a184 = 0, a188 = 0, ang = 0, out196 = 0, G[3] = {0, 0, 0}, tgt = 0, dev = 0, mindev = 0;
+    double d[3] = {0, 0, 0}, vel = 0, acc404 = 0, e8 = 0, e12 = 0, e16 = 0, v24 = 0, v28 = 0, s32 = 0, s36 = 0, m40 = 0, m44 = 0;
+    double s48 = 0, s52 = 0, n56 = 0, n60 = 0, de = 0, r416 = 0, k412 = 0, max236 = 0, o240 = 0, o244 = 0, prevx = 0, w248 = 0,
+           thr = 1;
+    explicit Swing(int c) : club(c), p(c == 3) {
+        k72 = p ? -0.1745 : -0.3491, k76 = p ? 0.7854 : 4.7124, k88 = p ? 0.1 : 0.08, k92 = p ? 0.8 : 0.4, k96 = p ? 0.1 : 0.3;
+        k84 = p ? 1.5708 : 4.7124, k104 = p ? 0.5 : 0.7, k108 = p ? 0.0 : 0.5236, k112 = p ? 0.001 : 0.005;
+        k116 = p ? 0.0016 : 0.0008, k120 = p ? 0.0007 : 0.01, k124 = p ? 0.5 : 0.3, k128 = p ? -0.013 : -0.003;
+        k132 = p ? 0.388889 : 0.5, k136 = p ? 0.46 : 0.5, k80 = 0.5 * k76;
+    }
+    void reset_energy() {  // 0x802B4A14
+        buf = {}, idx = 0, e8 = e12 = v24 = v28 = s32 = s36 = m40 = m44 = s48 = s52 = n56 = n60 = de = 0, cls = cnt = 0;
+    }
+    void reset_state() {  // 0x802B499C
+        f400 = 0, r416 = k412 = max236 = o240 = o244 = prevx = w248 = e16 = 0, n396 = 0, thr = 1, state = 0;
+        if (p) acc404 = vel = 0;
+    }
+    // A sample (KPAD's acc, each axis within 3.4 g); true when the club strikes.
+    bool sample(Vec3 in) {
+        const double a[3] = {std::clamp(in.x, -3.4, 3.4), std::clamp(in.y, -3.4, 3.4), std::clamp(in.z, -3.4, 3.4)};
+        ex1.feed(a), ex2.feed(a), ex3.feed(a);
+        classify();
+        const double v = ex2.value, sp = ex2.speed, sc = kScale[club];
+        v24 = std::max(v24, v), v28 = std::max(v28, v);
+        s32 = s32 * 0.992 + sp, s36 = s36 * 0.992 + sp;
+        m40 = std::max(m40, s32), m44 = std::max(m44, s36);
+        const double ne8 = m40 * v24 * sc, ne12 = m44 * v28 * sc;
+        de = ne8 - e8;
+        e8 = std::max(e8, ne8), e12 = std::max(e12, ne12);
+        return club_step(ex3.acc);
+    }
+    void classify() {  // 0x802B4474 (its sideways classes unread elsewhere; only the stillness reset matters)
+        buf[size_t(idx)] = {ex1.acc[0], ex1.acc[1]}, idx = (idx + 1) % 32;
+        const auto q1 = buf[size_t((idx + 31) % 32)], q2 = buf[size_t((idx + 21) % 32)];
+        const double mx = 0.5 * (q1.first + q2.first), my = 0.5 * (q1.second + q2.second), l = std::hypot(mx, my);
+        if (l != 0) n60 = mx / l, n56 = -my / l;
+        const double sv = n56 * (q1.first - q2.first) + n60 * (q1.second - q2.second);
+        s48 = std::max(s48, sv), s52 = std::min(s52, sv), cls = 0;
+        if (de < 0.0003) {
+            if (++cnt > int(std::clamp(4 + 26 * (e8 - 0.1) / 0.05, 4.0, 30.0))) cls = 3;
+        } else {
+            cnt = 0;
+        }
+    }
+    void torque(const double a[3]) {  // 0x802B2740
+        const double dt = a[0] * d[0] + a[1] * d[1];
+        const double px = a[0] - dt * d[0], py = a[1] - dt * d[1], pz = -dt * d[2], m = std::sqrt(px * px + py * py + pz * pz);
+        const double f31 = 0.70710677 - dt, dm = m - a176, dz = a[2] - a172;
+        a176 = m, a172 = a[2];
+        const double jerk = std::sqrt(dz * dz + (2.2 * dm) * (2.2 * dm));
+        const double t = f31 * std::clamp(0.2 * bias(0.5, jerk / 0.2), 0.0, 0.2);
+        a180 *= 0.97, a184 *= 0.95;
+        if (f31 > 0) {
+            a180 += t / (1 + std::clamp(10 * bias(0.4, -a184), 0.0, 10.0));
+        } else {
+            const double f30 = (1 + std::clamp(20 * bias(0.6, a180), 0.0, 20.0)) *
+                               std::clamp(0.97 * bias(0.1, std::fabs(ang) / k80) + 0.03, 0.03, 1.0);
+            a184 = std::max(a184 + t / f30, -12.0);
+        }
+        const double sm = a180 + a184;
+        a188 = a188 * 0.9 + 0.1 * (sm > 0 ? 1.0 : -1.0) * std::clamp(bias(0.3, std::fabs(sm)), 0.0, 1.0);
+    }
+    void orient(const double a[3]) {  // 0x802B3FF4
+        const double m = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+        double n[3] = {0, 0, 0};
+        if (m >= 1.2e-38)
+            for (int i = 0; i < 3; ++i) n[i] = a[i] / m;
+        dev = std::fabs(1 - m);
+        if (dev < mindev) mindev = dev;
+        else mindev += 0.03 * (dev - mindev);
+        const double al = k96 / (1 + 10 * bias(k92, dev * 0.5));
+        double g[3], gm = 0;
+        for (int i = 0; i < 3; ++i) g[i] = G[i] * (1 - al) + n[i] * al, gm += g[i] * g[i];
+        gm = std::sqrt(gm);
+        for (int i = 0; i < 3; ++i) G[i] = gm >= 1.2e-38 ? g[i] / gm : g[i];
+        const double f3 = std::fabs(tgt), f2 = std::fabs(ang);
+        const double f5 = dev < 1 ? std::clamp(f3 + dev * (f2 - f3), std::min(f3, f2), std::max(f3, f2)) : f2;
+        if (p) {
+            d[0] = 1, d[1] = 0, d[2] = 0;
+        } else {
+            const double dx = 1 - f5 / k80, dy = -f5 / k80, dl = std::hypot(dx, dy);
+            if (dl >= 1.2e-38) d[0] = dx / dl, d[1] = dy / dl, d[2] = 0;
+        }
+        double th = p ? std::atan2(-G[0], G[2]) : std::atan2(G[1], G[2]);
+        if (th > 0 && tgt < -1.5707964) th -= 2 * kPi;
+        else if (!p && th > 0.7853982) th -= 2 * kPi;
+        const double x = std::fabs(k108 + th) * k76 / (k76 - k108), c = k76 * (k80 - k108) / (k76 - k108);
+        tgt = std::clamp(-k76 * ibias(c / k76, x / k76), -k84, k72);
+    }
+    double calc196() const {
+        if (p && ang < -0.8 * k76) return std::clamp(0.1 * bias(0.2, (ang + k84) / (-0.8 * k76 + k84)), 0.0, 0.1);
+        return std::clamp(0.5 * (1 + ang / k76), 0.0, 1.0);
+    }
+    double raw() const { return state == 1 ? 0 : state == 2 ? e12 : e16; }
+    bool club_step(const double in[3]) {  // 0x802B3BA0
+        const double a[3] = {in[0], in[1], in[2]};
+        torque(a);
+        const double dx = a[0] - prevx;
+        if (dx > 0 && a[0] > 0) acc404 += dx * k128 / (1 + 6 * bias(0.8, std::fabs(a[2] - 1) * 0.5) + 4 * std::fabs(ang));
+        prevx = a[0];
+        orient(a);
+        if (state == 0) {
+            state0();
+            return false;
+        }
+        if (state <= 3) return state123();
+        const double f2 = std::max(0.008 * ang, 0.005);  // state 4: back to rest
+        vel = (vel - f2) * 0.9, ang += vel;
+        reset_energy();
+        if (ang < (p ? 0.001745 : 0.0349)) reset_state();
+        return false;
+    }
+    void state0() {  // 0x802B36EC, 0x802B34FC
+        if (f400) {
+            if (a188 > -k112) {
+                f400 = 0, r416 = 0;
+            } else {
+                const double f4 = e8 < 0.1 ? 0.0 : std::clamp(0.95 + 0.04 * bias(0.95, (e8 - 0.1) / 0.05), 0.95, 0.99);
+                v24 *= f4, e8 *= f4, s32 *= f4, m40 *= f4;
+            }
+        } else if (a188 < -k112) {
+            f400 = 1, k412 = 1, acc404 = 0;
+        }
+        if (f400 && a184 - r416 < 0) {
+            const double f31 = a184 - r416;
+            r416 = a184;
+            acc404 += k116 * f31 * (1 - 0.95 * bias(0.75, std::fabs(acc404) / 0.002));
+        }
+        vel = std::clamp(vel + acc404, -0.06, 0.12);
+        acc404 *= 0.99;
+        k412 *= std::clamp(0.99 + 0.009 * dev, 0.99, 0.999);
+        vel = (vel + 0.006 * bias(0.3, 1 - k412) * (tgt - ang)) * (0.9 + 0.09 * k412);
+        if (ang + vel < k72 || vel < 0) ang += vel;
+        const double f1 = std::fabs(ang);
+        max236 = f1 > max236 ? f1 : max236 * 0.99;
+        const double f3 = std::fabs(k72);
+        const double t = std::clamp(k88 + (k124 - k88) * bias(0.4, (max236 - f3) / (k76 - f3)), k88, k124);
+        thr = t <= thr ? t : thr + w248 * (t - thr);
+        w248 += std::clamp(1e-4 + (k120 - 1e-4) * bias(0.1, (mindev - 0.5) / -0.5), 1e-4, k120) * (1 - w248);
+        if (e8 > thr) state = 1;
+        if (cls == 3) reset_energy();
+        out196 = calc196();
+        const double c = k132;
+        const double out = p ? out196 : out196 < c ? c * bias(k104, out196 / c) : c + (1 - c) * bias(1 - k104, (out196 - c) / (1 - c));
+        if (state == 1) o240 = out196, o244 = out;
+    }
+    bool state123() {  // 0x802B2F90
+        const double t = (k76 - 0.6981317) * std::clamp(power(club, raw()), 0.0, 1.0);
+        vel = (vel + 0.005 * (t - ang)) * 0.92, ang += vel;
+        if (state == 2) {
+            if (++n396 > int(std::clamp(75 + 25 * (power(club, raw()) - 1.25) / -0.25, 75.0, 100.0)) || cls == 3)
+                e16 = e12, n396 = 0, state = 3;
+        } else if (state == 3 && ++n396 > 70) {
+            state = 4, vel = 0;
+        }
+        out196 = calc196();
+        const double out = o240 != 1 ? o244 + (1 - o244) * (out196 - o240) / (1 - o240) : o244;
+        if (state == 1 && out > k136) {
+            state = 2, n396 = 0;
+            return true;
+        }
+        return false;
+    }
+};
+}  // namespace golf
+
+// A golf stroke as the controls make it (controls.cpp golf_club): pointing down, twisted a quarter for a club
+// (square for the putter), A held, the swing drawn back for `held` seconds and let go.
+struct GolfShot {
+    int strike_sample = -1, struck = -1;
+    double power = -1;
+};
+GolfShot golf_shot(int club, double held) {
+    const bool putter = club == 3;
+    const Pose rest = hold(0, 0, putter ? 0 : kPi / 2, -80 * kPi / 180, 0.35, false);
+    GestureCommand g{Gesture::swing, putter ? -1.0 : 1.0, 0, putter ? 1.0 : 0.78};
+    g.back = (putter ? 15 : 60) * kPi / 180, g.wind_time = putter ? 1.2 : 0.8, g.through = (putter ? 30 : 90) * kPi / 180;
+    g.slowest = putter ? 0.6 : 0.9, g.by_wound = true;
+    Body body;
+    body.reset(rest);
+    golf::Swing sw(club);
+    GolfShot out;
+    const int wind_at = 300, strike_at = wind_at + int(held * kSampleHz);
+    for (int i = 0; i < strike_at + 400; ++i) {
+        if (i >= wind_at && i < strike_at) body.wind(g, (i - wind_at + 1) / kSampleHz);
+        if (i == strike_at) body.strike(g), out.strike_sample = i;
+        body.step(rest, {});
+        int16_t c[3];
+        accelerometer_body(body.force_g(), kAccOneG, c);
+        const int was = sw.state;
+        if (sw.sample(kpad(c, kAccOneG)) && out.struck < 0) out.struck = i;
+        if (was == 2 && sw.state == 3 && out.power < 0) out.power = golf::power(club, sw.e16);
+    }
+    return out;
+}
+void test_golf() {
+    // Addressing the ball (0x802B439C, by 0x802C16A4): the filtered pull's z within 0.3 to 1.2 g, x within 0.5 g.
+    for (const double twist : {0.0, kPi / 2}) {
+        const Vec3 a = held(hold(0, 0, twist, -80 * kPi / 180, 0.35, false));
+        std::printf("  addressing, twisted %.0f degrees: (%.2f, %.2f, %.2f)\n", twist * 180 / kPi, a.x, a.y, a.z);
+        check(a.z >= 0.3 && a.z <= 1.2 && std::fabs(a.x) <= 0.5, "Golf: pointing down, the stance the game waits for");
+    }
+    for (const int club : {0, 1, 2}) {
+        double last = 0;
+        bool rising = true, early = false;
+        for (const double held : {0.4, 0.5, 0.6, 0.7, 0.8}) {
+            const GolfShot s = golf_shot(club, held);
+            std::printf("  club %d, drawn back %.1f s: struck %+d samples after the stroke began, power %.2f\n", club, held,
+                        s.struck - s.strike_sample, s.power);
+            rising = rising && s.power > last - 0.02, early = early || s.struck < s.strike_sample, last = s.power;
+        }
+        check(!early && rising && golf_shot(club, 0.4).power < 0.5 && last > 0.9,
+              "Golf: a club's swing strikes in the downswing, from weak to full by how long it is drawn back");
+    }
+    double last = 0;
+    bool rising = true, early = false;
+    for (const double held : {0.4, 0.6, 0.8, 0.96}) {
+        const GolfShot s = golf_shot(3, held);
+        std::printf("  putter, drawn back %.2f s: struck %+d samples after, power %.2f\n", held, s.struck - s.strike_sample, s.power);
+        rising = rising && s.power > last - 0.02, early = early || s.struck < s.strike_sample, last = s.power;
+    }
+    check(!early && rising && golf_shot(3, 0.4).power < 0.3 && last > 1.0, "Golf: the putter's stroke, from a tap to a long putt");
+}
 }  // namespace
 
 int main() {
@@ -584,6 +856,7 @@ int main() {
     test_baseball();
     test_boxing_guard();
     test_twist();
+    test_golf();
     std::printf(failures ? "%d failed\n" : "all passed\n", failures);
     return failures ? 1 : 0;
 }

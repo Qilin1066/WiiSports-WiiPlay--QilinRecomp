@@ -207,7 +207,7 @@ Pose tilted(Pose p, double tilt) {
 
 Pose hold(double x, double y, double twist, double tilt, double sensor_height, bool side) {
     if (side) return tilted(sideways(twist), tilt);
-    if (tilt == 0) return aim(x, y, twist, sensor_height);
+    if (tilt <= 0) return tilted(aim(x, y, twist, sensor_height), tilt);
     Pose p = tilted(aim(x, y, 0, sensor_height), tilt);
     p.q = (Quat::axis_angle({0, 1, 0}, twist) * p.q).normalized();
     return p;
@@ -232,13 +232,17 @@ Vec3 swing_axis(const GestureCommand& g, Vec3 f) {
     return axis * (1 / axis.length());
 }
 constexpr double kSwingBack = 45 * kDeg;  // drawn all the way back
+double swing_back(const GestureCommand& g) { return g.back > 0 ? g.back : kSwingBack; }
 constexpr double kSwingRadius = 0.5;      // the pivot (elbow and shoulder) behind the hand
 constexpr double kThrustBack = 0.12;      // metres drawn back
 // The stroke's time and reach, by strength.
 double stroke_seconds(const GestureCommand& g) {
     const double s = std::clamp(g.strength, 0.0, 1.0);
     switch (g.kind) {
-        case Gesture::swing: return 0.5 - 0.32 * s;
+        case Gesture::swing: {
+            const double slowest = g.slowest > 0 ? g.slowest : 0.5;
+            return slowest - (slowest - 0.18) * s;
+        }
         case Gesture::thrust: return 0.5 - 0.38 * s;
         case Gesture::flick: return 0.3 - 0.2 * s;
         case Gesture::shake: return 0.5;
@@ -246,7 +250,7 @@ double stroke_seconds(const GestureCommand& g) {
     }
     return 0;
 }
-double swing_through(const GestureCommand& g) { return (50 + 40 * std::clamp(g.strength, 0.0, 1.0)) * kDeg; }
+double swing_through(const GestureCommand& g) { return g.through > 0 ? g.through : (50 + 40 * std::clamp(g.strength, 0.0, 1.0)) * kDeg; }
 double thrust_reach(const GestureCommand& g) { return 0.15 + 0.2 * std::clamp(g.strength, 0.0, 1.0); }
 constexpr double kRecover = 0.5;  // back to rest after a swing or a thrust, unhurried
 // A thrust's path: along where it points, dipping a quarter as far as it goes (a punch lands a
@@ -276,7 +280,7 @@ double gesture_length(const GestureCommand& g) {
 Offset wound_at(const GestureCommand& g, Vec3 f, double wound) {
     const double w = smooth(std::clamp(wound, 0.0, 1.0));
     Offset o;
-    if (g.kind == Gesture::swing) o = arc(swing_axis(g, f), f, kSwingRadius, -kSwingBack * w);
+    if (g.kind == Gesture::swing) o = arc(swing_axis(g, f), f, kSwingRadius, -swing_back(g) * w);
     else if (g.kind == Gesture::thrust) o.move = thrust_move(f, -kThrustBack * w);
     return o;
 }
@@ -288,7 +292,7 @@ Offset gesture_at(const GestureCommand& g, Vec3 f, double t) {
     switch (g.kind) {
         case Gesture::swing: {
             // From where it was drawn back to, through, and back to rest.
-            const double start = -kSwingBack * smooth(from), through = swing_through(g);
+            const double start = -swing_back(g) * smooth(from), through = swing_through(g);
             const double a = t < ts ? start + (through - start) * smooth(t / ts) : through * (1 - smooth((t - ts) / kRecover));
             o = arc(swing_axis(g, f), f, kSwingRadius, a);
             break;
@@ -319,12 +323,13 @@ Offset gesture_at(const GestureCommand& g, Vec3 f, double t) {
 void Body::wind(const GestureCommand& g, double held) {
     if (gesture_.kind != Gesture::none || (g.kind != Gesture::swing && g.kind != Gesture::thrust)) return;
     wind_ = g;
-    wind_.wound = std::min(held / kWindSeconds, 1.0);
+    wind_.wound = std::min(held / (g.wind_time > 0 ? g.wind_time : kWindSeconds), 1.0);
 }
 
 void Body::strike(GestureCommand g) {
     if (g.kind == Gesture::none || gesture_.kind != Gesture::none) return;
     g.wound = wind_.kind == g.kind ? wind_.wound : 0;
+    if (g.by_wound) g.strength *= g.wound;
     if (wind_.kind == g.kind) g.dir_x = wind_.dir_x, g.dir_y = wind_.dir_y;  // (the arc it was drawn back along)
     wind_ = {};
     gesture_ = g;
