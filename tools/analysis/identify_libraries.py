@@ -170,6 +170,8 @@ EXCEPTIONS = [
     # recorder knows who loaded each matrix (pictures between frames, rp/src/mtxtag.cpp).
     ("GXLoadPosMtxImm", "GXLoadPosMtxImm", "replace",
      "revolution/gx: GXLoadPosMtxImm, natively with a tag for pictures between frames (mtxtag.cpp)"),
+    ("NETGetUniversalCalendar", "NETGetUniversalCalendar", "replace",
+     "RVL/NET: NETGetUniversalCalendar uses the local calendar while offline", ("sports", "play")),
     # Wii Sports Resort links the Balance Board library's dummy (each function `li r3,0; blr`: no
     # board) just after WPAD's first functions, as Punch-Out!! linked the real one: pure code, lifted.
     ("WBCSetupCalibration", "WBCGetTGCWeight", "lift", "revolution/wbc: the Balance Board library's dummy (every call answers 0)",

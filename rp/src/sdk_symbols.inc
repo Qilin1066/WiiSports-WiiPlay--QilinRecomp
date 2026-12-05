@@ -53,6 +53,7 @@
 {"OSGetTime", {0x800F5604u, 0x800F528Cu, 0x8004F230u}},
 {"OSGetTick", {0x800F561Cu, 0x800F52A4u, 0x8004F250u}},
 {"OSTicksToCalendarTime", {0x800F5850u, 0x800F54D8u, 0x8004F330u}},
+{"NETGetUniversalCalendar", {0x80141D1Cu, 0x80141964u, 0x00000000u}},
 {"OSCalendarTimeToTicks", {0x800F5A18u, 0x00000000u, 0x8004F660u}},
 {"OSReturnToMenu", {0x800F3224u, 0x800F2EACu, 0x8004CBB0u}},
 {"OSReturnToDataManager", {0x00000000u, 0x00000000u, 0x8004CBF0u}},

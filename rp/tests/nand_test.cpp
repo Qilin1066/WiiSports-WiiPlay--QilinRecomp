@@ -63,6 +63,9 @@ int main() {
         return int32_t(-999);
     };
     check(call("NANDInit") == 0, "NAND starts in temporary tree");
+    rt::poke32(buffer, 0x12345678u);
+    check(call("ESP_SeekContentFile", 1, 0, 0) == -1017 && call("ESP_ReadContentFile", 1, buffer, 32) == -1017 &&
+              rt::peek32(buffer) == 0x12345678u, "ESP content calls report the missing IOS service and leave the buffer alone");
     std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(path)), "save.dat");
     check(call("NANDCreate", path) == 0 && call("NANDCreate", path) == -6, "create and duplicate");
     check(call("NANDOpen", path, info, 0) == -8 && call("NANDOpen", path, info, 4) == -8, "invalid open modes rejected");
