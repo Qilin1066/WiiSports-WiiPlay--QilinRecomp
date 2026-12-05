@@ -1,7 +1,10 @@
 // The NAND library's replacements (revolution/nand): the Wii's flash file
 // system, as a folder tree under this port's user folder (host/paths.hpp),
-// <user folder>/nand/... with the guest's paths below it. The game's own data
-// lives in its home directory, /title/00010000/52375050/data ("R7PP").
+// <user folder>/nand/... with the guest's paths below it (the user folder is
+// the game's own data folder). The game's own data lives in its home
+// directory, /title/00010000/<the disc ID's first four letters, in hex>/data
+// (Wii Sports: /title/00010000/52535045/data); the Miis the games share on a
+// console, in /shared2/menu/FaceLib (mii_db.hpp).
 //
 // Guest structures (RVL SDK, nand.h): a NANDFileInfo holds the file
 // descriptor at +0 (here, an index into the open files); a NANDCommandBlock
@@ -25,7 +28,9 @@
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 #include "os.hpp"
+#include "mii_db.hpp"
 #include "qilin/host/paths.hpp"
+#include "sdk.hpp"
 
 namespace wiiplay {
 namespace rt = qilin::rt;
@@ -36,10 +41,17 @@ namespace {
 
 // NAND_RESULT_* (nand.h).
 constexpr int32_t kOk = 0, kAccess = -1, kExists = -6, kInvalid = -8, kMaxFd = -10, kNoExists = -12;
-constexpr const char* kHomeDir = "/title/00010000/52375050/data";
+// The game's home directory.
+std::string home_dir() {
+    char dir[40];
+    const char* id = game().id;
+    std::snprintf(dir, sizeof dir, "/title/00010000/%02x%02x%02x%02x/data", unsigned(id[0]), unsigned(id[1]), unsigned(id[2]),
+                  unsigned(id[3]));
+    return dir;
+}
 
 fs::path g_root;
-std::string g_current = kHomeDir;
+std::string g_current;
 std::vector<bool> g_write_failed, g_dirty;
 std::vector<FILE*> g_files;  // by descriptor
 std::vector<fs::path> g_paths;
@@ -86,8 +98,9 @@ fs::path safe_copy(const fs::path& target, size_t fd) {
 void init_root() {
     if (!g_root.empty()) return;
     g_root = qilin::host::user_folder() / "nand";
+    g_current = home_dir();
     std::error_code ec;
-    fs::create_directories(g_root / std::string(kHomeDir).substr(1), ec);
+    fs::create_directories(g_root / g_current.substr(1), ec);
     fs::create_directories(g_root / "tmp", ec);
     if (ec) rt::fatal(nullptr, "can't create the save folder %s: %s", qilin::utf8_path(g_root).c_str(), ec.message().c_str());
     // A safe write cut short last time: its copy goes, the save it would have replaced stays.
@@ -97,6 +110,7 @@ void init_root() {
             fs::remove(e.path(), ec);
         }
     rt::log("saves: %s", qilin::utf8_path(g_root).c_str());
+    mii::prepare(g_root, qilin::host::user_folder(), [](const std::string& line) { rt::log("%s", line.c_str()); });
 }
 
 void reply(Cpu& c, int32_t result) { c.r[3] = static_cast<uint32_t>(result); }
@@ -123,6 +137,14 @@ int32_t do_create(const std::string& path) {
     FILE* f = rt::open_file(p, "wb");
     if (!f) return kAccess;
     return std::fclose(f) == 0 ? kOk : kAccess;
+}
+int32_t do_create_dir(const std::string& path) {
+    if (odd_path(path)) return kInvalid;
+    const fs::path p = host_path(path);
+    std::error_code ec;
+    if (fs::exists(p, ec)) return kExists;
+    if (!fs::is_directory(p.parent_path(), ec)) return kNoExists;
+    return fs::create_directory(p, ec) && !ec ? kOk : kAccess;
 }
 int32_t do_delete(const std::string& path) {
     if (odd_path(path)) return kInvalid;
@@ -245,6 +267,9 @@ void NANDInit(Cpu& c) {
 }
 void NANDCreate(Cpu& c) { reply(c, do_create(guest_string(c.r[3]))); }                       // (path, perm, attr)
 void NANDCreateAsync(Cpu& c) { reply_async(c, do_create(guest_string(c.r[3])), c.r[6], c.r[7]); }  // (path, perm, attr, cb, block)
+// (path, perm, attr), and with (cb, block) for the asynchronous one
+void NANDCreateDir(Cpu& c) { reply(c, do_create_dir(guest_string(c.r[3]))); }
+void NANDCreateDirAsync(Cpu& c) { reply_async(c, do_create_dir(guest_string(c.r[3])), c.r[6], c.r[7]); }
 void NANDDelete(Cpu& c) { reply(c, do_delete(guest_string(c.r[3]))); }
 void NANDDeleteAsync(Cpu& c) { reply_async(c, do_delete(guest_string(c.r[3])), c.r[4], c.r[5]); }  // (path, cb, block)
 void NANDRead(Cpu& c) { reply(c, do_read(c, c.r[3], c.r[4], c.r[5])); }                           // (info, buf, len)
@@ -266,7 +291,7 @@ void NANDCloseAsync(Cpu& c) { reply_async(c, do_close(c, c.r[3]), c.r[4], c.r[5]
 void NANDPrivateSafeOpenAsync(Cpu& c) { reply_async(c, do_open(guest_string(c.r[3]), c.r[4], c.r[5], true), c.r[8], c.r[9]); }
 void NANDSafeCloseAsync(Cpu& c) { reply_async(c, do_close(c, c.r[3]), c.r[4], c.r[5]); }
 void NANDGetHomeDir(Cpu& c) {
-    std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(c.r[3])), kHomeDir);
+    std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(c.r[3])), home_dir().c_str());
     reply(c, kOk);
 }
 void NANDGetCurrentDir(Cpu& c) {
@@ -283,6 +308,28 @@ void NANDGetType(Cpu& c) {  // (path, u8* type): 1 file, 2 directory
     rt::poke8(c.r[4], fs::is_directory(p, ec) ? 2 : 1);
     reply(c, kOk);
 }
+// (NANDBanner*, flags, title, subtitle): a save's banner, blank, with its two
+// lines (UTF-16, 32 characters each; an empty one becomes a space).
+void NANDInitBanner(Cpu& c) {
+    const uint32_t b = c.r[3];
+    std::memset(rt::guest_ptr(b), 0, 0xF0A0);  // sizeof(NANDBanner): 8 icon frames
+    rt::poke32(b, 0x5749424Eu);  // 'WIBN'
+    rt::poke32(b + 4, c.r[4]);
+    const auto copy = [](uint32_t to, uint32_t from) {
+        if (rt::peek16(from) == 0) {
+            rt::poke16(to, 0x20);
+            return;
+        }
+        for (uint32_t i = 0; i < 32; ++i) {  // wcsncpy: up to the end, then zeros (already there)
+            const uint16_t ch = rt::peek16(from + 2 * i);
+            if (!ch) break;
+            rt::poke16(to + 2 * i, ch);
+        }
+    };
+    copy(b + 0x20, c.r[5]);
+    copy(b + 0x60, c.r[6]);
+}
+
 // (fsBlocks, inodes, u32* answer): whether that much more would fit. Always.
 void NANDCheck(Cpu& c) {
     rt::poke32(c.r[5], 0);
@@ -293,42 +340,54 @@ void NANDCheckAsync(Cpu& c) {
     reply_async(c, kOk, c.r[6], c.r[7]);
 }
 
-const rt::Provided kReplacements[] = {
-    {0x8025D104u, "NANDInit", NANDInit},
-    {0x8025AAECu, "NANDCreate", NANDCreate},
-    {0x8025ABD4u, "NANDPrivateCreateAsync", NANDCreateAsync},
-    {0x8025AC4Cu, "NANDCreateAsync", NANDCreateAsync},
-    {0x8025ACC4u, "NANDDelete", NANDDelete},
-    {0x8025AE0Cu, "NANDDeleteAsync", NANDDeleteAsync},
-    {0x8025AFA4u, "NANDRead", NANDRead},
-    {0x8025B00Cu, "NANDReadAsync", NANDReadAsync},
-    {0x8025B084u, "NANDWrite", NANDWrite},
-    {0x8025B0ECu, "NANDWriteAsync", NANDWriteAsync},
-    {0x8025B164u, "NANDSeek", NANDSeek},
-    {0x8025B204u, "NANDSeekAsync", NANDSeekAsync},
-    {0x8025B600u, "NANDMove", NANDMove},
-    {0x8025B664u, "NANDGetLength", NANDGetLength},
-    {0x8025B760u, "NANDGetLengthAsync", NANDGetLengthAsync},
-    {0x8025BBE4u, "NANDSetUserData", NANDSetUserData},
-    {0x8025BBECu, "NANDGetUserData", NANDGetUserData},
-    {0x8025BD08u, "NANDOpen", NANDOpen},
-    {0x8025BD94u, "NANDPrivateOpen", NANDOpen},
-    {0x8025BE20u, "NANDOpenAsync", NANDOpenAsync},
-    {0x8025BF88u, "NANDClose", NANDClose},
-    {0x8025BFF4u, "NANDCloseAsync", NANDCloseAsync},
-    {0x8025C07Cu, "NANDPrivateSafeOpenAsync", NANDPrivateSafeOpenAsync},
-    {0x8025C698u, "NANDSafeCloseAsync", NANDSafeCloseAsync},
-    {0x8025D59Cu, "NANDChangeDir", NANDChangeDir},
-    {0x8025D5E0u, "NANDChangeDirAsync", NANDChangeDirAsync},
-    {0x8025D6A4u, "NANDGetCurrentDir", NANDGetCurrentDir},
-    {0x8025D720u, "NANDGetHomeDir", NANDGetHomeDir},
-    {0x8025DA84u, "NANDGetType", NANDGetType},
-    {0x8025DD08u, "NANDCheck", NANDCheck},
-    {0x8025DE10u, "NANDCheckAsync", NANDCheckAsync},
+const Hle kReplacements[] = {
+    {"NANDInit", NANDInit},
+    {"NANDCreate", NANDCreate},
+    {"NANDPrivateCreate", NANDCreate},
+    {"NANDCreateAsync", NANDCreateAsync},
+    {"NANDPrivateCreateAsync", NANDCreateAsync},
+    {"NANDCreateDir", NANDCreateDir},
+    {"NANDPrivateCreateDir", NANDCreateDir},
+    {"NANDCreateDirAsync", NANDCreateDirAsync},
+    {"NANDPrivateCreateDirAsync", NANDCreateDirAsync},
+    {"NANDDelete", NANDDelete},
+    {"NANDPrivateDelete", NANDDelete},
+    {"NANDDeleteAsync", NANDDeleteAsync},
+    {"NANDPrivateDeleteAsync", NANDDeleteAsync},
+    {"NANDRead", NANDRead},
+    {"NANDReadAsync", NANDReadAsync},
+    {"NANDWrite", NANDWrite},
+    {"NANDWriteAsync", NANDWriteAsync},
+    {"NANDSeek", NANDSeek},
+    {"NANDSeekAsync", NANDSeekAsync},
+    {"NANDMove", NANDMove},
+    {"NANDGetLength", NANDGetLength},
+    {"NANDGetLengthAsync", NANDGetLengthAsync},
+    {"NANDSetUserData", NANDSetUserData},
+    {"NANDGetUserData", NANDGetUserData},
+    {"NANDOpen", NANDOpen},
+    {"NANDPrivateOpen", NANDOpen},
+    {"NANDOpenAsync", NANDOpenAsync},
+    {"NANDPrivateOpenAsync", NANDOpenAsync},
+    {"NANDClose", NANDClose},
+    {"NANDCloseAsync", NANDCloseAsync},
+    {"NANDPrivateSafeOpenAsync", NANDPrivateSafeOpenAsync},
+    {"NANDSafeCloseAsync", NANDSafeCloseAsync},
+    {"NANDChangeDir", NANDChangeDir},
+    {"NANDChangeDirAsync", NANDChangeDirAsync},
+    {"NANDGetCurrentDir", NANDGetCurrentDir},
+    {"NANDGetHomeDir", NANDGetHomeDir},
+    {"NANDGetType", NANDGetType},
+    {"NANDInitBanner", NANDInitBanner},
+    {"NANDCheck", NANDCheck},
+    {"NANDCheckAsync", NANDCheckAsync},
 };
 
 }  // namespace
 
-std::span<const rt::Provided> nand_replacements() { return kReplacements; }
+std::span<const rt::Provided> nand_replacements() {
+    static const auto list = resolve(kReplacements);
+    return list;
+}
 
 }  // namespace wiiplay
