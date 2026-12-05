@@ -50,6 +50,15 @@ void SCSetWpadSpeakerVolume(Cpu& c) {  // (volume): kept until the program ends 
 }
 void SCGetWpadMotorMode(Cpu& c) { c.r[3] = g_settings.rumble ? 1 : 0; }
 void SCSetWpadMotorMode(Cpu& c) { g_settings.rumble = c.r[3] != 0; }
+// MPLS.MOVIE (Wii Sports Resort): whether the MotionPlus introduction movie has
+// been shown. Not yet, the game hands over to the movie (OSExecl, exec.cpp),
+// which here marks it shown and starts the game again.
+void SCGetMplsMoviePlay(Cpu& c) { c.r[3] = mpls_movie_seen() ? 1 : 0; }
+// The WiiConnect24 terms (EULA): not agreed to, as on a console that has never
+// been online. The simple address (the console's region for online services):
+// none set, so the call says it found nothing (FALSE).
+void SCGetEULA(Cpu& c) { c.r[3] = 0; }
+void SCGetSimpleAddressRegionIdHi(Cpu& c) { c.r[3] = 0; }  // (u8* id) -> BOOL
 
 const Hle kReplacements[] = {
     {"SCInit", SCInit},
@@ -68,6 +77,9 @@ const Hle kReplacements[] = {
     {"SCSetWpadSpeakerVolume", SCSetWpadSpeakerVolume},
     {"SCGetWpadMotorMode", SCGetWpadMotorMode},
     {"SCSetWpadMotorMode", SCSetWpadMotorMode},
+    {"SCGetMplsMoviePlay", SCGetMplsMoviePlay},
+    {"SCGetEULA", SCGetEULA},
+    {"SCGetSimpleAddressRegionIdHi", SCGetSimpleAddressRegionIdHi},
 };
 
 }  // namespace

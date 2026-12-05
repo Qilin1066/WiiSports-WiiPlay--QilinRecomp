@@ -71,6 +71,20 @@ void NWC24CommitMsg(Cpu& c) {  // (msg)
     ok(c);
 }
 
+// Downloads (Wii Sports Resort's 2009 library): this console has WiiConnect24
+// turned off in its settings, so NWC24Check answers as it does then
+// (NWC24_ERR_DISABLED, with the detail code its error shows), and so does
+// everything about download tasks, which the game reaches only past the check.
+constexpr uint32_t kDisabled = static_cast<uint32_t>(-39);
+constexpr uint32_t kDisabledDetail = 0xFFFE55ADu;  // -109139
+uint32_t g_error = 0;
+void NWC24Check(Cpu& c) {  // (what for) -> NWC24_OK or why not
+    g_error = kDisabledDetail;
+    c.r[3] = kDisabled;
+}
+void NWC24GetErrorCode(Cpu& c) { c.r[3] = g_error; }
+void wc24_off(Cpu& c) { c.r[3] = kDisabled; }
+
 const Hle kReplacements[] = {
     {"NWC24SuspendScheduler", NWC24SuspendScheduler},
     {"NWC24ResumeScheduler", NWC24ResumeScheduler},
@@ -86,6 +100,28 @@ const Hle kReplacements[] = {
     {"NWC24SetMsgMBNoReply", ok},
     {"NWC24SetMsgMBRegDate", ok},
     {"NWC24CommitMsg", NWC24CommitMsg},
+    // Wii Sports Resort's: NWC24Check first, and a download task (its EGG's
+    // download manager) only if it passes.
+    {"NWC24Check", NWC24Check},
+    {"NWC24GetErrorCode", NWC24GetErrorCode},
+    {"NWC24_DlTaskInit", wc24_off},
+    {"NWC24SetDlPriority", wc24_off},
+    {"NWC24_DlTaskSetA", wc24_off},
+    {"NWC24_DlTaskSetB", wc24_off},
+    {"NWC24SetDlUrl", wc24_off},
+    {"NWC24_DlTaskSetC", wc24_off},
+    {"NWC24_DlTaskSetD", wc24_off},
+    {"NWC24SetDlCount", wc24_off},
+    {"NWC24DumpDlTask", wc24_off},
+    {"NWC24GetDlTaskMine", wc24_off},
+    {"NWC24UpdateDlTask", wc24_off},
+    {"NWC24DeleteDlTask", wc24_off},
+    {"NWC24AddDlTask", wc24_off},
+    {"NWC24_DlTaskCall", wc24_off},
+    {"NWC24GetDlVfPath", wc24_off},
+    {"NWC24CreateDlVf", wc24_off},
+    {"NWC24SetDlPublicKey", wc24_off},
+    {"NWC24SetDlSecretKey", wc24_off},
 };
 
 }  // namespace

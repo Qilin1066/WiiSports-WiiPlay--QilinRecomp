@@ -253,9 +253,11 @@ void sleep_on(Cpu& c, uint32_t queue) {
     block(c);
 }
 
+int g_scheduler_off = 0;  // OSDisableScheduler's count: no switch while it's above 0
+
 // Switch to a thread readied by the running one, if it outranks it.
 void reschedule(Cpu& c) {
-    if (in_interrupt()) return;  // the interrupt's end switches (preempt)
+    if (in_interrupt() || g_scheduler_off > 0) return;  // the interrupt's end switches (preempt)
     Thread* me = g_current;
     Thread* best = best_ready();
     if (best && best->priority < me->priority) {
@@ -608,6 +610,22 @@ void release_mutex(Thread* me, uint32_t m) {
     if (me->priority != me->base) recompute_priorities();
 }
 void OSLockMutex(Cpu& c) { lock_mutex(c, c.r[3]); }
+// (mutex) -> BOOL: locked (or locked once more by its owner) without waiting.
+void OSTryLockMutex(Cpu& c) {
+    const uint32_t m = c.r[3], owner = rt::peek32(m + 8);
+    if (owner != 0 && owner != g_current->guest) {
+        c.r[3] = 0;
+        return;
+    }
+    lock_mutex(c, m);
+    c.r[3] = 1;
+}
+// () -> the count before: the running thread keeps the CPU while it's above 0.
+void OSDisableScheduler(Cpu& c) { c.r[3] = static_cast<uint32_t>(g_scheduler_off++); }
+void OSEnableScheduler(Cpu& c) {
+    c.r[3] = static_cast<uint32_t>(g_scheduler_off);
+    if (g_scheduler_off > 0) --g_scheduler_off;
+}
 void OSUnlockMutex(Cpu& c) {
     const uint32_t m = c.r[3];
     Thread* me = g_current;
@@ -753,11 +771,21 @@ const Hle kReplacements[] = {
     {"OSSetAlarmUserData", OSSetAlarmUserData},
     {"OSGetAlarmUserData", OSGetAlarmUserData},
 };
+// Wii Sports Resort's 2009 OS: what it calls that the older games don't.
+const Hle kResortReplacements[] = {
+    {"OSTryLockMutex", OSTryLockMutex},
+    {"OSDisableScheduler", OSDisableScheduler},
+    {"OSEnableScheduler", OSEnableScheduler},
+};
 
 }  // namespace
 
 std::span<const rt::Provided> thread_replacements() {
-    static const auto list = resolve(kReplacements);
+    static const auto list = [] {
+        std::vector<Hle> all(std::begin(kReplacements), std::end(kReplacements));
+        if (game().sdk == Sdk::rvl_2009) all.insert(all.end(), std::begin(kResortReplacements), std::end(kResortReplacements));
+        return resolve(all);
+    }();
     return list;
 }
 
