@@ -180,6 +180,8 @@ public:
     void wind(const GestureCommand& g, double held);
     // Strike now: from as far as it was wound for that gesture, else from rest.
     void strike(GestureCommand g);
+    // Let a drawn-back stroke go without striking (back to rest at once).
+    void unwind() { wind_ = {}; }
     bool busy() const { return gesture_.kind != Gesture::none || wind_.kind != Gesture::none; }
     // Advance by one report (1/200 s) towards `target`; the pose it has now.
     const Pose& step(const Pose& target, const Real& real);

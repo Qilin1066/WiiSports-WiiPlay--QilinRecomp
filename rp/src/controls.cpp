@@ -1,0 +1,330 @@
+#include "controls.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <string>
+
+#include "game.hpp"
+#include "input.hpp"
+#include "qilin/host/display.hpp"
+#include "qilin/rt/system.hpp"
+
+namespace wiiplay {
+namespace host = qilin::host;
+namespace rt = qilin::rt;
+
+namespace {
+
+// WPAD's core buttons.
+enum : uint16_t {
+    kLeft = 0x0001, kRight = 0x0002, kDown = 0x0004, kUp = 0x0008, kPlus = 0x0010,
+    kTwo = 0x0100, kOne = 0x0200, kB = 0x0400, kA = 0x0800, kMinus = 0x1000, kHome = 0x8000,
+};
+constexpr uint32_t bit(Control c) { return 1u << c; }
+constexpr double kDeg = motion::kPi / 180;
+constexpr float kPointerPerRadian = 4.0f;  // a motion controller's turn to the pointer: the screen is half a radian across
+
+double host_seconds() {
+    using namespace std::chrono;
+    static const auto t0 = steady_clock::now();
+    return duration<double>(steady_clock::now() - t0).count();
+}
+
+}  // namespace
+
+Controls::Controls() {
+    // RP_INPUT="A@12,Start@20.5": each pad button held for a fifth of a second at that many seconds of game time.
+    const auto presses = [](const char* text) {
+        static constexpr struct {
+            const char* name;
+            uint32_t bit;
+        } kNames[] = {{"Up", host::kPadUp},     {"Down", host::kPadDown}, {"Left", host::kPadLeft}, {"Right", host::kPadRight},
+                      {"A", host::kPadA},       {"B", host::kPadB},       {"X", host::kPadX},       {"Y", host::kPadY},
+                      {"Start", host::kPadStart}, {"Back", host::kPadBack}, {"Guide", host::kPadGuide}, {"LB", host::kPadLB},
+                      {"RB", host::kPadRB},     {"LT", host::kPadLT},     {"RT", host::kPadRT},     {"L3", host::kPadL3},
+                      {"R3", host::kPadR3}};
+        std::vector<Press> out;
+        const std::string all = text ? text : "";
+        size_t at = 0;
+        while (at < all.size()) {
+            const size_t end = std::min(all.find(',', at), all.size());
+            const std::string item = all.substr(at, end - at);
+            const size_t sep = item.find('@');
+            for (const auto& n : kNames)
+                if (sep != std::string::npos && item.substr(0, sep) == n.name) out.push_back({std::atof(item.c_str() + sep + 1), n.bit});
+            at = end + 1;
+        }
+        return out;
+    };
+    // RP_POINTER="x,y" holds the pointer there (-1 to 1, y up); "x,y;x,y@40" moves it there at 40 s.
+    const auto points = [](const char* variable) {
+        std::vector<Point> out;
+        const char* p = std::getenv(variable);
+        if (!p) return out;
+        for (const char* at = p; *at;) {
+            Point pt{0, 0, 0};
+            int used = 0;
+            if (std::sscanf(at, "%f,%f%n", &pt.x, &pt.y, &used) != 2) rt::fatal(nullptr, "%s: expected x,y at \"%s\"", variable, at);
+            at += used;
+            if (*at == '@') {
+                if (std::sscanf(at + 1, "%lf%n", &pt.at, &used) != 1) rt::fatal(nullptr, "%s: expected seconds after @", variable);
+                at += 1 + used;
+            }
+            if (!out.empty() && pt.at < out.back().at) rt::fatal(nullptr, "%s: times must increase", variable);
+            out.push_back(pt);
+            if (*at == ';') ++at;
+            else if (*at) rt::fatal(nullptr, "%s: unexpected \"%s\"", variable, at);
+        }
+        return out;
+    };
+    presses_[0] = presses(std::getenv("RP_INPUT"));
+    presses_[1] = presses(std::getenv("RP_INPUT2"));
+    scripted_second_ = std::getenv("RP_INPUT2") != nullptr;  // (the second Wii Remote is there from the start)
+    points_[0] = points("RP_POINTER");
+    points_[1] = points("RP_POINTER2");
+    for (int i = 0; i < 2; ++i)
+        if (!points_[i].empty()) players_[static_cast<size_t>(i)].point_x = points_[i][0].x, players_[static_cast<size_t>(i)].point_y = points_[i][0].y;
+}
+
+void Controls::look_up(const Settings& s, const host::Display* display) {
+    for (unsigned c = 0; c < kControlCount; ++c) {
+        bindings_[c].clear();
+        for (const Binding& b : s.controls[c]) {
+            int key = -1;
+            if (b.kind == Binding::kKey && display && (key = display->key_code(b.key.c_str())) < 0) {
+                // (A key this keyboard layout or SDL version doesn't name: left out, not a reason to stop.)
+                rt::log("%s.ini: %s = key:%s, but there's no key called '%s' here: left out", game().exe,
+                        control_name(static_cast<Control>(c)), b.key.c_str(), b.key.c_str());
+                continue;
+            }
+            bindings_[c].push_back({b.kind, b.pad, key});
+        }
+    }
+}
+
+uint32_t Controls::controls_held(const std::vector<Input>* b, uint32_t pad_buttons, const host::Display* display, bool keys) const {
+    uint32_t held = 0;
+    for (unsigned c = 0; c < kControlCount; ++c)
+        for (const Input& in : b[c]) {
+            const bool on = in.kind == Binding::kPad     ? (pad_buttons & in.pad) != 0
+                            : in.kind == Binding::kMouse ? keys && (pad_buttons & (in.pad ? in.pad : host::kPadClick)) != 0
+                                                         : keys && display && display->key_down(in.key);
+            if (on) held |= 1u << c;
+        }
+    return held;
+}
+
+void Controls::release_all(host::Display* display) {
+    wait_release_ = true;
+    {
+        std::lock_guard lock(g_input_lock);
+        for (RemoteInput& r : g_remote_input) {
+            const bool was = r.present;
+            const uint32_t seq[2] = {r.strike_seq[0], r.strike_seq[1]};
+            r = RemoteInput{};
+            r.present = was;
+            r.strike_seq[0] = seq[0], r.strike_seq[1] = seq[1];
+        }
+    }
+    for (Player& p : players_) p.wind[0] = p.wind[1] = {};
+    if (display) display->rumble(false);
+}
+
+void Controls::update(const Settings& s, host::Display* display, double seconds) {
+    const unsigned mode = scripted_second_ ? 1 : s.second_player;
+    // Which controller (a place in the order they joined, display.hpp) is whose: -1 every one, -2 none.
+    int place[4] = {-2, -2, -2, -2};
+    if (display) {
+        if (mode == 2) display->set_player_controllers({s.controller2, s.controller3, s.controller4, ""});
+        else display->set_player_controllers({s.controller1, mode == 1 ? s.controller2 : "", mode == 1 ? s.controller3 : "",
+                                              mode == 1 ? s.controller4 : ""});
+        display->set_input_thresholds(s.stick_threshold, s.trigger_threshold, s.pointer_deadzone);
+        display->set_rumble_strength(s.rumble_strength);
+    }
+    if (mode == 0) place[0] = s.controller1.empty() ? -1 : 0;
+    else if (mode == 1) place[0] = 0, place[1] = 1, place[2] = 2, place[3] = 3;
+    else place[1] = 0, place[2] = 1, place[3] = 2;
+
+    const double now = host_seconds();
+    const float dt = last_seconds_ < 0 ? 0.0f : static_cast<float>(std::clamp(now - last_seconds_, 0.0, 0.05));
+    last_seconds_ = now;
+    const bool nunchuk = s.nunchuk == 1 || (s.nunchuk == 0 && &game() != &games::wii_play);
+    const uint32_t all = display ? display->buttons() : 0;
+    const uint32_t mouse = all & (host::kPadClick | host::kPadMouseRight | host::kPadMouseMiddle);
+    float mx = 0, my = 0;
+    const bool mouse_moved = display && display->mouse_moved(mx, my);
+    const float wheel = display ? display->take_wheel() : 0;
+
+    std::array<RemoteInput, kRemotes> out;
+    std::array<std::vector<RealSample>, kRemotes> real_out;
+    uint32_t any_held = 0;
+    for (size_t i = 0; i < kRemotes; ++i) {
+        Player& pl = players_[i];
+        RemoteInput& r = out[i];
+        const int at = place[i];
+        const bool keyboard = i == 0;  // the keyboard and mouse are player one's
+        host::PadState ps = display && at != -2 ? display->pad_state(at) : host::PadState{};
+        r.present = i == 0 || (i == 1 && scripted_second_) || (display && at >= 0 && display->pad_connected(at));
+        if (!r.present) continue;
+        r.nunchuk = nunchuk;
+        uint32_t pad = ps.buttons;
+        if (nunchuk) pad &= ~ps.stick_buttons;  // (the left stick is the Nunchuk's)
+        if (i < 2)
+            for (const Press& p : presses_[i])
+                if (seconds >= p.at && seconds < p.at + 0.2) pad |= p.button;
+        if (keyboard) pad |= mouse;
+        uint32_t held = controls_held(bindings_, pad, display, keyboard);
+        any_held |= held;
+        if (wait_release_) held = 0;
+        const uint32_t pressed = held & ~pl.held_before;  // (pressed since the last update)
+
+        // The buttons: the cross pad as the player sees it.
+        const auto on = [&](Control c) { return (held & bit(c)) != 0; };
+        if (pressed & bit(kCtlSideways)) pl.sideways = !pl.sideways;
+        r.sideways = pl.sideways;
+        uint16_t b = 0;
+        if (pl.sideways) {  // turned a quarter: the player's up is the remote's right
+            if (on(kCtlUp)) b |= kRight;
+            if (on(kCtlDown)) b |= kLeft;
+            if (on(kCtlLeft)) b |= kUp;
+            if (on(kCtlRight)) b |= kDown;
+        } else {
+            if (on(kCtlUp)) b |= kUp;
+            if (on(kCtlDown)) b |= kDown;
+            if (on(kCtlLeft)) b |= kLeft;
+            if (on(kCtlRight)) b |= kRight;
+        }
+        if (on(kCtlA)) b |= kA;
+        if (on(kCtlB)) b |= kB;
+        if (on(kCtlOne)) b |= kOne;
+        if (on(kCtlTwo)) b |= kTwo;
+        if (on(kCtlPlus)) b |= kPlus;
+        if (on(kCtlMinus)) b |= kMinus;
+        if (on(kCtlHome)) b |= kHome;
+        r.buttons = b;
+        r.c = on(kCtlC), r.z = on(kCtlZ);
+        // The Nunchuk's stick: the left stick, or its keys.
+        float sx = nunchuk ? ps.left_x : 0, sy = nunchuk ? ps.left_y : 0;
+        if (on(kCtlStickLeft)) sx = -1;
+        if (on(kCtlStickRight)) sx = 1;
+        if (on(kCtlStickUp)) sy = 1;
+        if (on(kCtlStickDown)) sy = -1;
+        const float len = std::sqrt(sx * sx + sy * sy);
+        if (len > 1) sx /= len, sy /= len;
+        r.stick_x = sx, r.stick_y = sy;
+
+        // A motion controller: its sensors are the remote's (turned into the remote's axes as it's held:
+        // pointing ahead, or sideways), and its turning points.
+        pl.real = false;
+        if (s.motion_controls && ps.motion && display && at != -2) {
+            pl.real = true;
+            for (const host::MotionReading& m : display->take_motion(at)) {
+                const motion::Vec3 a{m.accel[0], m.accel[1], m.accel[2]}, g{m.gyro[0], m.gyro[1], m.gyro[2]};
+                const auto remote = [&](motion::Vec3 v) {
+                    return pl.sideways ? motion::Vec3{-v.z, -v.x, v.y} : motion::Vec3{v.x, -v.z, v.y};
+                };
+                const double step = pl.real_ns ? std::clamp((m.ns - pl.real_ns) * 1e-9, 0.0, 0.05) : 0.0;
+                pl.real_ns = m.ns;
+                pl.real_force = remote(a) * (1 / motion::kGravity);
+                pl.real_rate = remote(g);
+                pl.real_due += step;
+                while (pl.real_due >= 1 / motion::kSampleHz) {
+                    pl.real_due -= 1 / motion::kSampleHz;
+                    real_out[i].push_back({pl.real_force, pl.real_rate});
+                }
+                // The pointer follows its turns: nose up, nose right.
+                pl.point_x = std::clamp(pl.point_x + static_cast<float>(-pl.real_rate.z * step) * kPointerPerRadian, -1.5f, 1.5f);
+                pl.point_y = std::clamp(pl.point_y + static_cast<float>(pl.real_rate.x * step) * kPointerPerRadian, -1.5f, 1.5f);
+            }
+            // Its tilt, from gravity while it's fairly still: the twist.
+            const motion::Vec3 f = pl.real_force;
+            const double n = f.length();
+            if (n > 0.7 && n < 1.3) {
+                const float roll = static_cast<float>(pl.sideways ? std::atan2(f.y, f.z) : std::atan2(-f.x, f.z));
+                pl.real_roll += (roll - pl.real_roll) * 0.3f;
+            }
+        }
+        r.real = pl.real;
+
+        // The pointer: the mouse where it moves, the right stick at a screen's width a second.
+        if (keyboard && mouse_moved) pl.point_x = mx, pl.point_y = my;
+        if (i < 2)
+            for (const Point& p : points_[i])
+                if (seconds >= p.at && seconds < p.at + 0.2) pl.point_x = p.x, pl.point_y = p.y;
+        // A quick flick of the right stick (from rest to the edge within a tenth of a second) swings that way.
+        const float mag = std::sqrt(ps.right_x * ps.right_x + ps.right_y * ps.right_y);
+        if (mag < 0.25f) {
+            pl.rest_time = now;
+            pl.flicking = false;
+        } else if (!pl.flicking && mag > 0.9f && now - pl.rest_time < 0.1 && !wait_release_) {
+            pl.flicking = true;
+            ++pl.strike_seq[0];
+            pl.strike[0] = {motion::Gesture::swing, ps.right_x / mag, ps.right_y / mag,
+                            std::clamp(1.0 - (now - pl.rest_time - 0.03) / 0.07, 0.3, 1.0)};
+        }
+        if (!pl.flicking) {
+            pl.point_x = std::clamp(pl.point_x + ps.right_x * dt * 2.0f, -1.2f, 1.2f);
+            pl.point_y = std::clamp(pl.point_y + ps.right_y * dt * 2.0f, -1.2f, 1.2f);
+        }
+        if (pressed & bit(kCtlRecentre)) pl.point_x = pl.point_y = 0, pl.wheel_twist = 0;
+        r.point_x = pl.point_x, r.point_y = pl.point_y;
+        r.pointer_on = (!display || !display->sdl_window() || display->focused()) && std::fabs(pl.point_x) <= 1.1f && std::fabs(pl.point_y) <= 1.1f;
+
+        // The twist: a motion controller's own tilt, or the triggers (as far as pressed), the keys, the wheel.
+        if (keyboard) pl.wheel_twist = std::clamp(pl.wheel_twist + wheel * 10.0f * static_cast<float>(kDeg), -1.6f, 1.6f);
+        float twist = pl.wheel_twist;
+        const auto analog = [&](Control c, float value) {
+            for (const Input& in : bindings_[c])
+                if (in.kind == Binding::kPad && (in.pad == host::kPadLT || in.pad == host::kPadRT))
+                    return in.pad == host::kPadLT ? ps.left_trigger : ps.right_trigger;
+            return value;
+        };
+        const float left = on(kCtlTwistLeft) ? 1.0f : analog(kCtlTwistLeft, 0), right = on(kCtlTwistRight) ? 1.0f : analog(kCtlTwistRight, 0);
+        twist += (right - left) * static_cast<float>(75 * kDeg);
+        r.twist = pl.real ? pl.real_roll : twist;
+
+        // The strokes: swings and thrusts drawn back while held, struck when let go; a flick and a shake at once.
+        const motion::GestureCommand kinds[] = {
+            {motion::Gesture::swing, -1, 0, 1}, {motion::Gesture::swing, 1, 0, 1}, {motion::Gesture::swing, 0, 1, 1},
+            {motion::Gesture::swing, 0, -1, 1}, {motion::Gesture::thrust, 0, 0, 1}, {motion::Gesture::thrust, 0, 0, 1}};
+        const Control drawn[] = {kCtlSwingLeft, kCtlSwingRight, kCtlSwingUp, kCtlSwingDown, kCtlThrust, kCtlNunchukThrust};
+        motion::GestureCommand wind[2] = {};
+        for (size_t k = 0; k < 6; ++k) {
+            const size_t hand = drawn[k] == kCtlNunchukThrust ? 1 : 0;
+            if (on(drawn[k]) && wind[hand].kind == motion::Gesture::none) wind[hand] = kinds[k];
+        }
+        if (pressed & bit(kCtlFlick)) ++pl.strike_seq[0], pl.strike[0] = {motion::Gesture::flick, 0, 0, 1};
+        if (pressed & bit(kCtlShake)) ++pl.strike_seq[0], pl.strike[0] = {motion::Gesture::shake, 0, 0, 1};
+        for (size_t hand = 0; hand < 2; ++hand) {
+            const motion::GestureCommand& was = pl.wind[hand];
+            const bool same = was.kind == wind[hand].kind && was.dir_x == wind[hand].dir_x && was.dir_y == wind[hand].dir_y;
+            if (was.kind != motion::Gesture::none && !same) ++pl.strike_seq[hand], pl.strike[hand] = was;  // let go: it strikes
+            pl.wind[hand] = wind[hand];
+            r.wind[hand] = wind[hand];
+            r.strike[hand] = pl.strike[hand];
+            r.strike_seq[hand] = pl.strike_seq[hand];
+        }
+        pl.held_before = held;
+    }
+    if (wait_release_ && !any_held) wait_release_ = false;
+    {
+        std::lock_guard lock(g_input_lock);
+        g_remote_input = out;
+        for (size_t i = 0; i < kRemotes; ++i)
+            for (const RealSample& r : real_out[i]) g_real_samples[i].push_back(r);
+    }
+    if (display) {
+        if (place[0] == -1) {
+            display->rumble(s.rumble && g_rumble[0].load(std::memory_order_relaxed));
+        } else {
+            for (size_t i = 0; i < kRemotes; ++i)
+                if (place[i] >= 0) display->rumble_pad(place[i], s.rumble && g_rumble[i].load(std::memory_order_relaxed));
+        }
+    }
+}
+
+}  // namespace wiiplay

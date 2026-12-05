@@ -113,7 +113,7 @@ private:
 
 // The remotes' speakers (wpad.cpp sends; dsp.cpp mixes them into each buffer the audio DMA
 // plays). All on guest threads, which run one at a time.
-inline Speaker g_speakers[2];
+inline Speaker g_speakers[4];  // (one for each remote, wpad.cpp)
 inline std::atomic<bool> g_speakers_on{true};  // the settings': heard at all (the main thread sets it)
 
 }  // namespace wiiplay

@@ -9,6 +9,7 @@
 // Runtime code: no std::format (macOS 10.15).
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -52,6 +53,8 @@ public:
     struct Controller { std::string key, name; uint32_t id; };
     std::vector<Controller> controllers() const;
     void set_player_controllers(const std::string& first, const std::string& second);
+    // Up to four players' controllers (empty: automatic, by the order each joined).
+    void set_player_controllers(const std::array<std::string, 4>& keys);
     void reset_player_order();
     bool pad_connected(int place) const;
     std::string player_controller_name(int place) const;
@@ -66,6 +69,13 @@ public:
     uint32_t pad_buttons(int place) const;
     // That controller's right stick (as right_stick, which is whichever controller's is pushed furthest).
     void pad_right_stick(int place, float& x, float& y) const;
+    // A place's controller whole (-1: every controller together, the sticks pushed furthest).
+    PadState pad_state(int place) const;
+    // A place's motion readings since the last call (its accelerometer and gyroscope, turned on
+    // when it has them), oldest first; -1: the first controller with them.
+    std::vector<MotionReading> take_motion(int place);
+    // The mouse wheel's notches turned since the last call (away from the player: positive).
+    float take_wheel();
     // A key by its SDL name ("X", "Space", "Left Shift"): a code for key_down,
     // or -1 if there's no such key. Whether it's held, as of the last poll
     // (never, headless).
