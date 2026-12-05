@@ -1,38 +1,59 @@
 # The runtime (roadmap step 3)
 
-Last updated 2026-11-18 (v0.11.0). How the lifted game runs: the guest machine, booting, and the native replacements for the libraries the plan replaces (`docs/code-analysis.md`).
+How the lifted games run: one shared runtime, three programs, the guest machine, booting, and the native replacements for the libraries each game's plan replaces.
+
+## One runtime, three programs
+
+Wii Sports, Wii Play and Wii Sports Resort share Nintendo's RP engine and the Revolution SDK, so they share one runtime (`rp/src`) and differ in data:
+
+| Program | Game | Disc | Description | Plan | CMake cache path |
+|---|---|---|---|---|---|
+| `wiisports` | Wii Sports | `RSPE01` rev 1 | `rp/games/RSPE01.cpp` | `data/RSPE01/plan.tsv` | `QILIN_SPORTS_DOL` |
+| `wiiplay` | Wii Play | `RHAE01` rev 1 | `rp/games/RHAE01.cpp` | `data/RHAE01/plan.tsv` | `QILIN_PLAY_DOL` |
+| `wiisportsresort` | Wii Sports Resort | `RZTE01` rev 1 | `rp/games/RZTE01.cpp` | `data/RZTE01/plan.tsv` | `QILIN_RESORT_DOL` |
+
+CMake targets (`CMakeLists.txt`, `rp_game()`):
+
+- **`rp_runtime`**: a static library, compiled once: every `rp/src` source and every game's description. It links the host layer, Dear ImGui, SDL3, the DOL loader and the guest machine.
+- **`rp_game_<exe>`**: one small file, `rp/games/select.cpp` compiled with `-DRP_GAME=<name>`, which defines `wiiplay::game()` as that game's description. It is all that tells the programs apart.
+- **`<exe>`**: the game's program, built when its cache path names the player's `main.dol` and its plan is in `data/<id>/`: `qilin lift` writes the game's C++ into `build/generated/<exe>` (32 files; Wii Sports Resort, about twice the size, 64), compiled with `/MP6` under MSVC (`QILIN_MSVC_MP`) and linked with `rp_game_<exe>` and `rp_runtime`.
+- **`<exe>_link_check`**: without that `main.dol`, the runtime and the selector linked with empty tables (`tools/player-kit/link_check.cpp`), so every compiler checks each program is complete.
+- **`<exe>_kit`**, **`<exe>_kit_link_check`** (with `QILIN_PLAYER_KIT`, `tools/player-kit/kit.cmake`): the player kit's archive, `rp_game_<exe>` and `rp_runtime` and what they link merged into one.
+- **`rp_test_game`**: the descriptions with Wii Play's chosen, for the unit tests (`rp_*_test`) that compile runtime sources on their own.
+
+Per game, at run time: the window's title is the game's, the data folder is `qilin/<exe>` in the platform's per-user application data (`host/paths.hpp`, `set_app`; `RP_SAVE_DIR` overrides it), the settings file `<exe>.ini` and the log `<exe>.log` (`<exe>.old.log` the run before) are in it. Environment variables are shared: `RP_*`.
 
 ## Building and running
 
-The game is built only from the player's own `main.dol`; nothing derived from it enters the repository.
+Each game is built only from the player's own `main.dol`; nothing derived from it enters the repository.
 
 ```sh
-cmake -S . -B build-game -DQILIN_GAME_DOL="<extracted disc>/sys/main.dol"
+cmake -S . -B build-game -DQILIN_PLAY_DOL="<extracted Wii Play disc>/sys/main.dol"   # and/or QILIN_SPORTS_DOL, QILIN_RESORT_DOL
 cmake --build build-game --target wiiplay
 build-game/wiiplay "<extracted disc>"      # the folder with sys/ and files/
                                             # --offscreen: draw without a window; --headless: don't draw
 ```
 
-At build time `qilin lift <main.dol> -o build-game/generated --plan data/R7PP01/plan.tsv --files 32` writes the C++ (32 files of functions, the function table, the replaced-function table), which is compiled into `wiiplay` with the runtime and the replacements in `rp/src/`. A full build takes about 7 minutes on two cores (GCC 14, `-O2`); after that, changes to the replacements rebuild in seconds. The extracted disc is what Dolphin's *Extract Entire Disc* or `wit extract` produces: `sys/main.dol`, `sys/boot.bin`, `sys/fst.bin` and `files/`.
+With none of the three, the tree builds the runtime, the link checks and the tests. `tools/build-rp.ps1 -Game <exe>` (the `Play <game>.bat` files) and `./rp.sh sports|play|resort` do the same for players, each game remembering its own disc.
+
+## The game's description (`rp/src/game.hpp`, `rp/games/<id>.cpp`)
+
+Everything that names a place in a game's code is in its description, as data; the runtime keeps the mechanisms. An address of 0 is one not known yet: what needs it stops and says so, or leaves its feature off.
+
+- **`Game`**: the disc's ID and revision, the program's name and title, the region, the plan's path, the SDK version, the disc's languages (SC's codes: the menu offers these), and the programs.
+- **`Sdk`**: `rvl_2007` (Wii Sports and Wii Play, which link byte-for-byte the same SDK builds) or `rvl_2009` (Wii Sports Resort). A replacement whose guest structures differ between the two branches on `game().sdk`.
+- **`Program`**: one lifted program: its DOL on the disc and its SHA-256 (checked at start-up), and its tables:
+  - `boot` (`BootAddresses`): what `__start` does and the OS globals `OSInit` sets: the stack top and the two small-data bases (from `__init_registers`), `__rom_copy_info` and `__bss_init_info` (from `__init_data`), `__init_user`, `main`, `exit`, `DBInit`, `OSInit`, and OSArena's four globals. Until they are filled, the program stops at start-up naming the description.
+  - `hooks`: replacements particular to the program (widescreen and other enhancements, fixes), given to `rt::provide` beside the shared SDK ones.
+  - `gx_load_pos_mtx_imm` and `matrix_sites`: pictures between frames (`docs/enhancements.md`, B). Each site is a call of `GXLoadPosMtxImm` by its return address, what tells one thing drawn from another (a register, or a word it points at; none: the n-th load pairs with the n-th) and where the camera's view is (a 4x4 at an address, a 3x4 at an address, or a 3x4 in the caller's frame). With no sites, the frame-rate setting isn't offered.
+  - `wenc_get_encode_data`: the SDK's speaker encoder, for `--check-speaker`.
+- **More than one program.** Wii Sports Resort hands over to a second program, the MotionPlus introduction movie (`files/sys/mpls_movie/player.dol`, with its RELs): its description lists it with `built = false`. Building it means lifting it into a namespace of its own beside main.dol's, linking it into the same program (`rp_game()` has the place), and a hand-over in the runtime.
+
+The shared SDK replacements (`os.cpp`, `dvd.cpp`, `nand.cpp`, ...) still name their addresses in their own tables; as they are checked against each game's SDK, those addresses move into the descriptions too.
 
 ## The library plan as data
 
-`data/R7PP01/plan.tsv` is the plan of `code-analysis.md` as address ranges: lifted, replaced or dropped. `tools/analysis/identify_libraries.py --plan-out` writes it. Narrower ranges override the library they sit in. These are code inside a replaced library that is lifted after all, because it touches no hardware and its exact behaviour matters more than a native version:
-
-| Range | Lifted | Why |
-|---|---|---|
-| `80200520`–`802008F0` | OSAlloc (heaps), OSArena (arena bounds) | The allocator decides the game's memory layout. |
-| `80201C50`–`80201CDC` | `OSReport` | It formats through MSL's `vprintf` (lifted). |
-| `8020C674`–`8020C728` | `__init_user`, `__init_cpp`, `exit` | The EABI's constructors and destructors. |
-| `801FE598`–`801FE770` | MTX's vector functions | A boundary fix (v0.11.0): the OS range began with three paired-single vector functions. |
-| `8025E6C0`–`8025E840` | CX (`CXGetUncompressedSize`, `CXUncompressLZ`) | A boundary fix (v0.11.0): pure decompression after NAND, before the HOME Button Menu. |
-| `8021636C`–`8021698C` | WBC's API | A boundary fix (v0.10.0): the evidence left WBC/WPAD open by ±8 functions. These seven keep WBC's state and do its calibration maths, so WBC (lifted) runs on to WPAD's first function, `__wpadNoAlloc`. |
-
-GX is lifted whole (v0.8.0, `code-analysis.md`): its command stream is the boundary.
-
-One range goes the other way. `801C93D8`–`801C9494`, MetroTRK's `__TRK_write_console`, is replaced by nothing: MSL's `__write_console` passes console output to the debugger after the UART, so that one function of the dropped debugger stub is reached in normal running.
-
-With the plan, the lifter turns every replaced or dropped function into a thunk, `c.hooks->replaced(c, address)`, into the runtime's registry. On the game, **11,535 functions are lifted, 1,759 replaced and 193 dropped, with no stubs: every instruction outside replaced and dropped code is lifted.**
+`data/<id>/plan.tsv` is a game's plan as address ranges: lifted, replaced or dropped. `tools/analysis/identify_libraries.py --plan-out` writes it. Narrower ranges override the library they sit in (code inside a replaced library that is lifted after all, because it touches only memory: the heaps, `OSReport`, the constructors). With the plan, the lifter turns every replaced or dropped function into a thunk, `c.hooks->replaced(c, address)`, into the runtime's registry.
 
 ## The guest machine (`runtime/`)
 
@@ -52,9 +73,9 @@ With the plan, the lifter turns every replaced or dropped function into a thunk,
 
 ## Booting (`rp/src/boot.cpp`)
 
-1. **Load and check.** `main.dol` must be the supported build (SHA-256); its image is copied into MEM1.
-2. **Boot information.** Low memory gets what the boot program, IOS53 (the game's IOS) and the apploader leave on a retail console. That covers the disc header, MEM1 and MEM2 sizes and arenas, the IPC buffer, the clocks, the console type and the video mode. The values are Dolphin's (hardware observations; facts only, `prior-art.md`). `hardware_access.py` now classifies low memory too: lifted code reads only the bus clock (`0x800000F8`), from 24 instructions that turn ticks into milliseconds.
-3. **`__start`, natively.** The runtime does what `__start` does, in the same order:
+1. **Load and check.** The game's `main.dol` must be its description's build (SHA-256), and `sys/boot.bin` its disc's ID; the image is copied into MEM1.
+2. **Boot information.** Low memory gets what the boot program, IOS and the apploader leave on a retail console: the disc header, MEM1 and MEM2 sizes and arenas, the IPC buffer, the clocks, the console type, and NTSC video (the games are USA discs).
+3. **`__start`, natively**, from the description's `BootAddresses`, in the same order:
    - set `r1`, `r2` and `r13`;
    - write the outermost frame (back chain and LR of −1);
    - run `__init_data`'s copy and zero tables (read from guest memory);
@@ -68,7 +89,7 @@ With the plan, the lifter turns every replaced or dropped function into a thunk,
 Replacements take arguments in `r3`–`r10` and return in `r3` (with `r4` for 64-bit results), as the EABI passes them.
 
 - **OS start-up:**
-  - `OSInit` runs once and sets the four arena bounds. MEM1's arena starts after the main stack (`80429300`), as with no debugger attached; the others come from what IOS left (`81800000`, `90000800`–`935E0000`).
+  - `OSInit` runs once and sets the four arena bounds. MEM1's arena starts after the main stack (the description's stack top, 32-byte aligned), as with no debugger attached; the others come from what IOS left (`81800000`, `90000800`–`935E0000`).
   - `DBInit` does nothing.
   - `OSPanic` and `OSSetErrorHandler`: a panic is fatal, and error handlers are kept but never called.
 - **CPU registers:** `PPCSync`; `PPCHalt` ends the process; `PPCMfhid2`/`PPCMthid2`.
@@ -78,7 +99,7 @@ Replacements take arguments in `r3`–`r10` and return in `r3` (with `r4` for 64
 - **Time:** the time base counts at 60.75 MHz, by the host's steady clock (`OSGetTime`, `OSGetTick`).
   - It starts where the console's would: at the PC's local date and time, counted from 1 January 2000, 00:00. So `OSGetTime` is the date, as on a Wii (v0.13.6; before, it counted from start-up and every date was 1 January 2000).
   - `OSTicksToCalendarTime` turns it into a date: Gregorian, exact for any date, before 2000 included.
-- **Leaving:** the game's exit code (`800E249C`, behind the HOME Button Menu and the power and reset buttons) blanks the screen, calls one of these, then spins, because on a Wii they never return.
+- **Leaving:** the game's exit code (behind the HOME Button Menu and the power and reset buttons) blanks the screen, calls one of these, then spins, because on a Wii they never return.
   - `OSReturnToMenu`, `OSReturnToDataManager` and `OSShutdownSystem` close the program, logging which the game chose.
   - `OSRestart` (Reset) starts it again with the same command line (`restart.cpp`). On Windows it uses the command line exactly as given, quoting and all; elsewhere it uses `execvp`. Saves are already on disk, as NAND writes are synchronous.
 - **MetroTRK's host files:** MSL's `fopen`, which the game calls from four places, opens files on a debugger's host through MetroTRK. With no debugger, that open fails (returns 1), so the replacement does just that and `fopen` returns NULL, as on a retail Wii (v0.13.7; before, the call reached dropped code and stopped the game).
@@ -115,21 +136,15 @@ Replacements take arguments in `r3`–`r10` and return in `r3` (with `r4` for 64
   - **Lookups:** the disc's file table comes from `sys/fst.bin`. Paths resolve as the SDK does: relative to the current directory, `.` and `..`, without case.
   - **Reads:** data is read from `files/`. Synchronous reads return at once. Asynchronous reads complete as an interrupt (command block busy until then, then the callback). A read from a file that isn't there stops the runtime, naming it.
 - **VI** (`vi.cpp`):
-  - **The retrace:** a timed interrupt at 60 Hz (EuRGB60) from the host clock. It runs the pre- and post-retrace callbacks and wakes the threads in `VIWaitForRetrace`.
+  - **The retrace:** a timed interrupt at 60 Hz (NTSC) from the host clock. It runs the pre- and post-retrace callbacks and wakes the threads in `VIWaitForRetrace`.
   - **Frame buffers:** `VISetNextFrameBuffer` is recorded for the renderer.
 - **Console output:** `OSGetConsoleType` reports a retail Wii. The C library's console writes go to the debug serial port (`InitializeUART`, `WriteUARTN`), which a retail console doesn't have; here it becomes the game's own log, as `game: ...` lines.
-- **NAND** (`nand.cpp`, v0.11.0): the Wii's flash file system as a folder, `<user folder>/nand/...`. The user folder is the game's data folder, `qilin/wiiplay` in the platform's per-user application data (Windows: `%LOCALAPPDATA%\qilin\wiiplay`; until v0.18.0 SDL's `%APPDATA%\Qilin\WiiSports-WiiPlay-QilinComp`, moved on the first run), or `RP_SAVE_DIR`.
-  - **Paths:** absolute or relative to the current directory (the game's home, `/title/00010000/52375050/data`, to start with).
+- **NAND** (`nand.cpp`, v0.11.0): the Wii's flash file system as a folder, `<user folder>/nand/...`. The user folder is the game's data folder, `qilin/<exe>` in the platform's per-user application data (Windows: `%LOCALAPPDATA%\qilin\wiiplay`; until v0.18.0 SDL's `%APPDATA%\Qilin\WiiSports-WiiPlay-QilinComp`, moved on the first run), or `RP_SAVE_DIR`.
+  - **Paths:** absolute or relative to the current directory (the game's home, `/title/00010000/<game ID in hex>/data`, to start with).
   - **Coverage:** create, delete, open, read, write, seek, length, move, type, change directory, the free-space check, and the asynchronous forms, whose callbacks run as interrupts. Errors are NAND's codes.
   - **Safe writes:** the "safe" open writes to a copy in `/tmp`; the close flushes it to the disk and renames it over the save, so a write cut short leaves the old save. Leftover copies are removed at start.
-- **Console settings** (`sc.cpp`): 16:9, EuRGB60, English, stereo, a European console. These will become settings.
-- **WPAD** (`wpad.cpp`, v0.10.0): one sideways Wii Remote on channel 0, buttons only (the port's decision: no motion, no Nunchuk, no Balance Board).
-  - **What the game sees:** a bare core controller, resting flat, with nothing in its pointer's view; channels 1–3 are empty.
-  - **Connecting:** it connects when the game sets a connect callback. That callback and the extension callback ("core") then run as interrupts, and the sampling callback runs at the remote's 200 Hz.
-  - **Buttons:** they come from the window's pad or keyboard (`host/`), mapped as the design doc says. The cross pad is turned a quarter for the sideways grip; A is the 2 button (right punch), B the 1 button (left punch), X or Y the A button (Star Punch); Start, View and Guide are +, − and HOME.
-  - **Rumble** reaches the pad.
-  - **Speaker:** its stream is accepted and dropped for now.
-  - **Names:** five one-instruction WPAD functions are branches into WUD, and their targets name them. The size-matched names had them one off.
+- **Console settings** (`sc.cpp`): 16:9, English, stereo, from the settings file's `[console]`.
+- **WPAD** (`wpad.cpp`): the Wii Remotes the game sees, their buttons, motion and pointer from the player's controllers (`## Input`). Connecting runs the game's connect and extension callbacks as interrupts, and the sampling callback runs at the remote's 200 Hz. Rumble reaches the pad.
 - **Interrupt handlers:** `__OSSetInterruptHandler`, `__OSGetInterruptHandler`, `__OSMaskInterrupts` and `__OSUnmaskInterrupts` keep the OS's table and mask. `raise_interrupt(n)` runs a handler as an interrupt; a masked one is held and arrives when the OS unmasks it, as the hardware's line stays up (none has been seen masked in play). Context and shutdown bookkeeping are no-ops, as is the write-gather pipe's address register (its "not yet sent" bit always reads clear).
 
 ## The GPU's front end (`gpu.cpp`, v0.8.0)
@@ -159,7 +174,7 @@ Two threads share the work. The game's thread records what the command stream as
     - The Vulkan pipeline cache (`pipelines.bin`) and new keys are written by a thread of their own, at most every 20 s and at exit, never by the drawing thread; later runs get their pipelines from it in milliseconds (drivers that keep nothing there, like lavapipe, still have Mesa's own disk cache).
     - Draws that write depth (Z textures with late Z) keep the ubershader variant.
     - `RP_UBERSHADER=1` draws everything with the ubershader; `RP_SPECIALIZE_SYNC=1` compiles each specialised pipeline when first needed (the tests); `RP_SPECIALIZE_FROM=<seconds>` switches specialisation on at that game time, to compare the two on one scene.
-    - `wiiplay_render_test` runs on both paths (`_ubershader`, `_specialized`) with the same expectations; a planted shape bug fails 32 of its checks.
+    - `rp_render_test` runs on both paths (`_ubershader`, `_specialized`) with the same expectations; a planted shape bug fails 32 of its checks.
   - A copy shader handles the EFB copy formats, halving and gamma.
   - They're compiled to SPIR-V when the shaders change, not at build time, into `rp/src/shaders.inc`, which is committed. `--check` fails if the header is stale.
 - **GPU images are reused:** a texture or copy target that's done with becomes spare once its frame's fence has passed. The next image of the same size and use takes it, and spares unused for two seconds are freed. On the boot screens, no image is created after start-up. A frame's releases are handled after it's drawn: one frame can make and release the same texture (two copies to one address), and handling them first leaked it.
@@ -172,7 +187,7 @@ Two threads share the work. The game's thread records what the command stream as
 - **EFB copies of depth** (pixel format Z24 at the copy): the 24-bit depth is split into bytes, (z >> 16, z >> 8, z, 255), and these go through the colour copy's format conversion. So Z8 is the high byte, Z8M the middle and Z8L the low, as in Dolphin. The depth image is read with a nearest sampler, and the half-scale filter averages the bytes.
 - **Copy formats RG8 and GB8** sample (as IA8) with intensity from red and from green respectively. Before v0.13.9 the two channels were the wrong way round.
 - **Still approximate:** constant alpha together with blending that reads source alpha needs dual-source blending, which the Pi 4's driver doesn't have. There, the constant isn't written.
-- **Tested without the game** (`wiiplay_render_test`, in `ctest`, skipped without a Vulkan 1.3 device). GX register writes go through the real recorder and renderer, and the frame copied to the XFB is read back and checked. It covers:
+- **Tested without the game** (`rp_render_test`, in `ctest`, skipped without a Vulkan 1.3 device). GX register writes go through the real recorder and renderer, and the frame copied to the XFB is read back and checked. It covers:
   - all sixteen logic ops, with the GPU's own and approximated;
   - line and point sizes, and their fallbacks;
   - Z textures with late and early Z;
@@ -199,38 +214,26 @@ Two threads share the work. The game's thread records what the command stream as
   - Draws of triangle lists and strips, lines, line strips and points have `Draw::direct` set (1 list, 2 strip) and no indices: `first_index` and `index_count` are then the first vertex and the count, and the renderer sets the topology (dynamic, within the pipeline's class) and calls vkCmdDraw.
   - Draw states are built incrementally (`build_state` parts: `kPartPos`, `kPartNormal`, `kPartPost`, `kPartLights`, `kPartXfRegs`, `kPartBp`): gpu.cpp reports XF writes by address (`gx::xf_changed`), BP writes as changed or not, and CP writes not at all (vertex formats are read by each primitive, not kept in the state).
   - `RP_CHECK_DECODE=1` also checks each incrementally built state against one built whole. It decodes every primitive both ways, an attribute at a time across its vertices (the way used) and a vertex at a time (the reference), and stops at the first byte that differs.
-  - `wiiplay --bench-record <file.dff> [times]` decodes and records a frame captured with `RP_DFF` that many times (default 200), without a window or the game running, and prints the median, fastest and slowest times and the draws and vertices: the recorder's cost, on its own. With `RP_PROFILE` (run it long enough for a 5 s write) it shows where that goes.
+  - `<exe> --bench-record <file.dff> [times]` decodes and records a frame captured with `RP_DFF` that many times (default 200), without a window or the game running, and prints the median, fastest and slowest times and the draws and vertices: the recorder's cost, on its own. With `RP_PROFILE` (run it long enough for a 5 s write) it shows where that goes.
   - `RP_PROFILE=<file>` (Linux): a SIGPROF sampler, 1 kHz of CPU time, needing no perf or ptrace; `tools/analysis/profile_report.py <exe> <file>` names the hot functions.
   - `RP_SAVE_DIR=dir` keeps the settings and save there instead of the per-user folder.
 - **Comparing a frame with Dolphin:**
   - `RP_DFF=<file>@<seconds>` writes the first whole frame after that much game time as a Dolphin FIFO log (`.dff`, version 6): the registers as it starts, its commands, RAM as it starts, and each piece of memory the GPU reads that changed since, where it read it (as Dolphin's own recorder does). It also writes our picture of that frame (`<file>.ppm`) and `<file>.prims`, every primitive's place in the commands. Dolphin's FIFO player renders the log (`dolphin-emu-nogui -e <file>` with frame dumping on) as a reference.
   - `tools/analysis/dff_cut.py <file> <primitive> <out.dff> [writes]` cuts the log after one primitive (then copies the EFB to the screen), to see Dolphin's picture part way through the frame; `writes` (`E0=8FF0FF,xf100E=0000060B`) changes BP or XF registers just before it, to test what a register does.
-  - `wiiplay --render-dff <file.dff> <out.ppm> [loops]` draws such a log with our renderer and no game running, and writes the picture at the console's own size (640x480 for the game's frames). It starts as Dolphin's FIFO player starts (an empty EFB, then one clearing copy of the whole EFB under the log's registers), so the two renderers draw the same commands from the same state and their pictures compare pixel for pixel. `loops` (1) replays the frame that many times, each loop starting from what the one before left, as the game's frames do; Dolphin's first frame is the first loop. `RP_TRUE_COLOR=1` draws in true colour, `RP_PROBE` works here too.
-  - `tools/check/picture_check.py` does all of this for a set of scenes (`tools/check/picture_scenes.json`: a new save's notice, the title screen, the main menu; with `--slow`, the practice fight's VS screen and the fight itself): each is captured headless from a fresh save (or a copy of a given one) with scripted input, drawn by both renderers, in the console's 18-bit colour and in true colour, and compared as drawn, with no resampling. A scene fails when more than its limit of pixels is over 8 of 255 off in any channel (0.1%), or over 48 off (0.01%). Today (2026-11-21) no pixel of any scene is more than 8 off in either mode; 95-99.96% are equal, the rest one or two steps apart where a copy is filtered (the half-scale box and bilinear sampling round differently from one GPU to the next). It sets Dolphin up itself, in a user folder kept for it: the Vulkan backend, frame dumps as drawn at 1x, a frame for each copy to the screen ("Immediately Present XFB": the player's made-up display mode otherwise dumps frames of odd sizes), the console's copy filter on (Dolphin's default leaves it out), and "Force 24-Bit Color" to match. It needs the disc and a Dolphin build, so it's run by hand before a release, not by CI.
-  - What the comparison found (2026-11-21), each now as Dolphin has it: copies round as the hardware does (whole bytes through the copy filter, the intensity weights in integers, narrower formats keeping their top bits, the half-scale box adding four pixels and dropping the remainder); the EFB's picture is reinterpreted when the game changes its pixel format between RGB8 and RGBA6 (the practice fight does, twice a frame: the hologram is drawn with alpha, the ring without); true colour as a setting. Two faults were the capture's, not the picture's: a log kept only one of a TEV register and the konstant sharing its address (it now begins with writes for both), and one capture in a few gave the player no FIFO (the PI's registers were read while the game was building a display list, which points them elsewhere: the "frame Dolphin draws black" noted here before).
-  - One difference is the player's and stays: it clears the EFB once, before its first frame. The game's last copy of a practice-fight frame doesn't clear the depth, so the next frame's hologram is drawn behind the depth the frame before left where Little Mac stood, and doesn't show through him; the player's first frame has it showing through. Replayed twice (`--render-dff ... 2`), ours shows the game's own.
+  - `<exe> --render-dff <file.dff> <out.ppm> [loops]` draws such a log with our renderer and no game running, and writes the picture at the console's own size (640x480 for the game's frames). It starts as Dolphin's FIFO player starts (an empty EFB, then one clearing copy of the whole EFB under the log's registers), so the two renderers draw the same commands from the same state and their pictures compare pixel for pixel. `loops` (1) replays the frame that many times, each loop starting from what the one before left, as the game's frames do; Dolphin's first frame is the first loop. `RP_TRUE_COLOR=1` draws in true colour, `RP_PROBE` works here too.
+  - `tools/check/picture_check.py` does all of this for each game's scenes (`tools/check/picture_scenes.json`, a list per program): each is captured headless from a fresh save (or a copy of a profile), drawn by both, and compared pixel for pixel.
   - `RP_PROBE=x,y` (EFB pixels at 1x) logs, for the captured frame, every draw and copy that changes that pixel's colour or depth: before and after, with the draw's primitive number and its state (blending, depth, TEV stages, konstants, lighting channels and lights, textures); `RP_PROBE_DIR=dir` saves the frame's texture copies. `RP_PROBE_SOLO=<draw>` draws that one unblended, so the probe shows what its pixel shader gives; `RP_PROBE_SOLO_MODE=z` (and `c`) also sets its depth test to always (and culling off).
 
 ## Input (`wpad.cpp`)
 
-WPAD is replaced, and KPAD is lifted on top of it. The remote is held sideways and buttons only, with no motion controls, per the design targets. Which inputs press which of its buttons is the player's choice, in the settings file (below). By default the first pad maps as:
-- D-pad or left stick: the cross;
-- A: 2;
-- B: 1;
-- X or Y: A;
-- Start: +;
-- Back: −;
-- Guide: HOME.
-
-Every controller SDL lists is opened and their buttons are added up (the first listed can be a virtual pad or a wheel's base). **A second player** (`[controls] second_player`, off by default) takes one controller as a second remote on channel 1, with the same pad buttons: `second controller` gives player one the first controller to have a button pressed (with the keyboard and mouse) and player two the next; `first controller` leaves player one on the keyboard and mouse and gives player two the first controller. The second remote connects when its controller has pressed a button and disconnects when it's unplugged (the game's connect callback, as a remote coming and going); it has buttons, rumble and a pointer of its own, moved by its controller's right stick (Head-to-Head's menus ask player two to choose). `RP_INPUT2` and `RP_POINTER2` script them in tests.
+WPAD is replaced, and KPAD is lifted on top of it. Which of the player's inputs press which of a remote's buttons, and move its motion and pointer, is the player's choice in the settings file's `[controls]` (`settings.hpp`); the pointer follows the mouse and the right stick (`RP_POINTER` scripts it). Every controller SDL lists is opened. A second player (`[controls] second_player`) takes one controller as a second remote on channel 1.
 
 **The speaker** (`speaker.hpp`, `[controls] speaker`): the game mixes each remote's sound in AX at 6 kHz, encodes it 40 samples at a time with the SDK's encoder and sends the 20 bytes with `WPADSendStreamData`, 150 times a second. The remote's side is here: Yamaha's 4-bit ADPCM decoder (a step's eighth plus a whole, half and quarter of it for the code's bits, each rounded down), a queue of one to four blocks per remote, and each audio DMA buffer adds the queued sound, resampled linearly and scaled by the remote's volume, to both channels. `WPADControlSpeaker`'s "on" resets the decoder, as the game's encoder starts afresh after it; mute and unmute are kept. `wiiplay --check-speaker <disc>` calls the game's own lifted encoder on five test signals (2,000 blocks) and checks that the signal and step it keeps are the decoder's after every block.
 
-The keyboard's defaults are the arrows, Z and X for 1 and 2, C or Space for A, Enter for +, Backspace for − and H for HOME. The pointer is real input, since the menus need it. The runtime places the sensor bar's two lights where the remote's camera would see them, after Dolphin's camera geometry. KPAD then works out the pointer from them as on hardware. The mouse over the picture moves the pointer, and its left button is A. The right stick also moves it, a screen's width a second. The angles are calibrated so the pointer lands where the mouse is, with the bar below the TV, the console's default setting.
 
 ## Settings (`settings.cpp`, v0.13.2; rebuilt in v0.18.0)
 
-`wiiplay.ini` sits in the game's data folder, next to the saves. The first run writes it with every key and comments; the settings menu (`menu.cpp`) changes it and saves it back through a temporary file. Its layout follows the other Qilin recomps (BeatTheBeat's `beatthebeat.ini`):
+`<exe>.ini` sits in the game's data folder, next to the saves. The first run writes it with every key and comments; the settings menu (`menu.cpp`) changes it and saves it back through a temporary file. Its layout follows the other Qilin recomps (BeatTheBeat's `beatthebeat.ini`):
 - `[display]`: `preset` (original, low-end, desktop: sets `internal_scale`, `anisotropy`, `vsync` and `true_color`; keys after it override it), `fullscreen`, `monitor`, `aspect` (console, auto or width:height from 4:3 to 4:1: a picture wider than the console's, `enhancements.md`) and `hud` (edges, middle, stretched), `scaling` (integer, fit, stretch), `smooth`, `look` (plain, crt), `scanlines` and `mask` (0-100), `internal_scale` (1-8; `RP_SCALE` overrides it), `anisotropy` (1, 2, 4, 8, 16), `true_color` (on: every pixel keeps its 24 bits, as Dolphin's "Force 24-Bit Color"; off: the console's 18-bit colour with its dither wherever the game draws with alpha, and its copies narrowed as the console narrows them), `vsync`, `gpu`.
 - `[controls]`: `rumble`, `second_player` (off, second controller, first controller), and each of the remote's buttons, in the player's terms (`up down left right one two a plus minus home`), with a comma-separated list of inputs:
   - `pad:<Xbox name>` (Up Down Left Right A B X Y Start Back Guide LB RB LT RT L3 R3);
@@ -238,13 +241,13 @@ The keyboard's defaults are the arrows, Z and X for 1 and 2, C or Space for A, E
   - `mouse`, its left button.
 
   An empty list leaves the button unused. Controls the file doesn't mention keep their defaults.
-- `[console]`: what `SCGetLanguage`, `SCGetAspectRatio` and `SCGetSoundMode` answer (`sc.cpp`): `language` (1-5, the PAL disc's), `widescreen`, `sound` (mono, stereo). The window's picture follows the aspect ratio (wider where `[display] aspect` asks, in frames with a 3D scene).
+- `[console]`: what `SCGetLanguage`, `SCGetAspectRatio` and `SCGetSoundMode` answer (`sc.cpp`): `language` (1-5, SC's codes; the menu offers the disc's own: English, French and Spanish on these USA discs), `widescreen`, `sound` (mono, stereo). The window's picture follows the aspect ratio (wider where `[display] aspect` asks, in frames with a 3D scene).
 
-v0.17.0's `settings.ini` (`[video] scale` and `[controls]`) is read once, written out as `wiiplay.ini` and renamed `settings.ini.old`; a `key:Escape` in it becomes `key:H`.
+v0.17.0's `settings.ini` (`[video] scale` and `[controls]`) is read once, written out as `<exe>.ini` and renamed `settings.ini.old`; a `key:Escape` in it becomes `key:H`.
 
 The main thread turns the pad, the keys and the mouse into the remote's buttons after each poll; WPAD turns those into its own bits. Mistakes stop the program at start-up, naming the line or the key, rather than leaving a button dead without saying why: an unknown name, section, button, key, preset or look; a number out of range; a control set twice; a reserved key.
 
-`wiiplay_settings_test` checks that every setting reads back as written, that edits and presets are read, that the old file carries over, and that mistakes are reported.
+`rp_settings_test` checks that every setting reads back as written, that edits and presets are read, that the old file carries over, and that mistakes are reported.
 
 ## The settings menu and the window's picture (`menu.cpp`, `host/src/display.cpp`, v0.18.0)
 
@@ -260,9 +263,9 @@ The main thread turns the pad, the keys and the mouse into the remote's buttons 
 - **Priorities** (`priority.cpp`): game threads, the GPU command thread and the main loop high; shader compilers and the cache saver background.
 - **Presenting**: with vsync and `VK_KHR_present_wait`, a frame waits for the previous one to reach the screen before acquiring an image (bounded at 50 ms), keeping one frame queued at most. `QILIN_NO_PRESENT_WAIT=1` disables it.
 - **Vblank steering** (`main.cpp`, `steer_to_vblank`; Windows): with the retraces locked to the display, the time from each present to the next vblank (DwmGetCompositionTimingInfo) is held at max(3 ms, 1 ms + 4σ) by a PI loop on the retrace clock's speed (`set_retrace_speed`, ±0.2%; Kp 1/s, Ki 0.25/s²), as in Beat the Beat.
-- **Sound** (`host/src/audio.cpp`): the sound waits in a queue of our own (`AudioQueue`), which SDL's device thread empties as it plays (the stream's callback asks for what it needs, so nothing waits inside SDL and the queue's length is exact). It is steered to its target with SDL's frequency ratio (±0.5%, `audio_rate_ratio`): 40 ms, or twice the device's piece and 10 ms where the device takes more than 15 ms at a time. Past twice the target the oldest sound is dropped down to the target, and a queue run dry plays nothing until the target's worth is back. Before (to 2026-11-21) the queue was SDL's, dropped only over 200 ms and "dry" only when SDL reported exactly nothing queued: after either side stopped for a moment (the sound device under a fight's load, on the owner's PC) the queue stayed that much longer, 110-200 ms in fights, heard as sound lagging the picture, and at 0.5% it took minutes to play off. The log's sound line has the target, the times it ran dry, and how much was dropped. `RP_AUDIO=1` gives a headless run its sound (with `SDL_AUDIO_DRIVER=dummy` in tests); `qilin_frame_times_test` checks the queue's rules.
+- **Sound** (`host/src/audio.cpp`): the sound waits in a queue of our own (`AudioQueue`), which SDL's device thread empties as it plays (the stream's callback asks for what it needs, so nothing waits inside SDL and the queue's length is exact). It is steered to its target with SDL's frequency ratio (±0.5%, `audio_rate_ratio`): 40 ms, or twice the device's piece and 10 ms where the device takes more than 15 ms at a time. Past twice the target the oldest sound is dropped down to the target, and a queue run dry plays nothing until the target's worth is back. Before (to 2026-11-21) the queue was SDL's, dropped only over 200 ms and "dry" only when SDL reported exactly nothing queued: after either side stopped for a moment (the sound device under load) the queue stayed that much longer, 110-200 ms, heard as sound lagging the picture, and at 0.5% it took minutes to play off. The log's sound line has the target, the times it ran dry, and how much was dropped. `RP_AUDIO=1` gives a headless run its sound (with `SDL_AUDIO_DRIVER=dummy` in tests); `qilin_frame_times_test` checks the queue's rules.
 - **Where the time goes**: the renderer writes GPU timestamps at the start and end of each frame's command buffer (`RecorderStats::gpu_ns`); `Display::take_present_stats()` is the time spent waiting to present. `report_timing` in main.cpp puts them, the recording and drawing times and the sound queue under F3's graph each second and in the log each 5 s.
-- **Logs and crashes** (`runtime/include/qilin/rt/report.hpp`): rt::log and rt::fatal also write to `wiiplay.log` in the user folder (`wiiplay.old.log` the run before). The crash handler (signals; Windows' unhandled-exception filter; std::terminate) reports with the registers and back chain of the guest thread it happened on (`set_thread_cpu`, set by start_game and each guest thread's host thread). A watchdog thread in main.cpp logs a game that draws nothing for 10 s unpaused, or a main loop stopped for 5 s.
+- **Logs and crashes** (`runtime/include/qilin/rt/report.hpp`): rt::log and rt::fatal also write to `<exe>.log` in the user folder (`<exe>.old.log` the run before). The crash handler (signals; Windows' unhandled-exception filter; std::terminate) reports with the registers and back chain of the guest thread it happened on (`set_thread_cpu`, set by start_game and each guest thread's host thread). A watchdog thread in main.cpp logs a game that draws nothing for 10 s unpaused, or a main loop stopped for 5 s.
 - **Dynamic blend state** (`Gpu::dynamic_blend`, `dynamic_logic`): with VK_EXT_extended_dynamic_state3 the renderer keys pipelines on `base_key` (topology, depth output, vertex layout; the logic op only where it's static) and sets blending per draw (`set_dynamic_blend`, again after each copy, whose pipelines don't have it dynamic); the full keys are still what `pipelines.keys` remembers.
 - **Measuring**: `Display::frame_times()` keeps the intervals between new frames presented (`host/include/qilin/host/frame_times.hpp`, 1200 frames); F3 or `performance_overlay` shows them, and the log has them and the retraces' lateness every 5 s.
 
@@ -283,28 +286,22 @@ AI, AX and DSP are lifted; the hardware under them is emulated.
 
 Code that waits for an interrupt by spinning, as in `while (flag == 0) {}` or `while (RFLGetAsyncStatus() == BUSY) {}`, would never see it, because interrupts arrive at safe points. The lifter finds such loops (`recomp/src/idle.*`): a loop is a poll when no pass can tell itself from the last. It may only load, compute into registers, store into its own stack frame, and call pure getters. Nothing may be carried from one pass to the next, in registers or stack slots, on any path. Their back edges call the runtime's idle hook, which delivers what's due or sleeps until the next timed event (at most 1 ms). In this game: the DSP mailbox waits, AX's start-up and the Mii library's status loops (49 back edges, 11 functions). A scan such as `while (*p++)` isn't one, and the unit tests say so.
 
-## Where the game stands
+## Where the games stand
 
-The game boots as `__start` boots it, runs its static constructors (which bring up the OS, DVD, VI and the heaps through the lifted OSAlloc), enters `main`, and runs: Wwise on AX with the DSP's AX microcode mixing every 3 ms, the HOME Button Menu's archives, the Mii library, NAND saves, the pointer and buttons. From the strap screen it goes through the save dialog, the intro movie, the title and the menus into fights, at the console's 60 frames a second, with sound.
-
-Tested (2026-11-21):
-- scripted runs from a fresh save and from a profile into the Exhibition practice fight and through its first rounds, headless and drawn, for 215 s at a time;
-- pictures of five scenes against Dolphin, pixel for pixel (above);
-- the owner's own play on Windows, fights included;
-- Head-to-Head: a scripted run (both players' presses and pointers: `RP_INPUT2`, `RP_POINTER2`) registers the second remote, picks player two's Mii, and plays the split-screen fight; its frame matches Dolphin's.
+The runtime is shared and each game's description is in place with its build, names and SDK version; the start-up addresses, hooks and matrix sites are filled per game as its analysis reads them from its code.
 
 Notes:
 - A replaced function with no native code stops the game and names itself.
-- **The Wii Remote's speaker.** Its sound is decoded and mixed in (`speaker.hpp`; the decoder is exact against the game's own encoder); in every scene played here the game sends it only silence.
-- Smaller, where the console's behaviour isn't modelled: the DSP's polyphase resampler is linear unless the console's coefficient table (`dsp_coef.bin`, which isn't on the disc) is in the user folder, texture offsets for lines and points.
+- Where the console's behaviour isn't modelled: the DSP's polyphase resampler is linear unless the console's coefficient table (`dsp_coef.bin`, which isn't on the disc) is in the user folder.
 
 ## Reliability additions (v0.22.0)
 
 Audio callbacks and producers now share the SDL stream lock; see `host/src/audio.cpp`. Cancelling a parked guest releases its mutexes, withdraws inherited priorities and wakes its native thread to unwind. Shared ownership retains the old thread until it exits even if the guest address is reused; sleep completions carry generation tokens.
 
-[Recovery and controller behaviour](reliability-and-recovery.md) documents bounded save history, restart-time restoration, explicit assignments, reconnection and focus behaviour. [Fight-timing validation](timing-validation.md) explains the paired-capture tool and its evidence requirements.
+[Recovery and controller behaviour](reliability-and-recovery.md) documents bounded save history, restart-time restoration, explicit assignments, reconnection and focus behaviour. [Timing validation](timing-validation.md) explains the paired-capture tool and its evidence requirements.
 
 ## Next
 
-1. **The renderer's gaps** as the game reaches them, and checking pictures against hardware behaviour on the player's PC.
-2. **The rest of the game's paths:** what the menus, fights and movies reach that the front end doesn't.
+1. **Each game's description:** the start-up addresses, then the SDK replacements' addresses checked against each game's SDK (the 2009 one for Resort), then hooks and matrix sites.
+2. **Boot to first frame** per game, then the renderer's gaps as the games reach them.
+3. **Wii Sports Resort's second program** (the MotionPlus movie).

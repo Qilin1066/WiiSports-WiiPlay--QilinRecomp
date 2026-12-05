@@ -341,7 +341,7 @@ void test_hud() {
 
         // A mark that follows something in the scene keeps its place and loses only the stretch.
         hud::set_follows_world([](const gx::Frame&, const gx::Draw& d) { return d.primitive == 777; });
-        scene("a mark over a boxer", hud::Place::edges, w,
+        scene("a mark over a player", hud::Place::edges, w,
               [](Gx& g) {
                   gx::set_primitive_serial(777);
                   g.quad(40, 100, 80, 120);  // 0: in the left third
