@@ -44,7 +44,7 @@ namespace {
 constexpr uint32_t kErrNone = 0, kErrNoController = 0xFFFFFFFFu, kErrBusy = 0xFFFFFFFEu, kErrInvalid = 0xFFFFFFFCu;
 enum : uint8_t {
     kDevCore = 0, kDevNunchuk = 1, kDevMotionPlus = 5, kDevMotionPlusNunchuk = 6, kDevMotionPlusClassic = 7,
-    kDevMotionPlusEmpty = 250, kDevNotFound = 253, kDevInitializing = 255,
+    kDevNotFound = 253, kDevInitializing = 255,
 };
 constexpr uint32_t kStateSetup = 3;
 constexpr uint16_t kButtonZ = 0x2000, kButtonC = 0x4000;
@@ -87,17 +87,15 @@ void later(uint32_t cb, uint32_t a0, uint32_t a1) {
     if (cb) post_interrupt([cb, a0, a1](Cpu& c) { guest_callback(c, cb, a0, a1); });
 }
 
-bool motion_plus_dev(uint8_t dev) {
-    return dev == kDevMotionPlus || dev == kDevMotionPlusNunchuk || dev == kDevMotionPlusClassic || dev == kDevMotionPlusEmpty;
-}
+bool motion_plus_dev(uint8_t dev) { return dev == kDevMotionPlus || dev == kDevMotionPlusNunchuk || dev == kDevMotionPlusClassic; }
 
 // The device type for what's plugged in, MotionPlus's mode first.
 uint8_t device_for(const Channel& c) {
     switch (c.mpls) {
         case kMplsAlone: return kDevMotionPlus;
-        // Passing an extension through with none plugged in: MotionPlus, its extension unknown.
-        case kMplsNunchuk: return c.nunchuk ? kDevMotionPlusNunchuk : kDevMotionPlusEmpty;
-        case kMplsClassic: return kDevMotionPlusEmpty;
+        // Passing an extension through with none plugged in: MotionPlus alone, as far as the game sees.
+        case kMplsNunchuk: return c.nunchuk ? kDevMotionPlusNunchuk : kDevMotionPlus;
+        case kMplsClassic: return kDevMotionPlus;
         default: return c.nunchuk ? kDevNunchuk : kDevCore;
     }
 }
