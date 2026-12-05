@@ -12,7 +12,7 @@
 | Settings file, save folder, window title | after the game (`<game>.ini`, `qilin/<game>` is the data folder) | Same reason |
 | The shared runtime | `rp/`, `RP_*` environment variables | RP is the in-house engine the three games are built on |
 | Disc options and plans | `QILIN_SPORTS_DOL`, `QILIN_PLAY_DOL`, `QILIN_RESORT_DOL`; `data/RSPE01`, `data/RHAE01`, `data/RZTE01` | One per game, named by disc ID |
-| Downloads | `WiiSports--QilinRecomp`, `WiiPlay--QilinRecomp`, `WiiSportsResort--QilinRecomp` | One per game; releases are tagged `vX.Y.Z` for all three |
+| Downloads | `WiiSports-WiiPlay--QilinRecomp-<version>-<system>`, launcher `Play Wii Sports and Wii Play` | One per system carrying all three games, each set up from its own disc; releases are tagged `vX.Y.Z` |
 | Lifted functions | `fn_<address>`, e.g. `fn_80004050` | Named by their address in the original `main.dol`; library functions get real names where analysis matches them against other decomps (`prior-art.md` §2) |
 
 New code follows the same rule: the prefix marks the toolchain, and anything a player sees is named after the game.

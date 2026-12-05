@@ -31,7 +31,7 @@
   ],
   "launchers": [
     {
-      "path": "WiiSportsResort--QilinRecomp/kit/game.txt",
+      "path": "WiiSports-WiiPlay--QilinRecomp/kit/game.txt",
       "in": "release",
       "format": "qilin-game.txt"
     }
