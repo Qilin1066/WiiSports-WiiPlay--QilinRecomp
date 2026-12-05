@@ -12,15 +12,15 @@ Each is turned into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Window
 
 ## Status
 
-Wii Sports and Wii Play start, reach their title screens, create their saves and go through the menus to the Mii select screen; the sports and minigames themselves are next. Wii Sports Resort is analysed and lifts in full, and its start-up comes after. There is no release yet: the downloads described below are what the project will publish, and their packaging is in place.
+Wii Sports and Wii Play boot, create saves, and load sports and minigames from their menus. Wii Sports Resort boots through MotionPlus calibration and the skydive to its main menu. The player downloads below describe the planned release.
 
 | Part | State |
 |---|---|
 | Recompiler: Broadway decoder, function discovery, lifter and its differential test | ✅ the family's Wii tools, shared by the three games |
 | GX front end and Vulkan renderer, OS, DVD, NAND, VI, AX/DSP sound, input, settings menu | ✅ in the runtime, from the family's Wii recompilations |
-| Wii Sports (`RSPE01`) | ✅ analysis and library plan (names from the ogws decompilation); 🔧 starts and reaches the Mii select screen |
-| Wii Play (`RHAE01`) | ✅ analysis and library plan (names from the Rhae decompilation); 🔧 starts and reaches the Mii select screen |
-| Wii Sports Resort (`RZTE01`) | ✅ analysis and library plan; 🔧 start-up and MotionPlus |
+| Wii Sports (`RSPE01`) | Boots and loads sports. The runtime simulates swings, throws, bowling, and Wii Remote and Nunchuk motion for Boxing. |
+| Wii Play (`RHAE01`) | Boots and loads minigames. The runtime provides pointer, twist, sideways steering, Fishing, and Billiards input. |
+| Wii Sports Resort (`RZTE01`) | Boots to the main menu with simulated MotionPlus. |
 | Input: pointer, twist, motion (real from motion-sensing pads, or made from buttons, sticks and the mouse), Nunchuk, MotionPlus, four players | ✅ in the runtime; 🔧 tuning to each sport |
 | Miis: one collection for the three games with eight starter Miis, a Mii maker in the menu, import and export | ✅ |
 | Player downloads: launcher, Windows, Linux (x86-64, ARM64), macOS, iPad | ✅ packaging: one download per system, the three games in it |
