@@ -11,7 +11,8 @@
 // (the buttons). Its pose q turns (1,0,0), (0,1,0), (0,0,1) into r, f, u.
 //
 // The hardware's numbers:
-//   accelerometer  X towards the remote's left, Y forward, Z out of the face,
+//   accelerometer  X towards the remote's left, Y towards its back (the player
+//                  holding it), Z out of the face (a right-handed set),
 //                  counts of the force it feels other than gravity's pull
 //                  (at rest: 1 g up), 104 counts a g, zero point taken off
 //                  (WPAD reports it so); the Nunchuk's alike at 200 counts a g
@@ -24,8 +25,10 @@
 //                  slow mode (to 400 degrees a second), 1200/5333 in its fast
 //                  mode, as the calibration wpad.cpp reports says
 // The signs are the games' own: KPAD's acceleration is (-X, -Z, Y), so its x
-// is the remote's right, y down, z forward; KMPLS turns its pose about those
-// same three axes by its pitch, yaw and roll (motion_test.cpp checks both).
+// is the remote's right, y down, z back: a swing's pull in towards the elbow
+// reads positive z (Wii Sports Tennis starts a swing on it). KMPLS turns its
+// pose about the right, down and forward axes by its pitch, yaw and roll
+// (motion_test.cpp checks both).
 #pragma once
 
 #include <array>

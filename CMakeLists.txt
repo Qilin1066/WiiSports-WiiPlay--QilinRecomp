@@ -674,6 +674,13 @@ target_link_libraries(rp_motion_test PRIVATE qilin_warnings)
 qilin_tool(rp_motion_test)
 add_test(NAME rp_motion_test COMMAND rp_motion_test)
 
+# The strokes it draws through the games' own recognisers (Tennis, Boxing, Bowling, Charge!).
+add_executable(rp_gesture_test rp/tests/gesture_test.cpp rp/src/motion.cpp)
+target_include_directories(rp_gesture_test PRIVATE rp/src)
+target_link_libraries(rp_gesture_test PRIVATE qilin_warnings)
+qilin_tool(rp_gesture_test)
+add_test(NAME rp_gesture_test COMMAND rp_gesture_test)
+
 add_executable(qilin_analog_test host/tests/analog_test.cpp)
 target_include_directories(qilin_analog_test PRIVATE host/include)
 target_link_libraries(qilin_analog_test PRIVATE qilin_warnings)
