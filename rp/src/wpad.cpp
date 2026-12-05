@@ -50,8 +50,6 @@ constexpr uint32_t kStateSetup = 3;
 constexpr uint16_t kButtonZ = 0x2000, kButtonC = 0x4000;
 // MotionPlus's modes (WPADiControlMpls) and its status byte.
 constexpr uint8_t kMplsOff = 0, kMplsAlone = 4, kMplsNunchuk = 5, kMplsClassic = 7, kMplsCheck = 0x80;
-constexpr uint8_t kMplsDataValid = 0x80, kMplsExtensionValid = 0x40, kMplsYawSlow = 0x08, kMplsPitchSlow = 0x04,
-                  kMplsRollSlow = 0x02, kMplsExtensionConnected = 0x01;
 constexpr uint64_t kSampleTicks = kTimerHz / 200;  // the remote reports at 200 Hz
 // KPAD's aiming height: the pointer's middle sits this far up the camera's picture (bar below the screen) or down (above).
 double sensor_height() { return console_settings().sensor_bar_top ? -0.2 : 0.2; }
@@ -80,7 +78,7 @@ Channel g_ch[kRemotes];
 bool g_motor_enabled = true;      // (WPADInit: the console's setting)
 uint8_t g_speaker_volume = 0x58;  // (WPADInit: the console's setting)
 uint64_t g_next_look = 0;  // when to look again for players coming or going
-bool g_resort = false;     // the 2009 SDK, and a MotionPlus on every remote
+bool g_resort = false;     // the 2009 SDK, and a MotionPlus on every remote (its status in WPADRead's)
 
 bool here(uint32_t ch) { return ch < kRemotes && g_ch[ch].connected; }
 
@@ -327,75 +325,19 @@ void WPADGetAccGravityUnit(Cpu& c) {  // (chan, type, WPADAccGravityUnit*): 1 g 
     rt::poke16(c.r[5], g), rt::poke16(c.r[5] + 2, g), rt::poke16(c.r[5] + 4, g);
 }
 
-// ---- reading. A WPADStatus: buttons (+0), acceleration X, Y, Z (+2), four camera objects of 8
-// bytes (+8: x, y, size, trace id), the device type (+0x28) and an error (+0x29); after it, by
-// the data format: the Nunchuk's (+0x2A: acceleration, +0x30: stick), and MotionPlus's (+0x36:
-// status, +0x38: pitch, yaw, roll).
-enum class Layout { core, nunchuk, classic, extended, motion_plus };
-Layout layout_of(uint32_t format) {
-    if (format <= 2) return Layout::core;
-    if (format <= 5) return Layout::nunchuk;
-    if (format <= 8) return Layout::classic;
-    if (format == 9) return Layout::extended;
-    if (g_resort && format == 16) return Layout::motion_plus;
-    return Layout::core;
-}
-uint32_t size_of(Layout l) {
-    switch (l) {
-        case Layout::core: return 0x2A;
-        case Layout::nunchuk: return 0x32;
-        case Layout::classic: return 0x36;
-        case Layout::extended: return 0x5A;
-        case Layout::motion_plus: return 0x3E;
-    }
-    return 0x2A;
-}
-void write_dots(uint32_t at, const m::Sample& s) {
-    for (uint32_t i = 0; i < 4; ++i) {
-        const m::Dot& d = s.dots[i];
-        if (!d.size) continue;
-        rt::poke16(at + 8 * i, d.x);
-        rt::poke16(at + 8 * i + 2, d.y);
-        rt::poke16(at + 8 * i + 4, d.size);
-        rt::poke8(at + 8 * i + 6, static_cast<uint8_t>(i));
-    }
-}
-void write_nunchuk(uint32_t at, const m::Sample& s) {
-    for (uint32_t i = 0; i < 3; ++i) rt::poke16(at + 2 * i, static_cast<uint16_t>(s.nunchuk_acc[i]));
-    rt::poke8(at + 6, static_cast<uint8_t>(s.stick[0]));
-    rt::poke8(at + 7, static_cast<uint8_t>(s.stick[1]));
-}
+// ---- reading: WPADStatus and the larger ones after it, as motion::pack_status lays them out.
 void WPADRead(Cpu& c) {
     const uint32_t ch = c.r[3], s = c.r[4];
-    const Layout l = here(ch) ? layout_of(g_ch[ch].format) : Layout::core;
-    std::memset(rt::guest_ptr(s), 0, size_of(l));
-    if (!here(ch)) {
-        rt::poke8(s + 0x28, kDevNotFound);
-        rt::poke8(s + 0x29, 0xFF);  // WPAD_ERR_NO_CONTROLLER
-        return;
+    m::StatusInfo info;
+    if (here(ch)) {
+        const Channel& p = g_ch[ch];
+        info = {p.format, p.dev, p.buttons, p.dpd != 0, p.nunchuk, p.mpls == kMplsNunchuk, g_resort};
+    } else {
+        info.dev = kDevNotFound, info.present = false;
     }
-    const Channel& p = g_ch[ch];
-    const m::Sample& d = p.sample;
-    const uint32_t format = p.format;
-    const bool whole = format == 9 || format == 16;  // (every part)
-    const bool acc = whole || format % 3 != 0, dpd = (whole || format % 3 == 2) && p.dpd;
-    const bool nunchuk_data = p.nunchuk && (l == Layout::nunchuk || (l == Layout::motion_plus && p.mpls == kMplsNunchuk));
-    rt::poke16(s, nunchuk_data ? p.buttons : static_cast<uint16_t>(p.buttons & ~(kButtonC | kButtonZ)));
-    if (acc)
-        for (uint32_t i = 0; i < 3; ++i) rt::poke16(s + 2 + 2 * i, static_cast<uint16_t>(d.acc[i]));
-    if (dpd) write_dots(s + 8, d);
-    rt::poke8(s + 0x28, p.dev);
-    if (nunchuk_data) write_nunchuk(s + 0x2A, d);
-    if (l == Layout::motion_plus) {
-        uint8_t stat = kMplsDataValid;
-        if (d.gyro_slow[0]) stat |= kMplsPitchSlow;
-        if (d.gyro_slow[1]) stat |= kMplsYawSlow;
-        if (d.gyro_slow[2]) stat |= kMplsRollSlow;
-        if (p.nunchuk) stat |= kMplsExtensionConnected;
-        if (nunchuk_data) stat |= kMplsExtensionValid;
-        rt::poke8(s + 0x36, stat);
-        for (uint32_t i = 0; i < 3; ++i) rt::poke16(s + 0x38 + 2 * i, d.gyro[i]);
-    }
+    uint8_t out[m::kStatusMax];
+    const size_t n = m::pack_status(info, here(ch) ? g_ch[ch].sample : m::Sample{}, out);
+    std::memcpy(rt::guest_ptr(s), out, n);
 }
 
 // ---- rumble

@@ -313,6 +313,53 @@ void test_real() {
           "a controller's own sensors are the remote's");
 }
 
+void test_packing() {
+    Sample s;
+    s.acc[0] = -3, s.acc[1] = 200, s.acc[2] = 104;
+    s.dots[0] = {400, 486, 2};
+    s.dots[1] = {624, 486, 2};
+    s.nunchuk_acc[2] = kNunchukOneG;
+    s.stick[0] = -82, s.stick[1] = 40;
+    uint16_t g[3];
+    bool slow[3];
+    gyroscope({0.5, 30.0, -1.0}, g, slow);  // (fast about the forward axis: 30 rad/s is past the slow range)
+    std::copy(g, g + 3, s.gyro);
+    std::copy(slow, slow + 3, s.gyro_slow);
+    uint8_t out[kStatusMax];
+    const auto be16 = [&](size_t at) { return static_cast<uint16_t>(out[at] << 8 | out[at + 1]); };
+
+    // The remote alone, with its camera (format 2): 0x2A bytes, no Nunchuk.
+    size_t n = pack_status({2, 0, 0x0C08 | 0x4000, true, false, false, false}, s, out);
+    check(n == 0x2A && be16(0) == 0x0C08 && int16_t(be16(2)) == -3 && be16(4) == 200 && be16(6) == 104,
+          "core format: buttons (the Nunchuk's C left out) and acceleration, big-endian");
+    check(be16(8) == 400 && be16(10) == 486 && be16(12) == 2 && out[14] == 0 && be16(16) == 624 && out[22] == 1 && be16(24 + 4) == 0,
+          "and the camera's two objects, the others empty");
+    check(out[0x28] == 0 && out[0x29] == 0, "device type and no error");
+    n = pack_status({1, 0, 0, true, false, false, false}, s, out);
+    check(be16(8) == 0, "no camera data in a format without it");
+
+    // A Nunchuk (format 5).
+    n = pack_status({5, 1, 0x4000, true, true, false, false}, s, out);
+    check(n == 0x32 && be16(0) == 0x4000 && be16(0x2E) == kNunchukOneG && int8_t(out[0x30]) == -82 && out[0x31] == 40,
+          "Nunchuk format: C in the buttons, its acceleration and stick");
+
+    // MotionPlus with the Nunchuk passed through (2009, format 16).
+    n = pack_status({16, 6, 0x2000, true, true, true, true}, s, out);
+    check(n == 0x3E && out[0x28] == 6, "MotionPlus format: 0x3E bytes, device MotionPlus with a Nunchuk");
+    check(out[0x36] == (kMplsDataValid | kMplsExtensionValid | kMplsExtensionConnected | kMplsPitchSlow | kMplsYawSlow),
+          "its status: data valid, the Nunchuk's too, slow pitch and yaw, fast roll");
+    check(be16(0x38) == g[0] && be16(0x3A) == g[1] && be16(0x3C) == g[2] && int8_t(out[0x30]) == -82, "pitch, yaw, roll after the Nunchuk's");
+    n = pack_status({16, 5, 0x2000, true, true, false, true}, s, out);
+    check(out[0x36] == (kMplsDataValid | kMplsExtensionConnected | kMplsPitchSlow | kMplsYawSlow) && be16(0) == 0 && out[0x30] == 0,
+          "MotionPlus alone: the Nunchuk plugged in but not passed through");
+    n = pack_status({16, 0, 0, true, false, false, false}, s, out);
+    check(n == 0x2A, "the 2007 SDK has no MotionPlus format");
+    StatusInfo gone;
+    gone.present = false, gone.dev = 253;
+    n = pack_status(gone, s, out);
+    check(out[0x28] == 253 && out[0x29] == 0xFF && be16(0) == 0, "no remote: not found, error -1");
+}
+
 }  // namespace
 
 int main() {
@@ -322,6 +369,7 @@ int main() {
     test_gyroscope();
     test_gestures();
     test_real();
+    test_packing();
     std::printf(failures ? "%d failed\n" : "all passed\n", failures);
     return failures ? 1 : 0;
 }

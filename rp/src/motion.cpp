@@ -101,6 +101,47 @@ void gyroscope(Vec3 rate, uint16_t out[3], bool slow[3]) {
     }
 }
 
+size_t pack_status(const StatusInfo& info, const Sample& s, uint8_t* out) {
+    const uint32_t f = info.format;
+    const size_t size = f <= 2 ? 0x2A : f <= 5 ? 0x32 : f <= 8 ? 0x36 : f == 9 ? 0x5A : f == 16 && info.sdk_2009 ? 0x3E : 0x2A;
+    std::fill(out, out + size, uint8_t{0});
+    const auto put16 = [&](size_t at, uint16_t v) { out[at] = static_cast<uint8_t>(v >> 8), out[at + 1] = static_cast<uint8_t>(v); };
+    out[0x28] = info.dev;
+    if (!info.present) {
+        out[0x29] = 0xFF;  // WPAD_ERR_NO_CONTROLLER
+        return size;
+    }
+    const bool mp = f == 16 && info.sdk_2009, whole = f == 9 || mp;
+    const bool acc = whole || f % 3 != 0, camera = (whole || f % 3 == 2) && info.camera;
+    const bool nunchuk = info.nunchuk && ((f >= 3 && f <= 5) || (mp && info.through));
+    put16(0, nunchuk ? info.buttons : static_cast<uint16_t>(info.buttons & ~0x6000u));
+    if (acc)
+        for (size_t i = 0; i < 3; ++i) put16(2 + 2 * i, static_cast<uint16_t>(s.acc[i]));
+    if (camera)
+        for (size_t i = 0; i < 4; ++i) {
+            const Dot& d = s.dots[i];
+            if (!d.size) continue;
+            put16(8 + 8 * i, d.x), put16(8 + 8 * i + 2, d.y), put16(8 + 8 * i + 4, d.size);
+            out[8 + 8 * i + 6] = static_cast<uint8_t>(i);
+        }
+    if (nunchuk) {
+        for (size_t i = 0; i < 3; ++i) put16(0x2A + 2 * i, static_cast<uint16_t>(s.nunchuk_acc[i]));
+        out[0x30] = static_cast<uint8_t>(s.stick[0]);
+        out[0x31] = static_cast<uint8_t>(s.stick[1]);
+    }
+    if (mp) {
+        uint8_t stat = kMplsDataValid;
+        if (s.gyro_slow[0]) stat |= kMplsPitchSlow;
+        if (s.gyro_slow[1]) stat |= kMplsYawSlow;
+        if (s.gyro_slow[2]) stat |= kMplsRollSlow;
+        if (info.nunchuk) stat |= kMplsExtensionConnected;
+        if (nunchuk) stat |= kMplsExtensionValid;
+        out[0x36] = stat;
+        for (size_t i = 0; i < 3; ++i) put16(0x38 + 2 * i, s.gyro[i]);
+    }
+    return size;
+}
+
 bool dots_centre(const Pose& p, double& cx, double& cy) {
     const std::array<Dot, 4> d = camera(p);
     if (!d[0].size || !d[1].size) return false;

@@ -29,6 +29,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cmath>
 #include <cstdint>
 
@@ -111,6 +112,28 @@ void accelerometer_body(Vec3 force_g, int one_g, int16_t out[3]);
 // MotionPlus's counts for an angular velocity in the remote's own axes (r, f, u; rad/s,
 // right-handed).
 void gyroscope(Vec3 body_rate, uint16_t out[3], bool slow[3]);
+
+// ---- WPAD's status structures (WPADRead), big-endian as the guest reads
+// them: buttons (+0), acceleration X, Y, Z (+2), four camera objects of 8
+// bytes (+8: x, y, size, trace id), the device type (+0x28) and an error
+// (+0x29); after it, by the data format: the Nunchuk's (+0x2A: acceleration,
+// +0x30: stick), and MotionPlus's (2009's format 16; +0x36: status, +0x38:
+// pitch, yaw, roll).
+struct StatusInfo {
+    uint32_t format = 0;        // WPAD's data format (0-2 the remote, 3-5 with a Nunchuk, 9 extended, 16 MotionPlus)
+    uint8_t dev = 0;            // the device type reported
+    uint16_t buttons = 0;       // the remote's, and the Nunchuk's C (0x4000) and Z (0x2000)
+    bool camera = false;        // the camera on
+    bool nunchuk = false;       // a Nunchuk plugged in
+    bool through = false;       // MotionPlus passing the Nunchuk's data through (mode 5)
+    bool sdk_2009 = false;      // MotionPlus's format known
+    bool present = true;        // false: no remote (error -1, nothing else)
+};
+constexpr size_t kStatusMax = 0x5A;
+constexpr uint8_t kMplsDataValid = 0x80, kMplsExtensionValid = 0x40, kMplsYawSlow = 0x08, kMplsPitchSlow = 0x04,
+                  kMplsRollSlow = 0x02, kMplsExtensionConnected = 0x01;
+// Writes the status for a sample into `out` (kStatusMax bytes); the size the format has.
+size_t pack_status(const StatusInfo& info, const Sample& s, uint8_t* out);
 
 // ---- the pointer: KPAD's view of the dots
 // Where KPAD puts the middle of the two lights in its own units (x right, y
