@@ -52,6 +52,7 @@ constexpr uint16_t kButtonZ = 0x2000, kButtonC = 0x4000;
 constexpr uint8_t kMplsOff = 0, kMplsAlone = 4, kMplsNunchuk = 5, kMplsClassic = 7, kMplsCheck = 0x80;
 constexpr uint64_t kMplsCompletionQueued = UINT64_MAX;
 constexpr uint64_t kSampleTicks = kTimerHz / 200;  // the remote reports at 200 Hz
+constexpr RealSample kStillRemote{{0, 0, 1}, {}};
 // KPAD's aiming height: the pointer's middle sits this far up the camera's picture (bar below the screen) or down (above).
 // The games set their own (KPADSetSensorHeight: RP's engine asks 0.35 with the bar below, -0.15 above), and the pose that
 // puts the pointer where the player points has to use the same: it is read from KPAD's channel (the level KPADSetSensorHeight
@@ -88,7 +89,7 @@ struct Channel {
     m::Body remote, nunchuk_body;
     uint32_t seen_strike[2] = {0, 0};
     double held[2] = {0, 0};
-    RealSample last_real{{0, 0, 1}, {}};
+    RealSample last_real = kStillRemote;
     m::Sample sample;
     uint16_t buttons = 0;  // with the sample
 };
@@ -158,6 +159,17 @@ void disconnect(uint32_t ch) {
         const uint32_t mpls_cb = p.mpls_cb;
         p.connected = false;
         p.dpd = 0, p.speaker = false, p.mpls = kMplsOff, p.mpls_cb = 0, p.mpls_due = 0;
+        // A new controller on this channel starts without the previous one's input or motion.
+        p.buttons = 0;
+        p.sample = {};
+        p.remote = {};
+        p.nunchuk_body = {};
+        p.held[0] = p.held[1] = 0;
+        p.last_real = kStillRemote;
+        {
+            std::lock_guard lock(g_input_lock);
+            g_real_samples[ch].clear();
+        }
         g_rumble[ch].store(false, std::memory_order_relaxed);
         if (p.connect_cb) guest_callback(c, p.connect_cb, ch, kErrNoController);
         if (mpls_cb) guest_callback(c, mpls_cb, ch, kErrNoController);
