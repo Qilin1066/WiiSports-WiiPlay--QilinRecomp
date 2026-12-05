@@ -122,6 +122,10 @@ void preempt(qilin::rt::Cpu& c);
 // frame below the current stack, with every register restored afterwards.
 void guest_callback(qilin::rt::Cpu& c, uint32_t fn, uint32_t a0, uint32_t a1);
 
+// The handler OSSetErrorHandler set for an error (OS_ERROR_*: 16 is the FPU
+// exception), or 0.
+uint32_t os_error_handler(uint32_t error);
+
 // The extracted disc (boot.cpp sets it).
 const std::filesystem::path& game_folder();
 void set_game_folder(std::filesystem::path folder);

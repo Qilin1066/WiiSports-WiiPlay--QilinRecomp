@@ -23,6 +23,7 @@
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 #include "os.hpp"
+#include "sdk.hpp"
 
 namespace wiiplay {
 namespace rt = qilin::rt;
@@ -181,6 +182,8 @@ int32_t read_file(Cpu& c, uint32_t start, uint32_t addr, uint32_t length, uint32
     return static_cast<int32_t>(length);
 }
 
+constexpr uint32_t kCanceled = 10;  // DVD_STATE_CANCELED
+
 void finish(uint32_t block, int32_t result) {
     rt::poke32(block + 0x20, result < 0 ? 0 : static_cast<uint32_t>(result));
     rt::poke32(block + 0x0C, result < 0 ? 0xFFFFFFFFu : 0);  // DVD_STATE_END, or FATAL_ERROR
@@ -208,6 +211,13 @@ void DVDFastOpen(Cpu& c) {  // (entrynum, fileInfo) -> TRUE, or FALSE for a dire
     c.r[3] = 1;
 }
 
+void DVDOpen(Cpu& c) {  // (path, fileInfo) -> TRUE, or FALSE if there's no such file
+    load_fst();
+    const int32_t n = path_to_entry(reinterpret_cast<const char*>(rt::guest_ptr(c.r[3])));
+    c.r[3] = n < 0 ? 0 : static_cast<uint32_t>(n);
+    DVDFastOpen(c);
+}
+
 void DVDClose(Cpu& c) { c.r[3] = 1; }  // nothing is ever left in flight
 
 void DVDReadPrio(Cpu& c) {  // (fileInfo, addr, length, offset, prio) -> bytes read
@@ -223,10 +233,32 @@ void DVDReadAsyncPrio(Cpu& c) {  // (fileInfo, addr, length, offset, callback, p
     rt::poke32(fi + 0x38, callback);
     rt::poke32(fi + 0x0C, 1);  // busy until the "interrupt" says it's done
     post_interrupt([fi, n, callback](Cpu& cc) {
+        if (rt::peek32(fi + 0x0C) == kCanceled) return;  // DVDCancel took it back meanwhile
         finish(fi, n);
         if (callback) guest_callback(cc, callback, static_cast<uint32_t>(n), fi);
     });
     c.r[3] = 1;
+}
+
+// A read still waiting for its interrupt is taken back: its callback gets
+// DVD_RESULT_CANCELED (-3) and the block reads as canceled; one that's done
+// stays done. (block, callback) -> TRUE, the callback then getting (0, block).
+void cancel(uint32_t block, uint32_t callback) {
+    if (rt::peek32(block + 0x0C) == 1) {
+        rt::poke32(block + 0x0C, kCanceled);
+        const uint32_t read_callback = rt::peek32(block + 0x38);  // a DVDFileInfo's
+        if (read_callback) post_interrupt([read_callback, block](Cpu& cc) { guest_callback(cc, read_callback, 0xFFFFFFFDu, block); });
+    }
+    if (callback) post_interrupt([callback, block](Cpu& cc) { guest_callback(cc, callback, 0, block); });
+}
+void DVDCancelAsync(Cpu& c) {
+    cancel(c.r[3], c.r[4]);
+    c.r[3] = 1;
+}
+void DVDCancel(Cpu& c) {  // (block) -> 0, or -1 if it couldn't be
+    cancel(c.r[3], 0);
+    deliver_interrupts(c);
+    c.r[3] = 0;
 }
 
 void DVDGetCommandBlockStatus(Cpu& c) {
@@ -246,20 +278,26 @@ void DVDSetAutoInvalidation(Cpu& c) {
     c.r[3] = was;
 }
 
-const rt::Provided kReplacements[] = {
-    {0x801E2AD4u, "DVDInit", DVDInit},
-    {0x801E2470u, "DVDConvertPathToEntrynum", DVDConvertPathToEntrynum},
-    {0x801E2778u, "DVDFastOpen", DVDFastOpen},
-    {0x801E27E0u, "DVDClose", DVDClose},
-    {0x801E28ECu, "DVDReadPrio", DVDReadPrio},
-    {0x801E2804u, "DVDReadAsyncPrio", DVDReadAsyncPrio},
-    {0x801E6B40u, "DVDGetCommandBlockStatus", DVDGetCommandBlockStatus},
-    {0x801E6C08u, "DVDGetDriveStatus", DVDGetDriveStatus},
-    {0x801E6CA4u, "DVDSetAutoInvalidation", DVDSetAutoInvalidation},
+const Hle kReplacements[] = {
+    {"DVDInit", DVDInit},
+    {"DVDConvertPathToEntrynum", DVDConvertPathToEntrynum},
+    {"DVDFastOpen", DVDFastOpen},
+    {"DVDOpen", DVDOpen},
+    {"DVDClose", DVDClose},
+    {"DVDReadPrio", DVDReadPrio},
+    {"DVDReadAsyncPrio", DVDReadAsyncPrio},
+    {"DVDCancel", DVDCancel},
+    {"DVDCancelAsync", DVDCancelAsync},
+    {"DVDGetCommandBlockStatus", DVDGetCommandBlockStatus},
+    {"DVDGetDriveStatus", DVDGetDriveStatus},
+    {"DVDSetAutoInvalidation", DVDSetAutoInvalidation},
 };
 
 }  // namespace
 
-std::span<const rt::Provided> dvd_replacements() { return kReplacements; }
+std::span<const rt::Provided> dvd_replacements() {
+    static const auto list = resolve(kReplacements);
+    return list;
+}
 
 }  // namespace wiiplay

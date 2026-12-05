@@ -1,6 +1,8 @@
 // Real NAND replacements over synthetic guest memory and a temporary save tree.
 #include "boot.hpp"
 #include "os.hpp"
+#include "mii_db.hpp"
+#include "sdk.hpp"
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -35,6 +37,9 @@ int main() {
     folder = fs::temp_directory_path() / u8"wiiplay-nand-セーブ-Ærøskøbing-";
     folder += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     rt::init({{}, {}});
+    // The tests' game is Wii Play (home 52484145); every NAND function at a
+    // made-up address (the test calls them by name), whether or not it links it.
+    wiiplay::set_symbol_lookup([](std::string_view) { return 0x80000004u; });
     auto cpu = rt::new_cpu();
     constexpr uint32_t path = 0x80100000, info = path + 0x100, buffer = path + 0x200, result = path + 0x300, block = path + 0x400;
     int failures = 0;
@@ -73,7 +78,7 @@ int main() {
     check(call("NANDOpen", path, info, 1) == 0, "read-only open");
     check(call("NANDWrite", info, buffer, 8) == -1, "failed host write reports access error");
     check(call("NANDClose", info) == -1, "failed write remains an error at close");
-    const auto saved = folder / "nand/title/00010000/52375050/data/save.dat";
+    const auto saved = folder / "nand/title/00010000/52484145/data/save.dat";
     const auto content = [&] { std::ifstream file(saved, std::ios::binary); return std::string(std::istreambuf_iterator<char>(file), {}); };
     check(content() == "old-save", "failed write leaves save intact");
     check(call("NANDPrivateSafeOpenAsync", path, info, 3, buffer, 32, 123, block) == 0 && callbacks == 0 && pending.size() == 1,
@@ -126,6 +131,71 @@ int main() {
     for (uint32_t i = 0; i < 15; ++i) call("NANDClose", info + i * 4);
     check(call("NANDOpen", path, info, 1) == 0, "released descriptor is reusable");
     call("NANDClose", info);
+
+    // Directories, as the save code and the Mii library make them.
+    std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(path)), "/shared2/test2");
+    check(call("NANDPrivateCreateDir", path, 0x3F, 0) == 0 && call("NANDPrivateCreateDir", path, 0x3F, 0) == -6,
+          "directory made once, then it exists");
+    std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(path)), "/shared2/none/deeper");
+    check(call("NANDPrivateCreateDir", path, 0x3F, 0) == -12, "directory needs its parent");
+    std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(path)), "/shared2/test2/x");
+    const unsigned before = callbacks;
+    check(call("NANDPrivateCreateDirAsync", path, 0x3F, 0, 0x80001234u, block) == 0 && pending.size() == 1, "async directory queued");
+    for (auto& fn : pending) fn(cpu);
+    pending.clear();
+    check(callbacks == before + 1 && last_callback_result == 0 && fs::is_directory(folder / "nand/shared2/test2/x"),
+          "async directory made, callback with OK");
+    std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(path)), "/title/00010000/52484145/data");
+    check(call("NANDGetHomeDir", buffer) == 0 && std::strcmp(reinterpret_cast<const char*>(rt::guest_ptr(buffer)),
+                                                              reinterpret_cast<const char*>(rt::guest_ptr(path))) == 0,
+          "home directory from the game's ID");
+
+    // A save banner: its mark, flags and two lines; an empty line is a space.
+    constexpr uint32_t banner = 0x80200000u, title = banner + 0x10000, empty = title + 0x100;
+    std::memset(rt::guest_ptr(banner), 0xAA, 0xF0A0);
+    for (uint32_t i = 0; i < 3; ++i) rt::poke16(title + 2 * i, uint16_t(u"Wii"[i]));
+    rt::poke16(title + 6, 0);
+    rt::poke16(empty, 0);
+    call("NANDInitBanner", banner, 0x10, title, empty);
+    check(rt::peek32(banner) == 0x5749424Eu && rt::peek32(banner + 4) == 0x10 && rt::peek16(banner + 0x20) == 'W' &&
+              rt::peek16(banner + 0x24) == 'i' && rt::peek16(banner + 0x26) == 0 && rt::peek16(banner + 0x60) == ' ' &&
+              rt::peek16(banner + 0x62) == 0 && rt::peek32(banner + 0xF09C) == 0,
+          "NANDInitBanner fills the banner");
+
+    // The Mii database: NANDInit made an empty one that RFL takes.
+    std::vector<uint8_t> db;
+    std::string why;
+    check(wiiplay::mii::read_all(folder / "nand/shared2/menu/FaceLib/RFL_DB.dat", db) && wiiplay::mii::valid_database(db, why) &&
+              wiiplay::mii::count_miis(db) == 0,
+          "an empty, valid Mii database is made at start");
+
+    // Importing a player's database: a damaged one is refused, a good one
+    // replaces it (the one before kept in the save history), and the dropped
+    // file is renamed so it isn't imported again.
+    namespace mii = wiiplay::mii;
+    std::vector<std::string> said;
+    const auto log = [&](const std::string& line) { said.push_back(line); };
+    const fs::path nand = folder / "nand", drop = folder / "RFL_DB.dat";
+    std::vector<uint8_t> mine = mii::empty_database();
+    for (int k = 0; k < 8; ++k) mine[4 + 0x4A * 2 + 0x18 + k] = uint8_t(0x80 + k);  // a Mii in slot 2
+    mine[mii::kDatabaseSize - 2] = mine[mii::kDatabaseSize - 1] = 0;
+    const uint16_t crc = mii::crc16(mine);
+    mine[mii::kDatabaseSize - 2] = uint8_t(crc >> 8), mine[mii::kDatabaseSize - 1] = uint8_t(crc);
+    std::vector<uint8_t> broken = mine;
+    broken[100] ^= 1;
+    check(mii::write_all(drop, broken), "damaged database dropped");
+    mii::prepare(nand, folder, log);
+    check(fs::exists(drop) && !said.empty() && said.back().find("checksum") != std::string::npos &&
+              mii::read_all(nand / mii::kDatabasePath, db) && mii::count_miis(db) == 0,
+          "a damaged database is refused and the empty one stays");
+    check(mii::write_all(drop, mine), "good database dropped");
+    mii::prepare(nand, folder, log);
+    check(!fs::exists(drop) && fs::exists(folder / "RFL_DB.dat.imported") && mii::read_all(nand / mii::kDatabasePath, db) &&
+              db == mine && mii::count_miis(db) == 1,
+          "a good database is imported, and the dropped file renamed");
+    check(fs::is_directory(folder / "save-backups/shared2/menu/FaceLib/RFL_DB.dat.history"), "the database before is in the save history");
+    mii::prepare(nand, folder, log);
+    check(mii::read_all(nand / mii::kDatabasePath, db) && db == mine, "the next start keeps the imported Miis");
     fs::remove_all(folder);
     return failures ? 1 : 0;
 }

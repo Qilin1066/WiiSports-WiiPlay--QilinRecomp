@@ -2,8 +2,8 @@
 // the host clock, and the frame buffer the game hands over each frame, which
 // the renderer will present (roadmap step 4).
 //
-// The rate is 60 Hz: the console's settings report EuRGB60 (sc.cpp), which
-// this game supports, so it runs at the NTSC rate. VIGetTvFormat says so too.
+// The console is a USA one at 60 Hz (NTSC) with a component cable and
+// progressive scan on (sc.hpp), so the games choose their 480p modes.
 #include <algorithm>
 #include <chrono>
 #include <atomic>
@@ -17,6 +17,7 @@
 #include "video.hpp"
 #include "os.hpp"
 #include "threads.hpp"
+#include "sdk.hpp"
 
 namespace wiiplay {
 namespace rt = qilin::rt;
@@ -27,7 +28,7 @@ namespace {
 constexpr uint64_t kRetraceTicks = kTimerHz / 60;  // 60 Hz until the main thread matches it to the display
 // The retrace period in time-base ticks: set by the main thread, read by the game's.
 std::atomic<uint64_t> g_period{kRetraceTicks};
-constexpr uint32_t kVI_EURGB60 = 5;
+constexpr uint32_t kVI_NTSC = 0;
 constexpr uint32_t kRetraceQueue = 0x00000100u;  // threads in VIWaitForRetrace (a key of our own)
 
 uint32_t g_pre_cb = 0, g_post_cb = 0;
@@ -203,33 +204,48 @@ void VISetNextFrameBuffer(Cpu& c) {
 }
 void VISetBlack(Cpu& c) { g_black = c.r[3] != 0; }
 void VIGetRetraceCount(Cpu& c) { c.r[3] = g_retraces; }
-void VIGetTvFormat(Cpu& c) { c.r[3] = kVI_EURGB60; }
-void VIGetDTVStatus(Cpu& c) { c.r[3] = 0; }  // no component cable: interlaced or EuRGB60 only
+void VIGetTvFormat(Cpu& c) { c.r[3] = kVI_NTSC; }
+void VIGetDTVStatus(Cpu& c) { c.r[3] = 1; }  // a component cable: progressive scan offered
+// The scan of the mode last configured (its viTVmode's low bits: 0 interlaced,
+// 1 non-interlaced, 2 progressive), as the hardware's registers say; before
+// any, progressive.
+void VIGetScanMode(Cpu& c) {
+    const uint32_t mode = g_mode ? rt::peek32(g_mode) & 3 : 2;
+    c.r[3] = mode == 3 ? 2 : mode;
+}
+void VIGetCurrentFrameBuffer(Cpu& c) { c.r[3] = g_current_fb; }
+void VISetTrapFilter(Cpu&) {}  // the analog output's filter: nothing to do for a picture shown on a PC
 
 // Screen-burn dimming: the Wii dims the picture after minutes without input.
 // Not here (a PC monitor isn't a plasma TV), so these only answer.
 void VIResetDimmingCount(Cpu& c) { c.r[3] = 1; }
 void VIEnableDimming(Cpu&) {}
 
-const rt::Provided kReplacements[] = {
-    {0x80213B8Cu, "VIResetDimmingCount", VIResetDimmingCount},
-    {0x80215604u, "VIEnableDimming", VIEnableDimming},
-    {0x80212028u, "VIInit", VIInit},
-    {0x80211C78u, "VISetPreRetraceCallback", VISetPreRetraceCallback},
-    {0x80211CBCu, "VISetPostRetraceCallback", VISetPostRetraceCallback},
-    {0x80212570u, "VIWaitForRetrace", VIWaitForRetrace},
-    {0x80212AF0u, "VIConfigure", VIConfigure},
-    {0x80213528u, "VIFlush", VIFlush},
-    {0x8021363Cu, "VISetNextFrameBuffer", VISetNextFrameBuffer},
-    {0x802136A8u, "VISetBlack", VISetBlack},
-    {0x80213720u, "VIGetRetraceCount", VIGetRetraceCount},
-    {0x802137B8u, "VIGetTvFormat", VIGetTvFormat},
-    {0x80213818u, "VIGetDTVStatus", VIGetDTVStatus},
+const Hle kReplacements[] = {
+    {"VIResetDimmingCount", VIResetDimmingCount},
+    {"VIEnableDimming", VIEnableDimming},
+    {"VIInit", VIInit},
+    {"VISetPreRetraceCallback", VISetPreRetraceCallback},
+    {"VISetPostRetraceCallback", VISetPostRetraceCallback},
+    {"VIWaitForRetrace", VIWaitForRetrace},
+    {"VIConfigure", VIConfigure},
+    {"VIFlush", VIFlush},
+    {"VISetNextFrameBuffer", VISetNextFrameBuffer},
+    {"VIGetCurrentFrameBuffer", VIGetCurrentFrameBuffer},
+    {"VISetBlack", VISetBlack},
+    {"VIGetRetraceCount", VIGetRetraceCount},
+    {"VIGetTvFormat", VIGetTvFormat},
+    {"VIGetScanMode", VIGetScanMode},
+    {"VIGetDTVStatus", VIGetDTVStatus},
+    {"VISetTrapFilter", VISetTrapFilter},
 };
 
 }  // namespace
 
-std::span<const rt::Provided> vi_replacements() { return kReplacements; }
+std::span<const rt::Provided> vi_replacements() {
+    static const auto list = resolve(kReplacements);
+    return list;
+}
 
 uint32_t frame_count() { return g_frames_seen.load(std::memory_order_relaxed); }
 

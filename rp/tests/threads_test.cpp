@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <ctime>
 #include <string>
 #include <vector>
@@ -18,6 +19,7 @@
 #include "audio.hpp"
 #include "boot.hpp"
 #include "os.hpp"
+#include "sdk.hpp"
 #include "threads.hpp"
 
 namespace rt = qilin::rt;
@@ -39,6 +41,36 @@ constexpr uint32_t kCreateThread = 0x802085CCu, kResumeThread = 0x80208C3Cu, kSu
                    kSetAlarm = 0x801FFF44u, kSleepTicks = 0x802092C8u, kGetTime = 0x80209370u,
                    kTicksToCalendarTime = 0x802095BCu, kShutdownSystem = 0x80206B84u, kRestart = 0x80206CA0u,
                    kDisableInterrupts = 0x802052FCu, kRestoreInterrupts = 0x80205324u;
+
+// The OS's own, at made-up addresses: its default thread and main stack.
+constexpr uint32_t kDefaultThread = 0x803CB098u, kMainStackTop = 0x804292E8u, kMainStackEnd = 0x804192E4u;
+// New thread priorities, detaching and the switch callback.
+constexpr uint32_t kDetachThread = 0x80208D00u, kIsThreadTerminated = 0x80208D10u, kSetThreadPriority = 0x80208D20u,
+                   kSetSwitchThreadCallback = 0x80208D30u, kCalendarTimeToTicks = 0x80209600u;
+
+uint32_t symbol(std::string_view name) {
+    static const struct {
+        const char* name;
+        uint32_t address;
+    } kTable[] = {
+        {"OSCreateThread", kCreateThread}, {"OSResumeThread", kResumeThread}, {"OSSuspendThread", kSuspendThread},
+        {"OSCancelThread", kCancelThread}, {"OSYieldThread", kYieldThread}, {"OSExitThread", kExitThread},
+        {"OSJoinThread", kJoinThread}, {"OSGetCurrentThread", kGetCurrentThread}, {"OSInitMutex", kInitMutex},
+        {"OSLockMutex", kLockMutex}, {"OSUnlockMutex", kUnlockMutex}, {"OSInitCond", kInitCond}, {"OSWaitCond", kWaitCond},
+        {"OSSignalCond", kSignalCond}, {"OSInitMessageQueue", kInitMessageQueue}, {"OSSendMessage", kSendMessage},
+        {"OSReceiveMessage", kReceiveMessage}, {"OSJamMessage", kJamMessage}, {"OSCreateAlarm", kCreateAlarm},
+        {"OSSetAlarm", kSetAlarm}, {"OSSleepTicks", kSleepTicks}, {"OSGetTime", kGetTime},
+        {"OSTicksToCalendarTime", kTicksToCalendarTime}, {"OSCalendarTimeToTicks", kCalendarTimeToTicks},
+        {"OSShutdownSystem", kShutdownSystem}, {"OSRestart", kRestart}, {"OSDisableInterrupts", kDisableInterrupts},
+        {"OSRestoreInterrupts", kRestoreInterrupts}, {"OSDetachThread", kDetachThread},
+        {"OSIsThreadTerminated", kIsThreadTerminated}, {"OSSetThreadPriority", kSetThreadPriority},
+        {"OSSetSwitchThreadCallback", kSetSwitchThreadCallback}, {"DefaultThread", kDefaultThread},
+        {"_stack_addr", kMainStackTop}, {"_stack_end", kMainStackEnd},
+    };
+    for (const auto& s : kTable)
+        if (name == s.name) return s.address;
+    return 0;  // the rest of the OS isn't in the test
+}
 
 // Guest memory the tests use (MEM1, clear of the addresses the OS fixes).
 constexpr uint32_t kThreadC = 0x80100800u, kStackC = 0x80128000u;
@@ -83,7 +115,7 @@ void expect(const char* test, const std::vector<std::string>& want) {
 constexpr uint32_t kFnHigh = 0x80004000u, kFnLowSender = 0x80004010u, kFnMutexTaker = 0x80004020u,
                    kFnCounter = 0x80004030u, kFnExiter = 0x80004040u, kFnAlarm = 0x80004050u,
                    kFnSelf = 0x80004060u, kFnHolder = 0x80004070u, kFnWanter = 0x80004080u, kFnMiddle = 0x80004090u, kFnCancelled = 0x800040A0u, kFnOldSleep = 0x800040B0u, kFnNewSleep = 0x800040C0u, kFnChain = 0x800040D0u, kFnChainWaiter = 0x800040E0u;
-constexpr uint32_t kFnResumeA = 0x800040F0u, kFnLoopingHandler = 0x80004100u;
+constexpr uint32_t kFnResumeA = 0x800040F0u, kFnLoopingHandler = 0x80004100u, kFnSwitch = 0x80004110u;
 
 // A lifted loop as qilin lift emits it: each time round its back edge tests
 // the poll flag and, when it's set, calls the poll hook (a safe point).
@@ -191,6 +223,9 @@ void fn_chain_waiter(Cpu& c) { os(c, kLockMutex, kMutex + 0x40); os(c, kUnlockMu
 void fn_resume_a(Cpu& c) {  // an alarm handler that readies thread A
     os(c, kResumeThread, kThreadA);
 }
+// The switch callback: (from, to), named by who they are.
+std::string who(uint32_t t) { return t == kDefaultThread ? "main" : t == kThreadA ? "A" : t == kThreadB ? "B" : "?"; }
+void fn_switch(Cpu& c) { note("switch " + who(c.r[3]) + ">" + who(c.r[4])); }
 void fn_looping_handler(Cpu& c) {  // one that readies A, then loops: nothing may switch inside it
     os(c, kResumeThread, kThreadA);
     lifted_loop(c, 10);
@@ -218,7 +253,7 @@ const rt::FunctionEntry kFunctions[] = {  // sorted by address
     {kFnMiddle, fn_middle},
     {kFnCancelled, fn_cancelled}, {kFnOldSleep, fn_old_sleep}, {kFnNewSleep, fn_new_sleep},
     {kFnChain, fn_chain}, {kFnChainWaiter, fn_chain_waiter},
-    {kFnResumeA, fn_resume_a}, {kFnLoopingHandler, fn_looping_handler},
+    {kFnResumeA, fn_resume_a}, {kFnLoopingHandler, fn_looping_handler}, {kFnSwitch, fn_switch},
     STUB(kCreateAlarm),
     STUB(kSetAlarm),
     STUB(kDisableInterrupts),
@@ -242,10 +277,15 @@ const rt::FunctionEntry kFunctions[] = {  // sorted by address
     STUB(kCancelThread),
     STUB(kJoinThread),
     STUB(kResumeThread),
+    STUB(kDetachThread),
+    STUB(kIsThreadTerminated),
+    STUB(kSetThreadPriority),
+    STUB(kSetSwitchThreadCallback),
     STUB(kSuspendThread),
     STUB(kSleepTicks),
     STUB(kGetTime),
     STUB(kTicksToCalendarTime),
+    STUB(kCalendarTimeToTicks),
 };
 #undef STUB
 
@@ -360,6 +400,28 @@ void test_exit(Cpu& c) {
     note("join " + std::to_string(os(c, kJoinThread, kThreadA, kOut)));
     expect("OSExitThread ends a thread with its value and releases its mutexes",
            {"exiter", "owner 0", "join 1 99", "high 4", "join 0"});
+}
+
+void test_priority_detach_switch(Cpu& c) {
+    // A thread made to outrank main runs at once; one made lower waits for main to block.
+    create(c, kThreadA, kFnHigh, 1, kStackA, 20);
+    os(c, kResumeThread, kThreadA);
+    note("A waits");
+    note("set " + std::to_string(os(c, kSetThreadPriority, kThreadA, 4)));  // now above main: runs
+    note("terminated " + std::to_string(os(c, kIsThreadTerminated, kThreadA)));
+    note("bad " + std::to_string(os(c, kSetThreadPriority, kThreadA, 32)));
+    // Detaching one that has ended: a join then says no.
+    os(c, kDetachThread, kThreadA);
+    note("join " + std::to_string(os(c, kJoinThread, kThreadA, kOut)));
+    // The switch callback sees every switch, from and to.
+    note("before " + std::to_string(os(c, kSetSwitchThreadCallback, kFnSwitch)));
+    create(c, kThreadB, kFnHigh, 2, kStackB, 8);
+    os(c, kResumeThread, kThreadB);
+    os(c, kSetSwitchThreadCallback, 0);
+    os(c, kJoinThread, kThreadB, kOut);
+    expect("OSSetThreadPriority, OSIsThreadTerminated, OSDetachThread and the switch callback",
+           {"A waits", "high 1", "set 1", "terminated 1", "bad 0", "join 0", "before 0", "switch main>B", "high 2",
+            "switch B>main"});
 }
 
 void test_cancellation(Cpu& c) {
@@ -504,9 +566,22 @@ void test_calendar(Cpu& c) {
     // 2024-02-29 (a leap day) 13:45:30.250128 (128 us is exactly 7776 ticks): 8825 days after 2000-01-01
     note(calendar(c, 8825 * day + (13 * 3600 + 45 * 60 + 30) * s + s / 4 + s * 128 / 1000000));
     note(calendar(c, 9819 * day));  // 2026-11-19
-    expect("OSTicksToCalendarTime: dates, weekdays, leap days, before 2000",
+    // And back: each date to its ticks, then a month past December carrying into the year.
+    for (const int64_t t : {int64_t(0), -1 * s, 8825 * day + (13 * 3600 + 45 * 60 + 30) * s + s / 4 + s * 128 / 1000000, 9819 * day}) {
+        calendar(c, t);
+        c.r[3] = kCalendar;
+        rt::call(c, kCalendarTimeToTicks);
+        const int64_t back = static_cast<int64_t>(uint64_t(c.r[3]) << 32 | c.r[4]);
+        if (back != t) note("round trip " + std::to_string(t) + " gave " + std::to_string(back));
+    }
+    calendar(c, 0);
+    rt::poke32(kCalendar + 16, 13);  // February of the next year
+    c.r[3] = kCalendar;
+    rt::call(c, kCalendarTimeToTicks);
+    note(calendar(c, static_cast<int64_t>(uint64_t(c.r[3]) << 32 | c.r[4])).substr(0, 10));
+    expect("OSTicksToCalendarTime and OSCalendarTimeToTicks: dates, weekdays, leap days, before 2000",
            {"2000-01-01 00:00:00.000000 wday 6 yday 0", "1999-12-31 23:59:59.000000 wday 5 yday 364",
-            "2024-02-29 13:45:30.250128 wday 4 yday 59", "2026-11-19 00:00:00.000000 wday 4 yday 322"});
+            "2024-02-29 13:45:30.250128 wday 4 yday 59", "2026-11-19 00:00:00.000000 wday 4 yday 322", "2001-02-01"});
 
     // The time base is the PC's local date and time.
     rt::call(c, kGetTime);
@@ -547,6 +622,7 @@ void test_memory_map(Cpu& c) {
 
 int main(int argc, char** argv) {
     wiiplay::set_command_line(argc, argv);
+    wiiplay::set_symbol_lookup(symbol);
     // Every OS function the tests call is a replacement in the real build.
     static std::vector<rt::ReplacedEntry> replaced;
     for (auto list : {wiiplay::thread_replacements(), wiiplay::os_replacements()})
@@ -586,6 +662,7 @@ int main(int argc, char** argv) {
     test_priority_inheritance(c);
     test_yield_and_suspend(c);
     test_exit(c);
+    test_priority_detach_switch(c);
     test_cancellation(c);
     test_donation_withdrawal(c);
     test_alarm_and_sleep(c);

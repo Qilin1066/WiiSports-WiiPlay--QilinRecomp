@@ -105,12 +105,12 @@ struct Version {
     bool fixed_output;    // its output command carries no volume
 };
 constexpr Version kVersions[] = {
-    {0xFA450138, "Wii Sports", true, Layout::Updates_NoGap, false, false},
+    {0xFA450138, "Wii Sports (Europe)", true, Layout::Updates_NoGap, false, false},
     {0x7699AF32, "the Wii start-up menu", true, Layout::Updates_NoGap, false, false},
     {0xD9C4BF34, "Wii System Menu 1.0", false, Layout::NoUpdates_NoGap, false, true},
     {0xADBC06BD, "Elebits", false, Layout::NoUpdates_NoGap, false, false},
-    {0x347112BA, "Raving Rabbids", false, Layout::NoUpdates_Biquad, true, false},
-    {0x4CC52064, "Bleach: Versus Crusade", false, Layout::NoUpdates_Biquad, true, false},
+    {0x347112BA, "Wii Sports and Wii Play (AX of December 2006; also Raving Rabbids)", false, Layout::NoUpdates_Biquad, true, false},
+    {0x4CC52064, "Wii Sports Resort (AX of February 2009; also Bleach: Versus Crusade)", false, Layout::NoUpdates_Biquad, true, false},
 };
 const Version* g_version = nullptr;
 
