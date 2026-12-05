@@ -507,81 +507,13 @@ constexpr Hle kReplacements[] = {
     {"WPADiControlMpls", WPADiControlMpls},
     {"WPADiGetMplsCalibration", WPADiGetMplsCalibration},
     {"WPADSetCallbackByKPAD", nothing},
-};
-
-// Wii Sports Resort's, found by reading its code (each WPAD function the rest of the program
-// calls, by what it does and whom it calls), where sdk_symbols.inc has no address for it yet;
-// and functions of its WPAD with no SDK name: the Balance Board library's weak stand-ins linked
-// into it (WBC itself is not in the game) and a one-instruction branch into WUD.
-struct Found {
-    uint32_t address;
-    const char* name;
-    rt::Replacement fn;
-};
-constexpr Found kResortFound[] = {
-    {0x8001CD60u, "WPAD: WBC stand-in (0)", returns_zero},
-    {0x8001CD70u, "WPAD: WBC stand-in (0)", returns_zero},
-    {0x8001CD80u, "WPAD: WBC stand-in (0)", returns_zero},
-    {0x8001CD90u, "WPAD: WBC stand-in (-1)", returns_minus_one},
-    {0x8001CDA0u, "WPAD: WBC stand-in (-1)", returns_minus_one},
-    {0x8001CDB0u, "WPAD: WBC stand-in (-1)", returns_minus_one},
-    {0x8001F280u, "WPADInit", WPADInit},
-    {0x8001F2F0u, "WPADStartFastSimpleSync", returns_zero},
-    {0x8001F300u, "WPADStopSimpleSync", returns_zero},
-    {0x8001F310u, "WPADStartClearDevice", returns_zero},
-    {0x8001F320u, "WPADSetSimpleSyncCallback", WPADSetSimpleSyncCallback},
-    {0x8001F330u, "WPADSetClearDeviceCallback", WPADSetClearDeviceCallback},
-    {0x8001F340u, "WPADRegisterAllocator", nothing},
-    {0x8001F350u, "WPADGetWorkMemorySize", WPADGetWorkMemorySize},
-    {0x8001F360u, "WPADGetStatus", WPADGetStatus},
-    {0x8001F370u, "WPADGetRadioSensitivity", WPADGetRadioSensitivity},
-    {0x8001F3C0u, "WPADGetSensorBarPosition", WPADGetSensorBarPosition},
-    {0x80020460u, "WPADGetAccGravityUnit", WPADGetAccGravityUnit},
-    {0x80020570u, "WPADDisconnect", WPADDisconnect},
-    {0x80020630u, "WPADSetAutoSleepTime", nothing},
-    {0x80020670u, "WPADProbe", WPADProbe},
-    {0x80020700u, "WPADSetSamplingCallback", WPADSetSamplingCallback},
-    {0x80020790u, "WPADSetConnectCallback", WPADSetConnectCallback},
-    {0x80020820u, "WPADSetExtensionCallback", WPADSetExtensionCallback},
-    {0x80020880u, "WPADGetDataFormat", WPADGetDataFormat},
-    {0x800208D0u, "WPADSetDataFormat", WPADSetDataFormat},
-    {0x80020A00u, "WPADGetInfoAsync", WPADGetInfoAsync},
-    {0x80020C20u, "WPADControlMotor", WPADControlMotor},
-    {0x80020CF0u, "WPADEnableMotor", WPADEnableMotor},
-    {0x80020D30u, "WPADIsMotorEnabled", WPADIsMotorEnabled},
-    {0x80020F60u, "WPADSaveConfig", WPADSaveConfig},
-    {0x80021010u, "WPADRead", WPADRead},
-    {0x80021430u, "WPADIsSpeakerEnabled", WPADIsSpeakerEnabled},
-    {0x80021480u, "WPADControlSpeaker", WPADControlSpeaker},
-    {0x80022A80u, "WPADGetSpeakerVolume", WPADGetSpeakerVolume},
-    {0x80022AC0u, "WPADSetSpeakerVolume", WPADSetSpeakerVolume},
-    {0x80022C50u, "WPADCanSendStreamData", WPADCanSendStreamData},
-    {0x80022CE0u, "WPADSendStreamData", WPADSendStreamData},
-    {0x80022EF0u, "WPADGetDpdSensitivity", WPADGetDpdSensitivity},
-    {0x80022F30u, "WPADSetSensorBarPower", WPADSetSensorBarPower},
-    {0x80022F90u, "WPADIsDpdEnabled", WPADIsDpdEnabled},
-    {0x80023020u, "WPADControlDpd", WPADControlDpd},
-    {0x800240A0u, "WPADControlBLC", returns_minus_one},
-    {0x800242D0u, "WPAD: a WUD setting (one-instruction branch)", returns_one},
-    {0x800242E0u, "WPADiGetMplsStatus", WPADiGetMplsStatus},
-    {0x800254C0u, "WPADiControlMpls", WPADiControlMpls},
-    {0x80025830u, "WPADiGetMplsCalibration", WPADiGetMplsCalibration},
-    {0x800261A0u, "WPADSetCallbackByKPAD", nothing},
+    {"WPADControlBLC", returns_minus_one},
+    {"WPAD_WUDSettingBranch", returns_one},  // Wii Sports Resort's: a one-instruction branch into WUD
 };
 
 std::span<const rt::Provided> provided() {
-    static std::vector<rt::Provided> out;
-    if (!out.empty()) return out;
-    for (const rt::Provided& p : resolve(kReplacements)) out.push_back(p);
-    if (game().sdk == Sdk::rvl_2009) {
-        for (const Found& f : kResortFound) {
-            const uint32_t listed = sdk_address(f.name);
-            if (listed && listed != f.address)
-                rt::fatal(nullptr, "%s: sdk_symbols.inc says %08X, its code says %08X", f.name, listed, f.address);
-            if (!listed) out.push_back({f.address, f.name, f.fn});
-        }
-    }
-    return out;
+    static const auto list = resolve(kReplacements);
+    return list;
 }
 
 }  // namespace

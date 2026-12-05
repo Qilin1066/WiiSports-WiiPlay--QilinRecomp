@@ -392,10 +392,46 @@ const Hle kReplacements[] = {
     {"OSRestart", OSRestart},
 };
 
+// ---- Wii Sports Resort's 2009 OS: what it calls that the older games don't.
+void OSGetPhysicalMem1Size(Cpu& c) { c.r[3] = rt::peek32(0x80003100u); }
+void OSReturnToSetting(Cpu&) { leave("the Wii Settings"); }  // (which page)
+// The machine state register: only its interrupt enable (EE, 0x8000) means
+// anything here; the rest reads as the OS runs (FP, ME, IR, DR, RI).
+void PPCMfmsr(Cpu& c) { c.r[3] = 0x2032u | (interrupts_enabled() ? 0x8000u : 0u); }
+void PPCMtmsr(Cpu& c) {
+    set_interrupts_enabled((c.r[3] & 0x8000u) != 0);
+    deliver_interrupts(c);
+}
+// NETCalcCRC32(data, length) -> the CRC-32 (zlib's: reflected 0xEDB88320, from
+// and to all ones) that the save data carries.
+void NETCalcCRC32(Cpu& c) {
+    uint32_t crc = 0xFFFFFFFFu;
+    const uint8_t* p = rt::guest_ptr(c.r[3]);
+    for (uint32_t i = 0; i < c.r[4]; ++i) {
+        crc ^= p[i];
+        for (int bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+    c.r[3] = ~crc;
+}
+// OSFillFPUContext and OSProtectRange are the crash handler's: nothing to do here.
+const Hle kResortReplacements[] = {
+    {"OSGetPhysicalMem1Size", OSGetPhysicalMem1Size},
+    {"OSReturnToSetting", OSReturnToSetting},
+    {"OSFillFPUContext", nothing},
+    {"OSProtectRange", nothing},
+    {"PPCMfmsr", PPCMfmsr},
+    {"PPCMtmsr", PPCMtmsr},
+    {"NETCalcCRC32", NETCalcCRC32},
+};
+
 }  // namespace
 
 std::span<const rt::Provided> os_replacements() {
-    static const auto list = resolve(kReplacements);
+    static const auto list = [] {
+        std::vector<Hle> all(std::begin(kReplacements), std::end(kReplacements));
+        if (game().sdk == Sdk::rvl_2009) all.insert(all.end(), std::begin(kResortReplacements), std::end(kResortReplacements));
+        return resolve(all);
+    }();
     return list;
 }
 

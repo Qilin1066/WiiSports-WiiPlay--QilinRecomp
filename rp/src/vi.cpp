@@ -220,6 +220,9 @@ void VISetTrapFilter(Cpu&) {}  // the analog output's filter: nothing to do for 
 // Not here (a PC monitor isn't a plasma TV), so these only answer.
 void VIResetDimmingCount(Cpu& c) { c.r[3] = 1; }
 void VIEnableDimming(Cpu&) {}
+// Wii Sports Resort's: the retraces left before the picture dims (0 once it
+// has; the game turns its sound down then). Never: a long way off.
+void VI_RetracesUntilDimming(Cpu& c) { c.r[3] = 0x7FFFFFFFu; }
 
 const Hle kReplacements[] = {
     {"VIResetDimmingCount", VIResetDimmingCount},
@@ -238,6 +241,7 @@ const Hle kReplacements[] = {
     {"VIGetScanMode", VIGetScanMode},
     {"VIGetDTVStatus", VIGetDTVStatus},
     {"VISetTrapFilter", VISetTrapFilter},
+    {"VI_RetracesUntilDimming", VI_RetracesUntilDimming},
 };
 
 }  // namespace
