@@ -17,6 +17,7 @@
 
 #include "game.hpp"
 #include "interp.hpp"
+#include "mii_editor.hpp"
 #include "os.hpp"
 #include "save_history.hpp"
 #include "qilin/host/capture.hpp"
@@ -497,6 +498,10 @@ void Menu::draw_menu() {
         }
         if (ImGui::BeginTabItem("Game")) {
             game_page();
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Miis")) {
+            mii_page();  // (mii_editor.cpp)
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();

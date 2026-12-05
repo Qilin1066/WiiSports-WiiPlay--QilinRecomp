@@ -1,20 +1,30 @@
-// The Mii database (RFL_DB.dat) in the flash: a valid empty one when the
-// player has none, and the player's own Miis when they bring a copy.
+// The Mii database (RFL_DB.dat): one for all three games, with a set of
+// starter Miis so nobody has to bring their own, and the player's own Miis
+// when they bring a copy or make them in the settings menu (mii_editor.cpp).
 //
 // The games' Mii library (RFL, RVLFaceLib, lifted) reads
 // /shared2/menu/FaceLib/RFL_DB.dat through NAND. Its face parts
 // (RFL_Res.dat) come from each game's own disc (Common/Kokeshi/common.carc),
-// so nothing else of the console's is needed. A console's database is made
-// by the Wii Menu; here, with none, an empty one is written as RFL's own
-// format code makes it (RFL_Format.c): no Miis, so the games offer their
-// guest Miis. A database from another console (a real Wii's NAND backup, or
-// Dolphin's %APPDATA%\Dolphin Emulator\Wii\shared2\menu\FaceLib\RFL_DB.dat)
-// dropped into the game's data folder as RFL_DB.dat replaces it at the next
-// start: checked first (RFL's CRC and magic numbers), the one it replaces kept
-// in the save history, and the dropped file renamed RFL_DB.dat.imported.
+// so nothing else of the console's is needed. On a Wii the three games share
+// that one file; here each game has its own flash folder, so the database
+// lives once beside the games' data folders (qilin/miis/database/RFL_DB.dat,
+// shared_folder()) and is copied into the game's flash at each start
+// (prepare). The games themselves change only its hidden part (Miis met on
+// other players' Wii Remotes); when a game writes the file, that part is
+// copied back (game_wrote), next to whatever Miis the shared one holds then.
+//
+// What the games keep per Mii: their save files hold 100 player records, one
+// per database slot, each tagged with the Mii's create ID (RPSysPlayer:
+// player data index = database index). Wii Sports keeps skill levels and
+// their history, play counts, training medals and best scores, handedness and
+// the fitness test's history; Wii Play the medal and the five best scores of
+// each of its nine games. Guest Miis (RFL's default data) get records only
+// for the session. So a Mii keeps its records while it keeps its slot and its
+// create ID: editing keeps both, deleting frees the slot, and a new Mii gets a
+// new create ID.
 //
 // The layout (RFLiDatabase, as RFL of June 2007 reads it):
-//   0x0000 'RNOD', then 100 Miis of 0x4A bytes
+//   0x0000 'RNOD', then 100 Miis of 0x4A bytes (RFLiCharData)
 //   0x1CEC bit 31: isolation (set in a new database)
 //   0x1D00 the hidden database: 'RNHD', head (s16), tail (s16), then 10000
 //          entries of 12 bytes (an 8-byte create ID, then next and prev, each
@@ -22,153 +32,158 @@
 //          0x1F1DE the CRC: CRC-16 (polynomial 0x1021, from 0, bits shifted
 //          in last) over the whole of it with the CRC as 0, so that over the
 //          whole with the CRC in place it comes to 0.
+//   0x1F1E0 the hidden Miis themselves, 10000 of 0x40 bytes, and the rest of
+//          RFL's last format write: 0xBE6C0 bytes in all.
 #pragma once
 
+#include <array>
 #include <cstdint>
-#include <cstdio>
 #include <filesystem>
+#include <functional>
+#include <random>
 #include <span>
 #include <string>
-#include <system_error>
+#include <string_view>
 #include <vector>
-
-#include "qilin/path.hpp"
-#include "qilin/rt/file.hpp"
-#include "save_history.hpp"
 
 namespace wiiplay::mii {
 
-inline constexpr uint32_t kDatabaseSize = 0x1F1E0;  // what RFL reads and writes
+inline constexpr uint32_t kDatabaseSize = 0x1F1E0;  // what RFL reads, checks and writes as the database
+inline constexpr uint32_t kFileSize = 0xBE6C0;      // the file as RFLiFormatAsync makes it (with the hidden Miis)
 inline constexpr uint32_t kHiddenAt = 0x1D00, kHiddenEntries = 10000;
+inline constexpr uint32_t kSlots = 100, kMiiSize = 0x4A, kNameLength = 10;
 inline constexpr const char* kDatabasePath = "shared2/menu/FaceLib/RFL_DB.dat";  // under the flash's root
-inline constexpr const char* kDropName = "RFL_DB.dat";                            // in the data folder
+inline constexpr const char* kDropName = "RFL_DB.dat";                            // in a data folder
 
-inline uint16_t crc16(std::span<const uint8_t> data) {
-    uint16_t crc = 0;
-    for (uint8_t byte : data)
-        for (int bit = 0; bit < 8; ++bit, byte = static_cast<uint8_t>(byte << 1)) {
-            crc = static_cast<uint16_t>((crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1);
-            if (byte & 0x80) crc ^= 1;
-        }
-    return crc;
-}
+using Raw = std::array<uint8_t, kMiiSize>;  // one RFLiCharData, big-endian, as in the file
+using CreateId = std::array<uint8_t, 8>;
 
-inline uint32_t be32(std::span<const uint8_t> d, size_t at) {
-    return uint32_t{d[at]} << 24 | uint32_t{d[at + 1]} << 16 | uint32_t{d[at + 2]} << 8 | d[at + 3];
-}
+uint16_t crc16(std::span<const uint8_t> data);
+uint32_t be32(std::span<const uint8_t> d, size_t at);
+// Puts RFL's CRC at 0x1F1DE.
+void seal(std::span<uint8_t> db);
 
-// A database with no Miis, as RFLiClearDBBuffer and RFLiCreateHeaderCRCAsync leave it.
-inline std::vector<uint8_t> empty_database() {
-    std::vector<uint8_t> d(kDatabaseSize, 0);
-    const auto put32 = [&](size_t at, uint32_t v) {
-        d[at] = uint8_t(v >> 24), d[at + 1] = uint8_t(v >> 16), d[at + 2] = uint8_t(v >> 8), d[at + 3] = uint8_t(v);
-    };
-    put32(0, 0x524E4F44u);       // 'RNOD'
-    put32(0x1CEC, 0x80000000u);  // isolation
-    put32(kHiddenAt, 0x524E4844u);  // 'RNHD'
-    put32(kHiddenAt + 4, 0xFFFFFFFFu);  // head, tail: -1
-    for (uint32_t i = 0; i < kHiddenEntries; ++i) put32(kHiddenAt + 8 + 12 * i + 8, 0x7FFF7FFFu);  // next, prev: -1
-    const uint16_t crc = crc16(d);
-    d[kDatabaseSize - 2] = uint8_t(crc >> 8), d[kDatabaseSize - 1] = uint8_t(crc);
-    return d;
-}
+// A database with no Miis, as RFLiClearDBBuffer and RFLiCreateHeaderCRCAsync leave it (kFileSize bytes).
+std::vector<uint8_t> empty_database();
+// Whether RFL would take `d` as its database (it checks only the CRC; the marks are checked too); if not, why.
+bool valid_database(std::span<const uint8_t> d, std::string& why);
+// How many Miis it holds (slots whose create ID isn't zero, as RFLiIsValidID).
+unsigned count_miis(std::span<const uint8_t> d);
 
-// Whether RFL would take `d` as its database; if not, why.
-inline bool valid_database(std::span<const uint8_t> d, std::string& why) {
-    if (d.size() < kDatabaseSize) {
-        why = "it is " + std::to_string(d.size()) + " bytes, shorter than a Mii database (" + std::to_string(kDatabaseSize) + ")";
-        return false;
-    }
-    if (be32(d, 0) != 0x524E4F44u || be32(d, kHiddenAt) != 0x524E4844u) {
-        why = "it isn't a Mii database (no RNOD and RNHD marks)";
-        return false;
-    }
-    if (crc16(d.first(kDatabaseSize)) != 0) {
-        why = "its checksum is wrong (the file is damaged)";
-        return false;
-    }
-    return true;
-}
+// ---- one Mii
+// RFLiCharData's fields: each in the big-endian halfword at `offset`, `first`
+// bits from its top (the compiler's bit-field order), `width` bits; the range
+// RFL accepts (RFLiCheckValidInfo, RFLi_Config.h).
+struct Field {
+    const char* label;
+    uint8_t offset, first, width;
+    uint8_t min, max;
+};
+enum FieldId : uint8_t {
+    kSex, kBirthMonth, kBirthDay, kFavoriteColor, kFavorite, kHeight, kBuild,
+    kFaceType, kFaceColor, kFaceTex, kLocalOnly,
+    kHairType, kHairColor, kHairFlip,
+    kEyebrowType, kEyebrowRotate, kEyebrowColor, kEyebrowScale, kEyebrowY, kEyebrowX,
+    kEyeType, kEyeRotate, kEyeY, kEyeColor, kEyeScale, kEyeX,
+    kNoseType, kNoseScale, kNoseY,
+    kMouthType, kMouthColor, kMouthScale, kMouthY,
+    kGlassType, kGlassColor, kGlassScale, kGlassY,
+    kMustacheType, kBeardType, kBeardColor, kBeardScale, kBeardY,
+    kMoleType, kMoleScale, kMoleY, kMoleX,
+    kFieldCount
+};
+const Field& field(FieldId f);
+unsigned get(const Raw& m, FieldId f);
+void set(Raw& m, FieldId f, unsigned value);  // masked to the field's width
 
-// How many Miis it holds (a Mii's create ID, 8 bytes at +0x18 of its 0x4A, isn't all zero).
-inline unsigned count_miis(std::span<const uint8_t> d) {
-    unsigned n = 0;
-    for (size_t i = 0; i < 100 && 4 + 0x4A * (i + 1) <= d.size(); ++i) {
-        const size_t id = 4 + 0x4A * i + 0x18;
-        bool any = false;
-        for (size_t k = 0; k < 8; ++k) any = any || d[id + k] != 0;
-        n += any;
-    }
-    return n;
-}
+std::u16string name(const Raw& m);
+std::u16string creator(const Raw& m);
+void set_name(Raw& m, std::u16string_view s);     // at most 10 characters kept
+void set_creator(Raw& m, std::u16string_view s);
+CreateId create_id(const Raw& m);
+void set_create_id(Raw& m, const CreateId& id);
+// UTF-8 to and from the Wii's UTF-16 (characters outside the BMP become '?').
+std::u16string from_utf8(std::string_view s);
+std::string to_utf8(std::u16string_view s);
 
-inline bool read_all(const std::filesystem::path& p, std::vector<uint8_t>& out) {
-    out.clear();
-    FILE* f = qilin::rt::open_file(p, "rb");
-    if (!f) return false;
-    uint8_t buf[65536];
-    for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) out.insert(out.end(), buf, buf + n);
-    const bool ok = !std::ferror(f);
-    std::fclose(f);
-    return ok;
-}
+// Whether RFL takes slot data `m` as a Mii (RFLiGetCharData: a create ID, not
+// a temporary one, RFLiCheckValidInfo's ranges, a name, the birthday, the
+// favourite colour; a "special" create ID only on a Mii kept on its console).
+bool rfl_accepts(const Raw& m, std::string* why = nullptr);
+// A birthday RFL accepts (RFLiCheckBirthday): none (0, 0) or a real day (29 February too).
+bool valid_birthday(unsigned month, unsigned day);
+unsigned days_in_month(unsigned month);
 
+// The console part of this port's create IDs: as a Wii makes it from its MAC
+// address (the sum of the first three bytes, then the last three), from a
+// made-up, locally administered one, 02:51:49:4C:49:4E.
+inline constexpr std::array<uint8_t, 4> kConsoleId = {0x9C, 0x4C, 0x49, 0x4E};
+// A new create ID: a Wii Menu's, from the time (`unix_seconds`, in 4-second
+// steps since 2006), and not one already in `db` (slots or hidden ones).
+CreateId new_create_id(std::span<const uint8_t> db, int64_t unix_seconds);
+
+// ---- the database's slots
+Raw slot(std::span<const uint8_t> db, unsigned i);
+void put_slot(std::span<uint8_t> db, unsigned i, const Raw& m);  // (seal after)
+void clear_slot(std::span<uint8_t> db, unsigned i);
+bool slot_used(std::span<const uint8_t> db, unsigned i);
+int first_free_slot(std::span<const uint8_t> db);  // -1 when full
+
+// ---- making Miis
+// The starter set: original Miis, the same on every install.
+std::vector<Raw> starter_miis();
+// An empty database with the starter Miis in slots 0 on (sealed).
+std::vector<uint8_t> starter_database();
+// Puts the starter Miis into the free slots of `db` (seal after); how many went in.
+unsigned add_starters(std::span<uint8_t> db);
+// A random face in the manner of RFL's own (RFLi_MakeRandomFace: parts by sex,
+// positions as the Mii Channel's defaults); name, creator, birthday, create ID
+// and the like left as they are. `sex`: 0 male, 1 female, else either.
+void randomise_face(Raw& m, std::mt19937& rng, int sex = -1);
+// A whole new random Mii, with a create ID `db` doesn't have.
+Raw random_mii(std::span<const uint8_t> db, std::mt19937& rng, int64_t unix_seconds);
+
+// ---- files
+bool read_all(const std::filesystem::path& p, std::vector<uint8_t>& out);
 // Write through a copy and one rename, so a stop midway leaves the old file whole.
-inline bool write_all(const std::filesystem::path& p, std::span<const uint8_t> data) {
-    std::filesystem::path tmp = p;
-    tmp += ".new";
-    FILE* f = qilin::rt::open_file(tmp, "wb");
-    if (!f) return false;
-    bool ok = std::fwrite(data.data(), 1, data.size(), f) == data.size();
-    ok = qilin::rt::sync_file(f) && ok;
-    ok = std::fclose(f) == 0 && ok;
-    std::error_code ec;
-    if (ok) std::filesystem::rename(tmp, p, ec);
-    if (!ok || ec) std::filesystem::remove(tmp, ec);
-    return ok && !ec;
-}
+bool write_all(const std::filesystem::path& p, std::span<const uint8_t> data);
 
-// At start-up, before the game opens anything: import a dropped database, or
-// make an empty one if there's none. `log` gets one line for the player.
-template <class Log>
-void prepare(const std::filesystem::path& nand, const std::filesystem::path& data_folder, Log&& log) {
-    namespace fs = std::filesystem;
-    const fs::path target = nand / kDatabasePath, drop = data_folder / kDropName;
-    std::error_code ec;
-    fs::create_directories(target.parent_path(), ec);
-    std::vector<uint8_t> d;
-    if (fs::is_regular_file(drop, ec)) {
-        std::string why;
-        if (!read_all(drop, d)) {
-            log("Miis: " + qilin::utf8_path(drop) + " can't be read: not imported");
-        } else if (!valid_database(d, why)) {
-            log("Miis: " + qilin::utf8_path(drop) + " isn't imported: " + why);
-        } else {
-            std::string error;
-            if (fs::exists(target, ec) && !backup_save(nand, target, error)) {
-                log("Miis: the Miis already here couldn't be kept in the save history (" + error + "): nothing imported");
-                return;
-            }
-            if (!write_all(target, d)) {
-                log("Miis: " + qilin::utf8_path(target) + " couldn't be written: nothing imported");
-                return;
-            }
-            fs::path done = drop;
-            done += ".imported";
-            fs::remove(done, ec);
-            fs::rename(drop, done, ec);
-            log("Miis: imported " + std::to_string(count_miis(d)) + " Miis from " + qilin::utf8_path(drop) +
-                (ec ? "" : " (now " + qilin::utf8_path(done.filename()) + ")"));
-            return;
-        }
-    }
-    if (!fs::exists(target, ec)) {
-        if (write_all(target, empty_database()))
-            log("Miis: no Mii database yet, so an empty one was made (to bring your own, put a copy of RFL_DB.dat in " +
-                qilin::utf8_path(data_folder) + ")");
-        else
-            log("Miis: " + qilin::utf8_path(target) + " couldn't be written");
-    }
-}
+using Log = std::function<void(const std::string&)>;
+
+// Where the database shared by the three games is: qilin/miis beside the
+// games' data folders (qilin/<game>), or <RP_SAVE_DIR>/miis when that names
+// the data folder.
+std::filesystem::path shared_folder();
+std::filesystem::path shared_file(const std::filesystem::path& shared_dir);  // <dir>/database/RFL_DB.dat
+
+// At start-up, before the game opens anything (NANDInit):
+//  1. an RFL_DB.dat dropped into the game's data folder or the shared folder
+//     is checked (RFL's CRC) and replaces the shared database (the one before
+//     kept in <dir>/save-backups), the dropped file renamed .imported;
+//  2. with no shared database yet, the game's own one is taken if it holds
+//     Miis (from before the database was shared), else the starter set; a
+//     damaged one is set aside as .damaged;
+//  3. a shared database with no Miis gets the starter set;
+//  4. the shared database is copied into the game's flash.
+void prepare(const std::filesystem::path& nand, const std::filesystem::path& data_folder,
+             const std::filesystem::path& shared_dir, const Log& log);
+// The game closed the flash's database after writing it: its hidden part goes
+// to the shared one, whose Miis stay as they are now (the game writes back the
+// Miis it read at start; the settings menu may have changed them meanwhile).
+void game_wrote(const Log& log);
+
+// Step 1 of prepare alone (the settings menu's Import now): how many were imported.
+unsigned import_drops(const std::filesystem::path& data_folder, const std::filesystem::path& shared_dir, const Log& log);
+
+// The settings menu's side. load: the shared database as it is now (a starter
+// one if it's missing or damaged). save: `db`'s Miis (0..0x1D00) into the
+// shared database, its hidden part kept as it is on disk; the one before kept
+// in the save history. The game in this process sees the change at its next
+// start (its flash copy is refreshed then).
+std::vector<uint8_t> load_shared(const std::filesystem::path& shared_dir);
+bool save_shared(const std::filesystem::path& shared_dir, std::span<const uint8_t> db, std::string& error);
+// The shared database written as <dir>/export/RFL_DB.dat, a whole file a Wii
+// or Dolphin takes (Dolphin: Wii/shared2/menu/FaceLib/RFL_DB.dat).
+bool export_shared(const std::filesystem::path& shared_dir, std::filesystem::path& written, std::string& error);
 
 }  // namespace wiiplay::mii

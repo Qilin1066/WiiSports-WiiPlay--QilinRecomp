@@ -1,7 +1,7 @@
 // The settings menu over the game, as the other Qilin recomps have it: F1 or
 // Escape (a controller: Back and Start together, which alone are the Wii
-// Remote's - and +) open and close it. It has Controls, Display and Game
-// pages; while it's open the game is paused (os.hpp), and closing it saves
+// Remote's - and +) open and close it. It has Controls, Display, Game and
+// Miis pages; while it's open the game is paused (os.hpp), and closing it saves
 // the settings. A hint says how to open it for the first seconds of a run.
 //
 // Controls are set by pressing them: Add on a Wii Remote button's row, then
