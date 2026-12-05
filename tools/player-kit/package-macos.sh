@@ -1,14 +1,14 @@
 #!/bin/sh
-# Builds the macOS download (what package.sh is for Windows), as Toy Commander's:
-#   tools/player-kit/package-macos.sh <version> <out.dmg>
+# Builds a game's macOS download (what package.sh is for Windows), as Toy Commander's:
+#   tools/player-kit/package-macos.sh <wiisports|wiiplay|wiisportsresort> <version> <out.dmg>
 #
 # On a Mac with Xcode 16 or newer, universal (arm64 and x86_64), into a disk
 # image holding the app, a link to /Applications and README.txt:
-#   Wii Play.app/Contents/Info.plist
-#                           MacOS/Play Wii Play         the launcher
+#   <Title>.app/Contents/Info.plist
+#                           MacOS/Play <Title>          the launcher
 #                           Frameworks/libMoltenVK.dylib   Vulkan over Metal
 #                           Resources/AppIcon.icns, LICENSES/
-#                           Resources/kit/  qilin, lib/libwiiplay_kit.a, include/,
+#                           Resources/kit/  qilin, lib/lib<game>_kit.a, include/,
 #                                           plan.tsv, build-flags.txt, game.txt,
 #                                           files.txt, VERSION
 #                           Resources/ios-kit/  the iOS kit, for "Play on iPad"
@@ -34,8 +34,9 @@
 #   BUILD_DIR         where to build (default build-player-kit-macos)
 #   CMAKE_EXTRA       more cmake arguments (e.g. -DFETCHCONTENT_SOURCE_DIR_IMGUI=...)
 set -eu
-version=$1
-out=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+game=$1
+version=$2
+out=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 . "$here/games.sh"
@@ -54,7 +55,7 @@ launcher="Play $TITLE"
 # shellcheck disable=SC2086
 cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" \
       -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON ${CMAKE_EXTRA:-}
-cmake --build "$build" --target qilin qilin_launcher wiiplay_kit wiiplay_kit_link_check --parallel
+cmake --build "$build" --target qilin qilin_launcher "${game}_kit" "${game}_kit_link_check" --parallel
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources"
 cmake --install "$build" --component "$game" --prefix "$contents/Resources"
 # The iOS kit: built for iPadOS and iOS (a CMake build of its own), as it is.

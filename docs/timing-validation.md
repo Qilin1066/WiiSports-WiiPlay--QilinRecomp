@@ -1,4 +1,4 @@
-# Fight timing validation
+# Timing validation
 
 `tools/check/timing_check.py` compares **intervals**, not boot times, between
 matched Dolphin and recomp captures. It reports differences in game frames
@@ -8,7 +8,7 @@ synthetic regression tests.
 
 ## Capture conditions
 
-Use the same game revision, save, opponent, round, difficulty, input sequence
+Use the same game revision, save, sport or minigame, round, difficulty, input sequence
 and camera state. Record unpaused runs. Keep simulation at its normal speed.
 Use a video stream with a known presentation rate and no missing frames, and
 uncompressed 16-bit PCM WAV for audio probes. Both videos need matching
@@ -18,10 +18,10 @@ not call it 60 just because the game itself runs at 60 Hz.
 The existing scripted `RP_INPUT`, `RP_INPUT2` and pointer scripts
 help reproduce a scene in the port. The reference needs equivalent inputs
 in Dolphin. These scripts schedule by game progress; they do not establish
-which guest sample first observed the input. Reaction/counter **window**
+which guest sample first observed the input. Reaction **window**
 measurements require controlled input sweeps and outcome annotations, as
 well as matching visual cues. A FIFO picture replay tests rendering, not
-fight timing, and must not serve as a timing reference.
+game timing, and must not serve as a timing reference.
 
 An offscreen port capture (`RP_DUMP`, `RP_DUMP_EVERY=1`) now writes
 `frames.csv`, with the VI presentation sequence for each image. Specify this
@@ -34,7 +34,7 @@ without an index must preserve the full frame cadence themselves.
 ## Annotated events
 
 Create one capture manifest next to each recording. Example numbers below
-illustrate the file format only; they are **not a Wii Play baseline**:
+illustrate the file format only; they are **not a baseline of any of the games**:
 
 ```json
 {
@@ -44,9 +44,9 @@ illustrate the file format only; they are **not a Wii Play baseline**:
   "audio": "sound.wav",
   "events": {
     "cue": {"frame": 120},
-    "attack": {"frame": 138},
-    "dodge_window_open": {"frame": 129},
-    "dodge_window_close": {"frame": 137}
+    "hit": {"frame": 138},
+    "window_open": {"frame": 129},
+    "window_close": {"frame": 137}
   }
 }
 ```
@@ -62,8 +62,8 @@ An interval specification can then test both cues and windows:
 {
   "logic_hz": 60,
   "intervals": [
-    {"name": "cue to attack", "from": "cue", "to": "attack", "tolerance_frames": 0},
-    {"name": "dodge window", "from": "dodge_window_open", "to": "dodge_window_close", "tolerance_frames": 0}
+    {"name": "cue to hit", "from": "cue", "to": "hit", "tolerance_frames": 0},
+    {"name": "reaction window", "from": "window_open", "to": "window_close", "tolerance_frames": 0}
   ]
 }
 ```

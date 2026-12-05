@@ -1,11 +1,11 @@
 name: Windows download
 
-# Builds the Windows download (tools/player-kit/package.sh), as Toy
-# Commander's: on every push, as an artifact to check; on a version tag
-# (vX.Y.Z), attached to that tag's GitHub Release as
-# WiiSports-WiiPlay--QilinRecomp-X.Y.Z-windows-x64.zip. No game data is used or
-# included: players lift main.dol from their own extracted disc with the
-# bundled tools.
+# Builds the Windows downloads (tools/player-kit/package.sh), one for each of
+# the three games, as Toy Commander's: on every push, as artifacts to check; on
+# a version tag (vX.Y.Z), attached to that tag's GitHub Release as
+# <Game>--QilinRecomp-X.Y.Z-windows-x64.zip (WiiSports, WiiPlay,
+# WiiSportsResort). No game data is used or included: players lift main.dol
+# from their own extracted disc with the bundled tools.
 on:
   push:
     branches: ['**']
@@ -19,9 +19,6 @@ env:
   LLVM_MINGW: "20261104"
   LLVM_MINGW_CROSS_SHA256: 919380403de87dca3c581c2053230cd298af5e891286628ba0613b7fed370926
   LLVM_MINGW_WINDOWS_SHA256: 552191b5754c49a5a20723276a6fc56541ea1922c4c50b7b669022333fc1b40f
-  PACKAGE: WiiSports-WiiPlay--QilinRecomp
-  TITLE: Wii Play
-  DISC: "the Europe/Australia release (disc R7PP01, revision 1), extracted into a folder with Dolphin (Properties, Filesystem, Extract Entire Disc)"
 
 # A newer push to a branch replaces the run before it; a tag's run (a release) is never cancelled.
 concurrency:
@@ -30,6 +27,14 @@ concurrency:
 
 jobs:
   package:
+    strategy:
+      fail-fast: false
+      matrix:
+        game:
+          - { name: wiisports, package: WiiSports--QilinRecomp, title: Wii Sports }
+          - { name: wiiplay, package: WiiPlay--QilinRecomp, title: Wii Play }
+          - { name: wiisportsresort, package: WiiSportsResort--QilinRecomp, title: Wii Sports Resort }
+    name: windows-${{ matrix.game.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -52,52 +57,68 @@ jobs:
           echo "LLVM_MINGW_CROSS=$PWD/cross/llvm-mingw-$LLVM_MINGW-ucrt-ubuntu-22.04-x86_64" >> "$GITHUB_ENV"
           echo "LLVM_MINGW_WINDOWS=$PWD/windows/llvm-mingw-$LLVM_MINGW-ucrt-x86_64" >> "$GITHUB_ENV"
       - name: Package
+        env:
+          GAME: ${{ matrix.game.name }}
+          PACKAGE: ${{ matrix.game.package }}
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"
+          # A tag's version must be CMakeLists.txt's; an untagged build's is git describe's (X.Y.Z-N-gHASH).
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"; tools/player-kit/check-tag.sh "$version"
           else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
-          tools/player-kit/package.sh "$version" "$PWD/$PACKAGE-$version-windows-x64.zip"
+          tools/player-kit/package.sh "$GAME" "$version" "$PWD/$PACKAGE-$version-windows-x64.zip"
       # The download as a player unzips it: one folder, the launcher, the kit,
       # and files.txt naming exactly what is there.
       - name: Check the zip
+        env:
+          GAME: ${{ matrix.game.name }}
+          PACKAGE: ${{ matrix.game.package }}
+          TITLE: ${{ matrix.game.title }}
         run: |
           set -eu
           zip="$PACKAGE-$VERSION-windows-x64.zip"
           mkdir -p "$RUNNER_TEMP/check" && unzip -q "$zip" -d "$RUNNER_TEMP/check"
           top="$RUNNER_TEMP/check/$PACKAGE"
-          for f in "Play $TITLE.exe" README.txt kit/qilin.exe kit/plan.tsv kit/lib/libwiiplay_kit.a kit/lib/icon.o \
+          for f in "Play $TITLE.exe" README.txt kit/qilin.exe kit/plan.tsv "kit/lib/lib${GAME}_kit.a" kit/lib/icon.o \
                    kit/include/qilin/rt/system.hpp kit/build-flags.txt kit/game.txt kit/files.txt kit/VERSION \
                    kit/toolchain/bin/x86_64-w64-mingw32-clang++.exe "LICENSES/$PACKAGE/LICENSE.txt" LICENSES/rhf-decomp/LICENSE.txt \
                    LICENSES/llvm-mingw/LLVM-LICENSE.TXT LICENSES/SDL3/LICENSE.txt; do
             [ -f "$top/$f" ] || { echo "missing: $f" >&2; exit 1; }
           done
-          tr -d '\r' < "$top/kit/game.txt" | grep -qx "release_asset_prefix=$PACKAGE-"
-          tr -d '\r' < "$top/kit/game.txt" | grep -qx 'release_tag_prefix=v'
+          tr -d '\r' < "$top/kit/VERSION" | grep -qx "$VERSION"
+          tr -d '\r' < "$top/kit/game.txt" > "$RUNNER_TEMP/game.txt"
+          grep -qx "game=$GAME" "$RUNNER_TEMP/game.txt"
+          grep -qx "title=$TITLE" "$RUNNER_TEMP/game.txt"
+          grep -qx "exe=$GAME.exe" "$RUNNER_TEMP/game.txt"
+          grep -qx "release_asset_prefix=$PACKAGE-" "$RUNNER_TEMP/game.txt"
+          grep -qx 'release_tag_prefix=v' "$RUNNER_TEMP/game.txt"
+          grep -qx 'input=folder' "$RUNNER_TEMP/game.txt"
+          grep -qx 'compiler=toolchain/bin/x86_64-w64-mingw32-clang++.exe' "$RUNNER_TEMP/game.txt"
           (cd "$top" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) > "$RUNNER_TEMP/present.txt"
           tr -d '\r' < "$top/kit/files.txt" | LC_ALL=C sort > "$RUNNER_TEMP/listed.txt"
           diff "$RUNNER_TEMP/listed.txt" "$RUNNER_TEMP/present.txt"
-          tr -d '\r' < "$top/kit/game.txt"
+          cat "$RUNNER_TEMP/game.txt"
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.PACKAGE }}-${{ env.VERSION }}-windows-x64
-          path: ${{ env.PACKAGE }}-${{ env.VERSION }}-windows-x64.zip
+          name: ${{ matrix.game.package }}-${{ env.VERSION }}-windows-x64
+          path: ${{ matrix.game.package }}-${{ env.VERSION }}-windows-x64.zip
           retention-days: 14
-      # The release may already be there (the Linux or macOS download's
-      # workflow made it), or be made by one of them at the same moment:
+      # The release (v<X.Y.Z>, one for the three games) may already be there
+      # (another download's job made it), or be made by one at the same moment:
       # upload if it exists, else create it, and once more after a pause if
       # that lost the race.
       - name: Attach to the release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          PACKAGE: ${{ matrix.game.package }}
         run: |
           zip="$PACKAGE-$VERSION-windows-x64.zip"
           attach() {
             if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
               gh release upload "$GITHUB_REF_NAME" "$zip" --clobber
             else
-              gh release create "$GITHUB_REF_NAME" "$zip" --title "Wii Play QilinRecomp $VERSION" \
-                --notes "To play on Windows: download $zip below, unzip it, open the folder and double-click Play $TITLE.exe. Choose your extracted disc's folder (or drag it onto the window); the first start builds the game from it in a few minutes. You need your own copy of the game, $DISC. Changes: CHANGELOG.md."
+              gh release create "$GITHUB_REF_NAME" "$zip" --title "Wii Sports, Wii Play and Wii Sports Resort QilinRecomp $VERSION" \
+                --notes "$(tools/player-kit/release-notes.sh "$VERSION")"
             fi
           }
           attach || { sleep 20; attach; }

@@ -1,17 +1,16 @@
 {
   "$schema": "https://recomp.fyi/schema/v1.json",
-  "game": "Wii Play",
-  "wikidata": "Q3180421",
+  "game": "Wii Sports",
+  "wikidata": "Q71936",
   "system": "Wii",
   "type": "recomp",
   "original": {
-    "region": "Europe, Australia",
+    "region": "USA",
     "revision": "1",
-    "serial": "R7PP01",
-    "sha1": "ffea228f09489636e1abdf2e2462c234783945a4"
+    "serial": "RSPE01"
   },
   "project": "WiiSports-WiiPlay--QilinRecomp",
-  "status": "released",
+  "status": "in-progress",
   "targets": [
     "Windows",
     "Linux",
@@ -32,16 +31,19 @@
   ],
   "launchers": [
     {
-      "path": "WiiSports-WiiPlay--QilinRecomp/kit/game.txt",
+      "path": "WiiSports--QilinRecomp/kit/game.txt",
       "in": "release",
       "format": "qilin-game.txt"
     }
   ],
   "help": [
-    "Raspberry Pi testing"
+    "Raspberry Pi testing",
+    "Wii Remote motion and pointer input"
   ],
   "tags": [
-    "in-progress"
+    "in-progress",
+    "wii",
+    "shared-runtime"
   ],
-  "notes": "The game runs and is playable, and has been play-tested by the maintainer. Bugs are still common, so feedback and bug reports are greatly appreciated. The Linux ARM64 download is for the Raspberry Pi. The Mac download can also build the game for an iPad (Play on iPad, with the player's own Apple ID; a controller is needed)."
+  "notes": "Wii Sports, Wii Play and Wii Sports Resort share one runtime in this repository, each with its own download. The analysis and the runtime are under way; the game does not start yet. The Wii Remote's motion and pointer, and Boxing's Nunchuk, are the inputs to map."
 }
