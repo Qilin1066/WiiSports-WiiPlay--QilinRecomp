@@ -21,7 +21,7 @@ here: the runtime catches those, as every mirror and register access traps
 during bring-up (docs/roadmap-and-design-targets.md).
 
 Usage:
-  hardware_access.py --qilin build/qilin --dol main.dol [--list]
+  hardware_access.py --qilin build/qilin --game sports|play|resort --dol main.dol [--list]
 """
 import argparse
 import collections
@@ -159,11 +159,12 @@ class Tracer:
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--qilin", required=True)
+    ap.add_argument("--game", required=True, choices=list(il.games.GAMES))
     ap.add_argument("--dol", required=True)
     ap.add_argument("--list", action="store_true", help="list every access found outside replaced code")
     args = ap.parse_args()
 
-    r = il.analyse(args.qilin, args.dol)
+    r = il.analyse(args.qilin, args.dol, args.game)
     insns, funcs, labels = r["insns"], r["funcs"], r["labels"]
     import struct
     r2, r13 = il.small_data_bases(insns, struct.unpack(">I", r["dol"].data[0xE0:0xE4])[0])
@@ -219,12 +220,12 @@ def main():
     for lib in seen:
         if not per_lib[lib]:
             continue
-        plan = il.PLAN.get(lib, ("?", ""))[0]
+        plan = il.LIBS.get(lib, ("?", ""))[0]
         cells = [f"{per_lib[lib][c]} ({len(funcs_lib[lib][c])})" if per_lib[lib][c] else "" for c in names]
         print(f"| {lib} | {plan} | " + " | ".join(cells) + " |")
     print()
     print("Cells: accesses (functions).")
-    outside = [f for f in found if il.PLAN.get(f[2], ("?",))[0] != "replace"]
+    outside = [f for f in found if il.LIBS.get(f[2], ("?",))[0] != "replace"]
     print(f"Accesses outside replaced libraries: {len(outside)} in {len({f[1] for f in outside})} functions")
     if args.list:
         for a, s, lib, cls, addr, text in outside:
