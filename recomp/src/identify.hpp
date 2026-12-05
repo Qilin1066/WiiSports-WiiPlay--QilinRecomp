@@ -33,7 +33,7 @@ struct Identity {
     std::string title, id, version, message;
 };
 
-// A disc header's first bytes (sys/boot.bin, disc/header.bin): "R7PP01", the
+// A disc header's first bytes (sys/boot.bin, disc/header.bin): "RHAE01", the
 // revision (byte 7), the game's name (from 0x20).
 struct DiscHeader {
     std::string id;
@@ -42,7 +42,7 @@ struct DiscHeader {
 };
 std::optional<DiscHeader> read_disc_header(const std::filesystem::path& file);
 
-// `want` is a known build's title ("Wii Play (Europe, Australia)"), or
+// `want` is a known build's title ("Wii Play (USA)"), or
 // empty for any; `builds` the builds this port knows (the tests give their own).
 Identity identify(const std::filesystem::path& input, std::string_view want, std::span<const KnownBuild> builds);
 inline Identity identify(const std::filesystem::path& input, std::string_view want) { return identify(input, want, known_builds()); }

@@ -12,11 +12,13 @@ namespace qilin {
 namespace {
 
 constexpr KnownBuild kKnownBuilds[] = {
-    // Europe/Australia, disc revision 1 (Redump: "Wii Play (Europe,
-    // Australia) (En,Fr,De,Es,It) (Rev 1)"). docs/dol-analysis.md has what
-    // was checked.
-    {"6ae3388ff644758f030bb28de28f898885dc7c2da76bff082faae9eb60e66137", "R7PP01", 1,
-     "Wii Play (Europe, Australia)"},
+    // The USA releases, disc revision 1 of each (Redump: "Wii Sports (USA)
+    // (Rev 1)", "Wii Play (USA) (Rev 1)", "Wii Sports Resort (USA) (Rev 1)").
+    // The titles are what the launcher's game.txt names; docs/dol-analysis.md
+    // has each build's layout.
+    {"dd68fe55d6c3d558ecb5a648457ca050dda9c1f6e403c02626017c729a575354", "RSPE01", 1, "Wii Sports (USA)"},
+    {"ef8a9e3069168ac2f6f664ab5258a320dd4b748ff46d0f6142435801c1d49447", "RHAE01", 1, "Wii Play (USA)"},
+    {"95d273a31ebe1ef50fd1a1b847f75082525db970195126305dc967c119d8890e", "RZTE01", 1, "Wii Sports Resort (USA)"},
 };
 
 constexpr size_t kHeaderSize = 0x100;

@@ -33,7 +33,7 @@ std::string shown(const fs::path& p) {
     return {text.begin(), text.end()};
 }
 
-// "Wii Play (Europe, Australia), disc R7PP01 revision 1"
+// "Wii Play (USA), disc RHAE01 revision 1"
 std::string describe(const KnownBuild& b) {
     return std::format("{}, disc {} revision {}", b.title, b.disc_id, b.revision);
 }

@@ -1,4 +1,4 @@
-// qilin: Wii Play (Wii) static recompiler (work in progress).
+// qilin: the static recompiler for Wii Sports, Wii Play and Wii Sports Resort (Wii).
 //
 //   qilin info    <main.dol> [--json out.json]   SHA-256, supported build, entry point, sections, BSS
 //   qilin insns   <main.dol> [-o out.txt]        every word of the text sections, decoded
