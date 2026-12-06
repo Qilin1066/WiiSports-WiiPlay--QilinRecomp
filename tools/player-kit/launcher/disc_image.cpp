@@ -87,6 +87,7 @@ std::vector<fs::path> install_places() {
 #else
     out.emplace_back("/usr/games");
     out.emplace_back("/usr/local/games");
+    from_env("HOME", {".local/bin"});  // a Dolphin built and installed for this user
 #endif
     return out;
 }
