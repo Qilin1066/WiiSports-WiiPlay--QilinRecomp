@@ -324,7 +324,7 @@ size_t walk_display_list(const uint8_t* d, size_t size, size_t stop) {
 }
 
 [[noreturn]] void bad_command(Cpu& c, const uint8_t* base, size_t used, size_t left, bool in_display_list) {
-    char where[160] = {};
+    char where[256] = {};
     if (in_display_list) {
         const size_t walked = walk_display_list(base, g_dl_size, used);
         std::snprintf(where, sizeof where, "at offset %zu of the display list at %08X (%u bytes; as its memory is now, its commands %s) ",
