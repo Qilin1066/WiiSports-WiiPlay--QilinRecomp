@@ -20,12 +20,14 @@ Play (RHAE01), Wii Sports Resort (RZTE01).
 Your games
 ----------
 A disc image is simplest: choose your .wbfs, .iso or .rvz file, and the
-launcher has your own Dolphin unpack it (a minute or two, once; the
-unpacked game goes in the launcher's data folder). It looks for Dolphin
-where it is usually installed; if it can't find it, it asks you to drag
-Dolphin's dolphin-tool, or the folder it is in, onto its window once, and
-remembers it. (Dolphin's Flatpak is found too.) Nothing is decrypted by
-this download itself: reading the disc is Dolphin's.
+launcher has your own Dolphin unpack it (a minute or two, once). The
+unpacked game goes in the launcher's data folder, or, if that drive is too
+full, in a "QilinRecomp discs" folder beside the image; it needs about as
+much free space as the image's size. It looks for Dolphin where it is
+usually installed; if it can't find it, it asks you to drag Dolphin's
+dolphin-tool, or the folder it is in, onto its window once, and remembers
+it. (Dolphin's Flatpak is found too.) Nothing is decrypted by this download
+itself: reading the disc is Dolphin's.
 
 Or extract the disc yourself: in Dolphin, right-click the game in the list,
 choose Properties, open the Filesystem tab, right-click the disc at the top

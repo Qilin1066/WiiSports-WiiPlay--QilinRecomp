@@ -780,6 +780,11 @@ int main(int argc, char** argv) {
         put(bad_image, "not a disc");
         const Prepared failed = prepare_input(ik, bad_image);
         CHECK(!failed.ok && failed.message.starts_with("Dolphin couldn't unpack bad.wbfs."));
+        // No room for it on either drive (the data folder's, the image's): said before Dolphin runs.
+        set_env("QILIN_FREE_SPACE_MB", "1");
+        const Prepared no_room = prepare_input(ik, short_image);
+        set_env("QILIN_FREE_SPACE_MB", nullptr);
+        CHECK(!no_room.ok && no_room.message.starts_with("Unpacking short.iso needs about 0.3 GB free on "));
         // A folder, or a kit without images: the path as it is.
         CHECK(prepare_input(ik, top).input == top && prepare_input(kit, image).input == image);
         forget_unpacked(changed.input);

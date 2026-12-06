@@ -121,6 +121,44 @@ void remove_quietly(const fs::path& p) {
     fs::remove_all(long_path(p), ec);
 }
 
+constexpr std::uint64_t kMB = std::uint64_t{1} << 20;
+
+// Free space where `p` is, in bytes ($QILIN_FREE_SPACE_MB in its place: the tests).
+std::uint64_t free_space(const fs::path& p) {
+    if (const std::string set = environment("QILIN_FREE_SPACE_MB"); !set.empty()) return std::stoull(set) * kMB;
+    std::error_code ec;
+    const fs::space_info s = fs::space(p, ec);
+    return ec ? 0 : s.available;
+}
+
+// What unpacking `image` needs free, with room to spare: a WBFS, CISO or
+// scrubbed image holds about what it unpacks to, a compressed one (RVZ,
+// WIA, GCZ) up to twice that, and a full ISO is its size at most.
+std::uint64_t space_needed(const fs::path& image) {
+    std::error_code ec;
+    const std::uint64_t size = fs::file_size(image, ec);
+    const std::string ext = lower(show(image.extension()));
+    const bool compressed = ext == ".rvz" || ext == ".wia" || ext == ".gcz";
+    return (compressed ? 2 * size : size) + 256 * kMB;
+}
+
+// "1.4 GB"
+std::string gigabytes(std::uint64_t bytes) {
+    constexpr std::uint64_t kTenth = 1024 * kMB / 10;
+    const std::uint64_t tenths = (bytes + kTenth / 2) / kTenth;  // to the nearest tenth
+    return std::to_string(tenths / 10) + "." + std::to_string(tenths % 10) + " GB";
+}
+
+// Where unpacked discs go: the data folder's discs, or (the data folder's
+// drive too full) a "QilinRecomp discs" folder beside the image, on its drive.
+std::vector<fs::path> disc_places(const Kit& kit, const fs::path& image) {
+    std::error_code ec;
+    std::vector<fs::path> out{kit.discs()};
+    const fs::path beside = fs::absolute(image, ec).parent_path() / "QilinRecomp discs";
+    if (!ec && beside != out.front()) out.push_back(beside);
+    return out;
+}
+
 }  // namespace
 
 bool is_disc_image(const Kit& kit, const fs::path& path) {
@@ -211,22 +249,43 @@ std::expected<void, std::string> check_unpacked(const fs::path& folder) {
 }
 
 std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const DolphinTool& dolphin, const fs::path& image) {
-    const fs::path discs = kit.discs();
     std::error_code ec;
-    fs::create_directories(long_path(discs), ec);
-    if (ec) return std::unexpected("Can't make the folder " + show(discs) + ": " + ec.message() + ".");
     const std::string from = signature(image);
+    const std::string name = show(image.filename());
+    const std::vector<fs::path> places = disc_places(kit, image);
 
     // Unpacked from this same file before, and still whole: used as it is.
-    for (auto it = fs::directory_iterator(discs, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
-        const fs::path marker = it->path();
-        if (marker.extension() != ".txt" || marker.stem().extension() != ".source") continue;
-        const fs::path folder = discs / marker.stem().stem();
-        if (const auto text = read_file(marker); text && *text == from && check_unpacked(folder)) return folder;
+    for (const fs::path& place : places)
+        for (auto it = fs::directory_iterator(place, ec = {}); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+            const fs::path marker = it->path();
+            if (marker.extension() != ".txt" || marker.stem().extension() != ".source") continue;
+            const fs::path folder = place / marker.stem().stem();
+            if (const auto text = read_file(marker); text && *text == from && check_unpacked(folder)) return folder;
+        }
+    ec.clear();
+
+    // Where there is room: DolphinTool says nothing when a write fails (a
+    // full drive leaves files empty and it still "finishes successfully").
+    const std::uint64_t need = space_needed(image);
+    fs::path discs;
+    for (const fs::path& place : places) {
+        fs::path probe = place;
+        while (!probe.empty() && !fs::exists(probe, ec) && probe.has_parent_path() && probe.parent_path() != probe) probe = probe.parent_path();
+        if (free_space(probe) >= need) {
+            discs = place;
+            break;
+        }
     }
+    if (discs.empty()) {
+        std::string where;
+        for (const fs::path& place : places) where += (where.empty() ? "" : " or ") + show(place.root_name().empty() ? place : place.root_name());
+        return std::unexpected("Unpacking " + name + " needs about " + gigabytes(need) + " free on " + where +
+                               ", and neither has that much. Make room and choose it again.");
+    }
+    fs::create_directories(long_path(discs), ec);
+    if (ec) return std::unexpected("Can't make the folder " + show(discs) + ": " + ec.message() + ".");
 
     const fs::path staging = discs / ".unpacking";
-    remove_quietly(staging);
     std::vector<std::string> args = dolphin.prefix;
     for (const char* a : {"extract", "-i"}) args.emplace_back(a);
     args.push_back(show(fs::absolute(image, ec)));
@@ -238,30 +297,32 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const Dol
         const std::string last = std::string(trim(tail(discs / "unpack.log", 3)));
         return last.empty() ? std::string() : " Dolphin said: " + last;
     };
-    const auto code = run(command);
-    if (!code) return std::unexpected("Can't start Dolphin's DolphinTool (" + show(dolphin.exe) + "): " + code.error() + ".");
-    const std::string name = show(image.filename());
-    if (*code != 0) {
-        remove_quietly(staging);
-        return std::unexpected("Dolphin couldn't unpack " + name + "." + said());
-    }
     const fs::path data = staging / "DATA";
-    if (!is_folder(data)) {
+    // Twice at most: a second go for whatever made the first come out incomplete.
+    for (int attempt = 1;; ++attempt) {
         remove_quietly(staging);
-        return std::unexpected(name + " has no game partition for Dolphin to unpack: is it a Wii disc?" + said());
-    }
-    if (const auto whole = check_unpacked(data); !whole) {
-        const auto space = fs::space(discs, ec);
+        const auto code = run(command);
+        if (!code) return std::unexpected("Can't start Dolphin's DolphinTool (" + show(dolphin.exe) + "): " + code.error() + ".");
+        if (*code != 0) {
+            remove_quietly(staging);
+            return std::unexpected("Dolphin couldn't unpack " + name + "." + said());
+        }
+        if (!is_folder(data)) {
+            remove_quietly(staging);
+            return std::unexpected(name + " has no game partition for Dolphin to unpack: is it a Wii disc?" + said());
+        }
+        const auto whole = check_unpacked(data);
+        if (whole) break;
+        const std::uint64_t left = free_space(discs);
         remove_quietly(staging);
-        // DolphinTool exits 0 when its writes or reads fail (they go only to
-        // Dolphin's log): some builds leave a WBFS's sys files empty.
-        if (!ec && space.available < (std::uint64_t{512} << 20))
-            return std::unexpected("Dolphin's unpacking of " + name + " is incomplete (" + whole.error() +
-                                   "): the drive is nearly full. Make room on it and try again.");
-        return std::unexpected("Your Dolphin's DolphinTool didn't unpack " + name + " correctly (" + whole.error() +
-                               "), though it said it had: some Dolphin builds can't extract every image. Update Dolphin, or "
-                               "extract the disc in Dolphin itself (right-click the game, Properties, Filesystem tab, right-click "
-                               "the disc, Extract Entire Disc) and choose that folder with \"Choose an extracted disc's folder\".");
+        if (left < 256 * kMB)
+            return std::unexpected("The drive ran out of space while Dolphin unpacked " + name + " into " + show(discs) + " (" + whole.error() +
+                                   "). It needs about " + gigabytes(need) + " free: make room and choose it again.");
+        if (attempt == 2)
+            return std::unexpected("Your Dolphin's DolphinTool didn't unpack " + name + " correctly (" + whole.error() +
+                                   "), twice, though it said it had. Extract the disc in Dolphin itself (right-click the game, "
+                                   "Properties, Filesystem tab, right-click the disc, Extract Entire Disc) and choose that folder with "
+                                   "\"Choose an extracted disc's folder\".");
     }
     const auto id = disc_id(data);
     if (!id) {
