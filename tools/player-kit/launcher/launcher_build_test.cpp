@@ -773,7 +773,8 @@ int main(int argc, char** argv) {
         const fs::path short_image = top / "short.iso";
         put(short_image, "short");
         const Prepared incomplete = prepare_input(ik, short_image);
-        CHECK(!incomplete.ok && incomplete.input.empty() && incomplete.message.find("incomplete") != std::string::npos);
+        CHECK(!incomplete.ok && incomplete.input.empty() && incomplete.message.starts_with("Your Dolphin's DolphinTool didn't unpack short.iso correctly (it has 1 of the disc's 2 files") &&
+              incomplete.message.find("Extract Entire Disc") != std::string::npos);
         CHECK(!fs::exists(ik.discs() / ".unpacking", ec) && fs::exists(first.input / "sys" / "main.dol", ec));
         const fs::path bad_image = top / "bad.wbfs";
         put(bad_image, "not a disc");

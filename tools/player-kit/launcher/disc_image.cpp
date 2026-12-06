@@ -178,10 +178,12 @@ std::expected<void, std::string> remember_dolphin_tool(const Kit& kit, const Dol
 }
 
 std::expected<void, std::string> check_unpacked(const fs::path& folder) {
-    if (!is_file(folder / "sys" / "main.dol")) return std::unexpected("it has no sys/main.dol");
+    std::error_code size_ec;
+    if (!is_file(folder / "sys" / "main.dol")) return std::unexpected("there is no sys/main.dol");
+    if (fs::file_size(folder / "sys" / "main.dol", size_ec) == 0) return std::unexpected("sys/main.dol is empty");
     std::ifstream in(long_path(folder / "sys" / "fst.bin"), std::ios::binary);
     const std::vector<unsigned char> fst{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-    if (fst.size() < 12) return std::unexpected("it has no sys/fst.bin");
+    if (fst.size() < 12) return std::unexpected("sys/fst.bin is missing or empty");
     // 12-byte entries: the first, the root, says how many; a file's is type
     // 0 and its size the third word.
     const std::uint32_t entries = big_endian(&fst[8]);
@@ -251,9 +253,15 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const Dol
     if (const auto whole = check_unpacked(data); !whole) {
         const auto space = fs::space(discs, ec);
         remove_quietly(staging);
-        std::string why = "Dolphin's unpacking of " + name + " is incomplete: " + whole.error() + ".";
-        if (!ec && space.available < (std::uint64_t{512} << 20)) why += " The drive is nearly full: make room on it and try again.";
-        return std::unexpected(why + said());
+        // DolphinTool exits 0 when its writes or reads fail (they go only to
+        // Dolphin's log): some builds leave a WBFS's sys files empty.
+        if (!ec && space.available < (std::uint64_t{512} << 20))
+            return std::unexpected("Dolphin's unpacking of " + name + " is incomplete (" + whole.error() +
+                                   "): the drive is nearly full. Make room on it and try again.");
+        return std::unexpected("Your Dolphin's DolphinTool didn't unpack " + name + " correctly (" + whole.error() +
+                               "), though it said it had: some Dolphin builds can't extract every image. Update Dolphin, or "
+                               "extract the disc in Dolphin itself (right-click the game, Properties, Filesystem tab, right-click "
+                               "the disc, Extract Entire Disc) and choose that folder with \"Choose an extracted disc's folder\".");
     }
     const auto id = disc_id(data);
     if (!id) {
