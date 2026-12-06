@@ -45,6 +45,63 @@ bool reaches(qilin::host::Display& d, uint32_t want) {
     }
     return false;
 }
+
+void wii_remote(qilin::host::Display& display, bool motion_plus) {
+    SDL_VirtualJoystickTouchpadDesc touchpad{4, {}};
+    SDL_VirtualJoystickSensorDesc sensors[] = {{SDL_SENSOR_ACCEL, 100}, {SDL_SENSOR_ACCEL_L, 100}, {SDL_SENSOR_GYRO, 100}};
+    SDL_VirtualJoystickDesc desc;
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+    desc.nbuttons = 26;
+    desc.vendor_id = 0x057e;
+    desc.product_id = 0x0306;
+    desc.name = "Wii Remote input fixture";
+    desc.ntouchpads = 1;
+    desc.touchpads = &touchpad;
+    desc.nsensors = motion_plus ? 3 : 2;
+    desc.sensors = sensors;
+    desc.SetSensorsEnabled = [](void*, bool) { return true; };
+    const auto id = SDL_AttachVirtualJoystick(&desc);
+    SDL_Joystick* joystick = SDL_OpenJoystick(id);
+    check(id && joystick, "a native Wii input fixture attaches");
+    if (!joystick) return;
+    display.poll();
+    SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_MISC1, true);  // physical A
+    SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, true);  // C
+    SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 32767);  // Z
+    SDL_SetJoystickVirtualTouchpad(joystick, 0, 0, true, 308.0f / 1023, 598.0f / 767, 1);
+    const float accel[] = {0, SDL_STANDARD_GRAVITY, 0}, gyro[] = {0.2f, 0.4f, 0.6f};
+    for (int i = 0; i < 5; ++i) {
+        SDL_SendJoystickVirtualSensorData(joystick, SDL_SENSOR_ACCEL, SDL_GetTicksNS(), accel, 3);
+        SDL_SendJoystickVirtualSensorData(joystick, SDL_SENSOR_ACCEL_L, SDL_GetTicksNS(), accel, 3);
+        if (motion_plus) SDL_SendJoystickVirtualSensorData(joystick, SDL_SENSOR_GYRO, SDL_GetTicksNS(), gyro, 3);
+        display.poll();
+        SDL_Delay(5);
+    }
+    const auto remote = display.wii_remote(-1);
+    check(remote.present && remote.nunchuk && remote.motion_plus == motion_plus, "physical attachment and MotionPlus capabilities are detected");
+    check(remote.buttons == (0x0800 | 0x4000 | 0x2000), "physical A, C and Z retain their Wii button meanings");
+    check(remote.dots[0].size && remote.dots[0].x == 308 && remote.dots[0].y == 598, "IR camera coordinates survive SDL transport");
+    const auto readings = display.take_motion(-1);
+    check(!readings.empty() && readings.back().accel[1] == SDL_STANDARD_GRAVITY, "native acceleration arrives with or without MotionPlus");
+    check(!motion_plus || (!readings.empty() && readings.back().gyro[2] == 0.6f), "native MotionPlus readings arrive");
+    if (motion_plus) {
+        SDL_MinimizeWindow(static_cast<SDL_Window*>(display.sdl_window()));
+        SDL_SyncWindow(static_cast<SDL_Window*>(display.sdl_window()));
+        display.poll();
+        const auto released = display.wii_remote(-1);
+        check(!display.focused() && released.buttons == 0 && released.stick_x == 0 &&
+                  released.stick_y == 0 && released.dots[0].size == 0,
+              "losing focus releases physical buttons, stick and camera input");
+        check(released.present && released.nunchuk && released.motion_plus,
+              "losing focus preserves physical attachment capabilities");
+    }
+    SDL_CloseJoystick(joystick);
+    SDL_DetachVirtualJoystick(id);
+    display.poll();
+    check(!display.wii_remote(-1).present, "a disconnected real remote disappears from native input");
+}
 }  // namespace
 
 int main() {
@@ -68,6 +125,16 @@ int main() {
     qilin::host::Display::Options o;
     o.width = 320, o.height = 180;
     qilin::host::Display d(o);  // SDL_Init again: counted, harmless
+    SDL_RaiseWindow(static_cast<SDL_Window*>(d.sdl_window()));
+    const int focus_steps = std::getenv("QILIN_TEST_WAIT_FOCUS") ? 6000 : 100;
+    for (int i = 0; i < focus_steps && !d.focused(); ++i) {
+        d.poll();
+        SDL_Delay(10);
+    }
+    if (!d.focused()) {
+        std::puts("padtest: the test window cannot receive focus here: skipped");
+        return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;
+    }
 
     namespace h = qilin::host;
     check(reaches(d, 0), "connected before the window: nothing held");
@@ -118,6 +185,9 @@ int main() {
     check(reaches(d, 0), "hysteresis releases at centre");
     SDL_CloseJoystick(j); SDL_DetachVirtualJoystick(returned);
     SDL_CloseJoystick(j2); SDL_DetachVirtualJoystick(second);
+    d.poll();
+    wii_remote(d, false);
+    wii_remote(d, true);
 
     std::printf("padtest: %s\n", g_failures ? "FAILED" : "passed");
     return g_failures ? 1 : 0;

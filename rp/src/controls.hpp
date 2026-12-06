@@ -61,9 +61,7 @@ private:
         float wheel_twist = 0;
         bool sideways = false;
         uint32_t held_before = 0;     // the controls held at the last update
-        float stick_mag = 0;          // the right stick's last length, and when it last rested
-        double rest_time = 0;
-        bool flicking = false;        // a flick under way: the stick moves no pointer until it rests
+        uint32_t recentre_seq = 0;
         motion::GestureCommand wind[2];
         // Wii Sports Golf's swing under way: since the key went down, until A is let go, the last update
         // without the key.
@@ -87,7 +85,6 @@ private:
     bool charge_ = false;  // Wii Play's Charge! under way (held sideways)
     int scene_ = -1;       // the game's scene at the last update (logged as it changes)
     std::array<Player, 4> players_;
-    double last_seconds_ = -1;
 
     uint32_t controls_held(const std::vector<Input>* b, uint32_t pad_buttons, const qilin::host::Display* display, bool keys) const;
 };

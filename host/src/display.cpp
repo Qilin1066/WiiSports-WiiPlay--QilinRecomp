@@ -168,6 +168,8 @@ struct Display::Impl {
         PadState state;
         std::vector<MotionReading> motion;  // since the last take_motion (the newest kept: a second's worth)
         MotionReading pending;              // gathering: accelerometer and gyroscope come as separate events
+        WiiRemoteState wii;
+        bool gyro = false;
         bool rumbling = false;
         bool pressed = false;  // a button seen since it was opened (said once; it has joined)
     };
@@ -189,8 +191,16 @@ struct Display::Impl {
         }
         char guid[33]{};
         SDL_GUIDToString(SDL_GetGamepadGUIDForID(id), guid, sizeof guid);
+        const bool native_wii = SDL_GetGamepadVendor(pad) == 0x057e &&
+                                (SDL_GetGamepadProduct(pad) == 0x0306 || SDL_GetGamepadProduct(pad) == 0x0330) &&
+                                SDL_GetNumGamepadTouchpads(pad) > 0;
         const char* identity = SDL_GetGamepadSerial(pad);
-        std::string key = std::string(guid) + ":s:";
+        // SDL's Wii GUID changes with the extension. Its Bluetooth identity stays the same.
+        std::string key = native_wii ? "wii:s:" : std::string(guid) + ":s:";
+        if (native_wii && (!identity || !*identity)) {
+            identity = SDL_GetGamepadPath(pad);
+            key = "wii:p:";
+        }
         if (!identity || !*identity) { identity = SDL_GetGamepadName(pad); key = std::string(guid) + ":n:"; }
         // Hex keeps serials/paths safe in the ini format, including #, commas and spaces.
         constexpr char hex[] = "0123456789abcdef";
@@ -206,8 +216,14 @@ struct Display::Impl {
         entry.pad = pad; entry.id = id; entry.key = key;
         // Motion sensors (a DualSense or DualShock 4, a Switch Pro Controller, Joy-Cons, the
         // iPad's game controllers that have them): on, for the Wii Remote's motion.
-        entry.state.motion = SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL) && SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) &&
-                             SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_ACCEL, true) && SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true);
+        entry.wii.present = native_wii;
+        entry.gyro = SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO);
+        entry.state.motion = SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL) && (entry.wii.present || entry.gyro) &&
+                             SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_ACCEL, true);
+        if (entry.gyro) entry.state.motion &= SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true);
+        entry.wii.motion_plus = entry.gyro;
+        entry.wii.nunchuk = entry.wii.present && SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL_L);
+        if (entry.wii.nunchuk) SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_ACCEL_L, true);
         if (entry.state.motion) say("controllers: its motion sensors are on");
         pads.push_back(std::move(entry));
         const char* name = SDL_GetGamepadName(pad);
@@ -566,6 +582,7 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         // Controllers work whichever window has the focus (the game is often
         // started from a console, which may keep it).
         SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+        SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_WII, "1");
         SDL_SetHint(SDL_HINT_APP_NAME, app_title());  // what the system's sound mixer and the like call it
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) die("SDL can't start: %s", SDL_GetError());
         d.log_input = std::getenv("RP_INPUT_LOG") != nullptr;
@@ -708,8 +725,10 @@ bool Display::poll() {
                 if (pad.id != e.gsensor.which) continue;
                 MotionReading& r = pad.pending;
                 if (e.gsensor.sensor == SDL_SENSOR_ACCEL) std::copy(e.gsensor.data, e.gsensor.data + 3, r.accel);
-                if (e.gsensor.sensor == SDL_SENSOR_GYRO) {  // (a reading is whole with its gyroscope's part)
-                    std::copy(e.gsensor.data, e.gsensor.data + 3, r.gyro);
+                if (e.gsensor.sensor == SDL_SENSOR_ACCEL_L)
+                    std::copy(e.gsensor.data, e.gsensor.data + 3, pad.wii.nunchuk_accel);
+                if (e.gsensor.sensor == SDL_SENSOR_GYRO || (e.gsensor.sensor == SDL_SENSOR_ACCEL && !pad.gyro)) {
+                    if (e.gsensor.sensor == SDL_SENSOR_GYRO) std::copy(e.gsensor.data, e.gsensor.data + 3, r.gyro);
                     r.ns = e.gsensor.sensor_timestamp;
                     if (pad.motion.size() >= 1000) pad.motion.erase(pad.motion.begin());
                     pad.motion.push_back(r);
@@ -732,6 +751,9 @@ bool Display::poll() {
             pad.buttons = pad.analog_held = 0; pad.stick_x = pad.stick_y = 0;
             pad.state = PadState{.motion = pad.state.motion};
             pad.motion.clear();
+            pad.wii.buttons = 0;
+            pad.wii.stick_x = pad.wii.stick_y = 0;
+            pad.wii.dots = {};
         }
         d.wheel = 0;
         rumble(false);
@@ -782,10 +804,48 @@ bool Display::poll() {
         pad.buttons = held;
         pad.state.buttons = held;
         pad.state.right_x = pad.stick_x, pad.state.right_y = pad.stick_y;
+        if (pad.wii.present) {
+            SDL_Joystick* joystick = SDL_GetGamepadJoystick(p);
+            // SDL's Wii HID driver exposes the remote's own buttons after the Classic Controller's.
+            static constexpr uint16_t remote_buttons[] = {0x0800, 0x0400, 0x0200, 0x0100, 0x0010, 0x1000,
+                                                          0x8000, 0x0008, 0x0004, 0x0001, 0x0002};
+            pad.wii.buttons = 0;
+            for (unsigned k = 0; k < std::size(remote_buttons); ++k)
+                if (SDL_GetJoystickButton(joystick, int(SDL_GAMEPAD_BUTTON_MISC1) + int(k))) pad.wii.buttons |= remote_buttons[k];
+            if (pad.wii.nunchuk) {
+                if (SDL_GetJoystickButton(joystick, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)) pad.wii.buttons |= 0x4000;
+                if (SDL_GetJoystickAxis(joystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 0) pad.wii.buttons |= 0x2000;
+            }
+            pad.wii.stick_x = pointer_axis(SDL_GetJoystickAxis(joystick, SDL_GAMEPAD_AXIS_LEFTX), d.pointer_deadzone);
+            pad.wii.stick_y = -pointer_axis(SDL_GetJoystickAxis(joystick, SDL_GAMEPAD_AXIS_LEFTY), d.pointer_deadzone);
+            for (int finger = 0; finger < 4; ++finger) {
+                bool down = false;
+                float tx = 0, ty = 0, pressure = 0;
+                WiiRemoteState::Dot& dot = pad.wii.dots[size_t(finger)];
+                dot = {};
+                if (SDL_GetGamepadTouchpadFinger(p, 0, finger, &down, &tx, &ty, &pressure) && down) {
+                    dot.x = uint16_t(std::lround(tx * 1023));
+                    dot.y = uint16_t(std::lround(ty * 767));
+                    dot.size = 1;
+                }
+            }
+            static constexpr uint32_t navigation[] = {kPadA, kPadB, kPadX, kPadY, kPadStart, kPadBack, kPadGuide,
+                                                       kPadUp, kPadDown, kPadLeft, kPadRight};
+            held = 0;
+            for (unsigned k = 0; k < std::size(remote_buttons); ++k)
+                if (pad.wii.buttons & remote_buttons[k]) held |= navigation[k];
+            if (pad.wii.buttons & 0x4000) held |= kPadLB;
+            if (pad.wii.buttons & 0x2000) held |= kPadLT;
+            pad.buttons = pad.state.buttons = held;
+            pad.state.stick_buttons = 0;
+        }
         b |= held;
-        if (!pad.pressed && held) {
+        if (!pad.pressed && (held || pad.wii.buttons)) {
             pad.pressed = true;
-            if (std::find(d.joined.begin(), d.joined.end(), pad.key) == d.joined.end()) d.joined.push_back(pad.key);
+            if (std::find(d.joined.begin(), d.joined.end(), pad.key) == d.joined.end()) {
+                d.joined.push_back(pad.key);
+                SDL_SetGamepadPlayerIndex(p, int(d.joined.size() - 1));
+            }
             say("controllers: \"%s\" works (buttons 0x%x)", SDL_GetGamepadName(p) ? SDL_GetGamepadName(p) : "the controller", held);
         }
     }
@@ -869,12 +929,24 @@ std::vector<MotionReading> Display::take_motion(int place) {
     Impl::Pad* p = place >= 0 ? impl_->pad_at(place) : nullptr;
     if (place < 0)
         for (Impl::Pad& pad : impl_->pads)
+            if (pad.wii.present) { p = &pad; break; }
+    if (place < 0 && !p)
+        for (Impl::Pad& pad : impl_->pads)
             if (pad.state.motion) { p = &pad; break; }
     std::vector<MotionReading> out;
     if (p) out.swap(p->motion);
     // (The others' are dropped: only one player reads each controller.)
     if (place < 0) for (Impl::Pad& pad : impl_->pads) pad.motion.clear();
     return out;
+}
+WiiRemoteState Display::wii_remote(int place) const {
+    if (place >= 0) {
+        const Impl::Pad* p = impl_->pad_at(place);
+        return p ? p->wii : WiiRemoteState{};
+    }
+    for (const Impl::Pad& p : impl_->pads)
+        if (p.wii.present) return p.wii;
+    return {};
 }
 float Display::take_wheel() {
     const float w = impl_->wheel;

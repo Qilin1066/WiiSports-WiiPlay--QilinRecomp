@@ -45,7 +45,7 @@ What the runtime offers, for every game in the project:
 
 **Play**
 
-- **Controls:** the Wii Remote's pointer and motion (and the Nunchuk, and for Wii Sports Resort the MotionPlus gyroscope) from a mouse, a keyboard and any gamepad, including its motion sensors where it has them, or a real Wii Remote. Every input is rebound by pressing it in the settings menu.
+- **Controls:** the Wii Remote's pointer and motion (and the Nunchuk, and for Wii Sports Resort the MotionPlus gyroscope) from a mouse, a keyboard and any gamepad, including its motion sensors where it has them, or a real Wii Remote. Virtual inputs are rebound by pressing them in the settings menu.
 - **Players:** two or more, as the game allows, each on a controller of their own.
 - **Sound device:** the output chosen in the menu.
 - **Save protection:** up to five earlier copies of each changed save, restored from the menu.
@@ -53,6 +53,10 @@ What the runtime offers, for every game in the project:
 - **Platforms:** Windows, Linux on x86-64 and ARM64, macOS on Apple silicon and Intel, and iPad through the Mac download.
 
 ## Playing
+
+On a gamepad, the right stick turns the virtual Wii Remote and supplies its MotionPlus gyro. The left stick controls the Nunchuk. The Recentre binding resets the remote's direction and can be assigned to a controller button in F1. The Nunchuk checkbox plugs or unplugs the virtual attachment when the menu closes.
+
+For a real Wii Remote on desktop, connect it through the operating system's Bluetooth settings, then press a button to join. F1 shows the controller and whether MotionPlus is detected. Pointing uses a powered sensor bar. Wii Sports Resort requires MotionPlus or a Wii Remote Plus. The remote's own buttons, infrared dots, motion and physical Nunchuk feed the game directly, and rumble goes back to the remote.
 
 ### The downloads
 

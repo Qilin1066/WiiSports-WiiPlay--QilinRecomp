@@ -194,8 +194,15 @@ void Controls::release_all(host::Display* display) {
         for (RemoteInput& r : g_remote_input) {
             const bool was = r.present;
             const uint32_t seq[2] = {r.strike_seq[0], r.strike_seq[1]};
+            const uint32_t recentre = r.recentre_seq;
+            const bool nunchuk = r.nunchuk;
+            const bool native = r.native, motion_plus = r.motion_plus;
             r = RemoteInput{};
             r.present = was;
+            r.nunchuk = nunchuk;
+            r.native = native;
+            r.motion_plus = motion_plus;
+            r.recentre_seq = recentre;
             r.strike_seq[0] = seq[0], r.strike_seq[1] = seq[1];
         }
     }
@@ -230,8 +237,6 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
     charge_ = charge;
 
     const double now = host_seconds();
-    const float dt = last_seconds_ < 0 ? 0.0f : static_cast<float>(std::clamp(now - last_seconds_, 0.0, 0.05));
-    last_seconds_ = now;
     const bool nunchuk = s.nunchuk == 1 || (s.nunchuk == 0 && (&game() == &games::wii_sports ? sports_nunchuk() : &game() != &games::wii_play));
     const uint32_t all = display ? display->buttons() : 0;
     const uint32_t mouse = all & (host::kPadClick | host::kPadMouseRight | host::kPadMouseMiddle);
@@ -248,10 +253,13 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         const int at = place[i];
         const bool keyboard = i == 0;  // the keyboard and mouse are player one's
         host::PadState ps = display && at != -2 ? display->pad_state(at) : host::PadState{};
+        const host::WiiRemoteState wii = display && at != -2 ? display->wii_remote(at) : host::WiiRemoteState{};
         r.present = i == 0 || (i == 1 && scripted_second_) || (display && at >= 0 && display->pad_connected(at));
         if (!r.present) continue;
-        r.nunchuk = nunchuk;
-        uint32_t pad = ps.buttons;
+        r.native = wii.present;
+        r.motion_plus = wii.motion_plus;
+        r.nunchuk = wii.present ? wii.nunchuk : nunchuk;
+        uint32_t pad = wii.present ? 0 : ps.buttons;
         // (The left stick is the Nunchuk's; with none, held sideways, it turns and tilts the remote.)
         const bool stick_holds = !nunchuk && pl.sideways;
         if (nunchuk || stick_holds) pad &= ~ps.stick_buttons;
@@ -262,6 +270,7 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         if (keyboard) pad |= mouse;
         uint32_t held = controls_held(bindings_, pad, display, keyboard) | scripted;
         any_held |= held;
+        any_held |= wii.buttons;
         if (wait_release_) held = 0;
         const uint32_t pressed = held & ~pl.held_before;  // (pressed since the last update)
 
@@ -290,8 +299,19 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         if (on(kCtlHome)) b |= kHome;
         r.buttons = b;
         r.c = on(kCtlC), r.z = on(kCtlZ);
+        if (wii.present) {
+            const uint16_t buttons = wait_release_ ? 0 : wii.buttons;
+            r.buttons |= buttons & ~0x6000u;
+            r.c |= (buttons & 0x4000) != 0;
+            r.z |= (buttons & 0x2000) != 0;
+            for (size_t dot = 0; dot < r.dots.size(); ++dot)
+                r.dots[dot] = {wii.dots[dot].x, wii.dots[dot].y, uint8_t(wii.dots[dot].size)};
+            r.nunchuk_force = {wii.nunchuk_accel[0] / motion::kGravity, -wii.nunchuk_accel[2] / motion::kGravity,
+                               wii.nunchuk_accel[1] / motion::kGravity};
+        }
         // The Nunchuk's stick: the left stick, or its keys.
         float sx = nunchuk ? ps.left_x : 0, sy = nunchuk ? ps.left_y : 0;
+        if (wii.present) sx = wii.stick_x, sy = wii.stick_y;
         if (on(kCtlStickLeft)) sx = -1;
         if (on(kCtlStickRight)) sx = 1;
         if (on(kCtlStickUp)) sy = 1;
@@ -303,12 +323,13 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         // A motion controller: its sensors are the remote's (turned into the remote's axes as it's held:
         // pointing ahead, or sideways), and its turning points.
         pl.real = false;
-        if (s.motion_controls && ps.motion && display && at != -2) {
+        if ((s.motion_controls || wii.present) && ps.motion && display && at != -2 &&
+            (!display->sdl_window() || display->focused())) {
             pl.real = true;
             for (const host::MotionReading& m : display->take_motion(at)) {
                 const motion::Vec3 a{m.accel[0], m.accel[1], m.accel[2]}, g{m.gyro[0], m.gyro[1], m.gyro[2]};
                 const auto remote = [&](motion::Vec3 v) {
-                    return pl.sideways ? motion::Vec3{-v.z, -v.x, v.y} : motion::Vec3{v.x, -v.z, v.y};
+                    return pl.sideways && !wii.present ? motion::Vec3{-v.z, -v.x, v.y} : motion::Vec3{v.x, -v.z, v.y};
                 };
                 const double step = pl.real_ns ? std::clamp((m.ns - pl.real_ns) * 1e-9, 0.0, 0.05) : 0.0;
                 pl.real_ns = m.ns;
@@ -333,27 +354,18 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         }
         r.real = pl.real;
 
-        // The pointer: the mouse where it moves, the right stick at a screen's width a second.
+        // The mouse aims directly. The right stick turns the virtual remote at up to 180 degrees/s.
         if (keyboard && mouse_moved) pl.point_x = mx, pl.point_y = my;
         if (i < 2)
             for (const Point& p : points_[i])
                 if (seconds >= p.at && seconds < p.at + 0.2) pl.point_x = p.x, pl.point_y = p.y;
-        // A quick flick of the right stick (from rest to the edge within a tenth of a second) swings that way.
-        const float mag = std::sqrt(ps.right_x * ps.right_x + ps.right_y * ps.right_y);
-        if (mag < 0.25f) {
-            pl.rest_time = now;
-            pl.flicking = false;
-        } else if (!pl.flicking && mag > 0.9f && now - pl.rest_time < 0.1 && !wait_release_) {
-            pl.flicking = true;
-            ++pl.strike_seq[0];
-            pl.strike[0] = {motion::Gesture::swing, ps.right_x / mag, ps.right_y / mag,
-                            std::clamp(1.0 - (now - pl.rest_time - 0.03) / 0.07, 0.3, 1.0)};
+        if (!pl.real && !wait_release_) r.turn = {ps.right_y * motion::kPi, 0, -ps.right_x * motion::kPi};
+        if (pressed & bit(kCtlRecentre)) {
+            pl.point_x = pl.point_y = 0;
+            pl.wheel_twist = 0;
+            ++pl.recentre_seq;
         }
-        if (!pl.flicking) {
-            pl.point_x = std::clamp(pl.point_x + ps.right_x * dt * 2.0f, -1.2f, 1.2f);
-            pl.point_y = std::clamp(pl.point_y + ps.right_y * dt * 2.0f, -1.2f, 1.2f);
-        }
-        if (pressed & bit(kCtlRecentre)) pl.point_x = pl.point_y = 0, pl.wheel_twist = 0;
+        r.recentre_seq = pl.recentre_seq;
         r.point_x = pl.point_x, r.point_y = pl.point_y;
         r.pointer_on = (!display || !display->sdl_window() || display->focused()) && std::fabs(pl.point_x) <= 1.1f && std::fabs(pl.point_y) <= 1.1f;
 

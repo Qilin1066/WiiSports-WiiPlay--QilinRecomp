@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "game.hpp"
+#include "input.hpp"
 #include "interp.hpp"
 #include "mii_editor.hpp"
 #include "os.hpp"
@@ -569,10 +570,20 @@ void Menu::controls_page() {
     else if (s_.second_player == 2)
         ImGui::TextDisabled("Player one: the keyboard and mouse. Players two to four: the controllers, in the order each has a "
                             "button pressed (%d so far).", std::min(display_.joined_pads(), 3));
-    static const char* const kNunchuk[] = {"As the game is played (Wii Sports, Resort: yes; Wii Play: no)", "Always", "Never"};
-    int nunchuk = static_cast<int>(std::min(s_.nunchuk, 2u));
-    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 22);
-    if (ImGui::Combo("Nunchuk", &nunchuk, kNunchuk, 3)) s_.nunchuk = static_cast<unsigned>(nunchuk);
+    bool nunchuk = s_.nunchuk == 1;
+    if (s_.nunchuk == 0) {
+        std::lock_guard lock(g_input_lock);
+        nunchuk = g_remote_input[0].nunchuk;
+    }
+    const auto real_remote = display_.wii_remote(-1);
+    if (real_remote.present) nunchuk = real_remote.nunchuk;
+    ImGui::BeginDisabled(real_remote.present);
+    if (ImGui::Checkbox("Nunchuk connected", &nunchuk)) s_.nunchuk = nunchuk ? 1u : 2u;
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Plug or unplug the virtual Nunchuk when the menu closes.");
+    if (real_remote.present)
+        ImGui::TextDisabled("Real Wii Remote connected. Its physical Nunchuk is used automatically. MotionPlus %s.",
+                            real_remote.motion_plus ? "detected" : "not detected");
     ImGui::Checkbox("Motion controls", &s_.motion_controls);
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("A controller with motion sensors (DualSense, DualShock 4, Switch Pro, Joy-Con) is the Wii Remote's "
@@ -634,7 +645,8 @@ void Menu::controls_page() {
         controls_changed_ = true;
         note_.clear();
     }
-    ImGui::TextDisabled("The pointer follows the mouse and the right stick; a quick flick of the right stick swings that way. "
+    ImGui::TextDisabled("The right stick turns the Wii Remote (MotionPlus gyro); the left stick is the Nunchuk's. "
+                        "The mouse aims directly. Recentre resets the remote's direction. "
                         "Swings and thrusts draw back while held and strike when let go. The mouse wheel twists. "
                         "An input on one control moves there from another.");
 #if defined(QILIN_IOS)

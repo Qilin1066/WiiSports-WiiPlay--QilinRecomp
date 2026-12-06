@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <array>
 
 namespace qilin::host {
 
@@ -33,6 +34,16 @@ struct PadState {
 struct MotionReading {
     uint64_t ns = 0;  // when, by SDL's sensor clock
     float accel[3] = {0, 0, 0}, gyro[3] = {0, 0, 0};
+};
+
+// A physical Wii Remote, including the camera data that ordinary gamepad axes cannot carry.
+struct WiiRemoteState {
+    bool present = false, nunchuk = false, motion_plus = false;
+    uint16_t buttons = 0;  // WPAD core button bits, plus C and Z
+    float stick_x = 0, stick_y = 0;
+    struct Dot { uint16_t x = 0, y = 0, size = 0; };
+    std::array<Dot, 4> dots{};
+    float nunchuk_accel[3] = {0, 9.80665f, 0};  // SDL's axes, m/s^2
 };
 
 }  // namespace qilin::host

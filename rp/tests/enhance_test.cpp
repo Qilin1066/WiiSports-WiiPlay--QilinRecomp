@@ -362,6 +362,26 @@ void test_hud() {
                   g.ortho(0, 640, 0, 480);
               },
               {{0, kLeave, "a camera into a corner"}}, 1);
+        scene("a perspective screen effect", hud::Place::edges, w,
+              [](Gx& g) {
+                  g.perspective();
+                  g.BP(0x40, 0);  // screen overlay, no depth test or writes
+                  g.quad(-1, -1, 1, 1, -1);
+              },
+              {{0, kLeave, "a full-screen effect"}}, 1);
+        scene("a depth-tested perspective screen effect", hud::Place::edges, w,
+              [](Gx& g) {
+                  g.perspective();
+                  g.BP(0x40, 1u | (3u << 1));  // Skydiving's effect tests depth without writing it
+                  g.quad(-1, -1, 1, 1, -1);
+              },
+              {{0, kLeave, "a full-screen depth-tested effect"}}, 1);
+        scene("a depth-writing perspective surface", hud::Place::edges, w,
+              [](Gx& g) {
+                  g.perspective();
+                  g.quad(-1, -1, 1, 1, -1);
+              },
+              {{0, 320, "a full-screen world surface"}}, 1);
     }
 
     // A frame with no scene (a menu: flat drawing, or 3D only in a corner) is shown at the

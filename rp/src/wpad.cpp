@@ -79,12 +79,15 @@ struct Channel {
     bool speaker = false;
     uint8_t dev = kDevCore;
     bool nunchuk = false;        // a Nunchuk, as last reported
+    bool motion_plus_available = true;  // virtual remotes have it; a physical one reports its hardware
     uint8_t mpls = kMplsOff;     // MotionPlus's mode (Wii Sports Resort)
     uint8_t mpls_to = kMplsOff;  // WPADiControlMpls under way: to what, when it's done, its callback
     uint64_t mpls_due = 0;
     uint32_t mpls_cb = 0;
     uint64_t next_sample = 0;
     m::Body remote, nunchuk_body;
+    m::Quat rotation;
+    uint32_t recentre_seq = 0;
     uint32_t seen_strike[2] = {0, 0};
     double held[2] = {0, 0};
     RealSample last_real{{0, 0, 1}, {}};
@@ -143,6 +146,7 @@ void connect(uint32_t ch) {
             p.next_sample = 0;
             std::lock_guard lock(g_input_lock);
             p.nunchuk = g_remote_input[ch].nunchuk;
+            p.motion_plus_available = !g_remote_input[ch].native || g_remote_input[ch].motion_plus;
         }
         p.connected = true;
         p.dev = device_for(p);
@@ -175,9 +179,17 @@ void make_sample(Cpu& c, uint32_t ch) {
         }
         while (q.size() > 8) q.pop_front();  // (more than 40 ms behind: catch up)
     }
-    if (in.nunchuk != p.nunchuk) {
+    const bool motion_plus_available = !in.native || in.motion_plus;
+    if (in.nunchuk != p.nunchuk || motion_plus_available != p.motion_plus_available) {
         p.nunchuk = in.nunchuk;
-        if (!motion_plus_dev(p.dev)) announce_extension(c, ch);
+        p.motion_plus_available = motion_plus_available;
+        if (!motion_plus_available) {
+            p.mpls = kMplsOff;
+            p.mpls_due = 0;
+            later(p.mpls_cb, ch, kErrInvalid);
+            p.mpls_cb = 0;
+        }
+        announce_extension(c, ch);
     }
     // The strokes: drawn back while held, struck when let go.
     m::Body* bodies[2] = {&p.remote, &p.nunchuk_body};
@@ -194,17 +206,22 @@ void make_sample(Cpu& c, uint32_t ch) {
             bodies[k]->unwind();
         }
     }
-    const m::Pose target = m::hold(in.point_x, -in.point_y, in.twist, in.tilt, sensor_height(ch), in.sideways);
+    if (in.real || in.recentre_seq != p.recentre_seq) p.rotation = {};
+    p.recentre_seq = in.recentre_seq;
+    p.rotation = (p.rotation * m::Quat::exp(in.turn * (1 / m::kSampleHz))).normalized();
+    m::Pose target = m::hold(in.point_x, -in.point_y, in.twist, in.tilt, sensor_height(ch), in.sideways);
+    target.q = (target.q * p.rotation).normalized();
     m::Body::Real real;
     if (in.real) real = {true, p.last_real.force_g, p.last_real.rate};
     const m::Pose& pose = p.remote.step(target, real);
     m::Sample& s = p.sample;
     m::accelerometer_body(p.remote.force_g(), m::kAccOneG, s.acc);
-    s.dots = in.pointer_on ? m::camera(pose) : std::array<m::Dot, 4>{};
+    s.dots = in.native ? in.dots : in.pointer_on ? m::camera(pose) : std::array<m::Dot, 4>{};
     m::gyroscope(p.remote.rate(), s.gyro, s.gyro_slow);
     // The Nunchuk: in the other hand, pointing ahead (level unless the player tilts or twists it).
     p.nunchuk_body.step(m::nunchuk_hold(in.nunchuk_twist, in.nunchuk_tilt), {});
     m::accelerometer_body(p.nunchuk_body.force_g(), m::kNunchukOneG, s.nunchuk_acc);
+    if (in.native) m::accelerometer_body(in.nunchuk_force, m::kNunchukOneG, s.nunchuk_acc);
     s.stick[0] = static_cast<int8_t>(std::lround(std::clamp(in.stick_x, -1.0f, 1.0f) * 82));
     s.stick[1] = static_cast<int8_t>(std::lround(std::clamp(in.stick_y, -1.0f, 1.0f) * 82));
     p.buttons = static_cast<uint16_t>(in.buttons | (in.c ? kButtonC : 0) | (in.z ? kButtonZ : 0));
@@ -449,6 +466,8 @@ void WPADiControlMpls(Cpu& c) {  // (chan, mode, cb) -> error
     const bool known = mode == kMplsOff || mode == kMplsAlone || mode == kMplsNunchuk || mode == kMplsClassic;
     if (!here(ch)) {
         result = kErrNoController;
+    } else if (!p.motion_plus_available && mode != kMplsOff && mode != kMplsCheck) {
+        result = kErrInvalid;
     } else if (p.mpls_due) {
         result = kErrBusy;
     } else if (mode == p.mpls || mode == kMplsCheck) {

@@ -71,6 +71,7 @@ public:
     void pad_right_stick(int place, float& x, float& y) const;
     // A place's controller whole (-1: every controller together, the sticks pushed furthest).
     PadState pad_state(int place) const;
+    WiiRemoteState wii_remote(int place) const;
     // A place's motion readings since the last call (its accelerometer and gyroscope, turned on
     // when it has them), oldest first; -1: the first controller with them.
     std::vector<MotionReading> take_motion(int place);

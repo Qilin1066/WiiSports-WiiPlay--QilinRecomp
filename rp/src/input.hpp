@@ -30,6 +30,11 @@ struct RemoteInput {
     float nunchuk_twist = 0, nunchuk_tilt = 0;  // the Nunchuk's hold, alike
     bool sideways = false;           // held like a NES pad (twist steers)
     bool nunchuk = false;            // a Nunchuk plugged in
+    motion::Vec3 turn;               // virtual gyro from the right stick, radians per second
+    uint32_t recentre_seq = 0;       // reset the accumulated virtual rotation
+    bool native = false, motion_plus = false;
+    std::array<motion::Dot, 4> dots{};  // physical IR camera reports
+    motion::Vec3 nunchuk_force{0, 0, 1};  // physical Nunchuk, in body axes and g
     // Strokes: [0] the remote, [1] the Nunchuk. `wind`: one being drawn back
     // now (its control held; none: nothing); a new `strike_seq` starts
     // `strike` (from where it was drawn back to, if the same kind).
