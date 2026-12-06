@@ -788,6 +788,28 @@ void test_cfg() {
     CHECK(cfg2.coverage()[0].unknown == 2);
 }
 
+void test_cfg_loop_callback() {
+    Program p;
+    put_be32(p.bytes, 0xE0, 0x80003260);                      // entry
+    p.word(0x80003260, 0x3FC08000);                           // lis r30,0x8000
+    p.word(0x80003264, Program::b(0x80003264, 0x80003180, true));  // bl preserves r30
+    p.word(0x80003268, Program::b(0x80003268, 0x80003270));    // b to loop
+    p.word(0x8000326C, 0x60000000);                           // nop
+    p.word(0x80003270, 0x389E327C);                           // addi r4,r30,0x327C
+    p.word(0x80003274, Program::bc(0x80003274, 4, 2, 0x80003270));  // bne loop
+    p.word(0x80003278, 0x4E800020);                           // blr
+    p.word(0x8000327C, 0x4E800020);                           // empty callback
+
+    auto dol = Dol::parse(p.bytes);
+    CHECK(dol.has_value());
+    if (!dol) return;
+    Cfg cfg(*dol);
+    cfg.run();
+    const auto& functions = cfg.functions();
+    const auto callback = functions.find(0x8000327C);
+    CHECK(callback != functions.end() && callback->second.origin == Origin::ImmPtr);
+}
+
 // Switches found in Wii Play: each case adds one function at 0x80003260,
 // reached through a pointer in data (0x80005048), with its table at
 // 0x80005040 (two entries). `run` returns that function's tables.
@@ -1665,6 +1687,7 @@ int main(int argc, char** argv) {
     test_identify();
     test_decoder();
     test_cfg();
+    test_cfg_loop_callback();
     test_cfg_switches();
     test_lift();
     test_fp();
