@@ -8,17 +8,26 @@ comes with the app). One app for the three: it lists them, and builds each
 game you have the disc for.
 
 No game data is included. You need your own copy of each game you want to
-play, the USA release, revision 1, extracted into a folder with Dolphin:
-Wii Sports (disc RSPE01), Wii Play (RHAE01), Wii Sports Resort (RZTE01).
+play, the USA release, revision 1, as a disc image (.wbfs, .iso or .rvz)
+or extracted into a folder with Dolphin: Wii Sports (disc RSPE01), Wii
+Play (RHAE01), Wii Sports Resort (RZTE01).
 
 
-Your game folders
------------------
-In Dolphin, right-click the game in the list, choose Properties, open the
-Filesystem tab, right-click the disc at the top and choose Extract Entire
-Disc, and pick an empty folder. The folder you need is the one holding
-"sys" and "files": if Dolphin made a DATA folder inside the one you picked,
-it is that DATA folder. One folder for each game.
+Your games
+----------
+A disc image is simplest: choose your .wbfs, .iso or .rvz file, and the
+launcher has your own Dolphin unpack it (a minute or two, once; the
+unpacked game goes in the launcher's data folder). It looks for Dolphin
+where it is usually installed; if it can't find it, it asks you to drag
+Dolphin.app onto its window once, and remembers it. Nothing is decrypted by
+this download itself: reading the disc is Dolphin's.
+
+Or extract the disc yourself: in Dolphin, right-click the game in the list,
+choose Properties, open the Filesystem tab, right-click the disc at the top
+and choose Extract Entire Disc, and pick an empty folder. The folder you
+need is the one holding "sys" and "files": if Dolphin made a DATA folder
+inside the one you picked, it is that DATA folder. One folder for each
+game.
 
 
 Playing
@@ -39,8 +48,9 @@ Playing
    licence doesn't let it come with this download). If your Mac doesn't have
    it yet, the app says so: click "Install Apple's command line tools",
    follow Apple's installer (a few minutes), then click "Check again".
-4. The window lists the three games. Click a game's "Choose your extracted
-   disc" and pick its folder, or drag any of your folders onto the window:
+4. The window lists the three games. Click a game's "Choose your disc"
+   and pick its disc image (or "Choose an extracted disc's folder"), or
+   drag any of them onto the window:
    it finds which game it is and sets that one up. It tells you straight
    away if it isn't one of the three, or is another region or revision, and
    what is needed.

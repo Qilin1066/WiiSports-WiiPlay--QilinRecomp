@@ -170,6 +170,8 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
     else if (k.input_extensions.empty()) hint = "Choose your " + k.input_noun + "'s file.";
     else hint = "Choose your " + k.input_noun + "'s " + list_extensions(k.input_extensions) + " file.";
     k.input_hint = get("input_hint", hint);
+    k.disc_images = split_extensions(get("dolphin_images"));
+    if (!k.disc_images.empty() && k.input != InputKind::Folder) return bad("has dolphin_images, which needs input = folder");
 
     // The commands: identify, the recompiler's steps, the game's arguments.
     k.identify = get("identify", kDefaultIdentify);

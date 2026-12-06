@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "build.hpp"
+#include "disc_image.hpp"
 #include "input.hpp"
 #include "kit.hpp"
 #include "platform.hpp"
@@ -724,6 +725,64 @@ int main(int argc, char** argv) {
         trim_cache(deep, 0);  // keep nothing: the long-named object goes
         CHECK(!fs::exists(cached, err));
         fs::remove_all(long_path(scratch / "long cache"), err);
+    }
+
+    // Disc images unpacked by Dolphin's DolphinTool (disc_image.hpp), the stub
+    // standing in for it with a synthetic disc.
+    {
+        Kit ik = kit;
+        ik.disc_images = {"wbfs", "iso"};
+        const fs::path dolphin = top / "dolphin folder";
+        fs::create_directories(dolphin);
+#if defined(_WIN32)
+        const fs::path tool_path = dolphin / "DolphinTool.exe", program = dolphin / "Dolphin.exe";
+#else
+        const fs::path tool_path = dolphin / "dolphin-tool", program = dolphin / "dolphin-emu";
+#endif
+        copy_program(stub, tool_path);
+        put(program, "not run");
+        const fs::path image = top / fs::path(u8"Wii é game.WBFS");
+        put(image, "wiiimage");
+        CHECK(is_disc_image(ik, image) && !is_disc_image(kit, image) && !is_disc_image(ik, disc));
+        // Dolphin shown by its tool, its program beside it, or their folder.
+        CHECK(dolphin_at(tool_path) && dolphin_at(tool_path)->exe == tool_path);
+        CHECK(dolphin_at(program) && dolphin_at(program)->exe == tool_path);
+        CHECK(dolphin_at(dolphin) && dolphin_at(dolphin)->exe == tool_path);
+        CHECK(!dolphin_at(image));
+        set_env("QILIN_DOLPHIN_TOOL", nullptr);
+        // Shown once: remembered.
+        const Prepared shown = prepare_input(ik, dolphin);
+        CHECK(shown.ok && shown.input.empty() && shown.message.starts_with("Found Dolphin"));
+        const auto found = find_dolphin_tool(ik);
+        CHECK(found && found->exe == tool_path);
+        // Unpacked into discs/<disc ID>, whole, nothing left half-done.
+        const Prepared first = prepare_input(ik, image);
+        if (!first.ok) std::printf("%s\n", first.message.c_str());
+        CHECK(first.ok && first.unpacked && first.input == ik.discs() / "FXTE01");
+        CHECK(check_unpacked(first.input).has_value());
+        CHECK(!fs::exists(ik.discs() / ".unpacking", ec));
+        // The same image again: its folder as it is, not unpacked again.
+        put(first.input / "kept.txt", "kept");
+        const Prepared again = prepare_input(ik, image);
+        CHECK(again.ok && again.input == first.input && fs::exists(first.input / "kept.txt", ec));
+        // A changed image: unpacked again.
+        put(image, "wiiimage, changed");
+        const Prepared changed = prepare_input(ik, image);
+        CHECK(changed.ok && changed.input == first.input && !fs::exists(first.input / "kept.txt", ec));
+        // Dolphin leaving a file out yet exiting 0, and Dolphin failing: said, nothing left behind.
+        const fs::path short_image = top / "short.iso";
+        put(short_image, "short");
+        const Prepared incomplete = prepare_input(ik, short_image);
+        CHECK(!incomplete.ok && incomplete.input.empty() && incomplete.message.find("incomplete") != std::string::npos);
+        CHECK(!fs::exists(ik.discs() / ".unpacking", ec) && fs::exists(first.input / "sys" / "main.dol", ec));
+        const fs::path bad_image = top / "bad.wbfs";
+        put(bad_image, "not a disc");
+        const Prepared failed = prepare_input(ik, bad_image);
+        CHECK(!failed.ok && failed.message.starts_with("Dolphin couldn't unpack bad.wbfs."));
+        // A folder, or a kit without images: the path as it is.
+        CHECK(prepare_input(ik, top).input == top && prepare_input(kit, image).input == image);
+        forget_unpacked(changed.input);
+        CHECK(!fs::exists(changed.input, ec) && !fs::exists(ik.discs() / "FXTE01.source.txt", ec));
     }
 
     if (failures) {

@@ -73,6 +73,10 @@ struct Kit {
     std::vector<std::string> input_extensions;  // a file's: cue, gdi, chd (lower case, no dot); empty: any
     std::string input_noun;    // "disc", "game folder", "ROM set": the player's word for it
     std::string input_hint;    // a sentence: how to choose it
+    // dolphin_images (input = folder only): disc images, "wbfs;iso;rvz", that
+    // the player's Dolphin unpacks into discs/<disc ID> to stand for the
+    // folder (disc_image.hpp). Empty: folders only.
+    std::vector<std::string> disc_images;
     // Commands, as game.txt has them (placeholders and all; build.hpp runs them).
     std::string identify;            // prints the identify contract's JSON (ADOPTING.md)
     std::vector<std::string> steps;  // step.1 to step.9: the recompiler's work, in order
@@ -108,6 +112,10 @@ struct Kit {
     std::filesystem::path build_log() const { return work / "build.log"; }
     std::filesystem::path disc_file() const { return user / "launcher-disc.txt"; }
     std::filesystem::path cache() const { return user / "build-cache"; }
+    // The data folder the download's games share (a game's own, for a
+    // download of one game), and the unpacked disc images in it.
+    std::filesystem::path shared_user() const { return one_of_several() ? user.parent_path() : user; }
+    std::filesystem::path discs() const { return shared_user() / "discs"; }
     // "Toy Commander (USA), MK-57020 version 1.022"
     std::string wanted() const;
     // "the disc" / "the game folder"

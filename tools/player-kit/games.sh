@@ -60,8 +60,11 @@ write_game_txt() {
         printf 'games=%s\n' "$(printf '%s\n' $GAMES | paste -sd ';' - | sed 's/;/; /g')"
         printf 'boot=%s\n' "$BOOT"
         printf 'package=%s\nrepo=%s\nrelease_tag_prefix=v\nrelease_asset_prefix=%s-\n' "$PACKAGE" "$REPO" "$PACKAGE"
-        printf 'input=folder\ninput_noun=extracted disc\n'
-        printf 'input_hint=Choose the folder you extracted the disc into with Dolphin (right-click the game, Properties, Filesystem tab, right-click the disc, Extract Entire Disc): the one holding sys and files, or the DATA folder inside it.\n'
+        # A disc image is unpacked by the player's own Dolphin (DolphinTool),
+        # which the launcher finds or is shown once; an extracted disc's
+        # folder is taken as it is.
+        printf 'input=folder\ninput_noun=disc\ndolphin_images=wbfs;iso;rvz;wia;gcz;ciso\n'
+        printf 'input_hint=Choose your disc image (.wbfs, .iso or .rvz), which your own Dolphin unpacks: the launcher finds Dolphin, or asks you to show it where it is. Or choose the folder you extracted the disc into with Dolphin (Properties, Filesystem tab, Extract Entire Disc): the one holding sys and files, or the DATA folder inside it.\n'
         printf 'identify={qilin} identify {input} --json --build {game:build}\n'
         printf 'compile_memory_mb=1200\nbuild_space_mb=2048\ncache_mb=2048\nrun_args={input}\n'
         printf 'compiler=%s\n' "$3"

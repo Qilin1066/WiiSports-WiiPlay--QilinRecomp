@@ -134,6 +134,32 @@ int identify(const fs::path& input, const std::string& build) {
     return 2;
 }
 
+// Stands in for Dolphin's DolphinTool: `extract -i <image> -o <out> -p DATA
+// -q` makes <out>/DATA, a synthetic disc of two files (no game data), from
+// what the image file says: "wiiimage" whole, "short" one file missing
+// though it exits 0 (as DolphinTool does when a write fails), anything else
+// an error.
+int extract(const fs::path& image, const fs::path& out) {
+    const std::string text = read_all(image);
+    if (!text.starts_with("wiiimage") && !text.starts_with("short")) {
+        std::fprintf(stderr, "Error: Unable to open disc image\n");
+        return 1;
+    }
+    const fs::path data = out / "DATA";
+    fs::create_directories(data / "sys");
+    fs::create_directories(data / "files" / "d");
+    std::ofstream(data / "sys" / "boot.bin", std::ios::binary) << "FXTE01 synthetic";
+    std::ofstream(data / "sys" / "main.dol", std::ios::binary) << "synthetic dol";
+    // fst.bin: the root (4 entries), a.bin (3 bytes), folder d, d/b.bin (5 bytes); big-endian words.
+    const unsigned char fst[] = {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4,  0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3,
+                                 1, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 4,  0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 5,
+                                 0, 'a', '.', 'b', 'i', 'n', 0, 'd', 0, 'b', '.', 'b', 'i', 'n', 0};
+    std::ofstream(data / "sys" / "fst.bin", std::ios::binary).write(reinterpret_cast<const char*>(fst), sizeof fst);
+    std::ofstream(data / "files" / "a.bin", std::ios::binary) << "abc";
+    if (text.starts_with("wiiimage")) std::ofstream(data / "files" / "d" / "b.bin", std::ios::binary) << "bbbbb";
+    return 0;
+}
+
 // A lifted file, written only when missing (qilin lift leaves unchanged output's timestamps).
 void lifted(const fs::path& path, const char* text) {
     if (!fs::exists(path)) std::ofstream(path) << text;
@@ -152,6 +178,8 @@ int main(int argc, char** argv) {
         std::printf("stub clang version %s\n", version ? version : "1");
         return 0;
     }
+    if (n == 9 && args[1] == "extract" && args[2] == "-i" && args[4] == "-o" && args[6] == "-p" && args[7] == "DATA" && args[8] == "-q")
+        return extract(native(args[3]), native(args[5]));
     if (n >= 4 && args[1] == "identify" && args[3] == "--json") return identify(native(args[2]), n >= 6 && args[4] == "--build" ? args[5] : "");
     if (n == 7 && args[1] == "lift" && args[3] == "--out" && args[5] == "--files") {
         if (!fs::exists(native(args[2]))) return 7;

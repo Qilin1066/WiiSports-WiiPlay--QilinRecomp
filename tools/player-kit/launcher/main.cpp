@@ -21,6 +21,7 @@
 #include <SDL3/SDL_main.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <deque>
@@ -34,6 +35,7 @@
 #include <vector>
 
 #include "build.hpp"
+#include "disc_image.hpp"
 #include "imgui.h"
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_sdlrenderer3.h"
@@ -313,7 +315,7 @@ private:
     std::atomic<bool> no_dialog_{false};  // the system has no file dialog: the path is typed or pasted
     char typed_path_[2048] = {};
     std::string filter_name_, filter_pattern_;  // the file dialog's filter (game.txt's input_extensions)
-    SDL_DialogFileFilter filter_{};
+    std::array<SDL_DialogFileFilter, 2> filters_{};
     std::atomic<int> dialog_game_{-1};  // whose "Choose" opened the dialog
 
     // Several games: one build at a time, the rest waiting in turn.
@@ -396,7 +398,9 @@ private:
         }
         std::vector<Screen> before;
         for (const Game& g : games_) before.push_back(g.screen);
-        const std::string checking = "Checking " + show(disc.filename()) + "...";
+        const std::string checking = is_disc_image(games_.front().kit, disc)
+                                         ? "Unpacking " + show(disc.filename()) + " with Dolphin: a minute or two..."
+                                         : "Checking " + show(disc.filename()) + "...";
         if (!several()) {
             games_.front().notice = checking;
         } else if (preferred >= 0) {
@@ -407,11 +411,21 @@ private:
             list_notice_good_ = true;
         }
         run_task([this, disc, preferred, kits, need_identity, before] {
-            const Routed routed = identify_input(kits, disc, preferred);
+            // A disc image is unpacked by Dolphin first, and its folder is the input.
+            const Prepared prepared = prepare_input(kits.front(), disc);
+            const fs::path input = prepared.input;
+            Routed routed;
+            if (input.empty()) {
+                routed.check.ok = prepared.ok;
+                routed.check.message = prepared.message;
+            } else {
+                routed = identify_input(kits, input, preferred);
+                if (prepared.unpacked && routed.game < 0) forget_unpacked(input);  // no game here builds from it
+            }
             std::expected<std::string, std::string> identity = std::string();
             if (routed.game >= 0 && need_identity[static_cast<std::size_t>(routed.game)])
                 identity = build_identity(kits[static_cast<std::size_t>(routed.game)]);
-            post([this, disc, preferred, routed, identity, before] {
+            post([this, input, preferred, routed, identity, before] {
                 if (!identity) {
                     fail_start(identity.error());
                     return;
@@ -421,21 +435,22 @@ private:
                     if (!several()) {
                         Game& g = games_.front();
                         g.notice = check.message;
+                        g.notice_good = check.ok;
                         if (before.front() != Screen::Ready) g.screen = Screen::NeedDisc;
                     } else if (preferred >= 0) {
                         Game& g = games_[static_cast<std::size_t>(preferred)];
                         g.notice = check.message;
-                        g.notice_good = false;
+                        g.notice_good = check.ok;
                     } else {
                         list_notice_ = check.message;
-                        list_notice_good_ = false;
+                        list_notice_good_ = check.ok;
                     }
                     return;
                 }
                 const auto index = static_cast<std::size_t>(routed.game);
                 Game& g = games_[index];
                 if (!identity->empty()) g.identity = *identity;
-                if (const auto saved = write_file(g.kit.disc_file(), show(disc)); !saved) {
+                if (const auto saved = write_file(g.kit.disc_file(), show(input)); !saved) {
                     g.notice = check.message + " (It can't be remembered: " + saved.error() + ".)";
                 } else {
                     g.notice = check.message;
@@ -448,7 +463,7 @@ private:
                     if (preferred >= 0 && static_cast<std::size_t>(preferred) != index) games_[static_cast<std::size_t>(preferred)].notice.clear();
                     focus_game_ = routed.game;
                 }
-                g.disc = disc;
+                g.disc = input;
                 if (up_to_date(g.kit, g.identity)) g.screen = Screen::Ready;
                 else request_build(index, true);
             });
@@ -636,28 +651,37 @@ private:
         else if (!files) app->no_dialog_ = true;  // no file dialog here (some Linux desktops): a path box instead
     }
 
-    void choose_disc(std::size_t index) {
+    // `folder`: a folder, where the kit also takes disc images (whose
+    // chooser is a file's, its images first and any file after: Dolphin).
+    void choose_disc(std::size_t index, bool folder = false) {
         const Game& g = games_[index];
         dialog_game_ = several() ? static_cast<int>(index) : -1;
-        std::string folder;
-        if (g.disc) folder = show(g.disc->parent_path());
-        const char* start = folder.empty() ? nullptr : folder.c_str();
-        if (g.kit.input == InputKind::Folder) {
+        std::string start_folder;
+        // Not the data folder's unpacked discs: the player never chose that.
+        if (g.disc && g.disc->parent_path() != g.kit.discs()) start_folder = show(g.disc->parent_path());
+        const char* start = start_folder.empty() ? nullptr : start_folder.c_str();
+        const bool images = !g.kit.disc_images.empty();
+        if (g.kit.input == InputKind::Folder && (folder || !images)) {
             SDL_ShowOpenFolderDialog(dialog_done, this, window_, start, false);
             return;
         }
-        // The chooser's filter: game.txt's extensions (kept for the dialog's life).
-        filter_name_ = capitalised(g.kit.input_noun) + " (" + list_extensions(g.kit.input_extensions) + ")";
+        // The chooser's filters: game.txt's extensions (kept for the dialog's life).
+        const std::vector<std::string>& extensions = images ? g.kit.disc_images : g.kit.input_extensions;
+        filter_name_ = (images ? std::string("Disc image") : capitalised(g.kit.input_noun)) + " (" + list_extensions(extensions) + ")";
         filter_pattern_.clear();
-        for (const std::string& e : g.kit.input_extensions) filter_pattern_ += (filter_pattern_.empty() ? "" : ";") + e;
-        filter_ = {filter_name_.c_str(), filter_pattern_.c_str()};
-        SDL_ShowOpenFileDialog(dialog_done, this, window_, g.kit.input_extensions.empty() ? nullptr : &filter_,
-                               g.kit.input_extensions.empty() ? 0 : 1, start, false);
+        for (const std::string& e : extensions) filter_pattern_ += (filter_pattern_.empty() ? "" : ";") + e;
+        filters_[0] = {filter_name_.c_str(), filter_pattern_.c_str()};
+        filters_[1] = {"Any file (Dolphin)", "*"};
+        const int count = extensions.empty() ? 0 : images ? 2 : 1;
+        SDL_ShowOpenFileDialog(dialog_done, this, window_, count ? filters_.data() : nullptr, count, start, false);
     }
     // "Choose your disc", "Choose your game folder"
     static std::string choose_label(const Kit& kit) { return "Choose your " + kit.input_noun; }
     static std::string another_label(const Kit& kit) { return "Choose another " + kit.input_noun; }
-    static const char* thing(const Kit& kit) { return kit.input == InputKind::Folder ? "folder" : "file"; }
+    static const char* thing(const Kit& kit) {
+        if (kit.input != InputKind::Folder) return "file";
+        return kit.disc_images.empty() ? "folder" : "disc image or folder";
+    }
 
     void draw_path_box(const Kit& kit);
     void draw_disc_prompt(bool focus = false);
@@ -692,6 +716,7 @@ void App::draw_disc_prompt(bool focus) {
     ImGui::SameLine();
     ImGui::AlignTextToFramePadding();
     ImGui::TextColored(kQuiet, "or drag the %s onto this window.", thing(kit));
+    if (!kit.disc_images.empty() && ImGui::Button("Choose an extracted disc's folder")) choose_disc(0, true);
     if (no_dialog_) draw_path_box(kit);
 }
 
@@ -977,6 +1002,10 @@ void App::draw_row(std::size_t index) {
             ImGui::TextColored(kQuiet, "%s", ("Built from your own " + kit.input_noun + ": " + kit.wanted() + ".").c_str());
             if (focus) ImGui::SetKeyboardFocusHere();
             if (ImGui::Button(choose_label(kit).c_str())) choose_disc(index);
+            if (!kit.disc_images.empty()) {
+                ImGui::SameLine();
+                if (ImGui::Button("Choose an extracted disc's folder")) choose_disc(index, true);
+            }
             break;
         case Screen::Waiting:
             ImGui::TextColored(kQuiet, "Its build starts when the one running is done.");
