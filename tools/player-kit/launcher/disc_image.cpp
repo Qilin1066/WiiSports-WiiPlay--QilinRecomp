@@ -110,7 +110,8 @@ std::string signature(const fs::path& image) {
     std::error_code ec;
     const fs::path absolute = fs::absolute(image, ec);
     const auto size = fs::file_size(image, ec);
-    const auto time = fs::last_write_time(image, ec).time_since_epoch().count();
+    // (as long long: the count is wider than to_string takes on some systems)
+    const auto time = static_cast<long long>(fs::last_write_time(image, ec).time_since_epoch().count());
     return show(ec ? image : absolute) + "\n" + std::to_string(size) + "\n" + std::to_string(time) + "\n";
 }
 
