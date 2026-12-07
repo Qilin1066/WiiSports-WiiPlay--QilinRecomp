@@ -9,6 +9,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carries the downloads of all three games. The version is set once, in `project(... VERSION ...)` in `CMakeLists.txt`, and `qilin --version` prints it.
 
+## [Unreleased]
+
+## [0.2.3] - 2026-12-07
+
+### Fixed
+
+- Corrected function-pointer discovery for loop-invariant register bases.
+- Fixed controller hot swapping, native Wii input handling, and enhanced rendering.
+
+### Changed
+
+- Updated the project code and documentation notices to all rights reserved.
+
 ## [0.2.2] - 2026-12-06
 
 ### Fixed
