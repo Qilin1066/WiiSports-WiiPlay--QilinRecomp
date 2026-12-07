@@ -11,6 +11,10 @@
 #pragma once
 
 #include <expected>
+#include <algorithm>
+#include <charconv>
+#include <cstdint>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
@@ -18,6 +22,28 @@
 #include <vector>
 
 namespace qilin::launcher {
+
+// Values are later converted from MiB to bytes with a 20-bit shift.
+inline std::optional<uint64_t> positive_megabytes(std::string_view text) {
+    if (text.empty()) return std::nullopt;
+    uint64_t value = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (error != std::errc{} || end != text.data() + text.size() || !value ||
+        value > (std::numeric_limits<uint64_t>::max() >> 20)) return std::nullopt;
+    return value;
+}
+
+// Names used as local paths must work in a Windows download too.
+inline bool portable_plain_name(std::string_view name) {
+    if (name.empty() || name == "." || name == ".." || name.back() == '.' || name.back() == ' ') return false;
+    if (name.find_first_of("<>:\"/\\|?*") != std::string_view::npos) return false;
+    for (const unsigned char c : name) if (c < 32) return false;
+    std::string device(name.substr(0, name.find('.')));
+    for (char& c : device) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    if (device == "con" || device == "prn" || device == "aux" || device == "nul" || device == "conin$" || device == "conout$") return false;
+    if (device.size() == 4 && (device.starts_with("com") || device.starts_with("lpt")) && device[3] >= '1' && device[3] <= '9') return false;
+    return true;
+}
 
 inline std::string_view trim(std::string_view s) {
     while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) s.remove_prefix(1);
@@ -67,9 +93,9 @@ inline std::vector<std::string> split_flags(std::string_view flags, std::string_
     std::vector<std::string> out;
     std::size_t at = 0;
     while (at < flags.size()) {
-        while (at < flags.size() && (flags[at] == ' ' || flags[at] == '\t')) ++at;
+        while (at < flags.size() && (flags[at] == ' ' || flags[at] == '\t' || flags[at] == '\r' || flags[at] == '\n')) ++at;
         std::size_t end = at;
-        while (end < flags.size() && flags[end] != ' ' && flags[end] != '\t') ++end;
+        while (end < flags.size() && flags[end] != ' ' && flags[end] != '\t' && flags[end] != '\r' && flags[end] != '\n') ++end;
         if (end > at) out.push_back(put_kit_names(flags.substr(at, end - at), kit, game));
         at = end;
     }
@@ -110,13 +136,15 @@ inline std::string list_words(const std::vector<std::string>& words, std::string
 // `--out=a b`). There are no escapes, so Windows paths keep their
 // backslashes. An unclosed quote is an error.
 inline std::expected<std::vector<std::string>, std::string> split_command(std::string_view text) {
+    if (text.find('\0') != std::string_view::npos) return std::unexpected("NUL in command");
+    const auto space = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
     std::vector<std::string> out;
     std::size_t at = 0;
     while (at < text.size()) {
-        while (at < text.size() && (text[at] == ' ' || text[at] == '\t')) ++at;
+        while (at < text.size() && space(text[at])) ++at;
         if (at >= text.size()) break;
         std::string word;
-        while (at < text.size() && text[at] != ' ' && text[at] != '\t') {
+        while (at < text.size() && !space(text[at])) {
             const char c = text[at];
             if (c == '"' || c == '\'') {
                 const std::size_t close = text.find(c, at + 1);
@@ -139,6 +167,7 @@ inline std::expected<std::vector<std::string>, std::string> split_command(std::s
 // one argument.
 template <typename Lookup>
 std::expected<std::string, std::string> expand_placeholders(std::string_view arg, const Lookup& lookup) {
+    if (arg.find('\0') != std::string_view::npos) return std::unexpected("NUL in argument");
     std::string out;
     for (std::size_t at = 0; at < arg.size();) {
         const char c = arg[at];
@@ -159,6 +188,7 @@ std::expected<std::string, std::string> expand_placeholders(std::string_view arg
         const std::string_view name = arg.substr(at + 1, close - at - 1);
         const std::optional<std::string> value = lookup(name);
         if (!value) return std::unexpected("an unknown placeholder {" + std::string(name) + "}");
+        if (value->find('\0') != std::string::npos) return std::unexpected("NUL in placeholder value");
         out += *value;
         at = close + 1;
     }
@@ -170,11 +200,11 @@ inline std::vector<std::string> split_extensions(std::string_view text) {
     std::vector<std::string> out;
     std::string word;
     const auto flush = [&] {
-        if (!word.empty()) out.push_back(std::move(word));
+        if (!word.empty() && std::ranges::find(out, word) == out.end()) out.push_back(std::move(word));
         word.clear();
     };
     for (const char c : text) {
-        if (c == ';' || c == ',' || c == ' ' || c == '\t') flush();
+        if (c == ';' || c == ',' || c == ' ' || c == '\t' || c == '\r' || c == '\n') flush();
         else if (c == '.' && word.empty()) continue;
         else word += static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
     }
