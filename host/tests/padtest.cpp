@@ -87,8 +87,15 @@ void wii_remote(qilin::host::Display& display, bool motion_plus) {
     check(!readings.empty() && readings.back().accel[1] == SDL_STANDARD_GRAVITY, "native acceleration arrives with or without MotionPlus");
     check(!motion_plus || (!readings.empty() && readings.back().gyro[2] == 0.6f), "native MotionPlus readings arrive");
     if (motion_plus) {
-        SDL_MinimizeWindow(static_cast<SDL_Window*>(display.sdl_window()));
-        SDL_SyncWindow(static_cast<SDL_Window*>(display.sdl_window()));
+        // Minimization can be ignored without a window manager (as under Xvfb).
+        // Hide the window instead, then let the native focus event arrive.
+        auto* window = static_cast<SDL_Window*>(display.sdl_window());
+        check(SDL_HideWindow(window), "the test window hides for the focus check");
+        SDL_SyncWindow(window);
+        for (int i = 0; i < 100 && display.focused(); ++i) {
+            display.poll();
+            SDL_Delay(5);
+        }
         display.poll();
         const auto released = display.wii_remote(-1);
         check(!display.focused() && released.buttons == 0 && released.stick_x == 0 &&
