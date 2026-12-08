@@ -34,7 +34,7 @@ What the runtime offers, for every game in the project:
 
 - **Ultrawide:** the game's own 16:9 and beyond it, 21:9, 32:9 or the screen's own, with the HUD at the edges, in the middle or stretched, and moved in from the screen's edges by up to a quarter each way if you like.
 - **Higher resolution:** the game drawn at 1x to 8x the Wii's native size, or at whatever fills the screen line for line.
-- **Anti-aliasing and upscaling:** SMAA, and AMD FSR 1 upscaling with adjustable sharpening.
+- **Anti-aliasing and upscaling:** multisample anti-aliasing (MSAA, 2x, 4x or 8x: polygons' and alpha-tested cut-outs' edges smoothed), SMAA, and AMD FSR 1 upscaling with adjustable sharpening.
 - **Sharper textures and colour:** anisotropic filtering up to 16x, and 24-bit colour in place of the console's 18-bit dither.
 - **Texture packs:** replacement textures as PNG files at any size, with a dump of the game's own to start from.
 - **Picture size and look:** whole multiples for the sharpest picture, fit or fill, and an optional CRT look.
@@ -84,7 +84,7 @@ The Wii Remote's pointer and motion are mapped to what you have: the mouse and k
 F1 or Esc (on a controller, Back and Start together) opens the settings menu over the paused game; closing it saves.
 
 - **Controls:** every input of the Wii Remote and Nunchuk, rebound by pressing it; controller assignments per player; stick and trigger thresholds, pointer dead zone, rumble strength, volume and background muting, and the sound device (from the next start).
-- **Display:** full screen (also F11 or Alt+Enter) and which display; picture size, smooth or sharp, SMAA, AMD FSR 1 with its sharpness, plain or a CRT look; vsync; internal resolution, anisotropic filtering, true colour; the graphics device; texture packs. F3 shows the frame rate, F9 captures the next frames for a bug report.
+- **Display:** full screen (also F11 or Alt+Enter) and which display; picture size, smooth or sharp, SMAA, AMD FSR 1 with its sharpness, plain or a CRT look; vsync; internal resolution, anisotropic filtering, MSAA anti-aliasing (off, 2x, 4x or 8x), true colour; the graphics device; texture packs. F3 shows the frame rate, F9 captures the next frames for a bug report.
 - **Game:** the Wii settings the game reads (language, widescreen or 4:3, mono or stereo). Previous saves lists up to five earlier copies of each changed save file ([recovery details](docs/reliability-and-recovery.md)).
 
 The settings (`<game>.ini`, editable by hand), the saves (`nand/`), the pipeline cache and the log live in `qilin/<game>` in your per-user application data (Windows: `%LOCALAPPDATA%\qilin\<game>`), with `<game>` one of `wiisports`, `wiiplay`, `wiisportsresort`. Send a capture (F9) or `<game>.log` with any bug report.
