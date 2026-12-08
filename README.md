@@ -34,7 +34,8 @@ What the runtime offers, for every game in the project:
 
 - **Ultrawide:** the game's own 16:9 and beyond it, 21:9, 32:9 or the screen's own, with the HUD at the edges, in the middle or stretched.
 - **Higher resolution:** the game drawn at 1x to 8x the Wii's native size, or at whatever fills the screen line for line.
-- **Sharper textures and colour:** anisotropic filtering up to 16x, and 24-bit colour in place of the console's 18-bit dither; multisampling, SMAA and FSR 1 as options.
+- **Anti-aliasing and upscaling:** SMAA, and AMD FSR 1 upscaling with adjustable sharpening.
+- **Sharper textures and colour:** anisotropic filtering up to 16x, and 24-bit colour in place of the console's 18-bit dither.
 - **Texture packs:** replacement textures as PNG files at any size, with a dump of the game's own to start from.
 - **Picture size and look:** whole multiples for the sharpest picture, fit or fill, and an optional CRT look.
 
@@ -83,7 +84,7 @@ The Wii Remote's pointer and motion are mapped to what you have: the mouse and k
 F1 or Esc (on a controller, Back and Start together) opens the settings menu over the paused game; closing it saves.
 
 - **Controls:** every input of the Wii Remote and Nunchuk, rebound by pressing it; controller assignments per player; stick and trigger thresholds, pointer dead zone, rumble strength, volume and background muting.
-- **Display:** full screen (also F11 or Alt+Enter) and which display; picture size, smooth or sharp, plain or a CRT look; vsync; internal resolution, anisotropic filtering, true colour; the graphics device; texture packs. F3 shows the frame rate, F9 captures the next frames for a bug report.
+- **Display:** full screen (also F11 or Alt+Enter) and which display; picture size, smooth or sharp, SMAA, AMD FSR 1 with its sharpness, plain or a CRT look; vsync; internal resolution, anisotropic filtering, true colour; the graphics device; texture packs. F3 shows the frame rate, F9 captures the next frames for a bug report.
 - **Game:** the Wii settings the game reads (language, widescreen or 4:3, mono or stereo). Previous saves lists up to five earlier copies of each changed save file ([recovery details](docs/reliability-and-recovery.md)).
 
 The settings (`<game>.ini`, editable by hand), the saves (`nand/`), the pipeline cache and the log live in `qilin/<game>` in your per-user application data (Windows: `%LOCALAPPDATA%\qilin\<game>`), with `<game>` one of `wiisports`, `wiiplay`, `wiisportsresort`. Send a capture (F9) or `<game>.log` with any bug report.
@@ -103,7 +104,7 @@ The whole project (recompiler, runtime and generated code) is C++23. You need CM
 | Apple Clang | Xcode 16 | |
 | MSVC | Visual Studio 2022 17.10 | |
 
-CMake stops with a message if the compiler is older or the target is 32-bit. It fetches the rest at pinned versions and builds it in: SDL3, the Vulkan headers, volk and Dear ImGui. Running needs a Vulkan 1.3 driver.
+CMake stops with a message if the compiler is older or the target is 32-bit. It fetches the rest at pinned versions and builds it in: SDL3, the Vulkan headers, volk, Dear ImGui, and the few source files of SMAA and AMD FSR 1 that the picture's passes are built from (pinned in `host/shaders/post/third_party.txt`). Running needs a Vulkan 1.3 driver.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -172,7 +173,7 @@ Releases are tagged `vX.Y.Z` on GitHub, one release for the three games, and eve
 
 ## Licence
 
-All rights reserved. No license is granted for this project's own code or documentation. Previously released versions remain subject to the licenses under which they were distributed. `third_party/ogws/`, `third_party/rhae/` and `third_party/rhf/` (symbols and splits from the Wii Sports, Wii Play and Rhythm Heaven Fever decompilations) keep their own licence, CC0 1.0 (the `LICENSE` in each). The glyphs of the system font the runtime makes for the games (`rp/src/rom_font.cpp`, standing in for the console's boot ROM font) are Daniel Hepper's font8x8, public domain. The dependencies CMake fetches keep theirs: SDL3 (zlib), the Vulkan headers (Apache-2.0 or MIT), volk (MIT) and Dear ImGui (MIT); each download carries them under `LICENSES/`, with its compiler's (llvm-mingw, zig) and, on macOS, MoltenVK's.
+All rights reserved. No license is granted for this project's own code or documentation. Previously released versions remain subject to the licenses under which they were distributed. `third_party/ogws/`, `third_party/rhae/` and `third_party/rhf/` (symbols and splits from the Wii Sports, Wii Play and Rhythm Heaven Fever decompilations) keep their own licence, CC0 1.0 (the `LICENSE` in each). The glyphs of the system font the runtime makes for the games (`rp/src/rom_font.cpp`, standing in for the console's boot ROM font) are Daniel Hepper's font8x8, public domain. The dependencies CMake fetches keep theirs: SDL3 (zlib), the Vulkan headers (Apache-2.0 or MIT), volk (MIT), Dear ImGui (MIT), SMAA (MIT) and AMD FidelityFX FSR 1 (MIT); each download carries them under `LICENSES/`, with its compiler's (llvm-mingw, zig) and, on macOS, MoltenVK's.
 
 Wii Sports, Wii Play and Wii Sports Resort, their code and data, belong to Nintendo and are not covered by anything here: you need your own copy, and nothing built from it may be shared.
 
