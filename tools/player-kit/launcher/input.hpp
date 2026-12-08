@@ -1,7 +1,7 @@
 // Whether the player's data (a disc image, an extracted disc's folder, a ROM
 // set) is what this download builds from. The launcher checks only that it
 // is the right kind of thing (a file with one of game.txt's extensions, or a
-// folder); what it is, the project's recompiler says: game.txt's `identify`
+// folder, or either with input = either); what it is, the project's recompiler says: game.txt's `identify`
 // command (by default `qilin identify <path> --json`), whose contract is in
 // ADOPTING.md. It prints one JSON object
 //
@@ -12,6 +12,7 @@
 // be read at all.
 #pragma once
 
+#include <expected>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -49,5 +50,17 @@ Routed identify_input(const std::vector<Kit>& kits, const std::filesystem::path&
 // The message for a dropped disc that none of `kits` builds from, given
 // what one game's identify said it is (title, id, version).
 std::string not_any_of(const std::vector<Kit>& kits, const InputCheck& what);
+
+// game.txt's library_scan: the discs in a folder (and its subfolders), found
+// by the recompiler in one run, `{qilin} library <folder> --json`, which
+// prints {"message": "...", "discs": [{"game": "<game>", "path": "<absolute
+// path>"}, ...]} and exits 0 (else its message says why). `game` is the
+// game whose data the disc is (a game of the download, or another the
+// recompiler knows, which the launcher ignores).
+struct LibraryDisc {
+    std::string game;
+    std::filesystem::path path;
+};
+std::expected<std::vector<LibraryDisc>, std::string> scan_library(const Kit& kit, const std::filesystem::path& folder);
 
 }  // namespace qilin::launcher

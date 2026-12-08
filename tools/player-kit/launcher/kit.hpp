@@ -9,17 +9,20 @@
 //   <folder>/work/                 made here: the game, its logs (run.log,
 //                                  run-errors.log) and the build (gen/, obj/,
 //                                  logs/, build.log, built-with.txt)
+//   <folder>/data/<game>/          Windows with game.txt's data_folder =
+//                                  beside: saves, settings, runtime logs, the
+//                                  chosen disc and the object cache
 //
 // macOS: <Title>.app, the launcher in Contents/MacOS, the kit in
 // Contents/Resources/kit, and work/ in the data folder (an app may be
 // read-only, or run from a copy Gatekeeper makes).
 //
-// The per-user data folder is the game's too (the runtime's own paths):
-// %LOCALAPPDATA%\qilin\<game> on Windows, ~/Library/Application
-// Support/qilin/<game> on macOS, ~/.local/share/qilin/<game> on Linux (or
-// QILIN_SAVE_DIR). The launcher keeps the chosen disc or folder there
-// (launcher-disc.txt) and the compiled objects' cache (build-cache/), so a
-// new download folder knows both.
+// The data folder is the game's too: %LOCALAPPDATA%\qilin\<game> on Windows
+// (data/<game> beside the launcher with data_folder = beside),
+// ~/Library/Application Support/qilin/<game> on macOS,
+// ~/.local/share/qilin/<game> on Linux (or QILIN_SAVE_DIR). The launcher
+// keeps the chosen disc or folder there (launcher-disc.txt) and the
+// compiled objects' cache (build-cache/). Updates leave data/ alone.
 //
 // Everything about the game is kit/game.txt's (ADOPTING.md lists its keys):
 // nothing in the launcher's code names a game.
@@ -28,7 +31,7 @@
 // kit/ for all of them (the recompiler, the compiler, the runtime's
 // libraries), and each game's own kit/games/<id>.txt, whose keys go over
 // game.txt's. Each game is then a Kit of its own, with its own data folder
-// (qilin/<game>: its remembered disc, its object cache, the game's saves) and
+// (its remembered disc, its object cache, the game's saves) and
 // its own work/<game>/ (macOS: the data folder's work/), so each is set up,
 // built and removed on its own.
 #pragma once
@@ -44,16 +47,16 @@
 
 namespace qilin::launcher {
 
-// What the player gives the launcher: one file (a disc image) or a folder
-// (an extracted disc, a ROM set).
-enum class InputKind { File, Folder };
+// What the player gives the launcher: one file (a disc image), a folder
+// (an extracted disc, a ROM set), or either (input = either).
+enum class InputKind { File, Folder, Either };
 
 struct Kit {
     std::filesystem::path top;       // the download's folder (macOS: the .app)
     std::filesystem::path kit;       // top/kit (macOS: in the app's resources)
     std::filesystem::path work;      // top/work (macOS: in the data folder)
     std::filesystem::path launcher;  // this program
-    std::filesystem::path user;      // the per-user data folder
+    std::filesystem::path user;      // the game's data folder (Windows, data_folder = beside: top/data/<game>)
     // From kit/game.txt.
     std::string game;          // toycommander: the data folder's and the tags' name
     std::string title;         // Toy Commander
@@ -68,6 +71,10 @@ struct Kit {
     std::string release_asset_prefix;  // "ToyCommander--QilinRecomp-": the downloads' names, before X.Y.Z-<system>
     std::string compiler_path;               // in the kit, or absolute (macOS: Apple's clang++)
     std::vector<std::string> compiler_args;  // before every compiler call (zig's "c++")
+    // runner_lib: an archive of this game's own in kit/lib, linked after the
+    // lifted code (several games sharing one runtime); its lift must say
+    // which game it lifted (work/gen/lift-game.txt). Empty: none.
+    std::string runner_lib;
     // The player's data.
     InputKind input = InputKind::File;
     std::vector<std::string> input_extensions;  // a file's: cue, gdi, chd (lower case, no dot); empty: any
@@ -77,6 +84,17 @@ struct Kit {
     // the player's Dolphin unpacks into discs/<disc ID> to stand for the
     // folder (disc_image.hpp). Empty: folders only.
     std::vector<std::string> disc_images;
+    // extract_disc_images (input = either only): a file the player chooses is
+    // a disc image the kit's own recompiler unpacks (`{qilin} extract`) into
+    // discs/<key>/disc, which is then the input (disc_image.hpp).
+    bool extract_disc_images = false;
+    // Optional features, each off unless game.txt switches it on.
+    bool prepare_shaders = false;  // prepare_shaders = 1: the new game warms its shader cache after a build
+    bool library_scan = false;     // library_scan = 1: "Scan a folder for discs" (qilin library) in a list
+    bool crash_report = false;     // crash_report = 1: "Save crash report" when the game stops with an error
+    std::string crash_captures;    // where the game keeps its captures (F9), relative to its data folder
+    bool ios = true;               // ios = 0: no "Play on iPad" for this game
+    bool data_beside = false;      // data_folder = beside: Windows keeps data/<game> beside the launcher
     // Commands, as game.txt has them (placeholders and all; build.hpp runs them).
     std::string identify;            // prints the identify contract's JSON (ADOPTING.md)
     std::vector<std::string> steps;  // step.1 to step.9: the recompiler's work, in order
@@ -102,6 +120,8 @@ struct Kit {
     bool one_of_several() const { return !definition.empty(); }
 
     std::filesystem::path game_exe() const;  // work/<exe>
+    // The game's own definition: kit/games/<id>.txt, or kit/game.txt.
+    std::filesystem::path game_file() const { return definition.empty() ? kit / "game.txt" : definition; }
     std::filesystem::path flags_file() const { return kit / "build-flags.txt"; }
     std::filesystem::path run_log() const { return work / "run.log"; }
     std::filesystem::path run_errors() const { return work / "run-errors.log"; }
@@ -147,6 +167,7 @@ std::filesystem::path own_path();
 // Small file helpers. Paths in messages are shown as the player knows them.
 std::string show(const std::filesystem::path& path);
 std::expected<std::string, std::string> read_file(const std::filesystem::path& path);
+std::expected<std::string, std::string> read_file(const std::filesystem::path& path, std::size_t limit);
 // Written to a temporary file beside it, then renamed over it.
 std::expected<void, std::string> write_file(const std::filesystem::path& path, std::string_view text);
 std::expected<std::string, std::string> sha256_file(const std::filesystem::path& path);

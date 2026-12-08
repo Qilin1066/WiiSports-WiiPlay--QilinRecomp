@@ -1,4 +1,4 @@
-// Disc images unpacked with the player's Dolphin (disc_image.hpp).
+// Disc images unpacked into a folder: by the player's Dolphin, or by the kit's own recompiler (disc_image.hpp).
 #include "disc_image.hpp"
 
 #include <array>
@@ -7,6 +7,7 @@
 #include <iterator>
 #include <system_error>
 
+#include "hash.hpp"
 #include "kit_text.hpp"
 #include "platform.hpp"
 #include "process.hpp"
@@ -159,15 +160,91 @@ std::vector<fs::path> disc_places(const Kit& kit, const fs::path& image) {
     return out;
 }
 
+// The first of `places` with room for `need` bytes, made; or why there is none.
+std::expected<fs::path, std::string> place_with_room(const std::vector<fs::path>& places, std::uint64_t need, const std::string& what) {
+    std::error_code ec;
+    fs::path discs;
+    for (const fs::path& place : places) {
+        fs::path probe = place;
+        while (!probe.empty() && !fs::exists(probe, ec) && probe.has_parent_path() && probe.parent_path() != probe) probe = probe.parent_path();
+        if (free_space(probe) >= need) {
+            discs = place;
+            break;
+        }
+    }
+    if (discs.empty()) {
+        std::string where;
+        for (const fs::path& place : places) where += (where.empty() ? "" : " or ") + show(place.root_name().empty() ? place : place.root_name());
+        return std::unexpected(what + " needs about " + gigabytes(need) + " free on " + where + ", and neither has that much. Make room and choose it again.");
+    }
+    fs::create_directories(long_path(discs), ec);
+    if (ec) return std::unexpected("Can't make the folder " + show(discs) + ": " + ec.message() + ".");
+    return discs;
+}
+
+bool has_extension(const std::vector<std::string>& extensions, const fs::path& path) {
+    std::string ext = lower(show(path.extension()));
+    if (ext.starts_with('.')) ext.erase(0, 1);
+    for (const std::string& e : extensions)
+        if (e == ext) return true;
+    return false;
+}
+
+// extract_disc_images: the kit's own recompiler unpacks the image
+// (`{qilin} extract <image> --out <folder>`, exit 0 when the folder is
+// whole) into discs/<key>, <key> from the image's path, size and time.
+std::expected<fs::path, std::string> extract_disc_image(const Kit& kit, const fs::path& image) {
+    std::error_code ec;
+    const std::string from = signature(image);
+    const std::string name = show(image.filename());
+    const std::string key = sha256_hex(from).substr(0, 16);
+    const std::vector<fs::path> places = disc_places(kit, image);
+    for (const fs::path& place : places) {
+        const fs::path folder = place / key;
+        if (const auto text = read_file(place / (key + ".source.txt"), 64 * 1024); text && *text == from && is_folder(folder) &&
+                                                                                    !fs::is_empty(long_path(folder), ec))
+            return folder;
+    }
+    std::error_code size_ec;
+    const auto discs = place_with_room(places, fs::file_size(image, size_ec) + 256 * kMB, "Extracting " + name);
+    if (!discs) return std::unexpected(discs.error());
+    const fs::path staging = *discs / (".extracting-" + key);
+    const fs::path folder = *discs / key;
+    remove_quietly(staging);
+    Command command = tool(kit.qilin(), {"extract", show(fs::absolute(image, ec)), "--out", show(staging)}, *discs, *discs / "extract.log");
+    command.err = *discs / "extract-errors.log";
+    const auto code = run(command);
+    if (!code) {
+        remove_quietly(staging);
+        return std::unexpected("The disc extractor couldn't start: " + code.error() + ".");
+    }
+    if (*code != 0 || !is_folder(staging) || fs::is_empty(long_path(staging), ec)) {
+        remove_quietly(staging);
+        const std::string said = std::string(trim(tail(command.err, 3)));
+        return std::unexpected("Couldn't extract " + name + " (" + describe_exit(*code) + ")." + (said.empty() ? "" : " " + said) + " See " +
+                               show(command.out) + ".");
+    }
+    if (signature(image) != from) {
+        remove_quietly(staging);
+        return std::unexpected("The disc image changed while it was being extracted. Choose it again.");
+    }
+    remove_quietly(folder);
+    fs::remove(*discs / (key + ".source.txt"), ec);
+    fs::rename(long_path(staging), long_path(folder), ec);
+    if (ec) {
+        remove_quietly(staging);
+        return std::unexpected("Can't move the extracted disc to " + show(folder) + ": " + ec.message() + ".");
+    }
+    (void)write_file(*discs / (key + ".source.txt"), from);  // without it, the image is only extracted again next time
+    return folder;
+}
+
 }  // namespace
 
 bool is_disc_image(const Kit& kit, const fs::path& path) {
-    if (kit.disc_images.empty() || !is_file(path)) return false;
-    std::string ext = lower(show(path.extension()));
-    if (ext.starts_with('.')) ext.erase(0, 1);
-    for (const std::string& e : kit.disc_images)
-        if (e == ext) return true;
-    return false;
+    if (!is_file(path)) return false;
+    if (kit.extract_disc_images) return has_extension(kit.input_extensions, path);
+    return !kit.disc_images.empty() && has_extension(kit.disc_images, path);
 }
 
 std::optional<DolphinTool> dolphin_at(const fs::path& path) {
@@ -267,23 +344,9 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const Dol
     // Where there is room: DolphinTool says nothing when a write fails (a
     // full drive leaves files empty and it still "finishes successfully").
     const std::uint64_t need = space_needed(image);
-    fs::path discs;
-    for (const fs::path& place : places) {
-        fs::path probe = place;
-        while (!probe.empty() && !fs::exists(probe, ec) && probe.has_parent_path() && probe.parent_path() != probe) probe = probe.parent_path();
-        if (free_space(probe) >= need) {
-            discs = place;
-            break;
-        }
-    }
-    if (discs.empty()) {
-        std::string where;
-        for (const fs::path& place : places) where += (where.empty() ? "" : " or ") + show(place.root_name().empty() ? place : place.root_name());
-        return std::unexpected("Unpacking " + name + " needs about " + gigabytes(need) + " free on " + where +
-                               ", and neither has that much. Make room and choose it again.");
-    }
-    fs::create_directories(long_path(discs), ec);
-    if (ec) return std::unexpected("Can't make the folder " + show(discs) + ": " + ec.message() + ".");
+    const auto room = place_with_room(places, need, "Unpacking " + name);
+    if (!room) return std::unexpected(room.error());
+    const fs::path discs = *room;
 
     const fs::path staging = discs / ".unpacking";
     std::vector<std::string> args = dolphin.prefix;
@@ -349,10 +412,11 @@ void forget_unpacked(const fs::path& folder) {
 }
 
 std::string image_words(const Kit& kit) {
+    const std::vector<std::string>& images = kit.extract_disc_images ? kit.input_extensions : kit.disc_images;
     std::string out;
-    for (std::size_t i = 0; i < kit.disc_images.size(); ++i) {
-        if (i > 0) out += i + 1 == kit.disc_images.size() ? " or " : ", ";
-        out += "." + kit.disc_images[i];
+    for (std::size_t i = 0; i < images.size(); ++i) {
+        if (i > 0) out += i + 1 == images.size() ? " or " : ", ";
+        out += "." + images[i];
     }
     return "a " + out + " file";
 }
@@ -360,6 +424,19 @@ std::string image_words(const Kit& kit) {
 Prepared prepare_input(const Kit& kit, const fs::path& chosen) {
     Prepared p;
     p.input = chosen;
+    if (kit.extract_disc_images) {
+        if (!is_disc_image(kit, chosen)) return p;
+        p.input.clear();
+        const auto folder = extract_disc_image(kit, chosen);
+        if (!folder) {
+            p.ok = false;
+            p.message = folder.error();
+            return p;
+        }
+        p.input = *folder;
+        p.unpacked = true;
+        return p;
+    }
     if (kit.disc_images.empty()) return p;
     if (!is_disc_image(kit, chosen)) {
         if (const auto shown = dolphin_at(chosen)) {

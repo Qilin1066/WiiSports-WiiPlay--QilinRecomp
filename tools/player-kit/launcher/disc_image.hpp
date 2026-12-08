@@ -1,5 +1,12 @@
-// Disc images the launcher takes for an extracted disc's folder (game.txt's
-// `dolphin_images`, with input = folder): a .wbfs, .iso or .rvz is unpacked
+// Disc images the launcher takes for an extracted disc's folder, two ways.
+//
+// game.txt's `extract_disc_images = 1` (with input = either): a file with
+// one of `input_extensions` is a disc image that the kit's own recompiler
+// unpacks, `{qilin} extract <image> --out <folder>`, into the data folder's
+// discs/<key> (<key> from the image's path, size and time); that folder is
+// then the input. The same image chosen again is not unpacked again.
+//
+// game.txt's `dolphin_images` (with input = folder): a .wbfs, .iso or .rvz is unpacked
 // by the player's own Dolphin, its DolphinTool (`extract`, the game's DATA
 // partition), into the data folder's discs/<disc ID>, and that folder is then
 // the input, as one extracted by hand in Dolphin would be. The launcher
@@ -26,7 +33,8 @@ struct DolphinTool {
     std::vector<std::string> prefix;  // before `extract`: flatpak's "run --command=dolphin-tool <app>"
 };
 
-// Whether `path` is a file with one of the kit's dolphin_images extensions.
+// Whether `path` is a file with one of the kit's dolphin_images extensions
+// (with extract_disc_images: one of its input_extensions).
 bool is_disc_image(const Kit& kit, const std::filesystem::path& path);
 
 // The DolphinTool that `path` shows: DolphinTool.exe or dolphin-tool itself,
@@ -53,7 +61,7 @@ std::expected<std::filesystem::path, std::string> unpack_disc_image(const Kit& k
 void forget_unpacked(const std::filesystem::path& folder);
 
 // What the launcher makes of a chosen or dropped path before identify. For
-// a kit without dolphin_images, the path as it is. Dolphin shown: it is
+// a kit without dolphin_images or extract_disc_images, the path as it is. Dolphin shown: it is
 // remembered, and the player is asked for the image (`input` empty, `ok`).
 // A disc image: unpacked, and `input` is its folder (`unpacked`), or empty
 // with what went wrong. Anything else: the path as it is.
