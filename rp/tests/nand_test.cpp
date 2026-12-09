@@ -9,6 +9,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <random>
 #include <string>
 #include <vector>
 #include <chrono>
@@ -36,7 +37,7 @@ int main() {
     // A data folder named outside the system's code page (Japanese, accents),
     // as a player's own %LOCALAPPDATA% can be: every save goes through it.
     folder = fs::temp_directory_path() / u8"wiiplay-nand-セーブ-Ærøskøbing-";
-    folder += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    folder += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(std::random_device{}());
     // The shared Mii database in the test's own folder (<RP_SAVE_DIR>/miis), not beside it.
 #if defined(_WIN32)
     _wputenv_s(L"RP_SAVE_DIR", folder.c_str());

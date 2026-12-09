@@ -603,12 +603,21 @@ void prepare(const fs::path& nand, const fs::path& data_folder, const fs::path& 
     // 2. No shared database yet, or a damaged one.
     std::vector<uint8_t> shared;
     if (!read_valid(file, shared)) {
+        // Set aside, or left alone: one that couldn't be moved (held open by another program) was
+        // said to be set aside all the same, and then replaced below, kept nowhere.
+        bool in_the_way = false;
         if (fs::exists(file, ec)) {
             fs::path aside = file;
             aside += ".damaged";
             fs::remove(aside, ec);
-            fs::rename(file, aside, ec);
-            log("Miis: " + qilin::utf8_path(file) + " is damaged: set aside as " + qilin::utf8_path(aside.filename()));
+            qilin::rt::rename_file(file, aside, ec);
+            if (ec) {
+                in_the_way = true;
+                log("Miis: " + qilin::utf8_path(file) + " can't be read and can't be set aside (" + ec.message() +
+                    "): left as it is, and this game plays with its own Miis this time");
+            } else {
+                log("Miis: " + qilin::utf8_path(file) + " is damaged: set aside as " + qilin::utf8_path(aside.filename()));
+            }
         }
         std::vector<uint8_t> own;
         if (read_valid(target, own) && count_miis(own) > 0) {
@@ -620,7 +629,7 @@ void prepare(const fs::path& nand, const fs::path& data_folder, const fs::path& 
                 " starter Miis were made (Mii page of the settings menu, F1, to change them; to bring your own, put a copy of "
                 "RFL_DB.dat in " + qilin::utf8_path(shared_dir) + ")");
         }
-        if (!write_all(file, shared)) log("Miis: " + qilin::utf8_path(file) + " couldn't be written");
+        if (!in_the_way && !write_all(file, shared)) log("Miis: " + qilin::utf8_path(file) + " couldn't be written");
     }
 
     // 3. None left: the starters come back.

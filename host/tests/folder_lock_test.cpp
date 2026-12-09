@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <random>
 #include <string>
 
 #include "qilin/host/paths.hpp"
@@ -18,7 +19,8 @@ void check(bool ok, const char* what) {
 
 int main() {
     qilin::host::set_app("wiiplay", "Wii Play");  // (the lock is named for the game: wiiplay.lock)
-    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "wiiplay_folder_lock_test";
+    std::filesystem::path dir = std::filesystem::temp_directory_path() / "wiiplay_folder_lock_test";
+    dir += "-" + std::to_string(std::random_device{}());  // this run's own: runs at once can't share it
     std::filesystem::remove_all(dir);
     const std::string value = dir.string();
 #if defined(_WIN32)

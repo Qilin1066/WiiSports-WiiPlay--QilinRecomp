@@ -14,9 +14,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <random>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
+#if defined(_WIN32)
+#include <share.h>
+#endif
 
 #include "qilin/host/paths.hpp"
 #include "qilin/rt/file.hpp"
@@ -89,7 +94,8 @@ std::vector<uint8_t> file(const fs::path& p) {
 }  // namespace
 
 int main() {
-    folder = fs::temp_directory_path() / ("rp-mii-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    folder = fs::temp_directory_path() / ("rp-mii-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" +
+                                                 std::to_string(std::random_device{}()));
     fs::create_directories(folder / "game");
 
     // ---- the database's build and CRC
@@ -362,6 +368,33 @@ int main() {
         check(fs::exists(shared / "database" / "RFL_DB.dat.damaged") && mii::valid_database(file(shared_db), why) &&
                   mii::count_miis(file(shared_db)) == starters.size(),
               "a damaged shared database is set aside; the game's own copy is shared instead");
+#if defined(_WIN32)
+        // One held by another program (opened sharing nothing) as the game starts: set aside once it
+        // is let go, not replaced and kept nowhere; and one held throughout is left as it is.
+        const fs::path aside = shared / "database" / "RFL_DB.dat.damaged";
+        s = file(shared_db);
+        s[0x300] ^= 1;
+        mii::write_all(shared_db, s);
+        fs::remove(aside);
+        FILE* held = _wfsopen(shared_db.c_str(), L"rb", _SH_DENYRW);
+        check(held != nullptr, "the shared database is held, sharing nothing");
+        std::thread release([held] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            std::fclose(held);
+        });
+        mii::prepare(play / "nand", play, shared, log);
+        release.join();
+        check(file(aside) == s && mii::valid_database(file(shared_db), why),
+              "held for a moment, a damaged shared database is set aside once let go, then replaced");
+        mii::write_all(shared_db, s);
+        held = _wfsopen(shared_db.c_str(), L"rb", _SH_DENYRW);
+        said.clear();
+        mii::prepare(play / "nand", play, shared, log);
+        if (held) std::fclose(held);
+        bool told = false;
+        for (const std::string& line : said) told = told || line.find("can't be set aside") != std::string::npos;
+        check(told && file(shared_db) == s, "held throughout, it is left as it is, and said so");
+#endif
 
         // A game's database from an earlier version, with Miis of its own, is shared when there's none yet.
         fs::remove_all(shared);
