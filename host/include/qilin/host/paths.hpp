@@ -4,6 +4,8 @@
 #pragma once
 
 #include <filesystem>
+#include <string>
+#include <vector>
 
 namespace qilin::host {
 
@@ -19,14 +21,17 @@ const char* app_title();
 // %LOCALAPPDATA%; macOS: ~/Library/Application Support; iPadOS and iOS: the
 // app's Documents, which the Files app shows; elsewhere $XDG_DATA_HOME or
 // ~/.local/share), or RP_SAVE_DIR if set. Created
-// if missing. Up to v0.17.0 it was SDL's folder for Qilin/WiiSports-WiiPlay-QilinComp:
-// what's there moves here once.
+// if missing. Up to v0.17.0 it was SDL's folder for Qilin/WiiSports-WiiPlay-QilinComp,
+// shared by the three games: each takes a copy of what's there, once.
 std::filesystem::path user_folder();
-// user_folder's move of v0.17.0's folder `before` to `now` (given here for the test): the folder to
-// play from, `now`, or `before` while the move fails (a file in it held open, another drive), and
-// the next start tries again. An empty `before` (SDL makes it when asked) is removed, with its
-// parent if that's empty too; nothing moves onto a `now` that is there already.
-std::filesystem::path move_old_folder(const std::filesystem::path& before, const std::filesystem::path& now);
+// user_folder's copy of v0.17.0's folder `before` to `now` (given here for the test): the folder to
+// play from, `now`, or `before` while the copy fails (a file in it held open, unshared), and the
+// next start tries again. The copy is made beside `now` and renamed into place once whole. `before`
+// is removed once each of `sharers` (the names of the data folders, beside `now`, of every game
+// that shared it) has its copy. An empty `before` (SDL makes it when asked) is removed, with its
+// parent if that's empty too; nothing is copied onto a `now` that is there already.
+std::filesystem::path move_old_folder(const std::filesystem::path& before, const std::filesystem::path& now,
+                                      const std::vector<std::string>& sharers);
 
 // One copy of the game to a data folder: two would overwrite each other's settings, saves,
 // pipeline cache and log. Takes `<folder>.lock` in user_folder() for this process (held until it
