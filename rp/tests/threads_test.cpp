@@ -441,6 +441,21 @@ void test_yield_and_suspend(Cpu& c) {
     expect("suspend counts", {"1", "2", "high 3", "1", "self-suspend", "main", "self-resumed"});
 }
 
+// Resort's OS: with the scheduler off, the running thread keeps the CPU whatever it readies.
+void test_scheduler_off(Cpu& c) {
+    create(c, kThreadA, kFnHigh, 6, kStackA, 8);
+    note(std::to_string(os(c, kDisableScheduler)));
+    os(c, kResumeThread, kThreadA);  // outranks main, but can't run yet
+    note("still-main");
+    note(std::to_string(os(c, kEnableScheduler)));
+    note("enabled");  // enabling doesn't switch by itself, as on the OS
+    os(c, kYieldThread);
+    note("after");
+    os(c, kJoinThread, kThreadA, 0);
+    expect("OSDisableScheduler holds back a higher thread until the scheduler is on again",
+           {"0", "still-main", "1", "enabled", "high 6", "after"});
+}
+
 // Wii Sports Resort's OS (OSDisableScheduler replaced): with the scheduler off, SelectThread
 // (8004E030) returns at once, so a thread that sleeps or suspends itself runs on in that state
 // and leaves the CPU at the first switch after the scheduler is on again; woken or resumed
@@ -936,7 +951,7 @@ int main(int argc, char** argv) {
     test_mutex_and_condition(c);
     test_priority_inheritance(c);
     test_yield_and_suspend(c);
-    if (rp::game().sdk == rp::Sdk::rvl_2009) test_scheduler_off_self(c);
+    if (rp::game().sdk == rp::Sdk::rvl_2009) test_scheduler_off(c), test_scheduler_off_self(c);
     test_exit(c);
     test_join(c);
     test_priority_detach_switch(c);
