@@ -255,6 +255,24 @@ int main() {
     check(mii::read_all(mii::shared_file(shared), now) && mii::valid_database(now, why) && now[mii::kHiddenAt + 8] == 0x80 &&
               now[mii::kHiddenAt + 15] == 0x42 && mii::count_miis(now) == 1,
           "the game's write of the Mii database is shared");
+    {
+        // NANDMove: a file made in /tmp moved home (a save's last step), the name taken; a folder too.
+        const auto home = saved.parent_path();
+        { std::ofstream(folder / "nand/tmp/moved.dat", std::ios::binary) << "moved-save"; }
+        std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(path)), "/tmp/moved.dat");
+        std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(buffer)), "/title/00010000/52484145/data");
+        const auto read = [](const fs::path& p) { std::ifstream in(p, std::ios::binary); return std::string(std::istreambuf_iterator<char>(in), {}); };
+        check(call("NANDMove", path, buffer) == 0 && read(home / "moved.dat") == "moved-save" && !fs::exists(folder / "nand/tmp/moved.dat"),
+              "a file is moved from /tmp into the save's folder");
+        { std::ofstream(folder / "nand/tmp/moved.dat", std::ios::binary) << "second"; }
+        check(call("NANDMove", path, buffer) == -6 && read(home / "moved.dat") == "moved-save" && read(folder / "nand/tmp/moved.dat") == "second",
+              "onto a file that is there: EXISTS, both left as they were");
+        fs::create_directories(folder / "nand/tmp/folder");
+        { std::ofstream(folder / "nand/tmp/folder/inside.dat", std::ios::binary) << "inside"; }
+        std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(path)), "/tmp/folder");
+        check(call("NANDMove", path, buffer) == 0 && read(home / "folder/inside.dat") == "inside" && !fs::exists(folder / "nand/tmp/folder"),
+              "a folder is moved with what it holds");
+    }
     fs::remove_all(folder);
     return failures ? 1 : 0;
 }
