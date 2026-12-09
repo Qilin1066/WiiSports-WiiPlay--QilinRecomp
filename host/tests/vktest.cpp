@@ -169,6 +169,13 @@ int merge_test() {
     expect({{true, 1 * s, true}}, 8 * s, 8 * s, 0, false, -1, "an idle remote and the mouse in use");
     expect({{false, 0, false}, {false, 0, true}}, 0, s, -1, false, 1, "no remote");
     expect({{true, 2 * s, true}, {true, 4 * s, true}}, 0, 10 * s, 1, true, 1, "two remotes: the one used last");
+    // Times stamped within a poll, after the time it's merged at: the remote moved, then the mouse.
+    expect({{true, 10 * s + 2000, true}, {false, 0, true}}, 10 * s + 3000, 10 * s, 0, true, 0, "the remote and the mouse in one poll");
+    // Both used every poll: the remote plays every poll, whichever was stamped last.
+    for (uint64_t t = 10 * s; t < 10 * s + 50'000'000; t += 16'000'000) {
+        expect({{true, t, true}, {false, t, true}}, t, t, 0, true, 0, "both used each poll");
+        expect({{true, t - 1000, true}, {false, t, true}}, t, t, 0, true, 0, "both used each poll, the pad stamped later");
+    }
     // A remote at rest, with its sensors' noise, isn't in use; tipped or turned, it is.
     qilin::host::RemoteRest rest;
     const auto moving = [&](float ax, float ay, float az, float turn) {

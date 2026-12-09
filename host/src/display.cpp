@@ -727,7 +727,8 @@ MergedControllers merge_controllers(const std::vector<MergingPad>& pads, uint64_
     }
     if (m.remote >= 0) {
         const uint64_t used = pads[size_t(m.remote)].used;
-        m.leads = used >= others_used || (used && now - used < kRemoteIdleNs);
+        // (A time past `now`, from within the poll, is in use, not 584 years idle.)
+        m.leads = used >= others_used || (used && used + kRemoteIdleNs > now);
     }
     if (m.leads) m.motion = m.remote;
     else
@@ -921,7 +922,7 @@ bool Display::poll() {
                 if (e.gsensor.sensor == SDL_SENSOR_GYRO) std::copy(e.gsensor.data, e.gsensor.data + 3, r.gyro);
                 if (pad.wii.present && (e.gsensor.sensor == SDL_SENSOR_ACCEL || e.gsensor.sensor == SDL_SENSOR_GYRO) &&
                     remote_moving(pad.rest, r))
-                    pad.used = SDL_GetTicksNS();
+                    pad.used = d.polled;  // (the poll's time, as every other use: none of them later than another in one poll)
                 if (e.gsensor.sensor == SDL_SENSOR_ACCEL_L)
                     std::copy(e.gsensor.data, e.gsensor.data + 3, pad.wii.nunchuk_accel);
                 if (e.gsensor.sensor == SDL_SENSOR_GYRO || (e.gsensor.sensor == SDL_SENSOR_ACCEL && !pad.gyro)) {
@@ -935,7 +936,7 @@ bool Display::poll() {
         if (d.hook && d.hook(&e)) continue;
         if ((e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) || e.type == SDL_EVENT_MOUSE_MOTION ||
             e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_WHEEL)
-            d.others_used = SDL_GetTicksNS();
+            d.others_used = d.polled;
         if (e.type == SDL_EVENT_MOUSE_WHEEL) d.wheel += e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
         if (e.type == SDL_EVENT_MOUSE_MOTION) {
             const float density = SDL_GetWindowPixelDensity(d.window);
