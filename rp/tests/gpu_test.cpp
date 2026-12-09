@@ -96,6 +96,20 @@ int main() {
     check(after.display_lists - before.display_lists == 1, "the display list called is decoded once");
     check(after.vertices - before.vertices == 3, "and as it was when it was called (3 vertices, not the new list's 5)");
 
+    // A vertex colour in format 6 or 7, which GX doesn't define: four bytes, as the recorder reads it
+    // (as RGBA8). The decoder took none, and lost its place in the vertices after the first.
+    cp(c, 0x50, (1u << 9) | (1u << 13));  // position and colour 0, inline
+    for (uint32_t format = 6; format < 8; ++format) {
+        cp(c, 0x71, 1u | (4u << 1) | (format << 14));  // VAT 1: xyz floats, the colour in `format`
+        byte(c, 0x91), byte(c, 0), byte(c, 3);         // triangles in VAT 1, three vertices
+        for (int v = 0; v < 3; ++v) word(c, 0x3F800000u), word(c, 0x3F800000u), word(c, 0xBF000000u), word(c, 0xFF8040FFu);
+    }
+    flush(c);
+    rp::catch_up_gpu();
+    const rp::Stats colors = rp::gpu_stats();
+    check(colors.draws - after.draws == 2 && colors.vertices - after.vertices == 6,
+          "vertex colours in the undefined formats 6 and 7 take four bytes (two primitives of 3 vertices)");
+
     stop.store(true);
     later.join();
     renderer.join();
