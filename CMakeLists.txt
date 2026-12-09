@@ -288,6 +288,8 @@ if(QILIN_HOST)
     add_executable(qilin_paths_test host/tests/paths_test.cpp)
     target_link_libraries(qilin_paths_test PRIVATE qilin_host qilin_rt qilin_warnings)
     add_test(NAME qilin_paths_test COMMAND qilin_paths_test)
+    # v0.17.0's folder moved to the new place, or played from while the move fails.
+    add_test(NAME qilin_paths_move_test COMMAND qilin_paths_test move)
 
     # One copy of the game to a data folder (paths.hpp's lock).
     add_executable(qilin_folder_lock_test host/tests/folder_lock_test.cpp)
