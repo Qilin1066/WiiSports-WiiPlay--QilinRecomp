@@ -101,7 +101,7 @@ void init_root() {
     g_current = home_dir();
     std::error_code ec;
     fs::create_directories(g_root / g_current.substr(1), ec);
-    fs::create_directories(g_root / "tmp", ec);
+    if (!ec) fs::create_directories(g_root / "tmp", ec);  // (not over the first's error: it clears ec when it succeeds)
     if (ec) rt::fatal(nullptr, "can't create the save folder %s: %s", qilin::utf8_path(g_root).c_str(), ec.message().c_str());
     // A safe write cut short last time: its copy goes, the save it would have replaced stays.
     for (const auto& e : fs::directory_iterator(g_root / "tmp", ec))
@@ -188,7 +188,11 @@ int32_t do_close(Cpu& c, uint32_t info) {
     g_files[fd] = nullptr;
     rt::poke32(info, 0xFFFFFFFFu);
     if (target.empty()) {
-        const bool ok = std::fclose(f) == 0 && !g_write_failed[fd];
+        // Written in place: on the disk before the game is told it's closed, as the console's
+        // flash is (and as a safe write, the Mii database and the settings are), so a power cut
+        // just after a save doesn't take it.
+        bool ok = !g_write_failed[fd] && (!g_dirty[fd] || rt::sync_file(f));
+        ok = std::fclose(f) == 0 && ok;
         // The Mii database written (its hidden part): shared with the other games (mii_db.hpp).
         if (ok && g_dirty[fd] && g_paths[fd].lexically_normal() == (g_root / mii::kDatabasePath).lexically_normal())
             mii::game_wrote([](const std::string& line) { rt::log("%s", line.c_str()); });

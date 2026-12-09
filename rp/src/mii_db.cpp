@@ -2,10 +2,17 @@
 #include "mii_db.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <string>
 #include <system_error>
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "qilin/host/paths.hpp"
 #include "qilin/path.hpp"
@@ -486,8 +493,17 @@ bool read_all(const fs::path& p, std::vector<uint8_t>& out) {
 }
 
 bool write_all(const fs::path& p, std::span<const uint8_t> data) {
+    // The copy's name is this process's own: two of the games running at once share the Miis'
+    // folder (each its own data folder and lock), and with one name for both, each would write
+    // into the other's copy and one rename could make a mix of the two the database.
+    static std::atomic<unsigned> serial{0};
+#if defined(_WIN32)
+    const int pid = _getpid();
+#else
+    const int pid = static_cast<int>(getpid());
+#endif
     fs::path tmp = p;
-    tmp += ".new";
+    tmp += ".new." + std::to_string(pid) + "." + std::to_string(serial.fetch_add(1));
     FILE* f = qilin::rt::open_file(tmp, "wb");
     if (!f) return false;
     bool ok = std::fwrite(data.data(), 1, data.size(), f) == data.size();

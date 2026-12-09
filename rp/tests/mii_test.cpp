@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "qilin/host/paths.hpp"
+#include "qilin/rt/file.hpp"
 
 namespace fs = std::filesystem;
 namespace mii = rp::mii;
@@ -252,7 +253,20 @@ int main() {
         mii::seal(d);
         const fs::path p = folder / "edit" / "RFL_DB.dat";
         fs::create_directories(p.parent_path());
+        // Another game writing the shared database at the same moment has its own copy beside it,
+        // open: this write neither takes it over nor fails on it.
+        fs::path theirs = p;
+        theirs += ".new";
+        FILE* other = qilin::rt::open_file(theirs, "wb");
+        check(other && std::fputs("another game's", other) >= 0 && std::fflush(other) == 0, "another game's copy, open");
         check(mii::write_all(p, d), "edited database written");
+        if (other) std::fclose(other);
+        const std::string mark = "another game's";
+        check(file(theirs) == std::vector<uint8_t>(mark.begin(), mark.end()), "another game's copy is left as it was");
+        fs::remove(theirs);
+        size_t beside = 0;
+        for (const auto& e : fs::directory_iterator(p.parent_path())) beside += e.path() != p;
+        check(beside == 0, "and no copy of this write is left beside it");
         std::vector<uint8_t> back = file(p);
         std::string why;
         check(back == d && mii::valid_database(back, why) && mii::slot(back, 3) == m && mii::to_utf8(mii::name(mii::slot(back, 3))) == "Sørina" &&
