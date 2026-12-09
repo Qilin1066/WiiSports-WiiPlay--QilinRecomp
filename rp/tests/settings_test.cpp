@@ -1,13 +1,16 @@
 // The settings file (rp/src/settings.cpp): what it writes reads back
 // the same, edits are read, and mistakes are reported with their line.
+#include <chrono>
 #include <cstdio>
 #include <limits>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "settings.hpp"
@@ -324,6 +327,23 @@ int main() {
         check(rp::save_settings(dir, changed) && rp::load_settings(dir).look == qilin::host::Look::crt &&
                   !std::filesystem::exists(dir / "wiiplay.ini.tmp"),
               "saving, then loading, in a Unicode-named folder");
+        {
+            // wiiplay.ini held for a moment while it's replaced (a virus scanner or the search indexer reading
+            // it, as they do a file just written; the C runtime's open doesn't share deletion, as theirs
+            // don't): the save waits for it. (It failed at once.)
+            auto held = std::make_unique<std::ifstream>(dir / "wiiplay.ini", std::ios::binary);
+            check(held->is_open(), "wiiplay.ini is opened as a scanner would");
+            std::thread release([&held] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                held.reset();
+            });
+            rp::Settings held_change = changed;
+            held_change.volume = 37;
+            const bool saved = rp::save_settings(dir, held_change);
+            release.join();
+            check(saved && rp::load_settings(dir).volume == 37 && !std::filesystem::exists(dir / "wiiplay.ini.tmp"),
+                  "a save over wiiplay.ini held for a moment waits for it and is written");
+        }
         std::filesystem::remove_all(dir);
     }
     check(error_of("[controls]\na = pad:A\na = pad:B\n").rfind("line 3: 'a' is set twice", 0) == 0, "a control set twice");
