@@ -126,6 +126,17 @@ int main() {
     check(error_of("[controls]\nplus = key:F1\n").find("kept for the program") != std::string::npos, "F1 can't be bound");
     check(error_of("[controls]\nplus = key:escape\n").find("kept for the program") != std::string::npos, "nor Escape");
     check(error_of("[controls]\nplus = key:F9\n").find("kept for the program") != std::string::npos, "nor F9 (a capture)");
+    {  // the comma key, as the menu binds it (SDL names it ","), is written key:, and read back
+        rp::Settings s = rp::default_settings(), back;
+        s.controls[rp::kCtlA] = {Binding{Binding::kKey, 0, ","}, Binding{Binding::kPad, host::kPadB, {}}};
+        s.controls[rp::kCtlOne] = {Binding{Binding::kPad, host::kPadA, {}}, Binding{Binding::kKey, 0, ","}};
+        std::string e;
+        check(rp::parse_settings(rp::settings_text(s), back, e) && back.controls[rp::kCtlA] == s.controls[rp::kCtlA] &&
+                  back.controls[rp::kCtlOne] == s.controls[rp::kCtlOne],
+              "the comma key reads back from the file, first or last in a list");
+        check(error_of("[controls]\na = key:, pad:B\n").find("needs a key's name") != std::string::npos,
+              "but key: followed by another input is still a key without a name");
+    }
     {
         rp::Settings s;
         std::string e;
