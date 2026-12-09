@@ -128,8 +128,15 @@ std::vector<SaveBackup> save_backups(const fs::path& folder) {
 #endif
             char label[64]{};
             std::strftime(label, sizeof label, "%Y-%m-%d %H:%M:%S", &calendar);
+            // A game's own save is in its title's data folder, title/00010000/<the game code in hex>/data:
+            // any of the three games' (the prefix was Punch-Out!!'s, R7PP, so every save read "Wii data").
             const std::u8string relative_save = target.lexically_relative(folder / "nand").generic_u8string();
-            const std::string kind = relative_save.starts_with(u8"title/00010000/52375050/data/") ? "Game save: " : "Wii data: ";
+            const std::u8string_view prefix = u8"title/00010000/", data = u8"/data/";
+            const bool game_save = relative_save.starts_with(prefix) && relative_save.size() > prefix.size() + 8 + data.size() &&
+                                   std::all_of(relative_save.begin() + prefix.size(), relative_save.begin() + prefix.size() + 8,
+                                               [](char8_t ch) { return (ch >= u8'0' && ch <= u8'9') || (ch >= u8'a' && ch <= u8'f'); }) &&
+                                   relative_save.compare(prefix.size() + 8, data.size(), data) == 0;
+            const std::string kind = game_save ? "Game save: " : "Wii data: ";
             out.push_back({it->path(), kind + qilin::utf8_path(target.filename()) + " / " + label});
         }
     }

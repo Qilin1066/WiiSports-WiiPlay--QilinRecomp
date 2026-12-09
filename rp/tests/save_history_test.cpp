@@ -20,6 +20,20 @@ int main() {
     }
     auto backups = rp::save_backups(folder);
     check(backups.size() == 5, "history bounded to five per save");
+    check(backups.front().label.starts_with("Wii data: save.dat / "), "a file outside a title's data folder is Wii data");
+    {
+        // A game's own save (Wii Sports', RSPE): any of the games' title folders, not only one.
+        const fs::path own = nand / "title/00010000/52535045/data/RSPE.dat";
+        fs::create_directories(own.parent_path());
+        std::ofstream(own, std::ios::binary) << "sports";
+        check(rp::backup_save(nand, own, error), "backup of a game's own save");
+        bool labelled = false;
+        for (const auto& item : rp::save_backups(folder))
+            labelled |= item.label.starts_with("Game save: RSPE.dat / ");
+        check(labelled, "a game's own save is labelled Game save");
+        fs::remove_all(folder / "save-backups/title/00010000");
+        fs::remove_all(nand / "title/00010000");
+    }
     const auto selected = backups.back().file; // oldest retained: exercises pruning during restore
     const std::string selected_data = read(selected);
     write("current save");
