@@ -81,12 +81,6 @@ motion::GestureCommand golf_club() {
     return g;
 }
 
-double host_seconds() {
-    using namespace std::chrono;
-    static const auto t0 = steady_clock::now();
-    return duration<double>(steady_clock::now() - t0).count();
-}
-
 }  // namespace
 
 Controls::Controls() {
@@ -237,7 +231,6 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         for (Player& p : players_) p.sideways = charge;
     charge_ = charge;
 
-    const double now = host_seconds();
     const bool nunchuk = s.nunchuk == 1 || (s.nunchuk == 0 && (&game() == &games::wii_sports ? sports_nunchuk() : &game() != &games::wii_play));
     const uint32_t all = display ? display->buttons() : 0;
     const uint32_t mouse = all & (host::kPadClick | host::kPadMouseRight | host::kPadMouseMiddle);
