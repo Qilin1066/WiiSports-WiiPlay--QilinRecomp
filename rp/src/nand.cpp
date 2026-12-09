@@ -350,6 +350,9 @@ void NANDCheckAsync(Cpu& c) {
     reply_async(c, kOk, c.r[6], c.r[7]);
 }
 
+// With no IOS ES content service open, both calls return the SDK's ES error.
+void esp_content_unavailable(Cpu& c) { reply(c, -1017); }
+
 const Hle kReplacements[] = {
     {"NANDInit", NANDInit},
     {"NANDCreate", NANDCreate},
@@ -391,6 +394,8 @@ const Hle kReplacements[] = {
     {"NANDInitBanner", NANDInitBanner},
     {"NANDCheck", NANDCheck},
     {"NANDCheckAsync", NANDCheckAsync},
+    {"ESP_ReadContentFile", esp_content_unavailable},
+    {"ESP_SeekContentFile", esp_content_unavailable},
 };
 
 }  // namespace

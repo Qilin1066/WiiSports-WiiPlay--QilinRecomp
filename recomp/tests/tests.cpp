@@ -26,6 +26,7 @@
 #include "qilin/path.hpp"
 #include "qilin/rt/cpu.hpp"
 #include "qilin/rt/memory.hpp"
+#include "qilin/rt/native_memory.hpp"
 #include "sha256.hpp"
 
 #if defined(_WIN32)
@@ -79,6 +80,81 @@ void test_sha256() {
     CHECK(sha256_hex(pattern(1000)) == "1e9bc38cbf860b9ec31918b065f9b52476c549a782e0e7990bed8ce3868d2371");
     const std::vector<uint8_t> million(1000000, 'a');
     CHECK(sha256_hex(million) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+}
+
+void test_native_memory() {
+    constexpr uint32_t base = 0x80010000u;
+    rt::GuestMemory mem;
+    const bool mapped = mem.reserve() && mem.commit(base, 4096);
+    CHECK(mapped);
+    if (!mapped) return;
+    const auto initial = pattern(1024);
+    uint8_t* const bytes = mem.base() + base;
+    rt::Cpu cpu{};
+    cpu.mem = mem.base();
+    for (const auto copy : {rt::try_native_memcpy_2007, rt::try_native_memcpy_2009}) {
+        for (uint32_t dst : {16u, 17u, 300u, 304u}) {
+            auto expected = initial;
+            std::memcpy(bytes, initial.data(), initial.size());
+            std::memmove(expected.data() + dst, initial.data() + 256, 141);
+            cpu.r[3] = base + dst;
+            cpu.r[4] = base + 256;
+            cpu.r[5] = 141;
+            CHECK(copy(cpu));
+            CHECK(cpu.r[3] == base + dst && std::equal(expected.begin(), expected.end(), bytes));
+        }
+    }
+    std::memcpy(bytes, initial.data(), initial.size());
+    cpu.r[3] = base + 7;
+    cpu.r[4] = 0x1234ABCDu;
+    cpu.r[5] = 93;
+    CHECK(rt::try_native_fill_mem(cpu));
+    CHECK(bytes[6] == initial[6] && bytes[100] == initial[100]);
+    CHECK(std::all_of(bytes + 7, bytes + 100, [](uint8_t v) { return v == 0xCD; }));
+    CHECK(cpu.r[3] == base + 96 && cpu.r[6] == base + 99 && cpu.r[7] == 0xCDCDCDCDu);
+
+    cpu.r[3] = 0x817FFFF0u;
+    cpu.r[4] = base;
+    cpu.r[5] = 128;
+    CHECK(!rt::try_native_memcpy_2007(cpu) && !rt::try_native_memcpy_2009(cpu) && !rt::try_native_fill_mem(cpu));
+    cpu.r[3] = 0xC0010000u;
+    CHECK(!rt::try_native_memcpy_2007(cpu) && !rt::try_native_memcpy_2009(cpu) && !rt::try_native_fill_mem(cpu));
+    cpu.r[3] = base + 32;
+    rt::g_poll_due.store(true, std::memory_order_relaxed);
+    CHECK(!rt::try_native_memcpy_2007(cpu) && !rt::try_native_memcpy_2009(cpu) && !rt::try_native_fill_mem(cpu));
+    rt::g_poll_due.store(false, std::memory_order_relaxed);
+
+    uint8_t* const a = bytes + 128;
+    uint8_t* const b = bytes + 512;
+    std::memset(a, 'x', 256);
+    std::memcpy(b, a, 256);
+    a[17] = b[17] = 0;
+    b[65] = 0xFF;
+    cpu.r[3] = base + 128;
+    CHECK(rt::try_native_strlen(cpu));
+    CHECK(cpu.r[3] == 17 && cpu.r[4] == base + 145 && cpu.r[0] == 0);
+    cpu.r[3] = base + 128;
+    cpu.r[4] = base + 512;
+    cpu.r[5] = 256;
+    CHECK(rt::try_native_memcmp(cpu));
+    CHECK(cpu.r[3] == UINT32_MAX && cpu.r[6] == base + 193 && cpu.r[7] == base + 577);
+    cpu.r[3] = base + 128;
+    cpu.r[4] = base + 512;
+    cpu.r[5] = 256;
+    CHECK(rt::try_native_strncmp(cpu));
+    CHECK(cpu.r[3] == 0 && cpu.r[4] == base + 529 && cpu.r[6] == 239);
+
+    constexpr uint32_t bank_end = 0x81800000u;
+    const bool mapped_end = mem.commit(bank_end - 4096, 4096);
+    CHECK(mapped_end);
+    if (!mapped_end) return;
+    uint8_t* const last = mem.base() + bank_end - 1;
+    *last = 0;
+    cpu.r[3] = bank_end - 1;
+    CHECK(rt::try_native_strlen(cpu) && cpu.r[3] == 0);
+    *last = 'x';
+    cpu.r[3] = bank_end - 1;
+    CHECK(!rt::try_native_strlen(cpu) && cpu.r[3] == bank_end - 1);
 }
 
 // ---------------------------------------------------------------- DOL
@@ -258,6 +334,17 @@ void test_identify() {
     CHECK(identify(disc.dir, "Fixture!! (Europe, Australia)", ours).code == 0);
     CHECK(identify(disc.dir, "No Such Build", ours).code == 2);
     CHECK(identify(disc.dir, "", known_builds()).code == 3);  // the real list: the fixture is no build of it
+
+    // A recognised executable cannot be used with another game's files.
+    {
+        FakeDisc d("mixed");
+        d.header("sys/boot.bin", "RSPP01", 0, "Wii Sports");
+        const Identity i = identify(d.dir, "", ours);
+        CHECK(!i.ok && i.code == 3 && i.message.find("RSPP01") != std::string::npos);
+        d.write("sys/boot.bin", {0, 0});
+        const Identity j = identify(d.dir, "", ours);
+        CHECK(!j.ok && j.code == 2 && j.message.find("sys/boot.bin") != std::string::npos);
+    }
 
     // Another build this port knows.
     const Identity usa = identify(disc.dir, "Fixture!! (Europe, Australia)", other);
@@ -872,6 +959,8 @@ void test_lift() {
     CHECK(looped.code.contains("if ((cr0 & 2u)) goto L_80003014;"));
     loop.name = "fn_80003000_wrapped";  // (a wrapped function's body: lifted under another name)
     CHECK(lift(loop).code.contains("void fn_80003000_wrapped(Cpu& c) {") && !lift(loop).code.contains("static void"));
+    loop.native_entry = "    if (try_native_fill_mem(c)) return;\n";
+    CHECK(lift(loop).code.starts_with("void fn_80003000_wrapped(Cpu& c) {\n    if (try_native_fill_mem(c)) return;\n"));
     const Lifted pc = lifted(0x800031A0);  // the get-PC idiom: LR gets the next address, no call
     CHECK(pc.ok && pc.code.contains("lr = 0x800031A4u;") && !pc.code.contains("fn_800031A4"));
     const Lifted itail = lifted(0x80003210);
@@ -1688,6 +1777,7 @@ int main(int argc, char** argv) {
     test_int_to_float();
     test_psq_single_mode();
     test_sha256();
+    test_native_memory();
     test_dol();
     test_identify();
     test_decoder();

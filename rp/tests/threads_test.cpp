@@ -46,7 +46,7 @@ constexpr uint32_t kCreateThread = 0x802085CCu, kResumeThread = 0x80208C3Cu, kSu
 constexpr uint32_t kDefaultThread = 0x803CB098u, kMainStackTop = 0x804292E8u, kMainStackEnd = 0x804192E4u;
 // New thread priorities, detaching and the switch callback.
 constexpr uint32_t kDetachThread = 0x80208D00u, kIsThreadTerminated = 0x80208D10u, kSetThreadPriority = 0x80208D20u,
-                   kSetSwitchThreadCallback = 0x80208D30u, kCalendarTimeToTicks = 0x80209600u;
+                   kSetSwitchThreadCallback = 0x80208D30u, kCalendarTimeToTicks = 0x80209600u, kNetGetCalendar = 0x80209604u;
 
 uint32_t symbol(std::string_view name) {
     static const struct {
@@ -61,6 +61,7 @@ uint32_t symbol(std::string_view name) {
         {"OSReceiveMessage", kReceiveMessage}, {"OSJamMessage", kJamMessage}, {"OSCreateAlarm", kCreateAlarm},
         {"OSSetAlarm", kSetAlarm}, {"OSSleepTicks", kSleepTicks}, {"OSGetTime", kGetTime},
         {"OSTicksToCalendarTime", kTicksToCalendarTime}, {"OSCalendarTimeToTicks", kCalendarTimeToTicks},
+        {"NETGetUniversalCalendar", kNetGetCalendar},
         {"OSShutdownSystem", kShutdownSystem}, {"OSRestart", kRestart}, {"OSDisableInterrupts", kDisableInterrupts},
         {"OSRestoreInterrupts", kRestoreInterrupts}, {"OSDetachThread", kDetachThread},
         {"OSIsThreadTerminated", kIsThreadTerminated}, {"OSSetThreadPriority", kSetThreadPriority},
@@ -286,6 +287,7 @@ const rt::FunctionEntry kFunctions[] = {  // sorted by address
     STUB(kGetTime),
     STUB(kTicksToCalendarTime),
     STUB(kCalendarTimeToTicks),
+    STUB(kNetGetCalendar),
 };
 #undef STUB
 
@@ -604,6 +606,15 @@ void test_calendar(Cpu& c) {
     const bool today = got >= local_minute(g_test_start) && got <= local_minute(until);
     note(today ? "today" : got + " but it's " + local_minute(until));
     expect("OSGetTime is the local date and time", {"today"});
+
+    const bool offline = os(c, kNetGetCalendar, kCalendar) == 0;
+    os(c, kCalendarTimeToTicks, kCalendar);
+    const int64_t local = static_cast<int64_t>(uint64_t(c.r[3]) << 32 | c.r[4]);
+    os(c, kGetTime);
+    const int64_t after = static_cast<int64_t>(uint64_t(c.r[3]) << 32 | c.r[4]);
+    // The calendar carries whole microseconds, so its round trip may lose some ticks.
+    note(offline && local >= now - (s / 1000000 + 1) && local <= after ? "local fallback" : "unexpected calendar");
+    expect("NETGetUniversalCalendar returns false with the local date and time offline", {"local fallback"});
 }
 
 // The memory map as lifted code reaches it (cpu.hpp's loads and stores): the

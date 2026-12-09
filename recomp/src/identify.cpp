@@ -209,6 +209,16 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
                     "extract the whole disc, not only main.dol." + extract;
         return i;
     }
+    if (!boot || boot->id != build->disc_id) {
+        i.code = boot ? 3 : 2;
+        i.ok = false;
+        if (boot)
+            i.message = std::format("This folder has {}'s main.dol, but sys/boot.bin identifies disc {}. Extract the whole disc {} again.",
+                                    game_name(*build), boot->id, build->disc_id);
+        else
+            i.message = "Can't read the disc header in sys/boot.bin. Extract the whole disc again.";
+        return i;
+    }
     i.message = "This is " + describe(*build) + ": the right disc.";
     return i;
 }
