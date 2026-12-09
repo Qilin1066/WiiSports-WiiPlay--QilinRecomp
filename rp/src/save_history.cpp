@@ -128,8 +128,15 @@ std::vector<SaveBackup> save_backups(const fs::path& folder) {
 #endif
             char label[64]{};
             std::strftime(label, sizeof label, "%Y-%m-%d %H:%M:%S", &calendar);
+            // A game's own save is in its title's data folder, title/00010000/<the game code in hex>/data:
+            // any of the three games' (the prefix was Punch-Out!!'s, R7PP, so every save read "Wii data").
             const std::u8string relative_save = target.lexically_relative(folder / "nand").generic_u8string();
-            const std::string kind = relative_save.starts_with(u8"title/00010000/52375050/data/") ? "Game save: " : "Wii data: ";
+            const std::u8string_view prefix = u8"title/00010000/", data = u8"/data/";
+            const bool game_save = relative_save.starts_with(prefix) && relative_save.size() > prefix.size() + 8 + data.size() &&
+                                   std::all_of(relative_save.begin() + prefix.size(), relative_save.begin() + prefix.size() + 8,
+                                               [](char8_t ch) { return (ch >= u8'0' && ch <= u8'9') || (ch >= u8'a' && ch <= u8'f'); }) &&
+                                   relative_save.compare(prefix.size() + 8, data.size(), data) == 0;
+            const std::string kind = game_save ? "Game save: " : "Wii data: ";
             out.push_back({it->path(), kind + qilin::utf8_path(target.filename()) + " / " + label});
         }
     }
@@ -141,11 +148,19 @@ bool request_save_restore(const fs::path& folder, const fs::path& backup, std::s
     fs::path relative, target;
     if (!backup_paths(folder, backup, relative, target, error)) return false;
     const fs::path temporary = folder / "restore-save.txt.tmp";
-    std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
     const std::u8string line = relative.generic_u8string();
-    out << std::string(line.begin(), line.end()) << '\n';
-    out.close();
-    if (!out) return fail(error, "cannot request save restore");
+    const std::string text = std::string(line.begin(), line.end()) + '\n';
+    // On the disk before it is renamed in and the game restarts (as the settings and the saves are):
+    // a power cut or a crash between could otherwise leave an empty request, set aside at the next
+    // start as a failed one, and the chosen save never restored.
+    std::FILE* out = qilin::rt::open_file(temporary, "wb");
+    bool written = out && std::fwrite(text.data(), 1, text.size(), out) == text.size() && qilin::rt::sync_file(out);
+    if (out) written = std::fclose(out) == 0 && written;
+    if (!written) {
+        std::error_code ignored;
+        fs::remove(temporary, ignored);
+        return fail(error, "cannot request save restore");
+    }
     std::error_code ec;
     fs::rename(temporary, folder / "restore-save.txt", ec);
     if (ec) return fail(error, "cannot commit restore request", ec);
