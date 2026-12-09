@@ -347,9 +347,10 @@ if(QILIN_HOST)
         # The launcher's icon for the game too, which the player's PC links
         # (the player kit's icon.o; QILIN_WINDOWS_RESOURCES is launcher.cmake's).
         if(QILIN_WINDOWS_RESOURCES)
-            add_library(qilin_game_icon OBJECT tools/player-kit/game_icon.rc)
+            # (rp/res/game.rc: the icon and the games' manifest, UTF-8 and long paths)
+            add_library(qilin_game_icon OBJECT rp/res/game.rc)
         elseif(QILIN_PLAYER_KIT)
-            message(FATAL_ERROR "the player kit needs QILIN_WINDOWS_RESOURCES=ON (the game's icon)")
+            message(FATAL_ERROR "the player kit needs QILIN_WINDOWS_RESOURCES=ON (the game's icon and manifest)")
         endif()
     endif()
 endif()
@@ -588,6 +589,26 @@ if(QILIN_HOST)
     endif()
 endif()
 
+# Windows: the games' manifest (UTF-8 for every narrow path and string, long paths, so a data
+# folder deeper than 260 characters works): MSVC's linker takes the .manifest, MinGW links the
+# resource (where there is a resource compiler: QILIN_WINDOWS_RESOURCES, launcher.cmake's).
+function(rp_manifest target)
+    if(MSVC)
+        target_sources(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/rp/res/rp.manifest)
+    elseif(WIN32 AND QILIN_WINDOWS_RESOURCES)
+        target_sources(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/rp/res/game.rc)
+    endif()
+endfunction()
+if(WIN32 AND (MSVC OR QILIN_WINDOWS_RESOURCES))  # the manifest at work: paths in any script, and long ones
+    add_executable(rp_utf8_paths_test rp/tests/utf8_paths_test.cpp)
+    target_link_libraries(rp_utf8_paths_test PRIVATE qilin_rt qilin_warnings)
+    rp_manifest(rp_utf8_paths_test)
+    add_test(NAME rp_utf8_paths_test COMMAND rp_utf8_paths_test)
+    # A data folder past 260 characters: skipped where the system doesn't allow long paths.
+    add_test(NAME rp_long_paths_test COMMAND rp_utf8_paths_test long)
+    set_tests_properties(rp_long_paths_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 # One game: its selector (rp_game_<exe>, always), and, given its main.dol and
 # its library plan (data/<id>/plan.tsv), its program <exe>: qilin lift turns
 # the main.dol into C++ at build time, into the build tree (generated/<exe>),
@@ -621,6 +642,7 @@ function(rp_game exe description id title lift_files dol_variable)
             # The selector is compiled into the program, not linked from rp_game_<exe>:
             # rp_runtime calls game(), and GNU ld reads static libraries in order.
             add_executable(${exe}_link_check tools/player-kit/link_check.cpp rp/games/select.cpp)
+            rp_manifest(${exe}_link_check)
             target_include_directories(${exe}_link_check PRIVATE rp/src runtime/include)
             target_compile_definitions(${exe}_link_check PRIVATE RP_GAME=${description})
             target_link_libraries(${exe}_link_check PRIVATE rp_runtime)
@@ -649,6 +671,7 @@ function(rp_game exe description id title lift_files dol_variable)
         COMMENT "Lifting ${title}'s main.dol to C++"
         VERBATIM)
     add_executable(${exe} ${gen_sources} rp/games/select.cpp)
+    rp_manifest(${exe})
     target_include_directories(${exe} PRIVATE ${gen} rp/src runtime/include)
     target_compile_definitions(${exe} PRIVATE RP_GAME=${description})
     target_link_libraries(${exe} PRIVATE rp_runtime)
