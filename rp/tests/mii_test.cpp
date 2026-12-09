@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <random>
 #include <set>
 #include <string>
 #include <vector>
@@ -89,7 +90,8 @@ std::vector<uint8_t> file(const fs::path& p) {
 }  // namespace
 
 int main() {
-    folder = fs::temp_directory_path() / ("rp-mii-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    folder = fs::temp_directory_path() / ("rp-mii-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" +
+                                                 std::to_string(std::random_device{}()));
     fs::create_directories(folder / "game");
 
     // ---- the database's build and CRC
