@@ -254,7 +254,7 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         host::PadState ps = display && at != -2 ? display->pad_state(at) : host::PadState{};
         const host::WiiRemoteState wii = display && at != -2 ? display->wii_remote(at) : host::WiiRemoteState{};
         r.present = i == 0 || (i == 1 && scripted_second_) || (display && at >= 0 && display->pad_connected(at));
-        if (!r.present || focus_lost) pl.wind[0] = pl.wind[1] = {}, pl.golf = false;
+        if (!r.present || focus_lost) pl.wind[0] = pl.wind[1] = {}, pl.golf_addressing = false, pl.golf_until = 0;
         if (!r.present) {  // (a controller gone: what it held is let go of, and a stroke it drew back dropped)
             pl.held_before = 0;
             continue;
