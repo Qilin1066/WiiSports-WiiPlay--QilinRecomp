@@ -425,7 +425,7 @@ void OSYieldThread(Cpu& c) {
     deliver_interrupts(c);
     Thread* me = g_current;
     Thread* best = best_ready();
-    if (best && best->priority <= me->priority) {
+    if (best && best->priority <= me->priority && g_scheduler_off <= 0) {
         make_ready(me);
         switch_to(best);
     }
@@ -857,7 +857,7 @@ void run_on_host_thread(void (*fn)(void*), void* arg) {
 }
 
 void preempt(Cpu& c) {
-    if (!g_current) return;
+    if (!g_current || g_scheduler_off > 0) return;
     Thread* best = best_ready();
     if (best && best->priority < g_current->priority) {
         make_ready(g_current);
