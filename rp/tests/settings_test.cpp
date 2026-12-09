@@ -132,9 +132,12 @@ int main() {
         rp::Settings s = rp::default_settings(), back;
         s.controls[rp::kCtlA] = {Binding{Binding::kKey, 0, ","}, Binding{Binding::kPad, host::kPadB, {}}};
         s.controls[rp::kCtlOne] = {Binding{Binding::kPad, host::kPadA, {}}, Binding{Binding::kKey, 0, ","}};
+        s.controls[rp::kCtlTwo] = {Binding{Binding::kKey, 0, "Keypad ,"}, Binding{Binding::kPad, host::kPadX, {}}};  // the keypad's
+        s.controls[rp::kCtlPlus] = {Binding{Binding::kPad, host::kPadY, {}}, Binding{Binding::kKey, 0, "Keypad ,"}};
         std::string e;
         check(rp::parse_settings(rp::settings_text(s), back, e) && back.controls[rp::kCtlA] == s.controls[rp::kCtlA] &&
-                  back.controls[rp::kCtlOne] == s.controls[rp::kCtlOne],
+                  back.controls[rp::kCtlOne] == s.controls[rp::kCtlOne] && back.controls[rp::kCtlTwo] == s.controls[rp::kCtlTwo] &&
+                  back.controls[rp::kCtlPlus] == s.controls[rp::kCtlPlus],
               "the comma key reads back from the file, first or last in a list");
         check(error_of("[controls]\na = key:, pad:B\n").find("needs a key's name") != std::string::npos,
               "but key: followed by another input is still a key without a name");
