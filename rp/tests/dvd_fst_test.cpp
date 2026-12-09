@@ -1,5 +1,6 @@
 // Exercise the actual extracted-disc loader with synthetic FST bytes and no game files.
 #include "../src/dvd.cpp"
+#include <cstring>
 #include <fstream>
 #include <stdexcept>
 namespace fs = std::filesystem;
@@ -84,6 +85,25 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "FAIL a cancelled read's interrupt: callbacks");
         for (const auto& [fn, result] : rp::called) std::fprintf(stderr, " %X(%d)", fn, result);
         std::fprintf(stderr, "\n");
+        ++failures;
+    }
+
+    // A read rounded up to the drive's 32 bytes past a file's end gets what follows it on the
+    // disc: the gap after a.dat's five bytes (zeros), then b.dat, 4-byte aligned after it.
+    data = Bytes(3*12 + 12); data[0] = 1; put(data,8,3);
+    put(data,16,0x10); put(data,20,5);                  // a.dat at 0x40, 5 bytes
+    put(data,24,6); put(data,28,0x12); put(data,32,8);  // b.dat at 0x48, 8 bytes
+    std::memcpy(data.data()+36, "a.dat\0b.dat", 11);
+    check(data,true,"two packed files");
+    { std::ofstream file(folder/"files"/"a.dat",std::ios::binary); file.write("AAAAA",5); }
+    { std::ofstream file(folder/"files"/"b.dat",std::ios::binary); file.write("BBBBBBBB",8); }
+    qilin::rt::poke32(fi + 0x30, 0x10);
+    std::memset(qilin::rt::guest_ptr(buffer), 0xEE, 32);
+    cpu.r[3] = fi, cpu.r[4] = buffer, cpu.r[5] = 32, cpu.r[6] = 0, cpu.r[7] = 2;
+    rp::DVDReadPrio(cpu);
+    const std::string want_bytes = std::string("AAAAA") + std::string(3, '\0') + "BBBBBBBB" + std::string(16, '\0');
+    if (cpu.r[3] != 32 || std::memcmp(qilin::rt::guest_ptr(buffer), want_bytes.data(), 32) != 0) {
+        std::fprintf(stderr, "FAIL a read past a file's end: not the next file's bytes\n");
         ++failures;
     }
     return failures ? 1 : 0;
