@@ -1198,17 +1198,12 @@ bool g_dff_use = false;
 void (*g_dff_use_hook)(uint32_t, uint32_t) = nullptr;
 static void record_copy_timed(const Registers& r, uint32_t command);
 
-// Time spent recording, less any wait for the main thread inside.
+// (Timed by the command loop a batch of commands at a time, gpu.cpp's consume: two clock readings for
+// each primitive cost about as much as recording one of a few vertices.)
 void record_primitive(const Registers& r, uint8_t opcode, const uint8_t* data, uint32_t count) {
-    const uint64_t t0 = now_ns(), w0 = g_stats.wait_ns.load(std::memory_order_relaxed);
     record_primitive_timed(r, opcode, data, count);
-    g_stats.record_ns.fetch_add(now_ns() - t0 - (g_stats.wait_ns.load(std::memory_order_relaxed) - w0), std::memory_order_relaxed);
 }
-void record_copy(const Registers& r, uint32_t command) {
-    const uint64_t t0 = now_ns(), w0 = g_stats.wait_ns.load(std::memory_order_relaxed);
-    record_copy_timed(r, command);
-    g_stats.record_ns.fetch_add(now_ns() - t0 - (g_stats.wait_ns.load(std::memory_order_relaxed) - w0), std::memory_order_relaxed);
-}
+void record_copy(const Registers& r, uint32_t command) { record_copy_timed(r, command); }
 
 static void record_primitive_timed(const Registers& r, uint8_t opcode, const uint8_t* data, uint32_t count) {
     if (count == 0) return;
