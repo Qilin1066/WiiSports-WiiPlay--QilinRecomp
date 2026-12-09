@@ -433,6 +433,14 @@ set_tests_properties(rp_threads_test_shutdown PROPERTIES TIMEOUT 30 ENVIRONMENT 
 add_test(NAME rp_threads_test_restart COMMAND rp_threads_test)
 set_tests_properties(rp_threads_test_restart PROPERTIES TIMEOUT 30 ENVIRONMENT THREADS_TEST_LEAVE=restart
                      PASS_REGULAR_EXPRESSION "OSRestart started the program again(.|\n)*all passed")
+# The same with Wii Sports Resort's 2009 OS, which replaces OSDisableScheduler too.
+add_executable(rp_threads_test_resort rp/tests/threads_test.cpp rp/src/threads.cpp rp/src/os.cpp rp/src/restart.cpp
+               rp/src/priority.cpp rp/src/rom_font.cpp)
+target_include_directories(rp_threads_test_resort PRIVATE rp/src)
+target_link_libraries(rp_threads_test_resort PRIVATE rp_test_game_resort qilin_rt qilin_warnings)
+qilin_tool(rp_threads_test_resort)
+add_test(NAME rp_threads_test_resort COMMAND rp_threads_test_resort)
+set_tests_properties(rp_threads_test_resort PROPERTIES TIMEOUT 30)
 
 # The guest's clock: pauses and host stops (sleep, a debugger) left out of the time base.
 add_executable(rp_guest_clock_test rp/tests/guest_clock_test.cpp)
@@ -557,6 +565,11 @@ target_include_directories(rp_test_game PUBLIC rp/src)
 target_compile_definitions(rp_test_game PRIVATE RP_GAME=wii_play)
 target_link_libraries(rp_test_game PUBLIC qilin_rt PRIVATE qilin_warnings)
 qilin_tool(rp_test_game)
+add_library(rp_test_game_resort STATIC ${rp_game_descriptions} rp/games/select.cpp)
+target_include_directories(rp_test_game_resort PUBLIC rp/src)
+target_compile_definitions(rp_test_game_resort PRIVATE RP_GAME=wii_sports_resort)
+target_link_libraries(rp_test_game_resort PUBLIC qilin_rt PRIVATE qilin_warnings)
+qilin_tool(rp_test_game_resort)
 
 if(QILIN_HOST)
     add_library(rp_runtime STATIC ${rp_runtime_sources} ${rp_game_descriptions})

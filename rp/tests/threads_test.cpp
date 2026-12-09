@@ -49,6 +49,9 @@ constexpr uint32_t kDefaultThread = 0x803CB098u, kMainStackTop = 0x804292E8u, kM
 // New thread priorities, detaching and the switch callback.
 constexpr uint32_t kDetachThread = 0x80208D00u, kIsThreadTerminated = 0x80208D10u, kSetThreadPriority = 0x80208D20u,
                    kSetSwitchThreadCallback = 0x80208D30u, kCalendarTimeToTicks = 0x80209600u, kNetGetCalendar = 0x80209604u;
+// Thread queues, and the scheduler switch Wii Sports Resort's OS has replaced.
+constexpr uint32_t kSleepThread = 0x80208D40u, kWakeupThread = 0x80208D50u, kDisableScheduler = 0x80208D60u,
+                   kEnableScheduler = 0x80208D70u;
 
 uint32_t symbol(std::string_view name) {
     static const struct {
@@ -71,6 +74,8 @@ uint32_t symbol(std::string_view name) {
         {"_stack_addr", kMainStackTop}, {"_stack_end", kMainStackEnd}, {"OSSetPeriodicAlarm", kSetPeriodicAlarm},
         {"OSCancelAlarm", kCancelAlarm}, {"__OSSetInterruptHandler", kSetInterruptHandler},
         {"__OSMaskInterrupts", kMaskInterrupts}, {"__OSUnmaskInterrupts", kUnmaskInterrupts},
+        {"OSSleepThread", kSleepThread}, {"OSWakeupThread", kWakeupThread}, {"OSDisableScheduler", kDisableScheduler},
+        {"OSEnableScheduler", kEnableScheduler},
     };
     for (const auto& s : kTable)
         if (name == s.name) return s.address;
@@ -81,7 +86,8 @@ uint32_t symbol(std::string_view name) {
 constexpr uint32_t kThreadC = 0x80100800u, kStackC = 0x80128000u;
 constexpr uint32_t kThreadA = 0x80100000u, kThreadB = 0x80100400u, kStackA = 0x80110000u, kStackB = 0x80120000u,
                    kStackSize = 0x8000u, kMutex = 0x80130000u, kCond = 0x80130100u, kQueue = 0x80130200u,
-                   kQueueArray = 0x80130300u, kAlarm = 0x80130400u, kOut = 0x80130500u, kCalendar = 0x80130600u;
+                   kQueueArray = 0x80130300u, kAlarm = 0x80130400u, kOut = 0x80130500u, kCalendar = 0x80130600u,
+                   kSleepQueue = 0x80130700u;
 
 std::vector<std::string> g_log;
 int g_failures = 0;
@@ -122,7 +128,7 @@ constexpr uint32_t kFnHigh = 0x80004000u, kFnLowSender = 0x80004010u, kFnMutexTa
                    kFnSelf = 0x80004060u, kFnHolder = 0x80004070u, kFnWanter = 0x80004080u, kFnMiddle = 0x80004090u, kFnCancelled = 0x800040A0u, kFnOldSleep = 0x800040B0u, kFnNewSleep = 0x800040C0u, kFnChain = 0x800040D0u, kFnChainWaiter = 0x800040E0u;
 constexpr uint32_t kFnResumeA = 0x800040F0u, kFnLoopingHandler = 0x80004100u, kFnSwitch = 0x80004110u;
 constexpr uint32_t kFnJoiner = 0x80004120u, kFnSelfCancel = 0x80004130u, kFnSleeper = 0x80004140u;
-constexpr uint32_t kFnPeriodic = 0x80004200u, kFnInterrupt = 0x80004210u;
+constexpr uint32_t kFnPeriodic = 0x80004200u, kFnInterrupt = 0x80004210u, kFnWake = 0x80004220u;
 
 // A lifted loop as qilin lift emits it: each time round its back edge tests
 // the poll flag and, when it's set, calls the poll hook (a safe point).
@@ -168,6 +174,10 @@ int g_periodic = 0;
 void fn_periodic(Cpu&) { ++g_periodic; }  // a periodic alarm's handler: counts
 void fn_interrupt(Cpu& c) {  // an interrupt handler: (interrupt, context)
     note("interrupt " + std::to_string(c.r[3]) + (rp::interrupts_enabled() ? " on" : " off"));
+}
+void fn_wake(Cpu& c) {  // wakes the sleep queue's threads
+    note("wakes");
+    os(c, kWakeupThread, kSleepQueue);
 }
 void fn_alarm(Cpu& c) {  // an alarm handler: (alarm, context)
     note("alarm");
@@ -280,7 +290,7 @@ const rt::FunctionEntry kFunctions[] = {  // sorted by address
     {kFnChain, fn_chain}, {kFnChainWaiter, fn_chain_waiter},
     {kFnResumeA, fn_resume_a}, {kFnLoopingHandler, fn_looping_handler}, {kFnSwitch, fn_switch},
     {kFnJoiner, fn_joiner}, {kFnSelfCancel, fn_self_cancel}, {kFnSleeper, fn_sleeper},
-    {kFnPeriodic, fn_periodic}, {kFnInterrupt, fn_interrupt},
+    {kFnPeriodic, fn_periodic}, {kFnInterrupt, fn_interrupt}, {kFnWake, fn_wake},
     STUB(kCreateAlarm),
     STUB(kSetAlarm),
     STUB(kSetPeriodicAlarm),
@@ -313,6 +323,10 @@ const rt::FunctionEntry kFunctions[] = {  // sorted by address
     STUB(kIsThreadTerminated),
     STUB(kSetThreadPriority),
     STUB(kSetSwitchThreadCallback),
+    STUB(kSleepThread),
+    STUB(kWakeupThread),
+    STUB(kDisableScheduler),
+    STUB(kEnableScheduler),
     STUB(kSuspendThread),
     STUB(kSleepTicks),
     STUB(kGetTime),
@@ -419,6 +433,48 @@ void test_yield_and_suspend(Cpu& c) {
     os(c, kResumeThread, kThreadA);
     os(c, kJoinThread, kThreadA, 0);
     expect("suspend counts", {"1", "2", "high 3", "1", "self-suspend", "main", "self-resumed"});
+}
+
+// Wii Sports Resort's OS (OSDisableScheduler replaced): with the scheduler off, SelectThread
+// (8004E030) returns at once, so a thread that sleeps or suspends itself runs on in that state
+// and leaves the CPU at the first switch after the scheduler is on again; woken or resumed
+// before then, it never leaves.
+void test_scheduler_off_self(Cpu& c) {
+    const uint32_t me = os(c, kGetCurrentThread);
+    const auto state = [me] { return std::to_string(rt::peek16(me + 0x2C8)) + "/" + std::to_string(rt::peek32(me + 0x2CC)); };
+    create(c, kThreadA, kFnWake, 0, kStackA, 20);  // below main: waits
+    os(c, kResumeThread, kThreadA);
+    os(c, kDisableScheduler);
+    os(c, kSleepThread, kSleepQueue);
+    note("slept " + state());
+    os(c, kEnableScheduler);
+    note("enabled");
+    os(c, kYieldThread);  // A runs, and its wake-up gives main the CPU back
+    note("back " + state());
+    os(c, kJoinThread, kThreadA, 0);
+    expect("with the scheduler off, a sleeping thread runs on until the scheduler next switches",
+           {"slept 4/0", "enabled", "wakes", "back 2/0"});
+
+    create(c, kThreadA, kFnWake, 0, kStackA, 20);
+    os(c, kResumeThread, kThreadA);
+    os(c, kDisableScheduler);
+    os(c, kSleepThread, kSleepQueue);
+    os(c, kWakeupThread, kSleepQueue);  // woken before it left
+    note("woken " + state());
+    os(c, kEnableScheduler);
+    os(c, kYieldThread);  // main is still the best: it stays
+    note("stayed " + state());
+    os(c, kDisableScheduler);
+    const uint32_t suspended = os(c, kSuspendThread, me);  // no switch
+    note(std::to_string(suspended) + " " + state());
+    const uint32_t resumed = os(c, kResumeThread, me);
+    note(std::to_string(resumed) + " " + state());
+    os(c, kEnableScheduler);
+    os(c, kYieldThread);
+    note("resumed " + state());
+    os(c, kJoinThread, kThreadA, 0);  // A runs only now, and wakes no one
+    expect("woken or resumed while the scheduler is off, it keeps the CPU",
+           {"woken 1/0", "stayed 2/0", "0 1/1", "1 1/0", "resumed 2/0", "wakes"});
 }
 
 void test_exit(Cpu& c) {
@@ -805,6 +861,7 @@ int main(int argc, char** argv) {
     test_mutex_and_condition(c);
     test_priority_inheritance(c);
     test_yield_and_suspend(c);
+    if (rp::game().sdk == rp::Sdk::rvl_2009) test_scheduler_off_self(c);
     test_exit(c);
     test_join(c);
     test_priority_detach_switch(c);
