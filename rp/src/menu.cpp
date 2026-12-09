@@ -523,25 +523,31 @@ void Menu::controls_page() {
     }
     SDL_free(ids);
     const auto devices = display_.controllers();
-    const auto select_pad = [&](const char* label, std::string& selected, const std::string& other) {
+    // A controller any other player has by name can't be chosen: the settings refuse two players
+    // with the same one (each place once looked at only one other's, so three could take two's).
+    std::string* const chosen[4] = {&s_.controller1, &s_.controller2, &s_.controller3, &s_.controller4};
+    const auto select_pad = [&](const char* label, int player) {
+        std::string& selected = *chosen[player];
         std::string preview = selected.empty() ? "Automatic" : "Saved controller (disconnected)";
         for (const auto& device : devices) if (device.key == selected) preview = device.name;
         if (ImGui::BeginCombo(label, preview.c_str())) {
             if (ImGui::Selectable("Automatic", selected.empty())) selected.clear();
             for (const auto& device : devices) {
+                bool taken = false;
+                for (int other = 0; other < 4; ++other) taken = taken || (other != player && *chosen[other] == device.key);
                 ImGui::PushID(int(device.id));
-                ImGui::BeginDisabled(!other.empty() && device.key == other);
+                ImGui::BeginDisabled(taken);
                 if (ImGui::Selectable(device.name.c_str(), selected == device.key)) selected = device.key;
                 ImGui::EndDisabled(); ImGui::PopID();
             }
             ImGui::EndCombo();
         }
     };
-    select_pad("Player one controller", s_.controller1, s_.controller2);
-    select_pad("Player two controller", s_.controller2, s_.controller1);
+    select_pad("Player one controller", 0);
+    select_pad("Player two controller", 1);
     if (s_.second_player != 0) {
-        select_pad("Player three controller", s_.controller3, s_.controller1);
-        select_pad("Player four controller", s_.controller4, s_.controller1);
+        select_pad("Player three controller", 2);
+        select_pad("Player four controller", 3);
     }
     if (ImGui::Button("Reset automatic player order")) display_.reset_player_order();
     ImGui::TextDisabled("Automatic slots stay reserved while unplugged. Explicit choices are remembered.");
