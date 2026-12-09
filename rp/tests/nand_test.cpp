@@ -1,6 +1,7 @@
 // Real NAND replacements over synthetic guest memory and a temporary save tree.
 #include "boot.hpp"
 #include "os.hpp"
+#include "save_history.hpp"
 #include "mii_db.hpp"
 #include "sdk.hpp"
 #include <cstdio>
@@ -156,6 +157,17 @@ int main() {
     for (uint32_t i = 0; i < 15; ++i) call("NANDClose", info + i * 4);
     check(call("NANDOpen", path, info, 1) == 0, "released descriptor is reusable");
     call("NANDClose", info);
+    {
+        // A save deleted goes to the save history first (a game that deletes it and makes it again).
+        const size_t before = rp::save_backups(folder).size();
+        check(call("NANDDelete", path) == 0 && !fs::exists(saved), "a save deleted");
+        bool kept = false;
+        for (const auto& backup : rp::save_backups(folder)) kept |= [&] {
+            std::ifstream in(backup.file, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(in), {}) == "new-save";
+        }();
+        check(rp::save_backups(folder).size() == before + 1 && kept, "is in the save history");
+    }
 
     // Directories, as the save code and the Mii library make them.
     std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(path)), "/shared2/test2");

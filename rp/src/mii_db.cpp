@@ -510,7 +510,7 @@ bool write_all(const fs::path& p, std::span<const uint8_t> data) {
     ok = qilin::rt::sync_file(f) && ok;
     ok = std::fclose(f) == 0 && ok;
     std::error_code ec;
-    if (ok) fs::rename(tmp, p, ec);
+    if (ok) qilin::rt::rename_file(tmp, p, ec);
     if (!ok || ec) fs::remove(tmp, ec);
     return ok && !ec;
 }
