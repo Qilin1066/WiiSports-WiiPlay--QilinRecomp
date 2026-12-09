@@ -188,7 +188,11 @@ int32_t do_close(Cpu& c, uint32_t info) {
     g_files[fd] = nullptr;
     rt::poke32(info, 0xFFFFFFFFu);
     if (target.empty()) {
-        const bool ok = std::fclose(f) == 0 && !g_write_failed[fd];
+        // Written in place: on the disk before the game is told it's closed, as the console's
+        // flash is (and as a safe write, the Mii database and the settings are), so a power cut
+        // just after a save doesn't take it.
+        bool ok = !g_write_failed[fd] && (!g_dirty[fd] || rt::sync_file(f));
+        ok = std::fclose(f) == 0 && ok;
         // The Mii database written (its hidden part): shared with the other games (mii_db.hpp).
         if (ok && g_dirty[fd] && g_paths[fd].lexically_normal() == (g_root / mii::kDatabasePath).lexically_normal())
             mii::game_wrote([](const std::string& line) { rt::log("%s", line.c_str()); });
