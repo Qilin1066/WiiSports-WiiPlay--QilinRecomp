@@ -63,6 +63,7 @@
 #include "qilin/host/display.hpp"
 #include "qilin/host/pacing.hpp"
 #include <SDL3/SDL_hints.h>
+#include <SDL3/SDL_messagebox.h>
 #include <SDL3/SDL_timer.h>
 #include <SDL3/SDL_video.h>
 #include "threads.hpp"
@@ -423,6 +424,19 @@ int main(int argc, char** argv) {
                              "       %s --check-speaker <folder>\n", exe, exe, exe);
         return 2;
     }
+#if !defined(QILIN_IOS)  // (an app runs once, in a container of its own)
+    // One copy of the game to a data folder (paths.hpp), taken before the log is turned over: two
+    // would overwrite each other's saves, settings and log. A copy started again by the game's
+    // reset (restart.cpp) waits for the old one to let go. (Side-by-side runs: RP_SAVE_DIR.)
+    if (!bench_dff && !render_dff && !check_speaker && !qilin::host::lock_user_folder(3000)) {
+        const std::string text = std::string(qilin::host::app_title()) + " is already running with the data folder " + qilin::utf8_path(qilin::host::user_folder()) +
+                                 ". Close it first: two copies would overwrite each other's saves and settings.";
+        std::fprintf(stderr, "%s: %s\n", exe, text.c_str());
+        if (!headless && !offscreen) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, qilin::host::app_title(), text.c_str(), nullptr);
+        return 3;
+    }
+    rp::g_before_restart = [] { qilin::host::unlock_user_folder(); };
+#endif
     // The log, beside the settings: <exe>.log for this run, <exe>.old.log
     // the run before. On Windows the console closes with the game, so after
     // a crash the file is what's left to read (or send).
