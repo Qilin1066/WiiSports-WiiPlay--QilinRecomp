@@ -252,17 +252,21 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         const int at = place[i];
         const bool keyboard = i == 0;  // the keyboard and mouse are player one's
         host::PadState ps = display && at != -2 ? display->pad_state(at) : host::PadState{};
-        const host::WiiRemoteState wii = display && at != -2 ? display->wii_remote(at) : host::WiiRemoteState{};
+        host::WiiRemoteState wii = display && at != -2 ? display->wii_remote(at) : host::WiiRemoteState{};
+        const host::WiiRemoteState real = wii;  // (what's plugged in: the game's remote has its Nunchuk and MotionPlus)
+        // Every controller together: a real remote lying idle doesn't take the others' pointer, stick and motion.
+        if (at == -1 && wii.present && !display->wii_remote_leads()) wii = {};
         r.present = i == 0 || (i == 1 && scripted_second_) || (display && at >= 0 && display->pad_connected(at));
         if (!r.present || focus_lost) pl.wind[0] = pl.wind[1] = {}, pl.golf_addressing = false, pl.golf_until = 0;
         if (!r.present) {  // (a controller gone: what it held is let go of, and a stroke it drew back dropped)
             pl.held_before = 0;
             continue;
         }
-        r.native = wii.present;
-        r.motion_plus = wii.motion_plus;
-        r.nunchuk = wii.present ? wii.nunchuk : nunchuk;
-        uint32_t pad = wii.present ? 0 : ps.buttons;
+        r.native = real.present;
+        r.native_idle = real.present && !wii.present;
+        r.motion_plus = real.motion_plus;
+        r.nunchuk = real.present ? real.nunchuk : nunchuk;
+        uint32_t pad = wii.present && at >= 0 ? 0 : ps.buttons;  // (-1: the others' buttons as well as the remote's)
         // (The left stick is the Nunchuk's; with none, held sideways, it turns and tilts the remote.)
         const bool stick_holds = !nunchuk && pl.sideways;
         if (nunchuk || stick_holds) pad &= ~ps.stick_buttons;

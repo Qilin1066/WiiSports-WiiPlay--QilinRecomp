@@ -13,6 +13,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -72,9 +73,13 @@ public:
     void pad_right_stick(int place, float& x, float& y) const;
     // A place's controller whole (-1: every controller together, the sticks pushed furthest).
     PadState pad_state(int place) const;
+    // -1: the real Wii Remote used last, if there's one (merge_controllers).
     WiiRemoteState wii_remote(int place) const;
+    // Every controller together (-1): whether that remote is the one played (its buttons, pointer, stick
+    // and motion; the others' buttons count too), or lies idle while the others and the mouse play.
+    bool wii_remote_leads() const;
     // A place's motion readings since the last call (its accelerometer and gyroscope, turned on
-    // when it has them), oldest first; -1: the first controller with them.
+    // when it has them), oldest first; -1: the real Wii Remote played, else the first other controller with them.
     std::vector<MotionReading> take_motion(int place);
     // The mouse wheel's notches turned since the last call (away from the player: positive).
     float take_wheel();
@@ -87,6 +92,7 @@ public:
     void right_stick(float& x, float& y) const;
     // If the mouse moved over the window since the last poll: where, over the
     // picture last presented, -1 to 1 each way (y up; beyond 1 off the picture).
+    // One that left the window points past the edge it left by (mouse_off_window).
     bool mouse_moved(float& x, float& y) const;
     // Rumble, on or off: on every controller, or on the one at a place.
     void rumble(bool on);
@@ -161,5 +167,44 @@ private:
 // one, so they can play. SDL_GAMECONTROLLERCONFIG_FILE in the environment, if set, wins. True if
 // there is one.
 bool use_controller_db(const char* folder);
+
+// The window's pixel format, of those its surface offers: one that stores the picture's values as they
+// are (UNORM: the picture is gamma-encoded already, and an _SRGB format would encode it again) in
+// sRGB's colour space; 8 bits a channel where offered, else 10 or 16 (a display offering only those);
+// failing those, the first in sRGB's colour space, else the first. UNDEFINED if none is offered.
+VkSurfaceFormatKHR choose_surface_format(const std::vector<VkSurfaceFormatKHR>& formats);
+
+// A controller's key (controllers() and the settings' choice), from `family` (its kind and serial,
+// or its name where it has none) and a number telling identical ones apart: the number it had when
+// last opened at the same SDL path (`path`: its USB port, where SDL gives one) if none of those
+// `open` has it, else the lowest free. So two identical controllers without serials, unplugged and
+// plugged in again in the other order, keep their places. `last_paths`: each key's path when last opened.
+std::string controller_key(const std::string& family, const char* path, const std::vector<std::string>& open,
+                           const std::map<std::string, std::string>& last_paths);
+
+// Every controller together (place -1): each controller, and whose parts are played. A real Wii Remote
+// (`remote`) is played, its pointer, stick and motion taken, while it's in use: used in the last
+// kRemoteIdleNs, or more recently than every other controller and the keyboard and mouse
+// (`others_used`), or nothing used at all yet. One lying idle no longer takes those from the others
+// (the mouse aims, the others' motion is read); they're its own again as soon as it's used.
+// Times are SDL_GetTicksNS's; 0: not used yet.
+inline constexpr uint64_t kRemoteIdleNs = 5'000'000'000;
+struct MergingPad { bool remote = false; uint64_t used = 0; bool motion = false; };
+struct MergedControllers {
+    int remote = -1;     // the real Wii Remote used last (-1: none)
+    bool leads = false;  // and it's played
+    int motion = -1;     // whose motion is read: the remote played, else the first other with sensors
+};
+MergedControllers merge_controllers(const std::vector<MergingPad>& pads, uint64_t others_used, uint64_t now);
+// A real Wii Remote's sensors show it in hand: turning faster than about 30 degrees a second, or its
+// acceleration over a quarter of gravity from where it last lay still (`rest`, which then follows it).
+// One at rest reads under both, with its sensors' noise.
+struct RemoteRest { bool known = false; float accel[3] = {0, 0, 0}; };
+bool remote_moving(RemoteRest& rest, const MotionReading& now);
+
+// The mouse left a w x h window (pixels) from (x, y): it's taken to point past the window's edge
+// nearest that, by a quarter of the picture's size (pic_w x pic_h) more, so off the picture
+// however it's placed, as a Wii Remote pointed away from the screen.
+void mouse_off_window(float& x, float& y, float w, float h, float pic_w, float pic_h);
 
 }  // namespace qilin::host

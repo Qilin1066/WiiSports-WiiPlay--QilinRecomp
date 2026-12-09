@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <random>
 #include <string>
 #include <system_error>
@@ -70,10 +71,127 @@ int controller_db_test() {
     fs::remove_all(dir, ec);
     return failures;
 }
+
+// The mouse leaving the window points off the picture, past the edge it left by, wherever the
+// picture is (filling the window, or pillarboxed in it), as mouse_moved maps it.
+int mouse_off_window_test() {
+    struct Case {
+        float x, y, w, h, pic_x, pic_y, pic_w, pic_h;
+        int edge;  // 0 left, 1 right, 2 top, 3 bottom
+    };
+    const Case cases[] = {
+        {3, 300, 1280, 720, 0, 0, 1280, 720, 0},       {1279, 300, 1280, 720, 0, 0, 1280, 720, 1},
+        {640, 1, 1280, 720, 0, 0, 1280, 720, 2},       {640, 718, 1280, 720, 0, 0, 1280, 720, 3},
+        {1270, 360, 1280, 720, 160, 0, 960, 720, 1},   {5, 100, 1280, 720, 160, 0, 960, 720, 0},
+        {-400, 300, 1280, 720, 0, 0, 1280, 720, 0},  // (dragged out: kept where it went)
+    };
+    int failures = 0;
+    for (const Case& c : cases) {
+        float x = c.x, y = c.y;
+        qilin::host::mouse_off_window(x, y, c.w, c.h, c.pic_w, c.pic_h);
+        const float px = (x - c.pic_x) / c.pic_w * 2 - 1, py = 1 - (y - c.pic_y) / c.pic_h * 2;  // (mouse_moved's)
+        const float before_x = (c.x - c.pic_x) / c.pic_w * 2 - 1, before_y = 1 - (c.y - c.pic_y) / c.pic_h * 2;
+        const bool ok = c.edge == 0   ? px < -1.4f && py == before_y && px <= before_x
+                        : c.edge == 1 ? px > 1.4f && py == before_y
+                        : c.edge == 2 ? py > 1.4f && px == before_x
+                                      : py < -1.4f && px == before_x;
+        if (!ok) std::printf("vktest: the mouse leaving from (%g,%g) points at (%g,%g)\n", double(c.x), double(c.y), double(px), double(py)), ++failures;
+    }
+    return failures;
+}
+
+// Two identical controllers without serials (one family), at two USB ports: unplugged and plugged in
+// again in the other order, each takes its own number back. Without a path, or with its number in use,
+// the lowest free one; another family's number at the same path isn't taken.
+int controller_key_test() {
+    using qilin::host::controller_key;
+    std::map<std::string, std::string> last;
+    std::vector<std::string> open;
+    const auto plug = [&](const std::string& family, const char* path) {
+        std::string key = controller_key(family, path, open, last);
+        if (path && *path) last[key] = path;
+        open.push_back(key);
+        return key;
+    };
+    int failures = 0;
+    const auto expect = [&](const std::string& got, const char* want, const char* what) {
+        if (got != want) std::printf("vktest: controller keys: %s is %s, not %s\n", what, got.c_str(), want), ++failures;
+    };
+    expect(plug("pad", "usb1"), "pad:0", "the first");
+    expect(plug("pad", "usb2"), "pad:1", "the second");
+    open.clear();
+    expect(plug("pad", "usb2"), "pad:1", "the second, back first");
+    expect(plug("pad", "usb1"), "pad:0", "the first, back second");
+    open.clear();
+    expect(plug("pad", nullptr), "pad:0", "one without a path");
+    expect(plug("pad", "usb1"), "pad:1", "the first, its number in use");
+    expect(plug("other", "usb2"), "other:0", "another kind at the second's port");
+    expect(plug("pa", "usb2"), "pa:0", "a kind whose name begins the other's");
+    return failures;
+}
+
+// Every controller together: a real Wii Remote lying idle doesn't take the pointer and motion from a
+// controller (or the mouse) in use; one in use does, the others' buttons counting too; alone, it always does.
+int merge_test() {
+    using qilin::host::MergingPad;
+    constexpr uint64_t s = 1'000'000'000;
+    int failures = 0;
+    const auto expect = [&](const std::vector<MergingPad>& pads, uint64_t others, uint64_t now, int remote, bool leads, int motion,
+                            const char* what) {
+        const qilin::host::MergedControllers m = qilin::host::merge_controllers(pads, others, now);
+        if (m.remote != remote || m.leads != leads || m.motion != motion)
+            std::printf("vktest: merged controllers, %s: remote %d (%s), motion %d\n", what, m.remote, m.leads ? "played" : "idle", m.motion), ++failures;
+    };
+    expect({{true, 0, true}, {false, 3 * s, true}}, 0, 3 * s, 0, false, 1, "an idle remote and a pad in use");
+    expect({{true, 1 * s, true}, {false, 10 * s, false}}, 0, 10 * s, 0, false, -1, "a remote idle 9 s and a pad in use");
+    expect({{true, 10 * s, true}, {false, 2 * s, true}}, 0, 10 * s, 0, true, 0, "a remote in use and an idle pad");
+    expect({{true, 9 * s, true}, {false, 10 * s, true}}, 0, 10 * s, 0, true, 0, "both in use");
+    expect({{true, 0, true}, {false, 0, true}}, 0, 10 * s, 0, true, 0, "neither used yet");
+    expect({{true, 0, true}}, 0, 10 * s, 0, true, 0, "a remote alone");
+    expect({{true, 1 * s, true}}, 8 * s, 8 * s, 0, false, -1, "an idle remote and the mouse in use");
+    expect({{false, 0, false}, {false, 0, true}}, 0, s, -1, false, 1, "no remote");
+    expect({{true, 2 * s, true}, {true, 4 * s, true}}, 0, 10 * s, 1, true, 1, "two remotes: the one used last");
+    // A remote at rest, with its sensors' noise, isn't in use; tipped or turned, it is.
+    qilin::host::RemoteRest rest;
+    const auto moving = [&](float ax, float ay, float az, float turn) {
+        qilin::host::MotionReading r;
+        r.accel[0] = ax, r.accel[1] = ay, r.accel[2] = az, r.gyro[1] = turn;
+        return qilin::host::remote_moving(rest, r);
+    };
+    const bool noise = moving(0, 9.8f, 0, 0.02f) || moving(0.3f, 9.6f, 0.2f, -0.03f) || moving(-0.3f, 10.0f, -0.2f, 0.01f);
+    const bool tipped = moving(0, 9.8f, 0, 0) || moving(1.5f, 9.6f, 0, 0) || moving(3.0f, 9.3f, 0, 0);  // (slowly: a quarter of gravity all told)
+    const bool turned = moving(3.0f, 9.3f, 0, 1.0f), still = moving(3.0f, 9.3f, 0.1f, 0.01f);
+    if (noise || !tipped || !turned || still) std::printf("vktest: a remote at rest %s, tipped %s, turned %s, still again %s\n", noise ? "moves" : "doesn't move",
+                                                          tipped ? "moves" : "doesn't move", turned ? "moves" : "doesn't move", still ? "moves" : "doesn't move"), ++failures;
+    return failures;
+}
+
+// The window's pixel format: 8-bit UNORM where offered, a 10-bit UNORM one on a display offering only
+// that and _SRGB formats (never an _SRGB one: the picture would be encoded twice, pale), the first otherwise.
+int surface_format_test() {
+    using F = VkSurfaceFormatKHR;
+    constexpr VkColorSpaceKHR srgb = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, hdr = VK_COLOR_SPACE_HDR10_ST2084_EXT;
+    int failures = 0;
+    const auto expect = [&](const std::vector<F>& offered, VkFormat want, const char* what) {
+        const F got = qilin::host::choose_surface_format(offered);
+        if (got.format != want || (want != VK_FORMAT_UNDEFINED && got.colorSpace != srgb))
+            std::printf("vktest: the window's format, %s: %d (colour space %d)\n", what, int(got.format), int(got.colorSpace)), ++failures;
+    };
+    expect({{VK_FORMAT_B8G8R8A8_SRGB, srgb}, {VK_FORMAT_B8G8R8A8_UNORM, srgb}, {VK_FORMAT_A2B10G10R10_UNORM_PACK32, srgb}},
+           VK_FORMAT_B8G8R8A8_UNORM, "8-bit among others");
+    expect({{VK_FORMAT_B8G8R8A8_SRGB, srgb}, {VK_FORMAT_A2B10G10R10_UNORM_PACK32, srgb}}, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+           "10-bit and sRGB-encoded only");
+    expect({{VK_FORMAT_A2B10G10R10_UNORM_PACK32, hdr}, {VK_FORMAT_R16G16B16A16_SFLOAT, srgb}}, VK_FORMAT_R16G16B16A16_SFLOAT,
+           "HDR10's colour space and a float format");
+    expect({{VK_FORMAT_B8G8R8A8_UNORM, hdr}, {VK_FORMAT_B8G8R8A8_UNORM, srgb}}, VK_FORMAT_B8G8R8A8_UNORM, "8-bit in two colour spaces");
+    expect({{VK_FORMAT_B8G8R8A8_SRGB, srgb}, {VK_FORMAT_R16G16B16A16_SFLOAT, srgb}}, VK_FORMAT_R16G16B16A16_SFLOAT, "sRGB-encoded or float");
+    expect({}, VK_FORMAT_UNDEFINED, "none");
+    return failures;
+}
 }  // namespace
 
 int main() {
-    if (const int failures = controller_db_test()) return failures;
+    if (const int failures = controller_db_test() + mouse_off_window_test() + controller_key_test() + merge_test() + surface_format_test()) return failures;
     if (!vulkan_13_device()) {
         std::puts("vktest: no Vulkan 1.3 device here: skipped");
         return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;

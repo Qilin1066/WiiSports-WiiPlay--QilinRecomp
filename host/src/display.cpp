@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <map>
 #include <thread>
 #include <utility>
 #include <cmath>
@@ -199,11 +200,23 @@ struct Display::Impl {
         bool gyro = false;
         bool rumbling = false;
         bool pressed = false;  // a button seen since it was opened (said once; it has joined)
+        uint64_t used = 0;     // when last in use (SDL_GetTicksNS; 0: not yet)
+        RemoteRest rest;       // a real Wii Remote: where it last lay still
+        WiiRemoteState::Dot aimed;  // and where it last pointed
     };
     std::vector<Pad> pads;                // every controller, as opened
+    uint64_t others_used = 0;  // the keyboard and mouse: when last in use
+    uint64_t polled = 0;       // the last poll (SDL_GetTicksNS)
+    // Every controller together: which real Wii Remote is played, and whose motion is read (pad indices; -1: none).
+    MergedControllers merged() const {
+        std::vector<MergingPad> all;
+        for (const Pad& p : pads) all.push_back({p.wii.present, p.used, p.state.motion});
+        return merge_controllers(all, others_used, polled);
+    }
     unsigned stick_threshold = 50, trigger_threshold = 50, pointer_deadzone = 25, rumble_strength = 100;
     std::array<std::string, 4> selected;
     std::vector<std::string> joined;   // in the order each first had a button pressed
+    std::map<std::string, std::string> last_paths;  // a controller's key: its SDL path when last opened
     bool log_input = false;    // RP_INPUT_LOG: every change of the buttons
     uint32_t logged = 0;
 
@@ -234,11 +247,11 @@ struct Display::Impl {
         if (identity) for (const unsigned char* at = reinterpret_cast<const unsigned char*>(identity); *at; ++at) {
             key += hex[*at >> 4]; key += hex[*at & 15];
         }
-        const std::string family = key;
-        for (unsigned index = 0;; ++index) {
-            key = family + ":" + std::to_string(index);
-            if (std::none_of(pads.begin(), pads.end(), [&](const Pad& existing) { return existing.key == key; })) break;
-        }
+        std::vector<std::string> open;
+        for (const Pad& existing : pads) open.push_back(existing.key);
+        const char* path = SDL_GetGamepadPath(pad);
+        key = controller_key(key, path, open, last_paths);
+        if (path && *path) last_paths[key] = path;
         Pad entry;
         entry.pad = pad; entry.id = id; entry.key = key;
         // Motion sensors (a DualSense or DualShock 4, a Switch Pro Controller, Joy-Cons, the
@@ -506,11 +519,7 @@ struct Display::Impl {
         vkGetPhysicalDeviceSurfaceFormatsKHR(gpu.physical, surface, &n, nullptr);
         std::vector<VkSurfaceFormatKHR> formats(n);
         vkGetPhysicalDeviceSurfaceFormatsKHR(gpu.physical, surface, &n, formats.data());
-        VkSurfaceFormatKHR chosen = formats.at(0);
-        for (const auto& f : formats)
-            if ((f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) &&
-                f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
-                chosen = f;
+        const VkSurfaceFormatKHR chosen = choose_surface_format(formats);
         swap_format = chosen.format;
         need_format(gpu, swap_format, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT, "the window's pixel format");
         // vsync: FIFO (every driver has it). Off: mailbox, else immediate, else FIFO after all.
@@ -661,6 +670,24 @@ struct Display::Impl {
     }
 };
 
+VkSurfaceFormatKHR choose_surface_format(const std::vector<VkSurfaceFormatKHR>& formats) {
+    const auto rank = [](const VkSurfaceFormatKHR& f) {
+        if (f.colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) return 0;
+        switch (f.format) {
+            case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_R8G8B8A8_UNORM: return 4;
+            case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+            case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_A8B8G8R8_UNORM_PACK32: return 3;
+            case VK_FORMAT_B8G8R8A8_SRGB: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_A8B8G8R8_SRGB_PACK32: return 1;  // (pale)
+            default: return 2;
+        }
+    };
+    VkSurfaceFormatKHR chosen{VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
+    int best = -1;
+    for (const VkSurfaceFormatKHR& f : formats)
+        if (const int r = rank(f); r > best || (r == best && r == 4)) chosen = f, best = r;  // (8-bit: the last listed, as before)
+    return chosen;
+}
+
 bool use_controller_db(const char* folder) {
     if (!folder) return false;
     const std::string path = std::string(folder) + "gamecontrollerdb.txt";
@@ -669,6 +696,53 @@ bool use_controller_db(const char* folder) {
     SDL_SetHint(SDL_HINT_GAMECONTROLLERCONFIG_FILE, path.c_str());
     say("controllers: layouts from %s too", path.c_str());
     return true;
+}
+
+std::string controller_key(const std::string& family, const char* path, const std::vector<std::string>& open,
+                           const std::map<std::string, std::string>& last_paths) {
+    const auto unused = [&](const std::string& key) { return std::find(open.begin(), open.end(), key) == open.end(); };
+    const std::string numbered = family + ":";
+    if (path && *path)
+        for (const auto& [key, last] : last_paths)
+            if (last == path && key.starts_with(numbered) && unused(key)) return key;
+    for (unsigned index = 0;; ++index) {
+        std::string key = numbered + std::to_string(index);
+        if (unused(key)) return key;
+    }
+}
+
+bool remote_moving(RemoteRest& rest, const MotionReading& now) {
+    const auto length = [](float x, float y, float z) { return std::sqrt(x * x + y * y + z * z); };
+    const bool moved = rest.known && length(now.accel[0] - rest.accel[0], now.accel[1] - rest.accel[1], now.accel[2] - rest.accel[2]) > 2.5f;
+    if (moved || !rest.known) std::copy(now.accel, now.accel + 3, rest.accel), rest.known = true;
+    return moved || length(now.gyro[0], now.gyro[1], now.gyro[2]) > 0.5f;
+}
+
+MergedControllers merge_controllers(const std::vector<MergingPad>& pads, uint64_t others_used, uint64_t now) {
+    MergedControllers m;
+    for (size_t i = 0; i < pads.size(); ++i) {
+        if (!pads[i].remote) others_used = std::max(others_used, pads[i].used);
+        else if (m.remote < 0 || pads[i].used > pads[size_t(m.remote)].used) m.remote = int(i);
+    }
+    if (m.remote >= 0) {
+        const uint64_t used = pads[size_t(m.remote)].used;
+        m.leads = used >= others_used || (used && now - used < kRemoteIdleNs);
+    }
+    if (m.leads) m.motion = m.remote;
+    else
+        for (size_t i = 0; i < pads.size() && m.motion < 0; ++i)
+            if (!pads[i].remote && pads[i].motion) m.motion = int(i);
+    return m;
+}
+
+void mouse_off_window(float& x, float& y, float w, float h, float pic_w, float pic_h) {
+    const float left = x, right = w - x, top = y, bottom = h - y;
+    const float nearest = std::min({left, right, top, bottom});
+    // (Dragged out with a button held, SDL followed it outside: it stays as far as it went.)
+    if (nearest == left) x = std::min(x, -pic_w / 4);
+    else if (nearest == right) x = std::max(x, w + pic_w / 4);
+    else if (nearest == top) y = std::min(y, -pic_h / 4);
+    else y = std::max(y, h + pic_h / 4);
 }
 
 Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
@@ -792,6 +866,7 @@ bool Display::poll() {
     if (!d.window) return true;
     SDL_Event e;
     d.moved = false;
+    d.polled = SDL_GetTicksNS();
     while (SDL_PollEvent(&e)) {
         if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return false;
         // A new size, or a display with another mode or scale (moved, or changed under it): a new swapchain.
@@ -832,10 +907,13 @@ bool Display::poll() {
                 if (pad.id != e.gsensor.which) continue;
                 MotionReading& r = pad.pending;
                 if (e.gsensor.sensor == SDL_SENSOR_ACCEL) std::copy(e.gsensor.data, e.gsensor.data + 3, r.accel);
+                if (e.gsensor.sensor == SDL_SENSOR_GYRO) std::copy(e.gsensor.data, e.gsensor.data + 3, r.gyro);
+                if (pad.wii.present && (e.gsensor.sensor == SDL_SENSOR_ACCEL || e.gsensor.sensor == SDL_SENSOR_GYRO) &&
+                    remote_moving(pad.rest, r))
+                    pad.used = SDL_GetTicksNS();
                 if (e.gsensor.sensor == SDL_SENSOR_ACCEL_L)
                     std::copy(e.gsensor.data, e.gsensor.data + 3, pad.wii.nunchuk_accel);
                 if (e.gsensor.sensor == SDL_SENSOR_GYRO || (e.gsensor.sensor == SDL_SENSOR_ACCEL && !pad.gyro)) {
-                    if (e.gsensor.sensor == SDL_SENSOR_GYRO) std::copy(e.gsensor.data, e.gsensor.data + 3, r.gyro);
                     r.ns = e.gsensor.sensor_timestamp;
                     if (pad.motion.size() >= 1000) pad.motion.erase(pad.motion.begin());
                     pad.motion.push_back(r);
@@ -844,11 +922,20 @@ bool Display::poll() {
             continue;
         }
         if (d.hook && d.hook(&e)) continue;
+        if ((e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) || e.type == SDL_EVENT_MOUSE_MOTION ||
+            e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_WHEEL)
+            d.others_used = SDL_GetTicksNS();
         if (e.type == SDL_EVENT_MOUSE_WHEEL) d.wheel += e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
         if (e.type == SDL_EVENT_MOUSE_MOTION) {
             const float density = SDL_GetWindowPixelDensity(d.window);
             d.mouse_x = e.motion.x * density;
             d.mouse_y = e.motion.y * density;
+            d.moved = true;
+        }
+        if (e.type == SDL_EVENT_WINDOW_MOUSE_LEAVE) {  // (its motion stopped at the edge: the pointer would stay on there)
+            int w = 0, h = 0;
+            SDL_GetWindowSizeInPixels(d.window, &w, &h);
+            mouse_off_window(d.mouse_x, d.mouse_y, float(w), float(h), d.pic_w, d.pic_h);
             d.moved = true;
         }
     }
@@ -945,6 +1032,14 @@ bool Display::poll() {
             if (pad.wii.buttons & 0x2000) held |= kPadLT;
             pad.buttons = pad.state.buttons = held;
             pad.state.stick_buttons = 0;
+            // (Pointed somewhere else: the camera's first dot moved well past its jitter from where it last was.)
+            const WiiRemoteState::Dot& dot = pad.wii.dots[0];
+            const WiiRemoteState::Dot& aimed = pad.aimed;
+            const bool pointed = aimed.size && dot.size && (std::abs(int(dot.x) - int(aimed.x)) > 24 || std::abs(int(dot.y) - int(aimed.y)) > 24);
+            if (dot.size && (pointed || !aimed.size)) pad.aimed = dot;
+            if (pad.wii.buttons || pad.wii.stick_x != 0 || pad.wii.stick_y != 0 || pointed) pad.used = d.polled;
+        } else if (held || pad.state.left_x != 0 || pad.state.left_y != 0 || pad.stick_x != 0 || pad.stick_y != 0) {
+            pad.used = d.polled;
         }
         b |= held;
         if (!pad.pressed && (held || pad.wii.buttons)) {
@@ -1022,10 +1117,11 @@ PadState Display::pad_state(int place) const {
     }
     PadState all;
     uint32_t dpad = 0;  // directions some controller's own D-pad presses
+    const MergedControllers merged = impl_->merged();
     for (const Impl::Pad& pad : impl_->pads) {
         const PadState& s = pad.state;
-        all.buttons |= s.buttons, all.stick_buttons |= s.stick_buttons, all.motion |= s.motion;
-        dpad |= s.buttons & ~s.stick_buttons;
+        // (A real Wii Remote's buttons come as its own, wii_remote; pressed, it's the one played.)
+        if (!pad.wii.present) all.buttons |= s.buttons, all.stick_buttons |= s.stick_buttons, dpad |= s.buttons & ~s.stick_buttons;
         if (s.left_x * s.left_x + s.left_y * s.left_y > all.left_x * all.left_x + all.left_y * all.left_y) all.left_x = s.left_x, all.left_y = s.left_y;
         if (s.right_x * s.right_x + s.right_y * s.right_y > all.right_x * all.right_x + all.right_y * all.right_y)
             all.right_x = s.right_x, all.right_y = s.right_y;
@@ -1035,16 +1131,13 @@ PadState Display::pad_state(int place) const {
     // the sums, x & ~(b & ~x) was x: one controller's D-pad left under another's stick left was
     // taken for the stick, and dropped where the stick is the Nunchuk's.)
     all.stick_buttons &= ~dpad;
+    all.motion = merged.motion >= 0 && impl_->pads[size_t(merged.motion)].state.motion;
     return all;
 }
 std::vector<MotionReading> Display::take_motion(int place) {
     Impl::Pad* p = place >= 0 ? impl_->pad_at(place) : nullptr;
     if (place < 0)
-        for (Impl::Pad& pad : impl_->pads)
-            if (pad.wii.present) { p = &pad; break; }
-    if (place < 0 && !p)
-        for (Impl::Pad& pad : impl_->pads)
-            if (pad.state.motion) { p = &pad; break; }
+        if (const int motion = impl_->merged().motion; motion >= 0) p = &impl_->pads[size_t(motion)];
     std::vector<MotionReading> out;
     if (p) out.swap(p->motion);
     // (The others' are dropped: only one player reads each controller.)
@@ -1056,10 +1149,10 @@ WiiRemoteState Display::wii_remote(int place) const {
         const Impl::Pad* p = impl_->pad_at(place);
         return p ? p->wii : WiiRemoteState{};
     }
-    for (const Impl::Pad& p : impl_->pads)
-        if (p.wii.present) return p.wii;
-    return {};
+    const int remote = impl_->merged().remote;
+    return remote >= 0 ? impl_->pads[size_t(remote)].wii : WiiRemoteState{};
 }
+bool Display::wii_remote_leads() const { return impl_->merged().leads; }
 float Display::take_wheel() {
     const float w = impl_->wheel;
     impl_->wheel = 0;
