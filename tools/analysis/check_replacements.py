@@ -15,12 +15,15 @@ reported too: such a function needs a replace range in the plan
 (identify_libraries.py's overrides) and a replacement.
 
   qilin cfg <main.dol> --json cfg.json
-  tools/analysis/check_replacements.py cfg.json --game sports|play|resort [--dol main.dol]
+  tools/analysis/check_replacements.py cfg.json --game sports|play|resort [--dol main.dol] [--coverage coverage.txt]
 
 The narrowest plan range holding an address decides it, as in qilin lift.
-Exit status 1 if any are missing.
+With --coverage and --dol, check that every unknown word from `qilin coverage
+--list` is accounted for by the plan or a known embedded data range. Exit
+status 1 for an uncovered target or word.
 """
 import argparse
+import hashlib
 import json
 import os
 import pathlib
@@ -40,12 +43,20 @@ def main() -> int:
     ap.add_argument("--plan", help="the plan (default: the game's, data/<ID>/plan.tsv)")
     ap.add_argument("--sources", default=str(ROOT / "rp/src"))
     ap.add_argument("--dol", help="main.dol: also check function pointers (addresses built by lifted code, data words)")
+    ap.add_argument("--coverage", type=pathlib.Path, help="qilin coverage --list output: check unknown words against the plan")
     ap.add_argument("--internal", action="append",
                     default=["RVL/BTE", "RVL/WUD", "RVL/USB", "RVL/WPAD", "RVL/OS", "RVL/VI", "RVL/NAND", "RVL/DVD",
                              "RVL/NWC24", "RVL/NCD", ".init"],
                     help="a library (prefix) whose data tables only its own replaced code reads")
     args = ap.parse_args()
-    args.plan = args.plan or games.game(args.game)["plan"]
+    game = games.game(args.game)
+    args.plan = args.plan or game["plan"]
+    if args.coverage:
+        if not args.dol:
+            ap.error("--coverage requires --dol")
+        with open(args.dol, "rb") as dol:
+            if hashlib.sha256(dol.read()).hexdigest() != game["sha256"]:
+                ap.error("--coverage requires the supported revision of the selected game")
 
     plan = []
     for line in open(args.plan):
@@ -72,6 +83,14 @@ def main() -> int:
                                   (pathlib.Path(args.sources) / "sdk_symbols.inc").read_text()):
         addresses[name] = int(cols[column], 16)
     wrong = []
+    # mtxtag::replacements takes the native matrix loader's address from the game's description.
+    description = (ROOT / "rp/games" / f"{game['id']}.cpp").read_text(encoding="utf-8")
+    for loader in re.findall(r"\.gx_load_pos_mtx_imm\s*=\s*0x([0-9A-Fa-f]+)", description):
+        address = int(loader, 16)
+        if address:
+            provided.add(address)
+            if decide(address)[0] != "replace":
+                wrong.append(f"  {address:08X}  GXLoadPosMtxImm (game description): {decide(address)[0]}: {decide(address)[1]}")
     for source in sorted(pathlib.Path(args.sources).glob("*.cpp")):
         for table in re.findall(r"(?:const|constexpr) Hle \w+\[\] = \{(.*?)\n\};", source.read_text(), re.S):
             for name in re.findall(r'\{"(\w+)",', table):
@@ -82,7 +101,7 @@ def main() -> int:
                 if decide(a)[0] != "replace":
                     wrong.append(f"  {a:08X}  {name} ({source.name}): {decide(a)[0]}: {decide(a)[1]}")
     if wrong:
-        print(f"{len(wrong)} replacements by name are at addresses the plan doesn't replace")
+        print(f"{len(wrong)} replacements are at addresses the plan doesn't replace")
         print("\n".join(wrong))
 
     missing = {}
@@ -90,7 +109,10 @@ def main() -> int:
         caller = int(f["start"], 16)
         if decide(caller)[0] != "lift":
             continue
-        for callee in (int(c, 16) for c in f.get("calls", [])):
+        targets = f.get("calls", []) + f.get("tails", [])
+        if "falls_into" in f:
+            targets.append(f["falls_into"])
+        for callee in (int(c, 16) for c in targets):
             kind, library = decide(callee)
             if (kind == "replace" and callee not in provided) or kind == "drop":
                 missing.setdefault(callee, (f"{kind}: {library}", set()))[1].add(caller)
@@ -99,7 +121,21 @@ def main() -> int:
     for callee, (library, callers) in sorted(missing.items()):
         print(f"  {callee:08X}  {library}: called from {' '.join(f'{c:08X}' for c in sorted(callers))}")
     pointed = check_pointers(args, decide, provided) if args.dol else {}
-    return 1 if missing or pointed or wrong else 0
+    unknown = []
+    if args.coverage:
+        coverage = args.coverage.read_text(encoding="utf-8")
+        counts = [int(n) for n in re.findall(r"^text\d+ .*\bunknown (\d+) ", coverage, re.M)]
+        spans = [(int(lo, 16), int(hi, 16)) for lo, hi in re.findall(r"^  ([0-9A-F]{8})-([0-9A-F]{8}) \(\d+ words\)$", coverage, re.M)]
+        if not counts or sum(counts) != sum((hi - lo) // 4 for lo, hi in spans):
+            ap.error("--coverage requires the complete output of qilin coverage --list")
+        # The boot ROM/BSS tables and debugger string live in text sections but hold data (docs/dol-analysis.md).
+        embedded_data = {word for lo, hi in game["text_data"] for word in range(lo, hi, 4)}
+        unknown = [address for lo, hi in spans for address in range(lo, hi, 4)
+                   if address not in embedded_data and decide(address)[0] == "lift"]
+        print(f"{len(unknown)} of {sum(counts)} unknown words are unaccounted for")
+        for address in unknown:
+            print(f"  {address:08X}  lift: {decide(address)[1]}")
+    return 1 if missing or pointed or wrong or unknown else 0
 
 
 def check_pointers(args, decide, provided):

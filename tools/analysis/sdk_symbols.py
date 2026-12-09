@@ -50,7 +50,7 @@ DCZeroRange ICInvalidateRange ICFlashInvalidate ICEnable OSGetPhysicalMem2Size O
 OSGetConsoleSimulatedMem2Size OSSetResetCallback OSSetPowerCallback LCEnable LCDisable LCLoadBlocks LCStoreBlocks
 LCStoreData LCQueueLength LCQueueWait __OSSetInterruptHandler __OSGetInterruptHandler __OSMaskInterrupts
 __OSUnmaskInterrupts OSSetCurrentContext OSClearContext OSRegisterShutdownFunction OSGetTime OSGetTick
-OSTicksToCalendarTime OSCalendarTimeToTicks OSReturnToMenu OSReturnToDataManager OSShutdownSystem OSRestart
+OSTicksToCalendarTime NETGetUniversalCalendar OSCalendarTimeToTicks OSReturnToMenu OSReturnToDataManager OSShutdownSystem OSRestart
 OSGetResetCode OSGetFontEncode OSInitFont OSGetFontTexture OSGetFontWidth
 OSGetMEM1ArenaLo OSGetMEM1ArenaHi OSGetMEM2ArenaLo OSGetMEM2ArenaHi __OSThreadInit
 OSGetCurrentThread OSCreateThread OSResumeThread OSSuspendThread OSYieldThread OSExitThread OSCancelThread
@@ -112,7 +112,8 @@ RESORT_READ = {
     "WPADSetCallbackByKPAD": 0x800261A0, "WPADWriteExtReg": 0x8002D5C0,
     "InitializeUART": 0x8002E010, "OSTicksToCalendarTime": 0x8004F330, "OSReturnToMenu": 0x8004CBB0,
     "OSReturnToDataManager": 0x8004CBF0, "OSExecl": 0x80048DF0, "DVDInit": 0x8009B160,
-    "DVDCheckDiskAsync": 0x8009FA10, "NANDInit": 0x80042900, "NANDPrivateSafeOpenAsync": 0x80041800,
+    "DVDCancel": 0x8009F800, "DVDCheckDiskAsync": 0x8009FA10, "NANDInit": 0x80042900,
+    "NANDPrivateSafeOpenAsync": 0x80041800,
     "NANDGetType": 0x80042F10, "NANDPrivateGetTypeAsync": 0x80042F60, "VIConfigure": 0x80057680,
     "SCGetMplsMoviePlay": 0x80054320, "SCGetSimpleAddressRegionIdHi": 0x800544A0, "SCGetEULA": 0x800545D0,
     "__TRK_write_console": 0x8001A888, "WriteUARTN": 0x8002E060,

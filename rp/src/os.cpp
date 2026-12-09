@@ -253,6 +253,14 @@ void OSTicksToCalendarTime(Cpu& c) {
     put(9, sub * 1000000 / kPerSecond % 1000);
 }
 
+// NETGetUniversalCalendar(OSCalendarTime*) fills the local calendar and returns false when network time is unavailable.
+void NETGetUniversalCalendar(Cpu& c) {
+    c.r[5] = c.r[3];
+    OSGetTime(c);
+    OSTicksToCalendarTime(c);
+    c.r[3] = 0;
+}
+
 // OSCalendarTimeToTicks(OSCalendarTime*) -> OSTime (r3:r4): the other way.
 // As the OS does, a month outside 0-11 carries into the year, and the other
 // fields count as far as they say (a 32nd day is the next month's first).
@@ -379,6 +387,7 @@ const Hle kReplacements[] = {
     {"OSGetTime", OSGetTime},
     {"OSGetTick", OSGetTick},
     {"OSTicksToCalendarTime", OSTicksToCalendarTime},
+    {"NETGetUniversalCalendar", NETGetUniversalCalendar},
     {"OSCalendarTimeToTicks", OSCalendarTimeToTicks},
     {"SIGetType", SIGetType},
     {"PADControlMotor", PADControlMotor},

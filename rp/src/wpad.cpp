@@ -50,7 +50,9 @@ constexpr uint32_t kStateSetup = 3;
 constexpr uint16_t kButtonZ = 0x2000, kButtonC = 0x4000;
 // MotionPlus's modes (WPADiControlMpls) and its status byte.
 constexpr uint8_t kMplsOff = 0, kMplsAlone = 4, kMplsNunchuk = 5, kMplsClassic = 7, kMplsCheck = 0x80;
+constexpr uint64_t kMplsCompletionQueued = UINT64_MAX;
 constexpr uint64_t kSampleTicks = kTimerHz / 200;  // the remote reports at 200 Hz
+constexpr RealSample kStillRemote{{0, 0, 1}, {}};
 // KPAD's aiming height: the pointer's middle sits this far up the camera's picture (bar below the screen) or down (above).
 // The games set their own (KPADSetSensorHeight: RP's engine asks 0.35 with the bar below, -0.15 above), and the pose that
 // puts the pointer where the player points has to use the same: it is read from KPAD's channel (the level KPADSetSensorHeight
@@ -90,7 +92,7 @@ struct Channel {
     uint32_t recentre_seq = 0;
     uint32_t seen_strike[2] = {0, 0};
     double held[2] = {0, 0};
-    RealSample last_real{{0, 0, 1}, {}};
+    RealSample last_real = kStillRemote;
     m::Sample sample;
     uint16_t buttons = 0;  // with the sample
 };
@@ -158,10 +160,24 @@ void disconnect(uint32_t ch) {
     post_interrupt([ch](Cpu& c) {
         Channel& p = g_ch[ch];
         if (!p.connected) return;
+        const uint32_t mpls_cb = p.mpls_cb;
         p.connected = false;
         p.dpd = 0, p.speaker = false, p.mpls = kMplsOff, p.mpls_cb = 0, p.mpls_due = 0;
+        // A new controller on this channel starts without the previous one's input or motion.
+        p.buttons = 0;
+        p.sample = {};
+        p.remote = {};
+        p.nunchuk_body = {};
+        p.held[0] = p.held[1] = 0;
+        p.last_real = kStillRemote;
+        p.rotation = {};
+        {
+            std::lock_guard lock(g_input_lock);
+            g_real_samples[ch].clear();
+        }
         g_rumble[ch].store(false, std::memory_order_relaxed);
         if (p.connect_cb) guest_callback(c, p.connect_cb, ch, kErrNoController);
+        if (mpls_cb) guest_callback(c, mpls_cb, ch, kErrNoController);
     });
 }
 
@@ -179,9 +195,9 @@ void make_sample(Cpu& c, uint32_t ch) {
         }
         while (q.size() > 8) q.pop_front();  // (more than 40 ms behind: catch up)
     }
+    p.nunchuk = in.nunchuk;
     const bool motion_plus_available = !in.native || in.motion_plus;
-    if (in.nunchuk != p.nunchuk || motion_plus_available != p.motion_plus_available) {
-        p.nunchuk = in.nunchuk;
+    if (motion_plus_available != p.motion_plus_available) {
         p.motion_plus_available = motion_plus_available;
         if (!motion_plus_available) {
             p.mpls = kMplsOff;
@@ -189,8 +205,8 @@ void make_sample(Cpu& c, uint32_t ch) {
             later(p.mpls_cb, ch, kErrInvalid);
             p.mpls_cb = 0;
         }
-        announce_extension(c, ch);
     }
+    // (The extension is announced once the report below is complete.)
     // The strokes: drawn back while held, struck when let go.
     m::Body* bodies[2] = {&p.remote, &p.nunchuk_body};
     for (size_t k = 0; k < 2; ++k) {
@@ -225,6 +241,8 @@ void make_sample(Cpu& c, uint32_t ch) {
     s.stick[0] = static_cast<int8_t>(std::lround(std::clamp(in.stick_x, -1.0f, 1.0f) * 82));
     s.stick[1] = static_cast<int8_t>(std::lround(std::clamp(in.stick_y, -1.0f, 1.0f) * 82));
     p.buttons = static_cast<uint16_t>(in.buttons | (in.c ? kButtonC : 0) | (in.z ? kButtonZ : 0));
+    // The extension callback can read this report before the sampling callback runs.
+    if (device_for(p) != p.dev) announce_extension(c, ch);
 }
 
 void poll_remotes() {
@@ -241,13 +259,16 @@ void poll_remotes() {
     for (uint32_t ch = 0; ch < kRemotes; ++ch) {
         Channel& p = g_ch[ch];
         if (!p.connected) continue;
-        if (p.mpls_due && now >= p.mpls_due) {  // MotionPlus's change of mode, done
-            p.mpls_due = 0;
-            const uint32_t cb = p.mpls_cb;
-            const uint8_t to = p.mpls_to;
-            p.mpls_cb = 0;
-            post_interrupt([ch, cb, to](Cpu& c) {
-                g_ch[ch].mpls = to;
+        if (p.mpls_due && now >= p.mpls_due) {
+            // Keep the request pending until delivery. A disconnect queued ahead of it can cancel it.
+            p.mpls_due = kMplsCompletionQueued;
+            post_interrupt([ch](Cpu& c) {
+                Channel& remote = g_ch[ch];
+                if (remote.mpls_due != kMplsCompletionQueued) return;
+                const uint32_t cb = remote.mpls_cb;
+                remote.mpls_cb = 0;
+                remote.mpls_due = 0;
+                remote.mpls = remote.mpls_to;
                 announce_extension(c, ch);
                 if (cb) guest_callback(c, cb, ch, kErrNone);
             });

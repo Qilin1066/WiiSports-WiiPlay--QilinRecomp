@@ -58,3 +58,4 @@
 800C5D70	800C5E2C	replace	MetroTRK: __TRK_write_console, called by MSL's __write_console
 800C5E2C	800C5EE8	replace	MetroTRK: __read_console (stdin's read procedure)
 800E3004	800E3054	replace	revolution/gx: GXLoadPosMtxImm, natively with a tag for pictures between frames (mtxtag.cpp)
+80141964	80141A48	replace	RVL/NET: NETGetUniversalCalendar uses the local calendar while offline
