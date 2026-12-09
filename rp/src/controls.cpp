@@ -212,6 +212,11 @@ void Controls::release_all(host::Display* display) {
 
 void Controls::update(const Settings& s, host::Display* display, double seconds) {
     const unsigned mode = scripted_second_ ? 1 : s.second_player;
+    // The window losing the focus reads as every control let go (display.cpp): a stroke drawn back then
+    // is dropped, not struck, as when the menu opens (release_all).
+    const bool focused = !display || !display->sdl_window() || display->focused();
+    const bool focus_lost = focused_ && !focused;
+    focused_ = focused;
     // Which controller (a place in the order they joined, display.hpp) is whose: -1 every one, -2 none.
     int place[4] = {-2, -2, -2, -2};
     if (display) {
@@ -255,7 +260,11 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         host::PadState ps = display && at != -2 ? display->pad_state(at) : host::PadState{};
         const host::WiiRemoteState wii = display && at != -2 ? display->wii_remote(at) : host::WiiRemoteState{};
         r.present = i == 0 || (i == 1 && scripted_second_) || (display && at >= 0 && display->pad_connected(at));
-        if (!r.present) continue;
+        if (!r.present || focus_lost) pl.wind[0] = pl.wind[1] = {}, pl.golf = false;
+        if (!r.present) {  // (a controller gone: what it held is let go of, and a stroke it drew back dropped)
+            pl.held_before = 0;
+            continue;
+        }
         r.native = wii.present;
         r.motion_plus = wii.motion_plus;
         r.nunchuk = wii.present ? wii.nunchuk : nunchuk;

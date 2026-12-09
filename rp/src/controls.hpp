@@ -82,6 +82,7 @@ private:
     std::vector<Point> points_[2];
     bool scripted_second_ = false;
     bool wait_release_ = false;
+    bool focused_ = true;  // the window had the input focus at the last update
     bool charge_ = false;  // Wii Play's Charge! under way (held sideways)
     int scene_ = -1;       // the game's scene at the last update (logged as it changes)
     std::array<Player, 4> players_;
