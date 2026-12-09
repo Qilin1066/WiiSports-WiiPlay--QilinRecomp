@@ -556,7 +556,7 @@ void Menu::controls_page() {
     ImGui::TextDisabled("Automatic slots stay reserved while unplugged. Explicit choices are remembered.");
     const auto percent = [](const char* label, unsigned& value, int lo, int hi) {
         int v = int(value);
-        if (ImGui::SliderInt(label, &v, lo, hi, "%d%%")) value = unsigned(v);
+        if (ImGui::SliderInt(label, &v, lo, hi, "%d%%", ImGuiSliderFlags_AlwaysClamp)) value = unsigned(v);
     };
     percent("Stick press threshold", s_.stick_threshold, 5, 95);
     percent("Trigger press threshold", s_.trigger_threshold, 5, 95);
@@ -604,6 +604,11 @@ void Menu::controls_page() {
     if (ImGui::Checkbox("Nunchuk connected", &nunchuk)) s_.nunchuk = nunchuk ? 1u : 2u;
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Plug or unplug the virtual Nunchuk when the menu closes.");
+    if (s_.nunchuk != 0 && !real_remote.present) {  // back to the game's usual (the file's nunchuk = game)
+        ImGui::SameLine();
+        if (ImGui::SmallButton("As the game has it")) s_.nunchuk = 0;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Wii Sports: plugged in for Boxing; Resort: for the sports that use it; Wii Play: never.");
+    }
     if (real_remote.present)
         ImGui::TextDisabled("Real Wii Remote connected. Its physical Nunchuk is used automatically. MotionPlus %s.",
                             real_remote.motion_plus ? "detected" : "not detected");

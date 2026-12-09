@@ -5,6 +5,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -130,12 +132,22 @@ int main() {
         rp::Settings s = rp::default_settings(), back;
         s.controls[rp::kCtlA] = {Binding{Binding::kKey, 0, ","}, Binding{Binding::kPad, host::kPadB, {}}};
         s.controls[rp::kCtlOne] = {Binding{Binding::kPad, host::kPadA, {}}, Binding{Binding::kKey, 0, ","}};
+        s.controls[rp::kCtlTwo] = {Binding{Binding::kKey, 0, "Keypad ,"}, Binding{Binding::kPad, host::kPadX, {}}};  // the keypad's
+        s.controls[rp::kCtlPlus] = {Binding{Binding::kPad, host::kPadY, {}}, Binding{Binding::kKey, 0, "Keypad ,"}};
         std::string e;
         check(rp::parse_settings(rp::settings_text(s), back, e) && back.controls[rp::kCtlA] == s.controls[rp::kCtlA] &&
-                  back.controls[rp::kCtlOne] == s.controls[rp::kCtlOne],
+                  back.controls[rp::kCtlOne] == s.controls[rp::kCtlOne] && back.controls[rp::kCtlTwo] == s.controls[rp::kCtlTwo] &&
+                  back.controls[rp::kCtlPlus] == s.controls[rp::kCtlPlus],
               "the comma key reads back from the file, first or last in a list");
         check(error_of("[controls]\na = key:, pad:B\n").find("needs a key's name") != std::string::npos,
               "but key: followed by another input is still a key without a name");
+    }
+    {  // a key whose name has a # (SDL's "Keypad #") isn't cut short there, as a comment
+        rp::Settings s = rp::default_settings(), back;
+        s.controls[rp::kCtlA] = {Binding{Binding::kKey, 0, "Keypad #"}, Binding{Binding::kPad, host::kPadB, {}}};
+        std::string e;
+        check(rp::parse_settings(rp::settings_text(s), back, e) && back.controls[rp::kCtlA] == s.controls[rp::kCtlA],
+              "a key named with a # reads back from the file");
     }
     {
         rp::Settings s;
@@ -180,10 +192,33 @@ int main() {
         s.sound_device = "Speakers (High Definition Audio Device)", s.sound_latency_ms = 15;
         s.hud_placement = rp::HudPlacement::custom, s.hud_inset_x = 5, s.hud_inset_y = 25;
         s.aspect_w = 64, s.aspect_h = 27, s.hud = rp::Hud::middle, s.frame_rate = rp::FrameRate::unlimited;
+        s.low_latency = false, s.match_refresh = false, s.variable_refresh = true, s.performance_overlay = true;
+        s.texture_dump = true, s.texture_load = false, s.lod_bias = -3, s.true_color = false;
+        s.controller3 = "guid:n:70616433:0", s.controller4 = "guid:n:70616434:0", s.nunchuk = 2, s.motion_controls = false;
+        for (unsigned c = 0; c < rp::kControlCount; ++c) s.controls[c] = {{Binding::kKey, 0, "Keypad " + std::to_string(c)}};
         s.controls[rp::kCtlOne] = {{Binding::kPad, host::kPadLT, {}}, {Binding::kKey, 0, "Left Shift"}};
         rp::Settings back;
         std::string e;
         check(rp::parse_settings(rp::settings_text(s), back, e) && same(back, s), "every setting reads back as written");
+        // ... every one: each key the file has is written otherwise for s than for the defaults (a key
+        // added to the file and not to s above would read back unchecked).
+        const auto keys = [](const std::string& text) {
+            std::map<std::string, std::string> out;
+            std::string section;
+            std::istringstream in(text);
+            for (std::string l; std::getline(in, l);) {
+                if (l.empty() || l[0] == '#') continue;
+                if (l[0] == '[') section = l;
+                else if (const size_t eq = l.find(" ="); eq != std::string::npos) out[section + l.substr(0, eq)] = l.substr(eq);
+            }
+            return out;
+        };
+        const auto written = keys(rp::settings_text(s)), defaults = keys(rp::settings_text(d));
+        std::string unchanged;
+        for (const auto& [key, value] : defaults)
+            if (!written.contains(key) || written.at(key) == value) unchanged += " " + key;
+        check(!defaults.empty() && unchanged.empty(), ("every key of the file is in that check (unchanged:" + unchanged + ")").c_str());
+        check(rp::settings_text(back) == rp::settings_text(s), "and every one is written back as it was read");
         s.aspect_w = s.aspect_h = 0, s.aspect_auto = true, s.hud = rp::Hud::stretched;
         check(rp::parse_settings(rp::settings_text(s), back, e) && same(back, s), "aspect auto and a stretched HUD read back");
     }
