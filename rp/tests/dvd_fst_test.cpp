@@ -11,7 +11,11 @@ void log(const char*, ...) {}
 uint8_t* guest_base() { static uint8_t memory[4096]; return memory; }
 }
 namespace rp {
-const Game& game() { static const Game selected{}; return selected; }
+// A game no SDK column names (its addresses 0), with its strings set: sdk_address reads the ID.
+const Game& game() {
+    static const Game selected = [] { Game g{}; g.id = "TEST01"; g.exe = g.title = g.region = g.plan = "test"; return g; }();
+    return selected;
+}
 const fs::path& game_folder() { return folder; }
 std::vector<std::function<void(rt::Cpu&)>> posted;  // the interrupts, run when the test says
 std::vector<std::pair<uint32_t, int32_t>> called;    // guest callbacks: (function, result)
