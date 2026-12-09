@@ -225,7 +225,7 @@ void personal(Editor& e, mii::Raw& m) {
 }
 
 void list(Editor& e) {
-    ImGui::BeginChild("list", ImVec2(ImGui::GetFontSize() * 12, 0), ImGuiChildFlags_Borders);
+    ImGui::BeginChild("list", ImVec2(ImGui::GetFontSize() * 12, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_NavFlattened);
     for (unsigned i = 0; i < mii::kSlots; ++i) {
         if (!mii::slot_used(e.db, i)) continue;
         const mii::Raw m = mii::slot(e.db, i);
@@ -302,10 +302,13 @@ void mii_page() {
 
     // The list, and the selected Mii.
     const float bottom = ImGui::GetFrameHeightWithSpacing() * 3 + ImGui::GetTextLineHeightWithSpacing() * 2;
-    ImGui::BeginChild("miis", ImVec2(0, -bottom));
+    // Flattened: the arrow keys and a pad's d-pad cross into the list and the Mii and out again.
+    // A child window is otherwise entered with Enter and left only with Escape, which closes the menu
+    // (with the keyboard, the buttons above and the other pages couldn't be reached again).
+    ImGui::BeginChild("miis", ImVec2(0, -bottom), ImGuiChildFlags_NavFlattened);
     list(e);
     ImGui::SameLine();
-    ImGui::BeginChild("mii", ImVec2(0, 0));
+    ImGui::BeginChild("mii", ImVec2(0, 0), ImGuiChildFlags_NavFlattened);
     if (e.selected >= 0 && mii::slot_used(e.db, unsigned(e.selected))) {
         mii::Raw m = mii::slot(e.db, unsigned(e.selected));
         std::string why;
