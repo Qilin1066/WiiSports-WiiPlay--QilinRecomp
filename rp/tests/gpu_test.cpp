@@ -56,13 +56,24 @@ void write_list(uint32_t at, unsigned count) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     rt::init({std::span(qilin::gen::kFunctions, qilin::gen::kFunctionCount),
               std::span(qilin::gen::kReplaced, qilin::gen::kReplacedCount)});
     rp::init_hardware();
     rp::gx::set_rendering(true);  // frames are queued for a renderer, two at most
     rt::Cpu c = rt::new_cpu();
     rt::write16(c, kCpControl, 0x10);  // the command processor reads the CPU's FIFO
+
+    // rp_gpu_test --call-past-memory: a display list call whose end lies past 4 GB (a stream the
+    // decoder has lost its place in) stops naming it (CMake expects the message), where the bounds'
+    // sum wrapped to a small number and the decoder read on past MEM2.
+    if (argc >= 2 && std::strcmp(argv[1], "--call-past-memory") == 0) {
+        byte(c, 0x40), word(c, 0x10000000u), word(c, 0x70000000u);  // MEM2's start, 1.75 GB
+        flush(c);
+        rp::catch_up_gpu();
+        std::printf("FAIL the call was decoded\n");
+        return 1;
+    }
 
     // Vertices: a position and a normal index (CP 50), floats (VAT 0); their arrays.
     cp(c, 0x50, 0x1400), cp(c, 0x60, 0), cp(c, 0x70, 0x1009), cp(c, 0x80, 0), cp(c, 0x90, 0);
@@ -95,6 +106,20 @@ int main() {
     const rp::Stats after = rp::gpu_stats();
     check(after.display_lists - before.display_lists == 1, "the display list called is decoded once");
     check(after.vertices - before.vertices == 3, "and as it was when it was called (3 vertices, not the new list's 5)");
+
+    // A vertex colour in format 6 or 7, which GX doesn't define: four bytes, as the recorder reads it
+    // (as RGBA8). The decoder took none, and lost its place in the vertices after the first.
+    cp(c, 0x50, (1u << 9) | (1u << 13));  // position and colour 0, inline
+    for (uint32_t format = 6; format < 8; ++format) {
+        cp(c, 0x71, 1u | (4u << 1) | (format << 14));  // VAT 1: xyz floats, the colour in `format`
+        byte(c, 0x91), byte(c, 0), byte(c, 3);         // triangles in VAT 1, three vertices
+        for (int v = 0; v < 3; ++v) word(c, 0x3F800000u), word(c, 0x3F800000u), word(c, 0xBF000000u), word(c, 0xFF8040FFu);
+    }
+    flush(c);
+    rp::catch_up_gpu();
+    const rp::Stats colors = rp::gpu_stats();
+    check(colors.draws - after.draws == 2 && colors.vertices - after.vertices == 6,
+          "vertex colours in the undefined formats 6 and 7 take four bytes (two primitives of 3 vertices)");
 
     stop.store(true);
     later.join();
