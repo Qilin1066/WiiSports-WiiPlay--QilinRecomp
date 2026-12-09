@@ -101,7 +101,7 @@ void init_root() {
     g_current = home_dir();
     std::error_code ec;
     fs::create_directories(g_root / g_current.substr(1), ec);
-    fs::create_directories(g_root / "tmp", ec);
+    if (!ec) fs::create_directories(g_root / "tmp", ec);  // (not over the first's error: it clears ec when it succeeds)
     if (ec) rt::fatal(nullptr, "can't create the save folder %s: %s", qilin::utf8_path(g_root).c_str(), ec.message().c_str());
     // A safe write cut short last time: its copy goes, the save it would have replaced stays.
     for (const auto& e : fs::directory_iterator(g_root / "tmp", ec))
