@@ -56,13 +56,24 @@ void write_list(uint32_t at, unsigned count) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     rt::init({std::span(qilin::gen::kFunctions, qilin::gen::kFunctionCount),
               std::span(qilin::gen::kReplaced, qilin::gen::kReplacedCount)});
     rp::init_hardware();
     rp::gx::set_rendering(true);  // frames are queued for a renderer, two at most
     rt::Cpu c = rt::new_cpu();
     rt::write16(c, kCpControl, 0x10);  // the command processor reads the CPU's FIFO
+
+    // rp_gpu_test --call-past-memory: a display list call whose end lies past 4 GB (a stream the
+    // decoder has lost its place in) stops naming it (CMake expects the message), where the bounds'
+    // sum wrapped to a small number and the decoder read on past MEM2.
+    if (argc >= 2 && std::strcmp(argv[1], "--call-past-memory") == 0) {
+        byte(c, 0x40), word(c, 0x10000000u), word(c, 0x70000000u);  // MEM2's start, 1.75 GB
+        flush(c);
+        rp::catch_up_gpu();
+        std::printf("FAIL the call was decoded\n");
+        return 1;
+    }
 
     // Vertices: a position and a normal index (CP 50), floats (VAT 0); their arrays.
     cp(c, 0x50, 0x1400), cp(c, 0x60, 0), cp(c, 0x70, 0x1009), cp(c, 0x80, 0), cp(c, 0x90, 0);
