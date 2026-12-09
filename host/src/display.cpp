@@ -938,15 +938,20 @@ PadState Display::pad_state(int place) const {
         return p ? p->state : PadState{};
     }
     PadState all;
+    uint32_t dpad = 0;  // directions some controller's own D-pad presses
     for (const Impl::Pad& pad : impl_->pads) {
         const PadState& s = pad.state;
         all.buttons |= s.buttons, all.stick_buttons |= s.stick_buttons, all.motion |= s.motion;
+        dpad |= s.buttons & ~s.stick_buttons;
         if (s.left_x * s.left_x + s.left_y * s.left_y > all.left_x * all.left_x + all.left_y * all.left_y) all.left_x = s.left_x, all.left_y = s.left_y;
         if (s.right_x * s.right_x + s.right_y * s.right_y > all.right_x * all.right_x + all.right_y * all.right_y)
             all.right_x = s.right_x, all.right_y = s.right_y;
         all.left_trigger = std::max(all.left_trigger, s.left_trigger), all.right_trigger = std::max(all.right_trigger, s.right_trigger);
     }
-    all.stick_buttons &= ~(all.buttons & ~all.stick_buttons);
+    // A direction is the stick's alone only if no controller's D-pad presses it too. (Taken from
+    // the sums, x & ~(b & ~x) was x: one controller's D-pad left under another's stick left was
+    // taken for the stick, and dropped where the stick is the Nunchuk's.)
+    all.stick_buttons &= ~dpad;
     return all;
 }
 std::vector<MotionReading> Display::take_motion(int place) {
