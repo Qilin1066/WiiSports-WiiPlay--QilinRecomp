@@ -261,7 +261,7 @@ if(QILIN_HOST)
         file(DOWNLOAD ${pin_url} ${QILIN_POST_SOURCES}/${pin_path} EXPECTED_HASH SHA256=${pin_hash} TLS_VERIFY ON)
     endforeach()
     add_library(qilin_host STATIC host/src/vulkan.cpp host/src/display.cpp host/src/post.cpp host/src/fsr_constants.cpp
-                host/src/audio.cpp host/src/paths.cpp host/src/image.cpp host/src/capture.cpp)
+                host/src/audio.cpp host/src/paths.cpp host/src/image.cpp host/src/capture.cpp host/src/cache_file.cpp)
     target_include_directories(qilin_host PUBLIC host/include PRIVATE runtime/include ${QILIN_POST_SOURCES})  # (qilin/path.hpp)
     target_link_libraries(qilin_host PUBLIC qilin_volk PRIVATE SDL3::SDL3-static qilin_warnings)
     if(QILIN_IOS)
@@ -387,6 +387,12 @@ target_include_directories(qilin_frame_times_test PRIVATE host/include)
 target_link_libraries(qilin_frame_times_test PRIVATE qilin_warnings)
 qilin_tool(qilin_frame_times_test)
 add_test(NAME qilin_frame_times_test COMMAND qilin_frame_times_test)
+# The pipeline cache's files: a unique temporary, synced, then put in place (from Punch-Out!!).
+add_executable(qilin_cache_file_test host/tests/cache_file_test.cpp host/src/cache_file.cpp)
+target_include_directories(qilin_cache_file_test PRIVATE host/include)
+target_link_libraries(qilin_cache_file_test PRIVATE qilin_warnings)
+qilin_tool(qilin_cache_file_test)
+add_test(NAME qilin_cache_file_test COMMAND qilin_cache_file_test)
 
 # The system font made for OSInitFont (rom_font.hpp): its header, widths and sheet.
 add_executable(rp_rom_font_test rp/tests/rom_font_test.cpp rp/src/rom_font.cpp)
