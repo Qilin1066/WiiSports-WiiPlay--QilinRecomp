@@ -102,7 +102,9 @@ std::set<uint32_t> g_owned;  // the mutexes that have an owner
 uint32_t g_switch_callback = 0;  // OSSetSwitchThreadCallback's: (from, to) at each switch
 
 void store(Thread* t) {
-    rt::poke16(t->guest + kState, t->state);
+    // A finished thread reads as moribund until it's detached (or joined), then as 0, as the OS
+    // leaves it (OSExitThread, OSCancelThread, OSDetachThread, OSJoinThread).
+    rt::poke16(t->guest + kState, t->state == kMoribund && t->detached ? 0 : t->state);
     rt::poke32(t->guest + kSuspend, static_cast<uint32_t>(t->suspend));
     rt::poke32(t->guest + kPriority, static_cast<uint32_t>(t->priority));
     rt::poke32(t->guest + kQueue, t->waiting_on);
@@ -351,7 +353,7 @@ void OSCreateThread(Cpu& c) {  // (thread, func, param, stack, stackSize, priori
         return;
     }
     if (auto it = g_threads.find(t); it != g_threads.end()) {
-        if (it->second->state != kMoribund)
+        if (it->second->state != kMoribund && it->second->state != 0)
             rt::fatal(&c, "OSCreateThread on %08X, a thread that is still alive", t);
         g_threads.erase(it);
     }
@@ -442,8 +444,8 @@ void OSCancelThread(Cpu& c) {
     Thread* t = thread_at(c, c.r[3]);
     // One that has ended: nothing, as the OS's switch on the state does (it would wake the
     // thread's join queue a second time).
-    if (t->state == kMoribund) return;
-    if (t == g_current) throw ThreadExit{0};
+    if (t->state == kMoribund || t->state == 0) return;
+    if (t == g_current) throw ThreadExit{rt::peek32(t->guest + kVal)};  // the OS's leaves the value alone
     if (t->state == kReady) unready(t);
     if (t->waiting_on) {
         auto& q = g_waiters[t->waiting_on];
@@ -473,21 +475,28 @@ void OSCancelThread(Cpu& c) {
     reschedule(c);
 }
 
-void OSJoinThread(Cpu& c) {  // (thread, val*) -> BOOL
+// (thread, val*) -> BOOL, as the OS's (Wii Play 8004E800): a thread still running is waited
+// for by one joiner only (another finds the join queue taken and doesn't wait), and the wait
+// ends FALSE if it is detached meanwhile. A moribund one gives its value and is let go: its
+// state reads 0, and a second join of it is FALSE (the OS's would sleep for good).
+void OSJoinThread(Cpu& c) {
     Thread* t = thread_at(c, c.r[3]);
-    const uint32_t out = c.r[4];
-    if (t->detached) {
-        c.r[3] = 0;
-        return;
-    }
-    while (t->state != kMoribund) {
-        sleep_on(c, t->guest + kQueueJoin);
-        if (t->detached) {  // detached meanwhile
+    const auto keep = g_threads.at(t->guest);  // alive while this waits, should its address be reused
+    const uint32_t out = c.r[4], join = t->guest + kQueueJoin;
+    if (!t->detached && t->state != kMoribund && t->state != 0) {
+        if (const auto it = g_waiters.find(join); it != g_waiters.end() && !it->second.empty()) {
             c.r[3] = 0;
             return;
         }
+        sleep_on(c, join);
+    }
+    if (t->state != kMoribund || t->detached) {
+        c.r[3] = 0;
+        return;
     }
     if (out) rt::poke32(out, rt::peek32(t->guest + kVal));
+    t->state = 0;
+    store(t);
     c.r[3] = 1;
 }
 
@@ -504,6 +513,7 @@ void OSDetachThread(Cpu& c) {
     Thread* t = thread_at(c, c.r[3]);
     t->detached = true;
     rt::poke16(t->guest + kAttr, static_cast<uint16_t>(rt::peek16(t->guest + kAttr) | 1));
+    store(t);  // one that has ended now reads as 0
     wake_all(c, t->guest + kQueueJoin);
 }
 
@@ -868,7 +878,7 @@ void preempt(Cpu& c) {
 
 void finish_thread(Cpu& c, uint32_t value) {
     Thread* me = g_current;
-    rt::poke32(me->guest + kVal, value);
+    if (!me->detached) rt::poke32(me->guest + kVal, value);  // a detached one's is never read: the OS keeps none
     // Wake without switching: a thread switched away from here would be put
     // back as ready, and a joiner would find it not yet finished.
     for (uint32_t m : std::vector(me->mutexes)) {  // the OS unlocks what an exiting thread holds
