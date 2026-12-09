@@ -100,6 +100,24 @@ int mouse_off_window_test() {
     return failures;
 }
 
+// A leave seen as the window lost its focus (a click on another window) is reported at the first
+// poll with the focus back, once; polls without the focus report nothing.
+int mouse_report_test() {
+    using qilin::host::mouse_report;
+    bool kept = false;
+    int failures = 0;
+    const auto check = [&](bool got, bool want, const char* what) {
+        if (got != want) std::printf("vktest: mouse_report %s: %d\n", what, int(got)), ++failures;
+    };
+    check(mouse_report(true, true, kept), true, "focused, moved");
+    check(mouse_report(true, false, kept), false, "focused, still");
+    check(mouse_report(false, true, kept), false, "unfocused, left");
+    check(mouse_report(false, false, kept), false, "unfocused, still");
+    check(mouse_report(true, false, kept), true, "focus back after a leave");
+    check(mouse_report(true, false, kept), false, "the poll after that");
+    return failures;
+}
+
 // Two identical controllers without serials (one family), at two USB ports: unplugged and plugged in
 // again in the other order, each takes its own number back. Without a path, or with its number in use,
 // the lowest free one; another family's number at the same path isn't taken.
@@ -151,6 +169,13 @@ int merge_test() {
     expect({{true, 1 * s, true}}, 8 * s, 8 * s, 0, false, -1, "an idle remote and the mouse in use");
     expect({{false, 0, false}, {false, 0, true}}, 0, s, -1, false, 1, "no remote");
     expect({{true, 2 * s, true}, {true, 4 * s, true}}, 0, 10 * s, 1, true, 1, "two remotes: the one used last");
+    // Times stamped within a poll, after the time it's merged at: the remote moved, then the mouse.
+    expect({{true, 10 * s + 2000, true}, {false, 0, true}}, 10 * s + 3000, 10 * s, 0, true, 0, "the remote and the mouse in one poll");
+    // Both used every poll: the remote plays every poll, whichever was stamped last.
+    for (uint64_t t = 10 * s; t < 10 * s + 50'000'000; t += 16'000'000) {
+        expect({{true, t, true}, {false, t, true}}, t, t, 0, true, 0, "both used each poll");
+        expect({{true, t - 1000, true}, {false, t, true}}, t, t, 0, true, 0, "both used each poll, the pad stamped later");
+    }
     // A remote at rest, with its sensors' noise, isn't in use; tipped or turned, it is.
     qilin::host::RemoteRest rest;
     const auto moving = [&](float ax, float ay, float az, float turn) {
@@ -190,8 +215,21 @@ int surface_format_test() {
 }
 }  // namespace
 
+// Saving the pipelines into a folder that can't take them: told once, at the third failure in a row,
+// then never tried again; a save that works in between starts the count again.
+int save_failures_test() {
+    qilin::host::SaveFailures s;
+    int failures = 0;
+    const bool told[] = {s.record(false), s.record(true), s.record(false), s.record(false), s.record(false), s.record(false), s.record(true)};
+    const bool want[] = {false, false, false, false, true, false, false};
+    for (size_t i = 0; i < std::size(told); ++i)
+        if (told[i] != want[i]) std::printf("vktest: save %zu: told %d\n", i, int(told[i])), ++failures;
+    if (!s.given_up()) std::puts("vktest: saving goes on after three failures in a row"), ++failures;
+    return failures;
+}
+
 int main() {
-    if (const int failures = controller_db_test() + mouse_off_window_test() + controller_key_test() + merge_test() + surface_format_test()) return failures;
+    if (const int failures = controller_db_test() + save_failures_test() + mouse_off_window_test() + mouse_report_test() + controller_key_test() + merge_test() + surface_format_test()) return failures;
     if (!vulkan_13_device()) {
         std::puts("vktest: no Vulkan 1.3 device here: skipped");
         return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;

@@ -307,6 +307,7 @@ struct Display::Impl {
     float stick_x = 0, stick_y = 0;
     float wheel = 0;  // notches since take_wheel
     bool moved = false;
+    bool moved_unfocused = false;  // (seen while another window had the focus: reported when it's back)
     float mouse_x = 0, mouse_y = 0;  // window pixels
     float pic_x = 0, pic_y = 0, pic_w = 1, pic_h = 1;  // the picture's place, last present
     std::function<bool(const void*)> hook;
@@ -726,7 +727,8 @@ MergedControllers merge_controllers(const std::vector<MergingPad>& pads, uint64_
     }
     if (m.remote >= 0) {
         const uint64_t used = pads[size_t(m.remote)].used;
-        m.leads = used >= others_used || (used && now - used < kRemoteIdleNs);
+        // (A time past `now`, from within the poll, is in use, not 584 years idle.)
+        m.leads = used >= others_used || (used && used + kRemoteIdleNs > now);
     }
     if (m.leads) m.motion = m.remote;
     else
@@ -743,6 +745,16 @@ void mouse_off_window(float& x, float& y, float w, float h, float pic_w, float p
     else if (nearest == right) x = std::max(x, w + pic_w / 4);
     else if (nearest == top) y = std::min(y, -pic_h / 4);
     else y = std::max(y, h + pic_h / 4);
+}
+
+bool mouse_report(bool focused, bool moved, bool& kept) {
+    if (!focused) {
+        kept = kept || moved;
+        return false;
+    }
+    const bool report = moved || kept;
+    kept = false;
+    return report;
 }
 
 Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
@@ -910,7 +922,7 @@ bool Display::poll() {
                 if (e.gsensor.sensor == SDL_SENSOR_GYRO) std::copy(e.gsensor.data, e.gsensor.data + 3, r.gyro);
                 if (pad.wii.present && (e.gsensor.sensor == SDL_SENSOR_ACCEL || e.gsensor.sensor == SDL_SENSOR_GYRO) &&
                     remote_moving(pad.rest, r))
-                    pad.used = SDL_GetTicksNS();
+                    pad.used = d.polled;  // (the poll's time, as every other use: none of them later than another in one poll)
                 if (e.gsensor.sensor == SDL_SENSOR_ACCEL_L)
                     std::copy(e.gsensor.data, e.gsensor.data + 3, pad.wii.nunchuk_accel);
                 if (e.gsensor.sensor == SDL_SENSOR_GYRO || (e.gsensor.sensor == SDL_SENSOR_ACCEL && !pad.gyro)) {
@@ -924,7 +936,7 @@ bool Display::poll() {
         if (d.hook && d.hook(&e)) continue;
         if ((e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) || e.type == SDL_EVENT_MOUSE_MOTION ||
             e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_WHEEL)
-            d.others_used = SDL_GetTicksNS();
+            d.others_used = d.polled;
         if (e.type == SDL_EVENT_MOUSE_WHEEL) d.wheel += e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
         if (e.type == SDL_EVENT_MOUSE_MOTION) {
             const float density = SDL_GetWindowPixelDensity(d.window);
@@ -939,8 +951,11 @@ bool Display::poll() {
             d.moved = true;
         }
     }
+    // (A leave as a click on another window took the focus would otherwise be lost: the pointer
+    // stayed where it was until the mouse moved again.)
+    d.moved = mouse_report(focused(), d.moved, d.moved_unfocused);
     if (!focused()) {
-        d.buttons = 0; d.stick_x = d.stick_y = 0; d.moved = false;
+        d.buttons = 0; d.stick_x = d.stick_y = 0;
         for (Impl::Pad& pad : d.pads) {
             pad.buttons = pad.analog_held = 0; pad.stick_x = pad.stick_y = 0;
             pad.state = PadState{.motion = pad.state.motion};
