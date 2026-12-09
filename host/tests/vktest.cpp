@@ -129,10 +129,46 @@ int controller_key_test() {
     expect(plug("pa", "usb2"), "pa:0", "a kind whose name begins the other's");
     return failures;
 }
+
+// Every controller together: a real Wii Remote lying idle doesn't take the pointer and motion from a
+// controller (or the mouse) in use; one in use does, the others' buttons counting too; alone, it always does.
+int merge_test() {
+    using qilin::host::MergingPad;
+    constexpr uint64_t s = 1'000'000'000;
+    int failures = 0;
+    const auto expect = [&](const std::vector<MergingPad>& pads, uint64_t others, uint64_t now, int remote, bool leads, int motion,
+                            const char* what) {
+        const qilin::host::MergedControllers m = qilin::host::merge_controllers(pads, others, now);
+        if (m.remote != remote || m.leads != leads || m.motion != motion)
+            std::printf("vktest: merged controllers, %s: remote %d (%s), motion %d\n", what, m.remote, m.leads ? "played" : "idle", m.motion), ++failures;
+    };
+    expect({{true, 0, true}, {false, 3 * s, true}}, 0, 3 * s, 0, false, 1, "an idle remote and a pad in use");
+    expect({{true, 1 * s, true}, {false, 10 * s, false}}, 0, 10 * s, 0, false, -1, "a remote idle 9 s and a pad in use");
+    expect({{true, 10 * s, true}, {false, 2 * s, true}}, 0, 10 * s, 0, true, 0, "a remote in use and an idle pad");
+    expect({{true, 9 * s, true}, {false, 10 * s, true}}, 0, 10 * s, 0, true, 0, "both in use");
+    expect({{true, 0, true}, {false, 0, true}}, 0, 10 * s, 0, true, 0, "neither used yet");
+    expect({{true, 0, true}}, 0, 10 * s, 0, true, 0, "a remote alone");
+    expect({{true, 1 * s, true}}, 8 * s, 8 * s, 0, false, -1, "an idle remote and the mouse in use");
+    expect({{false, 0, false}, {false, 0, true}}, 0, s, -1, false, 1, "no remote");
+    expect({{true, 2 * s, true}, {true, 4 * s, true}}, 0, 10 * s, 1, true, 1, "two remotes: the one used last");
+    // A remote at rest, with its sensors' noise, isn't in use; tipped or turned, it is.
+    qilin::host::RemoteRest rest;
+    const auto moving = [&](float ax, float ay, float az, float turn) {
+        qilin::host::MotionReading r;
+        r.accel[0] = ax, r.accel[1] = ay, r.accel[2] = az, r.gyro[1] = turn;
+        return qilin::host::remote_moving(rest, r);
+    };
+    const bool noise = moving(0, 9.8f, 0, 0.02f) || moving(0.3f, 9.6f, 0.2f, -0.03f) || moving(-0.3f, 10.0f, -0.2f, 0.01f);
+    const bool tipped = moving(0, 9.8f, 0, 0) || moving(1.5f, 9.6f, 0, 0) || moving(3.0f, 9.3f, 0, 0);  // (slowly: a quarter of gravity all told)
+    const bool turned = moving(3.0f, 9.3f, 0, 1.0f), still = moving(3.0f, 9.3f, 0.1f, 0.01f);
+    if (noise || !tipped || !turned || still) std::printf("vktest: a remote at rest %s, tipped %s, turned %s, still again %s\n", noise ? "moves" : "doesn't move",
+                                                          tipped ? "moves" : "doesn't move", turned ? "moves" : "doesn't move", still ? "moves" : "doesn't move"), ++failures;
+    return failures;
+}
 }  // namespace
 
 int main() {
-    if (const int failures = controller_db_test() + mouse_off_window_test() + controller_key_test()) return failures;
+    if (const int failures = controller_db_test() + mouse_off_window_test() + controller_key_test() + merge_test()) return failures;
     if (!vulkan_13_device()) {
         std::puts("vktest: no Vulkan 1.3 device here: skipped");
         return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;

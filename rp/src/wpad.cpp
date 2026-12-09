@@ -232,12 +232,12 @@ void make_sample(Cpu& c, uint32_t ch) {
     const m::Pose& pose = p.remote.step(target, real);
     m::Sample& s = p.sample;
     m::accelerometer_body(p.remote.force_g(), m::kAccOneG, s.acc);
-    s.dots = in.native ? in.dots : in.pointer_on ? m::camera(pose) : std::array<m::Dot, 4>{};
+    s.dots = in.native && !in.native_idle ? in.dots : in.pointer_on ? m::camera(pose) : std::array<m::Dot, 4>{};
     m::gyroscope(p.remote.rate(), s.gyro, s.gyro_slow);
     // The Nunchuk: in the other hand, pointing ahead (level unless the player tilts or twists it).
     p.nunchuk_body.step(m::nunchuk_hold(in.nunchuk_twist, in.nunchuk_tilt), {});
     m::accelerometer_body(p.nunchuk_body.force_g(), m::kNunchukOneG, s.nunchuk_acc);
-    if (in.native) m::accelerometer_body(in.nunchuk_force, m::kNunchukOneG, s.nunchuk_acc);
+    if (in.native && !in.native_idle) m::accelerometer_body(in.nunchuk_force, m::kNunchukOneG, s.nunchuk_acc);
     s.stick[0] = static_cast<int8_t>(std::lround(std::clamp(in.stick_x, -1.0f, 1.0f) * 82));
     s.stick[1] = static_cast<int8_t>(std::lround(std::clamp(in.stick_y, -1.0f, 1.0f) * 82));
     p.buttons = static_cast<uint16_t>(in.buttons | (in.c ? kButtonC : 0) | (in.z ? kButtonZ : 0));

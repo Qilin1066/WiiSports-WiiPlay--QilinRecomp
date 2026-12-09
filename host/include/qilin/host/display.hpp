@@ -73,9 +73,13 @@ public:
     void pad_right_stick(int place, float& x, float& y) const;
     // A place's controller whole (-1: every controller together, the sticks pushed furthest).
     PadState pad_state(int place) const;
+    // -1: the real Wii Remote used last, if there's one (merge_controllers).
     WiiRemoteState wii_remote(int place) const;
+    // Every controller together (-1): whether that remote is the one played (its buttons, pointer, stick
+    // and motion; the others' buttons count too), or lies idle while the others and the mouse play.
+    bool wii_remote_leads() const;
     // A place's motion readings since the last call (its accelerometer and gyroscope, turned on
-    // when it has them), oldest first; -1: the first controller with them.
+    // when it has them), oldest first; -1: the real Wii Remote played, else the first other controller with them.
     std::vector<MotionReading> take_motion(int place);
     // The mouse wheel's notches turned since the last call (away from the player: positive).
     float take_wheel();
@@ -171,6 +175,26 @@ bool use_controller_db(const char* folder);
 // plugged in again in the other order, keep their places. `last_paths`: each key's path when last opened.
 std::string controller_key(const std::string& family, const char* path, const std::vector<std::string>& open,
                            const std::map<std::string, std::string>& last_paths);
+
+// Every controller together (place -1): each controller, and whose parts are played. A real Wii Remote
+// (`remote`) is played, its pointer, stick and motion taken, while it's in use: used in the last
+// kRemoteIdleNs, or more recently than every other controller and the keyboard and mouse
+// (`others_used`), or nothing used at all yet. One lying idle no longer takes those from the others
+// (the mouse aims, the others' motion is read); they're its own again as soon as it's used.
+// Times are SDL_GetTicksNS's; 0: not used yet.
+inline constexpr uint64_t kRemoteIdleNs = 5'000'000'000;
+struct MergingPad { bool remote = false; uint64_t used = 0; bool motion = false; };
+struct MergedControllers {
+    int remote = -1;     // the real Wii Remote used last (-1: none)
+    bool leads = false;  // and it's played
+    int motion = -1;     // whose motion is read: the remote played, else the first other with sensors
+};
+MergedControllers merge_controllers(const std::vector<MergingPad>& pads, uint64_t others_used, uint64_t now);
+// A real Wii Remote's sensors show it in hand: turning faster than about 30 degrees a second, or its
+// acceleration over a quarter of gravity from where it last lay still (`rest`, which then follows it).
+// One at rest reads under both, with its sensors' noise.
+struct RemoteRest { bool known = false; float accel[3] = {0, 0, 0}; };
+bool remote_moving(RemoteRest& rest, const MotionReading& now);
 
 // The mouse left a w x h window (pixels) from (x, y): it's taken to point past the window's edge
 // nearest that, by a quarter of the picture's size (pic_w x pic_h) more, so off the picture
