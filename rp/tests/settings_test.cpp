@@ -137,6 +137,13 @@ int main() {
         check(error_of("[controls]\na = key:, pad:B\n").find("needs a key's name") != std::string::npos,
               "but key: followed by another input is still a key without a name");
     }
+    {  // a key whose name has a # (SDL's "Keypad #") isn't cut short there, as a comment
+        rp::Settings s = rp::default_settings(), back;
+        s.controls[rp::kCtlA] = {Binding{Binding::kKey, 0, "Keypad #"}, Binding{Binding::kPad, host::kPadB, {}}};
+        std::string e;
+        check(rp::parse_settings(rp::settings_text(s), back, e) && back.controls[rp::kCtlA] == s.controls[rp::kCtlA],
+              "a key named with a # reads back from the file");
+    }
     {
         rp::Settings s;
         std::string e;
