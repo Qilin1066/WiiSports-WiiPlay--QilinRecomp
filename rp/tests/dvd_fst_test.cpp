@@ -12,9 +12,11 @@ uint8_t* guest_base() { static uint8_t memory[4096]; return memory; }
 namespace rp {
 const Game& game() { static const Game selected{}; return selected; }
 const fs::path& game_folder() { return folder; }
-void post_interrupt(std::function<void(rt::Cpu&)>) {}
+std::vector<std::function<void(rt::Cpu&)>> posted;  // the interrupts, run when the test says
+std::vector<std::pair<uint32_t, int32_t>> called;    // guest callbacks: (function, result)
+void post_interrupt(std::function<void(rt::Cpu&)> work) { posted.push_back(std::move(work)); }
 void deliver_interrupts(rt::Cpu&) {}
-void guest_callback(rt::Cpu&, uint32_t, uint32_t, uint32_t) {}
+void guest_callback(rt::Cpu&, uint32_t fn, uint32_t a0, uint32_t) { called.emplace_back(fn, static_cast<int32_t>(a0)); }
 }
 int main(int argc, char** argv) {
     if (argc != 2) return 2;
@@ -59,5 +61,30 @@ int main(int argc, char** argv) {
     data[48]='a'; data[50]='b'; data[52]='c'; check(data,true,"valid nested table and sibling");
     data = Bytes(4*12+6); data[0]=1; put(data,8,4); data[12]=1; put(data,20,3); data[24]=1; put(data,28,1); put(data,32,4);
     put(data,36,4); data[48]='a'; data[50]='b'; data[52]='c'; check(data,false,"child directory escapes parent");
+
+    // A read cancelled with DVDCancelAsync, its block then reading again before the interrupts
+    // run: the first read's interrupt must not finish the second (nor call its callback with
+    // success after the -3 of the cancel).
+    data = fixture("file.dat"); check(data,true,"file for the reads");
+    fs::create_directories(folder/"files");
+    { std::ofstream file(folder/"files"/"file.dat",std::ios::binary); file.write("ABCD",4); }
+    qilin::rt::Cpu cpu;
+    constexpr uint32_t fi = 0x100, buffer = 0x200;
+    qilin::rt::poke32(fi + 0x30, 0);  // the file's start, as DVDFastOpen leaves it
+    const auto read_async = [&](uint32_t callback) {
+        cpu.r[3] = fi, cpu.r[4] = buffer, cpu.r[5] = 4, cpu.r[6] = 0, cpu.r[7] = callback, cpu.r[8] = 2;
+        rp::DVDReadAsyncPrio(cpu);
+    };
+    read_async(0x111);
+    cpu.r[3] = fi, cpu.r[4] = 0; rp::DVDCancelAsync(cpu);
+    read_async(0x222);
+    for (size_t i = 0; i < rp::posted.size(); ++i) rp::posted[i](cpu);
+    const std::vector<std::pair<uint32_t, int32_t>> want{{0x111, -3}, {0x222, 4}};
+    if (rp::called != want) {
+        std::fprintf(stderr, "FAIL a cancelled read's interrupt: callbacks");
+        for (const auto& [fn, result] : rp::called) std::fprintf(stderr, " %X(%d)", fn, result);
+        std::fprintf(stderr, "\n");
+        ++failures;
+    }
     return failures ? 1 : 0;
 }
