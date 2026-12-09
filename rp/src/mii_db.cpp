@@ -572,10 +572,13 @@ unsigned import_drops_locked(const fs::path& data_folder, const fs::path& shared
         } else {
             fs::path done = drop;
             done += ".imported";
-            fs::remove(done, ec);
-            fs::rename(drop, done, ec);
-            log("Miis: imported " + std::to_string(count_miis(d)) + " Miis from " + qilin::utf8_path(drop) +
-                (ec ? "" : " (now " + qilin::utf8_path(done.filename()) + ")") + " for all three games");
+            // Renamed once imported, waiting a moment for a drop that is held (a virus scanner reading
+            // the file just copied in): a plain rename failed then, the drop stayed, and every start
+            // imported it again, over the Miis made since.
+            qilin::rt::rename_file(drop, done, ec);
+            log("Miis: imported " + std::to_string(count_miis(d)) + " Miis from " + qilin::utf8_path(drop) + " for all three games" +
+                (ec ? " (it can't be renamed, " + ec.message() + ": remove it, or the next start imports it again over any Miis made meanwhile)"
+                    : " (now " + qilin::utf8_path(done.filename()) + ")"));
             ec.clear();
             ++imported;
         }

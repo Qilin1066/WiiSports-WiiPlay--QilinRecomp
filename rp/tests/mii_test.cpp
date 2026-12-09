@@ -351,6 +351,27 @@ int main() {
         check(!fs::exists(shared / mii::kDropName) && fs::exists(shared / "RFL_DB.dat.imported") && file(shared_db) == mine &&
                   file(in_play) == mine && mii::count_miis(file(in_play)) == 1,
               "a dropped database is imported for all games, made whole");
+#if defined(_WIN32)
+        {
+            // A drop held by another program for a moment as it is imported (a virus scanner reading
+            // the file just copied in; readable, not renamable): renamed once let go, so the next
+            // start doesn't import it again over the Miis made meanwhile.
+            std::vector<uint8_t> again = mine;
+            mii::put_slot(again, 7, starters[3]);
+            mii::seal(again);
+            mii::write_all(shared / mii::kDropName, again);
+            FILE* held = _wfsopen((shared / mii::kDropName).c_str(), L"rb", _SH_DENYWR);
+            check(held != nullptr, "a second drop, held for reading");
+            std::thread release([held] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                if (held) std::fclose(held);
+            });
+            mii::prepare(play / "nand", play, shared, log);
+            release.join();
+            check(!fs::exists(shared / mii::kDropName) && file(shared / "RFL_DB.dat.imported") == again && file(shared_db) == again,
+                  "a drop held for a moment is imported and renamed once let go, not imported again at every start");
+        }
+#endif
 
         // No Miis left: the starters come back, the hidden part kept.
         std::vector<uint8_t> none = file(shared_db);
