@@ -27,4 +27,4 @@ Whether a game can throw: whether its EABI runtime links `__throw` and an unwind
 
 ## Frame timing
 
-What to read in each game's code: how its buffer swap waits for the retrace (every retrace, every second one, or not at all), how its video set-up picks the render mode and refresh rate from the console's settings, and whether gameplay advances per frame or by a measured time step. The runtime retraces at 60 Hz (NTSC, the USA discs' mode), or at the display's refresh when that is a whole multiple of 60; pictures between frames (`enhancements.md`, B) rest on the game drawing once per retrace.
+What to read in each game's code: how its buffer swap waits for the retrace (every retrace, every second one, or not at all), how its video set-up picks the render mode and refresh rate from the console's settings, and whether gameplay advances per frame or by a measured time step. The runtime retraces at 60 Hz (NTSC, the USA discs' mode), or at the display's refresh when that is a whole multiple of 60 (up to eight times); pictures between frames (`enhancements.md`, B) rest on the game drawing once per retrace.

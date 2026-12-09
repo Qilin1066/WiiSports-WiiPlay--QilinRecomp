@@ -30,7 +30,7 @@ What this can't do on its own:
 
 ### The frame timing
 
-The runtime runs the retrace at 60 Hz (NTSC), or at the display's refresh when that is a whole multiple of 60 (`match_retrace_to_display`), so a game drawing once per retrace makes 60 frames a second whatever the display. More pictures a second come from here, without the guest.
+The runtime runs the retrace at 60 Hz (NTSC), or at the display's refresh when that is a whole multiple of 60, up to eight times (`match_retrace_to_display`, `host/pacing.hpp`), so a game drawing once per retrace makes 60 frames a second whatever the display. More pictures a second come from here, without the guest.
 
 `frame_rate` is `original` (the default: each of the game's frames as it comes), `display` (a picture for each refresh of a display faster than 60 Hz) or `unlimited` (as fast as they draw, without vsync). The last two show the newest frame one tick (17 ms) later, since a picture between needs the frame after it. The setting is offered only for a game whose description has its matrix-load sites.
 
