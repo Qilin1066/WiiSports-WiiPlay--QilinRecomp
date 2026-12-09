@@ -949,10 +949,10 @@ bool Display::poll() {
         b |= held;
         if (!pad.pressed && (held || pad.wii.buttons)) {
             pad.pressed = true;
-            if (std::find(d.joined.begin(), d.joined.end(), pad.key) == d.joined.end()) {
-                d.joined.push_back(pad.key);
-                SDL_SetGamepadPlayerIndex(p, int(d.joined.size() - 1));
-            }
+            auto joined = std::find(d.joined.begin(), d.joined.end(), pad.key);
+            if (joined == d.joined.end()) d.joined.push_back(pad.key), joined = d.joined.end() - 1;
+            // (Each time it's opened: one reconnected, or reopened as its extension changed, has lost its lamp.)
+            SDL_SetGamepadPlayerIndex(p, int(joined - d.joined.begin()));
             say("controllers: \"%s\" works (buttons 0x%x)", SDL_GetGamepadName(p) ? SDL_GetGamepadName(p) : "the controller", held);
         }
     }
