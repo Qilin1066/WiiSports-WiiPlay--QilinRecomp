@@ -39,6 +39,14 @@ int main() {
               "and goes at the next save");
     }
 #endif
+    {
+        // A read-only save is kept (its copy made writable to flush it), not refused, so the game can
+        // still delete it and a backup of it can be restored.
+        write("read-only save");
+        fs::permissions(save, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove);
+        check(rp::backup_save(nand, save, error), "a read-only save is kept");
+        fs::permissions(save, fs::perms::owner_write, fs::perm_options::add);
+    }
     auto backups = rp::save_backups(folder);
     check(backups.size() == 5, "history bounded to five per save");
     check(backups.front().label.starts_with("Wii data: save.dat / "), "a file outside a title's data folder is Wii data");
