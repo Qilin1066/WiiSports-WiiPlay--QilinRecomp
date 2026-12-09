@@ -300,8 +300,11 @@ void DVDReadAsyncPrio(Cpu& c) {  // (fileInfo, addr, length, offset, callback, p
 
 // A read still waiting for its interrupt is taken back: its callback gets
 // DVD_RESULT_CANCELED (-3) and the block reads as canceled; one that's done
-// stays done. (block, callback) -> TRUE, the callback then getting (0, block).
-void cancel(uint32_t block, uint32_t callback) {
+// stays done. (block, callback) -> TRUE, the callback then getting (0, block):
+// for the read, at the interrupt that would have ended it; for a block with
+// nothing in flight, at once, interrupts off, as the SDK's DVDCancelAsync
+// calls it for an ended, failed or canceled block (Wii Sports 8013DDC0).
+void cancel(Cpu& c, uint32_t block, uint32_t callback) {
     if (rt::peek32(block + 0x0C) == 1) {
         rt::poke32(block + 0x0C, kCanceled);
         const auto read = g_pending_reads.extract(block);
@@ -309,15 +312,20 @@ void cancel(uint32_t block, uint32_t callback) {
             const uint32_t read_callback = read.mapped().callback;
             post_interrupt([read_callback, block](Cpu& cc) { guest_callback(cc, read_callback, 0xFFFFFFFDu, block); });
         }
+        if (callback) post_interrupt([callback, block](Cpu& cc) { guest_callback(cc, callback, 0, block); });
+    } else if (callback) {
+        const bool enabled = interrupts_enabled();
+        set_interrupts_enabled(false);
+        guest_callback(c, callback, 0, block);
+        set_interrupts_enabled(enabled);
     }
-    if (callback) post_interrupt([callback, block](Cpu& cc) { guest_callback(cc, callback, 0, block); });
 }
 void DVDCancelAsync(Cpu& c) {
-    cancel(c.r[3], c.r[4]);
+    cancel(c, c.r[3], c.r[4]);
     c.r[3] = 1;
 }
 void DVDCancel(Cpu& c) {  // (block) -> 0, or -1 if it couldn't be
-    cancel(c.r[3], 0);
+    cancel(c, c.r[3], 0);
     deliver_interrupts(c);
     c.r[3] = 0;
 }

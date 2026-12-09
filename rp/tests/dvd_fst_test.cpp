@@ -17,7 +17,10 @@ std::vector<std::function<void(rt::Cpu&)>> posted;  // the interrupts, run when 
 std::vector<std::pair<uint32_t, int32_t>> called;    // guest callbacks: (function, result)
 void post_interrupt(std::function<void(rt::Cpu&)> work) { posted.push_back(std::move(work)); }
 void deliver_interrupts(rt::Cpu&) {}
-void guest_callback(rt::Cpu&, uint32_t fn, uint32_t a0, uint32_t) { called.emplace_back(fn, static_cast<int32_t>(a0)); }
+bool enabled = true, called_enabled = true;  // the interrupts, and as the last callback found them
+bool interrupts_enabled() { return enabled; }
+void set_interrupts_enabled(bool on) { enabled = on; }
+void guest_callback(rt::Cpu&, uint32_t fn, uint32_t a0, uint32_t) { called.emplace_back(fn, static_cast<int32_t>(a0)); called_enabled = enabled; }
 }
 int main(int argc, char** argv) {
     if (argc != 2) return 2;
@@ -85,6 +88,15 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "FAIL a cancelled read's interrupt: callbacks");
         for (const auto& [fn, result] : rp::called) std::fprintf(stderr, " %X(%d)", fn, result);
         std::fprintf(stderr, "\n");
+        ++failures;
+    }
+    // DVDCancelAsync of a block with nothing in flight: the SDK calls the callback before it
+    // returns, interrupts off.
+    rp::called.clear();
+    rp::posted.clear();
+    cpu.r[3] = fi, cpu.r[4] = 0x333; rp::DVDCancelAsync(cpu);
+    if (rp::called != std::vector<std::pair<uint32_t, int32_t>>{{0x333, 0}} || rp::called_enabled || !rp::enabled || !rp::posted.empty()) {
+        std::fprintf(stderr, "FAIL DVDCancelAsync of an ended read: its callback not called at once with interrupts off\n");
         ++failures;
     }
 
