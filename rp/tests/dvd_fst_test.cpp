@@ -134,6 +134,17 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "FAIL DVDCancel of the read in flight: not canceled with -3 told before it returns\n");
         ++failures;
     }
+    // DVDClose cancels the read in flight as DVDCancel does, and answers TRUE.
+    rp::called.clear();
+    read_async(0x888);
+    cpu.r[3] = fi; rp::DVDClose(cpu);
+    const bool closed = rp::called == std::vector<std::pair<uint32_t, int32_t>>{{0x888, -3}} && !rp::called_enabled;
+    for (size_t i = 0; i < rp::posted.size(); ++i) rp::posted[i](cpu);
+    rp::posted.clear();
+    if (cpu.r[3] != 1 || !closed || qilin::rt::peek32(fi + 0x0C) != 10 || rp::called.size() != 1) {
+        std::fprintf(stderr, "FAIL DVDClose of a file with a read in flight: the read not cancelled (-3) before it returns\n");
+        ++failures;
+    }
 
     // A read rounded up to the drive's 32 bytes past a file's end gets what follows it on the
     // disc: the gap after a.dat's five bytes (zeros), then b.dat, 4-byte aligned after it.

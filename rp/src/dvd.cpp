@@ -269,8 +269,6 @@ void DVDOpen(Cpu& c) {  // (path, fileInfo) -> TRUE, or FALSE if there's no such
     DVDFastOpen(c);
 }
 
-void DVDClose(Cpu& c) { c.r[3] = 1; }  // nothing is ever left in flight
-
 void DVDReadPrio(Cpu& c) {  // (fileInfo, addr, length, offset, prio) -> bytes read
     const uint32_t fi = c.r[3];
     g_pending_reads.erase(fi);
@@ -348,6 +346,12 @@ void DVDCancel(Cpu& c) {
         if (read && read.mapped().callback) call_interrupts_off(c, read.mapped().callback, 0xFFFFFFFDu, block);
     }
     c.r[3] = 0;
+}
+// (fileInfo) -> TRUE, as the SDK's (Wii Play 8009AC60): DVDCancel of its block (8009F800), whatever
+// that answers, so a read still waiting for its interrupt is cancelled and told -3 before it returns.
+void DVDClose(Cpu& c) {
+    DVDCancel(c);
+    c.r[3] = 1;
 }
 
 // DVDCheckDiskAsync(block, callback) -> 1: the disc is always in, so the
