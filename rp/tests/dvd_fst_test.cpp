@@ -99,6 +99,37 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "FAIL DVDCancelAsync of an ended read: its callback not called at once with interrupts off\n");
         ++failures;
     }
+    // DVDCancelAsync of the read in flight: the block stays busy, and nobody hears anything, until
+    // the interrupt (the drive stopping), which sets it canceled and tells the read -3, then the
+    // cancel 0; meanwhile another cancel of it is refused, as the SDK's while Canceling is set.
+    rp::called.clear();
+    read_async(0x444);
+    cpu.r[3] = fi, cpu.r[4] = 0x555; rp::DVDCancelAsync(cpu);
+    const uint32_t first = cpu.r[3];
+    cpu.r[3] = fi, cpu.r[4] = 0x666; rp::DVDCancelAsync(cpu);
+    const uint32_t second = cpu.r[3];
+    cpu.r[3] = fi; rp::DVDCancel(cpu);
+    if (first != 1 || second != 0 || cpu.r[3] != 0xFFFFFFFFu || qilin::rt::peek32(fi + 0x0C) != 1 || !rp::called.empty()) {
+        std::fprintf(stderr, "FAIL DVDCancelAsync of the read in flight: TRUE, busy and nothing told until the interrupt, a second cancel refused\n");
+        ++failures;
+    }
+    for (size_t i = 0; i < rp::posted.size(); ++i) rp::posted[i](cpu);
+    rp::posted.clear();
+    if (rp::called != std::vector<std::pair<uint32_t, int32_t>>{{0x444, -3}, {0x555, 0}} || qilin::rt::peek32(fi + 0x0C) != 10) {
+        std::fprintf(stderr, "FAIL the cancelled read's interrupt: not canceled, then -3 and 0\n");
+        ++failures;
+    }
+    // DVDCancel of the read in flight: done when it returns, the read told -3, interrupts off.
+    rp::called.clear();
+    read_async(0x777);
+    cpu.r[3] = fi; rp::DVDCancel(cpu);
+    const bool told = rp::called == std::vector<std::pair<uint32_t, int32_t>>{{0x777, -3}} && !rp::called_enabled && rp::enabled;
+    for (size_t i = 0; i < rp::posted.size(); ++i) rp::posted[i](cpu);
+    rp::posted.clear();
+    if (cpu.r[3] != 0 || !told || qilin::rt::peek32(fi + 0x0C) != 10 || rp::called.size() != 1) {
+        std::fprintf(stderr, "FAIL DVDCancel of the read in flight: not canceled with -3 told before it returns\n");
+        ++failures;
+    }
 
     // A read rounded up to the drive's 32 bytes past a file's end gets what follows it on the
     // disc: the gap after a.dat's five bytes (zeros), then b.dat, 4-byte aligned after it.

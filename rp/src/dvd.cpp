@@ -298,35 +298,55 @@ void DVDReadAsyncPrio(Cpu& c) {  // (fileInfo, addr, length, offset, callback, p
     c.r[3] = 1;
 }
 
-// A read still waiting for its interrupt is taken back: its callback gets
-// DVD_RESULT_CANCELED (-3) and the block reads as canceled; one that's done
-// stays done. (block, callback) -> TRUE, the callback then getting (0, block):
-// for the read, at the interrupt that would have ended it; for a block with
-// nothing in flight, at once, interrupts off, as the SDK's DVDCancelAsync
-// calls it for an ended, failed or canceled block (Wii Sports 8013DDC0).
-void cancel(Cpu& c, uint32_t block, uint32_t callback) {
+// The block DVDCancelAsync is stopping: the SDK's Canceling flag (one at a time).
+uint32_t g_canceling = 0;
+
+void call_interrupts_off(Cpu& c, uint32_t callback, uint32_t result, uint32_t block) {
+    const bool enabled = interrupts_enabled();
+    set_interrupts_enabled(false);
+    guest_callback(c, callback, result, block);
+    set_interrupts_enabled(enabled);
+}
+
+// (block, callback) -> TRUE. A read still waiting for its interrupt is taken back: it stays
+// busy until that interrupt, which (as the SDK's, once the drive has stopped) sets the block
+// canceled, tells the read's callback DVD_RESULT_CANCELED (-3), then the cancel's 0; a second
+// cancel of it meanwhile is refused (FALSE), as the SDK's is while Canceling is set (its busy
+// case; 800ED9A0 in Beat the Beat's copy). For a block with nothing in flight the callback hears (0, block) at
+// once, interrupts off, as the SDK's DVDCancelAsync calls it for an ended, failed or canceled
+// block (8013DDC0).
+bool cancel_async(Cpu& c, uint32_t block, uint32_t callback) {
+    if (rt::peek32(block + 0x0C) == 1 && block == g_canceling) return false;
+    if (rt::peek32(block + 0x0C) == 1) {
+        g_canceling = block;
+        const auto read = g_pending_reads.extract(block);
+        const uint32_t read_callback = read ? read.mapped().callback : 0;
+        post_interrupt([read_callback, callback, block](Cpu& cc) {
+            if (g_canceling == block) g_canceling = 0;
+            if (!g_pending_reads.contains(block)) rt::poke32(block + 0x0C, kCanceled);  // (unless it reads again)
+            if (read_callback) guest_callback(cc, read_callback, 0xFFFFFFFDu, block);
+            if (callback) guest_callback(cc, callback, 0, block);
+        });
+    } else if (callback) {
+        call_interrupts_off(c, callback, 0, block);
+    }
+    return true;
+}
+void DVDCancelAsync(Cpu& c) { c.r[3] = cancel_async(c, c.r[3], c.r[4]) ? 1 : 0; }
+// (block) -> 0, or -1 while DVDCancelAsync is stopping it (the SDK's DVDCancel answers so when its
+// DVDCancelAsync refuses). The SDK's sleeps until the drive has stopped, the read's callback
+// having heard -3 by then: here the read is taken back and told at once, interrupts off.
+void DVDCancel(Cpu& c) {
+    const uint32_t block = c.r[3];
+    if (rt::peek32(block + 0x0C) == 1 && block == g_canceling) {
+        c.r[3] = 0xFFFFFFFFu;
+        return;
+    }
     if (rt::peek32(block + 0x0C) == 1) {
         rt::poke32(block + 0x0C, kCanceled);
         const auto read = g_pending_reads.extract(block);
-        if (read && read.mapped().callback) {
-            const uint32_t read_callback = read.mapped().callback;
-            post_interrupt([read_callback, block](Cpu& cc) { guest_callback(cc, read_callback, 0xFFFFFFFDu, block); });
-        }
-        if (callback) post_interrupt([callback, block](Cpu& cc) { guest_callback(cc, callback, 0, block); });
-    } else if (callback) {
-        const bool enabled = interrupts_enabled();
-        set_interrupts_enabled(false);
-        guest_callback(c, callback, 0, block);
-        set_interrupts_enabled(enabled);
+        if (read && read.mapped().callback) call_interrupts_off(c, read.mapped().callback, 0xFFFFFFFDu, block);
     }
-}
-void DVDCancelAsync(Cpu& c) {
-    cancel(c, c.r[3], c.r[4]);
-    c.r[3] = 1;
-}
-void DVDCancel(Cpu& c) {  // (block) -> 0, or -1 if it couldn't be
-    cancel(c, c.r[3], 0);
-    deliver_interrupts(c);
     c.r[3] = 0;
 }
 
