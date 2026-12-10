@@ -167,11 +167,13 @@ void Controls::look_up(const Settings& s, const host::Display* display) {
 
 uint32_t Controls::controls_held(const std::vector<Input>* b, uint32_t pad_buttons, const host::Display* display, bool keys) const {
     uint32_t held = 0;
+    int key_count = 0;  // (the keyboard looked at once, not once a key: each asks SDL for the window's focus)
+    const bool* down = keys && display ? display->keys_down(key_count) : nullptr;
     for (unsigned c = 0; c < kControlCount; ++c)
         for (const Input& in : b[c]) {
             const bool on = in.kind == Binding::kPad     ? (pad_buttons & in.pad) != 0
                             : in.kind == Binding::kMouse ? keys && (pad_buttons & (in.pad ? in.pad : host::kPadClick)) != 0
-                                                         : keys && display && display->key_down(in.key);
+                                                         : down && in.key >= 0 && in.key < key_count && down[in.key];
             if (on) held |= 1u << c;
         }
     return held;
