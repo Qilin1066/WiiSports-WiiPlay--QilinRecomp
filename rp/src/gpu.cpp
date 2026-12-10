@@ -876,7 +876,12 @@ void hand_over() {
 void consume(Cpu& c, const uint8_t* bytes, size_t n) {
     g_fifo.insert(g_fifo.end(), bytes, bytes + n);
     g_stats.fifo_bytes += n;
-    decode(c, g_fifo.data(), g_fifo.size(), g_fifo_at, false);
+    {  // (timed here, a batch at a time, less any wait for the main thread inside)
+        auto& st = gx::recorder_stats();
+        const uint64_t t0 = gx::now_ns(), w0 = st.wait_ns.load(std::memory_order_relaxed);
+        decode(c, g_fifo.data(), g_fifo.size(), g_fifo_at, false);
+        st.record_ns.fetch_add(gx::now_ns() - t0 - (st.wait_ns.load(std::memory_order_relaxed) - w0), std::memory_order_relaxed);
+    }
     if (g_fifo_at == g_fifo.size()) {
         g_stream_base += g_fifo.size();
         g_fifo.clear();

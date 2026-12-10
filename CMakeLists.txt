@@ -632,6 +632,9 @@ if(QILIN_HOST)
         add_test(NAME rp_wpad_test COMMAND rp_wpad_test)
         set_tests_properties(rp_wpad_test PROPERTIES TIMEOUT 30)
         set_tests_properties(rp_gpu_test PROPERTIES TIMEOUT 30)
+        # The texture cache's page watch, and each writer of guest memory against it (77: protection can't be used here).
+        add_test(NAME rp_watch_test COMMAND rp_gpu_test --watch-test)
+        set_tests_properties(rp_watch_test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
     endif()
 endif()
 

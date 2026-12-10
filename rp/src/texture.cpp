@@ -16,6 +16,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -25,6 +26,24 @@
 #include <unordered_set>
 #include <tuple>
 #include <vector>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <signal.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#endif
 
 #include "priority.hpp"
 #include "qilin/host/image.hpp"
@@ -64,6 +83,158 @@ void palette(uint8_t* p, const uint8_t* tlut, unsigned index, unsigned format) {
     }
 }
 
+// Expand the TLUT once, then write RGBA pixels with a single indexed copy.
+// A clipped tile still advances by the full encoded row width.
+template<bool FourBit>
+void decode_indexed(const uint8_t* src, uint32_t w, uint32_t h, const uint8_t* tlut,
+                    unsigned tf, uint8_t* out) {
+    constexpr unsigned kEntries = FourBit ? 16 : 256;
+    constexpr unsigned kTileHeight = FourBit ? 8 : 4;
+    constexpr unsigned kSourcePitch = FourBit ? 4 : 8;
+    uint8_t rgba[kEntries][4];
+    for (unsigned i = 0; i < kEntries; ++i) palette(rgba[i], tlut, i, tf);
+
+    const size_t pitch = size_t(w) * 4;
+    for (uint32_t y0 = 0; y0 < h; y0 += kTileHeight) {
+        const unsigned rows = std::min(h - y0, kTileHeight);
+        for (uint32_t x0 = 0; x0 < w; x0 += 8, src += 32) {
+            const unsigned columns = std::min(w - x0, 8u);
+            for (unsigned y = 0; y < rows; ++y) {
+                const uint8_t* row = src + y * kSourcePitch;
+                uint8_t* dst = out + (size_t(y0) + y) * pitch + size_t(x0) * 4;
+                if constexpr (FourBit) {
+                    unsigned x = 0;
+                    for (; x + 1 < columns; x += 2) {
+                        const uint8_t pair = row[x / 2];
+                        std::memcpy(dst + x * 4, rgba[pair >> 4], 4);
+                        std::memcpy(dst + x * 4 + 4, rgba[pair & 15], 4);
+                    }
+                    if (x < columns) std::memcpy(dst + x * 4, rgba[row[x / 2] >> 4], 4);
+                } else {
+                    for (unsigned x = 0; x < columns; ++x) std::memcpy(dst + x * 4, rgba[row[x]], 4);
+                }
+            }
+        }
+    }
+}
+
+void decode_cmpr(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* out) {
+    static_assert(std::endian::native == std::endian::little);
+    constexpr uint32_t kAlpha = 0xFF000000u;
+    const size_t pitch = size_t(w) * 4;
+    const auto expand = [](unsigned v) {
+        return uint32_t(c5(v >> 11)) | (uint32_t(c6((v >> 5) & 63)) << 8) | (uint32_t(c5(v & 31)) << 16);
+    };
+    // Red and blue have room for their weighted sums in independent lanes.
+    const auto mix = [](uint32_t a, uint32_t b, unsigned wa, unsigned wb, unsigned shift) {
+        constexpr uint32_t kRB = 0x00FF00FFu, kG = 0x0000FF00u;
+        const uint32_t rb = ((a & kRB) * wa + (b & kRB) * wb) >> shift;
+        const uint32_t g = ((a & kG) * wa + (b & kG) * wb) >> shift;
+        return (rb & kRB) | (g & kG);
+    };
+    for (uint32_t ty = 0; ty < h; ty += 8) {
+        for (uint32_t tx = 0; tx < w; tx += 8, src += 32) {
+            for (unsigned b = 0; b < 4; ++b) {
+                const uint32_t bx = tx + (b & 1) * 4, by = ty + (b >> 1) * 4;
+                if (bx >= w || by >= h) continue;
+                const uint8_t* block = src + b * 8;
+                const unsigned v0 = (block[0] << 8) | block[1], v1 = (block[2] << 8) | block[3];
+                const uint32_t a = expand(v0), c = expand(v1);
+                uint32_t colors[4] = {a | kAlpha, c | kAlpha, 0, 0};
+                if (v0 > v1) {
+                    colors[2] = mix(a, c, 5, 3, 3) | kAlpha;
+                    colors[3] = mix(a, c, 3, 5, 3) | kAlpha;
+                } else {
+                    colors[3] = mix(a, c, 1, 1, 1);  // transparent, with the same RGB as index 2
+                    colors[2] = colors[3] | kAlpha;
+                }
+
+                const unsigned rows = std::min(h - by, 4u), columns = std::min(w - bx, 4u);
+                for (unsigned y = 0; y < rows; ++y) {
+                    uint8_t* dst = out + (size_t(by) + y) * pitch + size_t(bx) * 4;
+                    const unsigned indices = block[4 + y];
+                    if (columns == 4) {
+                        const uint32_t row[] = {colors[indices >> 6], colors[(indices >> 4) & 3],
+                                                colors[(indices >> 2) & 3], colors[indices & 3]};
+                        std::memcpy(dst, row, sizeof row);
+                    } else {
+                        for (unsigned x = 0; x < columns; ++x)
+                            std::memcpy(dst + x * 4, &colors[(indices >> (6 - 2 * x)) & 3], 4);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A full RGBA8 tile stores the AR and GB byte pairs in separate planes.
+// Interleave them in four-pixel rows, matching the host RGBA byte order.
+void decode_rgba8_tile(const uint8_t* src, uint8_t* dst, size_t pitch) {
+#if defined(__x86_64__) || defined(_M_X64)
+    for (unsigned y = 0; y < 4; y += 2) {
+        const __m128i ar = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + y * 8));
+        const __m128i gb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 32 + y * 8));
+        const __m128i rg = _mm_or_si128(_mm_srli_epi16(ar, 8), _mm_slli_epi16(gb, 8));
+        const __m128i ba = _mm_or_si128(_mm_srli_epi16(gb, 8), _mm_slli_epi16(ar, 8));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + y * pitch), _mm_unpacklo_epi16(rg, ba));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + (y + 1) * pitch), _mm_unpackhi_epi16(rg, ba));
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    static constexpr uint8_t kOrder[] = {1, 8, 9, 0, 3, 10, 11, 2, 5, 12, 13, 4, 7, 14, 15, 6};
+    const uint8x16_t order = vld1q_u8(kOrder);
+    for (unsigned y = 0; y < 4; ++y) {
+        const uint8x16_t planes = vcombine_u8(vld1_u8(src + y * 8), vld1_u8(src + 32 + y * 8));
+        vst1q_u8(dst + y * pitch, vqtbl1q_u8(planes, order));
+    }
+#else
+    for (unsigned y = 0; y < 4; ++y) {
+        for (unsigned x = 0; x < 4; ++x) {
+            const unsigned i = y * 8 + x * 2;
+            put(dst + y * pitch + x * 4, src[i + 1], src[32 + i], src[33 + i], src[i]);
+        }
+    }
+#endif
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+// Decode eight big-endian RGB565 or RGB5A3 texels into two RGBA8 rows.
+template<bool HasAlpha>
+void decode_rgb16_tile(const uint8_t* src, uint8_t* dst, size_t pitch) {
+    const auto expand5 = [](__m128i v) {
+        v = _mm_and_si128(v, _mm_set1_epi16(31));
+        return _mm_or_si128(_mm_slli_epi16(v, 3), _mm_srli_epi16(v, 2));
+    };
+    const auto expand4 = [](__m128i v) {
+        return _mm_mullo_epi16(_mm_and_si128(v, _mm_set1_epi16(15)), _mm_set1_epi16(17));
+    };
+    const auto pair = [](__m128i low, __m128i high) { return _mm_or_si128(low, _mm_slli_epi16(high, 8)); };
+    const auto select = [](__m128i mask, __m128i a, __m128i b) {
+        return _mm_or_si128(_mm_and_si128(mask, a), _mm_andnot_si128(mask, b));
+    };
+    const __m128i opaque = _mm_set1_epi16(255);
+    for (unsigned y = 0; y < 4; y += 2) {
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + y * 8));
+        const __m128i v = _mm_or_si128(_mm_slli_epi16(raw, 8), _mm_srli_epi16(raw, 8));
+        __m128i rg, ba;
+        if constexpr (HasAlpha) {
+            const __m128i rgb555 = _mm_srai_epi16(v, 15);
+            const __m128i a3 = _mm_and_si128(_mm_srli_epi16(v, 12), _mm_set1_epi16(7));
+            const __m128i alpha = _mm_or_si128(_mm_mullo_epi16(a3, _mm_set1_epi16(36)), _mm_srli_epi16(a3, 1));
+            rg = select(rgb555, pair(expand5(_mm_srli_epi16(v, 10)), expand5(_mm_srli_epi16(v, 5))),
+                        pair(expand4(_mm_srli_epi16(v, 8)), expand4(_mm_srli_epi16(v, 4))));
+            ba = select(rgb555, pair(expand5(v), opaque), pair(expand4(v), alpha));
+        } else {
+            const __m128i g6 = _mm_and_si128(_mm_srli_epi16(v, 5), _mm_set1_epi16(63));
+            const __m128i green = _mm_or_si128(_mm_slli_epi16(g6, 2), _mm_srli_epi16(g6, 4));
+            rg = pair(expand5(_mm_srli_epi16(v, 11)), green);
+            ba = pair(expand5(v), opaque);
+        }
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + y * pitch), _mm_unpacklo_epi16(rg, ba));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + (y + 1) * pitch), _mm_unpackhi_epi16(rg, ba));
+    }
+}
+#endif
+
 struct Layout {
     unsigned bw, bh, block;  // tile size in pixels, bytes per tile
 };
@@ -85,6 +256,11 @@ uint32_t texture_bytes(unsigned format, uint32_t w, uint32_t h) {
 
 void decode_texture(unsigned format, const uint8_t* src, uint32_t w, uint32_t h, const uint8_t* tlut, unsigned tf,
                     uint8_t* out) {
+    if (format == 14) return decode_cmpr(src, w, h, out);
+    // Small mips can decode directly without paying to expand a whole palette.
+    const uint64_t pixels = uint64_t(w) * h;
+    if (format == 8 && pixels >= 64) return decode_indexed<true>(src, w, h, tlut, tf, out);
+    if (format == 9 && pixels >= 1024) return decode_indexed<false>(src, w, h, tlut, tf, out);
     const Layout l = layout(format);
     const uint32_t tiles_x = (w + l.bw - 1) / l.bw, tiles_y = (h + l.bh - 1) / l.bh;
     const auto px = [&](uint32_t x, uint32_t y) -> uint8_t* {
@@ -114,12 +290,28 @@ void decode_texture(unsigned format, const uint8_t* src, uint32_t w, uint32_t h,
                     for (unsigned i = 0; i < 16; ++i) ia8(px(x0 + i % 4, y0 + i / 4), src[2 * i], src[2 * i + 1]);
                     break;
                 case 4:  // RGB565
+#if defined(__x86_64__) || defined(_M_X64)
+                    if (w - x0 >= 4 && h - y0 >= 4) {
+                        decode_rgb16_tile<false>(src, px(x0, y0), size_t(w) * 4);
+                        break;
+                    }
+#endif
                     for (unsigned i = 0; i < 16; ++i) rgb565(px(x0 + i % 4, y0 + i / 4), uint16_t((src[2 * i] << 8) | src[2 * i + 1]));
                     break;
                 case 5:  // RGB5A3
+#if defined(__x86_64__) || defined(_M_X64)
+                    if (w - x0 >= 4 && h - y0 >= 4) {
+                        decode_rgb16_tile<true>(src, px(x0, y0), size_t(w) * 4);
+                        break;
+                    }
+#endif
                     for (unsigned i = 0; i < 16; ++i) rgb5a3(px(x0 + i % 4, y0 + i / 4), uint16_t((src[2 * i] << 8) | src[2 * i + 1]));
                     break;
                 case 6:  // RGBA8: AR pairs, then GB pairs
+                    if (w - x0 >= 4 && h - y0 >= 4) {
+                        decode_rgba8_tile(src, px(x0, y0), size_t(w) * 4);
+                        break;
+                    }
                     for (unsigned i = 0; i < 16; ++i)
                         put(px(x0 + i % 4, y0 + i / 4), src[2 * i + 1], src[32 + 2 * i], src[32 + 2 * i + 1], src[2 * i]);
                     break;
@@ -132,36 +324,240 @@ void decode_texture(unsigned format, const uint8_t* src, uint32_t w, uint32_t h,
                 case 10:  // C14X2
                     for (unsigned i = 0; i < 16; ++i) palette(px(x0 + i % 4, y0 + i / 4), tlut, ((src[2 * i] << 8) | src[2 * i + 1]) & 0x3FFF, tf);
                     break;
-                case 14:  // CMPR: four 4x4 blocks, in reading order
-                    for (unsigned b = 0; b < 4; ++b) {
-                        const uint8_t* s = src + 8 * b;
-                        const unsigned v1 = (s[0] << 8) | s[1], v2 = (s[2] << 8) | s[3];
-                        int c[4][4];
-                        const auto ex = [](unsigned v, int* o) { o[0] = c5(v >> 11); o[1] = c6((v >> 5) & 63); o[2] = c5(v & 31); o[3] = 255; };
-                        ex(v1, c[0]);
-                        ex(v2, c[1]);
-                        for (int k = 0; k < 3; ++k) {
-                            if (v1 > v2) {  // 3/8 and 5/8, as the console blends
-                                c[2][k] = (c[1][k] * 3 + c[0][k] * 5) >> 3;
-                                c[3][k] = (c[0][k] * 3 + c[1][k] * 5) >> 3;
-                            } else {
-                                c[2][k] = c[3][k] = (c[0][k] + c[1][k]) / 2;
-                            }
-                        }
-                        c[2][3] = 255;
-                        c[3][3] = v1 > v2 ? 255 : 0;  // the average, transparent: not black
-                        const uint32_t bx = x0 + (b & 1) * 4, by = y0 + (b >> 1) * 4;
-                        for (unsigned y = 0; y < 4; ++y)
-                            for (unsigned x = 0; x < 4; ++x) {
-                                const int* k = c[(s[4 + y] >> (6 - 2 * x)) & 3];
-                                put(px(bx + x, by + y), k[0], k[1], k[2], k[3]);
-                            }
-                    }
-                    break;
                 default: rt::fatal(nullptr, "texture format %u: not a GX texture format", format);
             }
         }
 }
+
+// ---- texture memory watched for writes (texture.hpp's PageWatch; Billy Hatcher's)
+//
+// The fault handler finds the watch a faulting address is in among those started (a fixed table,
+// read without locks: a handler may not allocate or block). For a write to a protected page it
+// marks the page written, then makes it writable, both under the watch's spin lock, and the write
+// is retried. Marking first means no write can land unseen: a write that doesn't fault comes after
+// the mark. protect() takes the same lock, so a page is never protected between the two steps.
+// The whole run of pages one protect() call protected (a texture) goes with its first fault, each
+// page marked: a texture the CPU rewrites takes one fault, not one a page, and is made again as it
+// would be for any one of them.
+namespace {
+constexpr unsigned kWatches = 4;
+std::atomic<PageWatch*> g_watches[kWatches];
+
+bool os_protect(uint8_t* p, size_t bytes, bool writable) {
+#if defined(_WIN32)
+    DWORD old;
+    return VirtualProtect(p, bytes, writable ? PAGE_READWRITE : PAGE_READONLY, &old) != 0;
+#else
+    return mprotect(p, bytes, writable ? PROT_READ | PROT_WRITE : PROT_READ) == 0;
+#endif
+}
+
+bool fault_ours(const void* address) {
+    for (auto& w : g_watches)
+        if (PageWatch* p = w.load(std::memory_order_acquire); p && p->fault(address)) return true;
+    return false;
+}
+
+#if defined(_WIN32)
+LONG CALLBACK on_access_violation(EXCEPTION_POINTERS* e) {
+    const EXCEPTION_RECORD* r = e->ExceptionRecord;
+    if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2 && r->ExceptionInformation[0] == 1 &&
+        fault_ours(reinterpret_cast<const void*>(r->ExceptionInformation[1])))
+        return EXCEPTION_CONTINUE_EXECUTION;
+    return EXCEPTION_CONTINUE_SEARCH;  // (report.cpp's crash report, in the end)
+}
+#else
+struct sigaction g_old_segv, g_old_bus;
+void on_fault(int sig, siginfo_t* info, void* context) {
+    if (info && fault_ours(info->si_addr)) return;
+    // Not ours: whatever handled it before (report.cpp's crash report), or the default.
+    const struct sigaction& old = sig == SIGBUS ? g_old_bus : g_old_segv;
+    if ((old.sa_flags & SA_SIGINFO) && old.sa_sigaction) return old.sa_sigaction(sig, info, context);
+    if (old.sa_handler != SIG_DFL && old.sa_handler != SIG_IGN) return old.sa_handler(sig);
+    signal(sig, SIG_DFL);  // (returning runs the access again, which now ends the program)
+}
+#endif
+
+bool install_handler() {
+    static const bool installed = [] {
+#if defined(_WIN32)
+        return AddVectoredExceptionHandler(1, on_access_violation) != nullptr;
+#else
+        struct sigaction sa;
+        std::memset(&sa, 0, sizeof sa);
+        sa.sa_sigaction = on_fault;
+        sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        sigemptyset(&sa.sa_mask);
+        return sigaction(SIGSEGV, &sa, &g_old_segv) == 0 && sigaction(SIGBUS, &sa, &g_old_bus) == 0;
+#endif
+    }();
+    return installed;
+}
+
+constexpr bool kSanitized =
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+    true;
+#else
+    false;
+#endif
+#else
+    false;
+#endif
+
+// One page of its own, protected and written: whether the handler sees it and lets the write on.
+bool self_test() {
+    const size_t page = PageWatch::page_size();
+#if defined(_WIN32)
+    auto* p = static_cast<uint8_t*>(VirtualAlloc(nullptr, page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+    void* m = mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    auto* p = m == MAP_FAILED ? nullptr : static_cast<uint8_t*>(m);
+#endif
+    if (!p) return false;
+    bool ok = false;
+    {
+        PageWatch w;
+        if (w.start(p, page)) {
+            const uint64_t mark = w.protect(p, page);
+            *reinterpret_cast<volatile uint8_t*>(p + 7) = 0x5A;
+            ok = w.written_since(p, page, mark) && w.faults() == 1 && p[7] == 0x5A;
+            w.stop();
+        }
+    }
+#if defined(_WIN32)
+    VirtualFree(p, 0, MEM_RELEASE);
+#else
+    munmap(p, page);
+#endif
+    return ok;
+}
+}  // namespace
+
+size_t PageWatch::page_size() {
+    static const size_t size = [] {
+#if defined(_WIN32)
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        return size_t(si.dwPageSize);
+#else
+        return size_t(sysconf(_SC_PAGESIZE));
+#endif
+    }();
+    return size;
+}
+
+bool PageWatch::start(uint8_t* base, size_t bytes) {
+    const size_t page = page_size();
+    if (on() || kSanitized || !base || page == 0 || bytes == 0 || reinterpret_cast<uintptr_t>(base) % page || bytes % page) return false;
+    if (!install_handler()) return false;
+    pages_ = bytes / page, page_ = page;
+    written_ = std::make_unique<std::atomic<uint64_t>[]>(pages_);
+    protected_ = std::make_unique<std::atomic<uint8_t>[]>(pages_);
+    run_ = std::make_unique<Run[]>(pages_);
+    for (size_t i = 0; i < pages_; ++i) written_[i].store(0), protected_[i].store(0), run_[i] = {uint32_t(i), uint32_t(i)};
+    for (auto& w : g_watches) {
+        PageWatch* none = nullptr;
+        if (w.compare_exchange_strong(none, this)) {
+            base_ = base;
+            return true;
+        }
+    }
+    return false;  // (all in use)
+}
+
+void PageWatch::stop() {
+    if (!on()) return;
+    while (lock_.test_and_set(std::memory_order_acquire)) {}
+    os_protect(base_, pages_ * page_, true);
+    for (size_t i = 0; i < pages_; ++i) protected_[i].store(0, std::memory_order_relaxed);
+    lock_.clear(std::memory_order_release);
+    for (auto& w : g_watches) {
+        PageWatch* me = this;
+        w.compare_exchange_strong(me, nullptr);
+    }
+    base_ = nullptr;
+}
+
+uint64_t PageWatch::protect(const uint8_t* p, size_t bytes) {
+    const size_t first = size_t(p - base_) / page_, last = (size_t(p - base_) + std::max<size_t>(bytes, 1) - 1) / page_;
+    while (lock_.test_and_set(std::memory_order_acquire)) {}
+    const uint64_t mark = ticks_.load(std::memory_order_relaxed);
+    for (size_t i = first; i <= last && i < pages_;) {  // (runs of pages not yet protected, a call each)
+        if (protected_[i].load(std::memory_order_relaxed)) {
+            ++i;
+            continue;
+        }
+        size_t end = i;
+        const Run run{uint32_t(first), uint32_t(std::min(last, pages_ - 1))};
+        while (end <= last && end < pages_ && !protected_[end].load(std::memory_order_relaxed))
+            protected_[end].store(1, std::memory_order_relaxed), run_[end++] = run;
+        if (!os_protect(base_ + i * page_, (end - i) * page_, false))
+            rt::fatal(nullptr, "the texture cache can't write-protect guest memory (pages %zu-%zu): RP_TEXTURE_WATCH=0 hashes instead", i, end - 1);
+        i = end;
+    }
+    lock_.clear(std::memory_order_release);
+    return mark;
+}
+
+bool PageWatch::written_since(const uint8_t* p, size_t bytes, uint64_t mark) const {
+    const size_t first = size_t(p - base_) / page_, last = (size_t(p - base_) + std::max<size_t>(bytes, 1) - 1) / page_;
+    for (size_t i = first; i <= last && i < pages_; ++i)
+        if (written_[i].load(std::memory_order_acquire) > mark) return true;
+    return false;
+}
+
+bool PageWatch::fault(const void* address) {
+    const auto* a = static_cast<const uint8_t*>(address);
+    uint8_t* base = base_;
+    if (!base || a < base || a >= base + pages_ * page_) return false;
+    const size_t i = size_t(a - base) / page_;
+    while (lock_.test_and_set(std::memory_order_acquire)) {}
+    if (protected_[i].load(std::memory_order_relaxed)) {
+        // Marked first, then writable (see above): the page's run, each page of it still protected.
+        const Run run = run_[i];
+        const uint64_t tick = ticks_.fetch_add(1, std::memory_order_relaxed) + 1;
+        for (size_t k = run.first; k <= run.last; ++k)
+            if (protected_[k].load(std::memory_order_relaxed)) written_[k].store(tick, std::memory_order_release);
+        faults_.fetch_add(1, std::memory_order_relaxed);
+        for (size_t k = run.first; k <= run.last; ++k) protected_[k].store(0, std::memory_order_relaxed);
+        if (!os_protect(base + run.first * page_, (run.last - run.first + 1) * page_, true)) {
+            lock_.clear(std::memory_order_release);
+            return false;  // (the crash report then says where)
+        }
+    }
+    lock_.clear(std::memory_order_release);
+    return true;  // (made writable here, or by another thread's fault just before: the write goes on)
+}
+
+namespace {
+// The texture cache's watches over MEM1 and MEM2, started at its first use (RP_TEXTURE_WATCH=0: never).
+PageWatch g_watch_mem1, g_watch_mem2;
+bool watching() {
+    static const bool on = [] {
+        const char* e = std::getenv("RP_TEXTURE_WATCH");
+        if ((e && *e == '0') || !rt::guest_base()) return false;
+        if (!self_test()) {
+            rt::log("textures: write protection can't be used here; textures are hashed again after each cache invalidation");
+            return false;
+        }
+        if (!g_watch_mem1.start(rt::guest_ptr(0x80000000u), 0x01800000u) || !g_watch_mem2.start(rt::guest_ptr(0x90000000u), 0x04000000u)) {
+            g_watch_mem1.stop(), g_watch_mem2.stop();
+            rt::log("textures: guest memory can't be watched for writes; textures are hashed again after each cache invalidation");
+            return false;
+        }
+        return true;
+    }();
+    return on;
+}
+// The watch over `p` (guest() keeps a texture inside MEM1 or MEM2).
+PageWatch& watch_of(const uint8_t* p) { return g_watch_mem1.covers(p, 1) ? g_watch_mem1 : g_watch_mem2; }
+}  // namespace
+
+bool texture_watch_on() { return watching(); }
+uint64_t texture_watch_faults() { return g_watch_mem1.faults() + g_watch_mem2.faults(); }
 
 namespace {
 
@@ -192,18 +588,30 @@ uint64_t hash_bytes(const uint8_t* p, size_t n) {
     return h;
 }
 
-// Texture data already hashed since the GPU's texture cache was last
-// invalidated (BP 0x66) or the frame began, by address and length. On the
-// Wii the GPU keeps what it fetched until told to drop it, so a game that
-// changes a texture in memory invalidates before drawing with it again: until
-// then the data the GPU would use is the data hashed.
-std::unordered_map<uint64_t, uint64_t> g_hashed;
+// Texture data hashed, by address and length. Watching (PageWatch), a hash
+// holds until a page under the data is written. Else it holds until the GPU's
+// texture cache is invalidated (BP 0x66) or the frame ends: on the Wii the GPU
+// keeps what it fetched until told to drop it, so a game that changes a texture
+// in memory invalidates before drawing with it again, and until then the data
+// the GPU would use is the data hashed.
+struct Hashed {
+    uint64_t hash, mark;  // mark: the watch's, when it was hashed
+    uint64_t frame;       // last used (watching: kept ten seconds unused)
+};
+std::unordered_map<uint64_t, Hashed> g_hashed;
+uint64_t g_hash_frame = 0;
 uint64_t hash_texture(uint32_t address, const uint8_t* src, uint32_t bytes) {
     const uint64_t key = uint64_t(address) << 32 | bytes;
-    if (const auto it = g_hashed.find(key); it != g_hashed.end()) return it->second;
+    const bool watch = watching();
+    PageWatch& w = watch_of(src);
+    if (const auto it = g_hashed.find(key); it != g_hashed.end() && (!watch || !w.written_since(src, bytes, it->second.mark))) {
+        it->second.frame = g_hash_frame;
+        return it->second.hash;
+    }
+    const uint64_t mark = watch ? w.protect(src, bytes) : 0;  // (before reading: a write from now on is seen)
     recorder_stats().hashed_bytes.fetch_add(bytes, std::memory_order_relaxed);
     const uint64_t h = hash_bytes(src, bytes);
-    g_hashed.emplace(key, h);
+    g_hashed[key] = {h, mark, g_hash_frame};
     return h;
 }
 
@@ -936,7 +1344,10 @@ int32_t texture_from_copy(uint32_t address, uint32_t w, uint32_t h, uint32_t for
     return e.id;
 }
 
-void textures_invalidated() { g_hashed.clear(), forget_memo(); }
+void textures_invalidated() {
+    if (!watching()) g_hashed.clear();  // (watching: a hash holds until its pages are written)
+    forget_memo();
+}
 
 // The cache's bound besides time (kCacheEntries, kCacheBytes): past either, the textures least
 // recently drawn go until a quarter of the room is free again, never one the frame just ended drew
@@ -961,24 +1372,32 @@ void bound_cache(Frame& frame) {
 void textures_end_frame(Frame& frame) {
     packs_end_frame(frame);
     ++g_frame;
-    g_hashed.clear();
+    if (!watching()) g_hashed.clear();
+    else std::erase_if(g_hashed, [](const auto& e) { return g_hash_frame - e.second.frame > 600; });
+    ++g_hash_frame;
     forget_memo();
     bound_cache(frame);
     constexpr uint64_t kKeep = 600;  // ten seconds unused
-    for (auto it = g_cache.begin(); it != g_cache.end();)
-        if (g_frame - it->second.used > kKeep) {
-            frame.released.push_back(it->second.id);
-            it = g_cache.erase(it);
-        } else {
-            ++it;
+    static uint64_t until_sweep = kKeep + 1;
+    if (--until_sweep != 0) return;
+
+    // The next possible expiry is set by the oldest surviving entry. A new
+    // entry or a cache hit can only move its own deadline later.
+    until_sweep = kKeep + 1;
+    const auto expire_unused = [&](auto& entries) {
+        for (auto it = entries.begin(); it != entries.end();) {
+            const uint64_t age = g_frame - it->second.used;
+            if (age > kKeep) {
+                frame.released.push_back(it->second.id);
+                it = entries.erase(it);
+            } else {
+                until_sweep = std::min(until_sweep, kKeep + 1 - age);
+                ++it;
+            }
         }
-    for (auto it = g_copies.begin(); it != g_copies.end();)
-        if (g_frame - it->second.used > kKeep) {
-            frame.released.push_back(it->second.id);
-            it = g_copies.erase(it);
-        } else {
-            ++it;
-        }
+    };
+    expire_unused(g_cache);
+    expire_unused(g_copies);
 }
 
 }  // namespace rp::gx
