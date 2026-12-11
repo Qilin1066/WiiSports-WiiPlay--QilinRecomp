@@ -190,7 +190,8 @@ struct Span {
 Span span_of(const gx::Frame& f, size_t i) {
     Span s;
     const gx::Draw& d = f.draws[i];
-    const float* row = f.states[d.state].projection[0];
+    const gx::State st = f.states[d.state];
+    const float* row = st.projection[0];
     const auto one = [&](const float* pos) {
         const float px = d.viewport[0] + (row[0] * pos[0] + row[3] + 1) * 0.5f * d.viewport[2];
         s.x0 = std::min(s.x0, px), s.x1 = std::max(s.x1, px);
@@ -233,10 +234,11 @@ void scene(const char* name, hud::Place place, float w, Scene&& draw, std::initi
     {
         const gx::Draw& p3 = plain->draws[draws];
         const gx::Draw& w3 = wide->draws[draws];
-        const float* a = plain->states[p3.state].projection[0];
-        const float* b = wide->states[w3.state].projection[0];
+        const gx::State pa = plain->states[p3.state], wb = wide->states[w3.state];
+        const float* a = pa.projection[0];
+        const float* b = wb.projection[0];
         check(close(b[0], a[0] / w, 1e-6f) && close(b[2], a[2] / w, 1e-6f) &&
-                  std::memcmp(plain->states[p3.state].projection[1], wide->states[w3.state].projection[1], 4 * sizeof(float)) == 0,
+                  std::memcmp(pa.projection[1], wb.projection[1], 4 * sizeof(float)) == 0,
               at + "the camera is widened across (its projection's first row over the widening), not up and down");
     }
     for (const Expect& e : expects) {
