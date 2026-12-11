@@ -165,15 +165,20 @@ void test_vertex_array_changes() {
     g.cp[0x70] = 1;  // xyz u8: the first byte of the previous float is 0x42
     draw();
     auto f = g.end();
-    check(f && f->draws.size() == 6, "the six indexed primitives were drawn");
-    if (!f || f->draws.size() != 6) return;
+    // (Joined: nothing the state reads changed between them, so the first four are one draw, and the
+    // last two another, from the new matrix row on; recorder.cpp's joining.)
+    check(f && f->draws.size() == 2, "the six indexed primitives were drawn, as two draws");
+    if (!f || f->draws.empty()) return;
+    const bool small = f->draws[0].pipeline.small_vertices;
+    check((small ? f->small.size() : f->vertices.size()) == 18, "each primitive's three vertices were decoded");
+    if ((small ? f->small.size() : f->vertices.size()) != 18) return;
     const float expected[] = {10, 20, 30, 40, 40, 66};
-    for (size_t i = 0; i < f->draws.size(); ++i) {
-        const gx::Draw& d = f->draws[i];
+    for (size_t i = 0; i < 6; ++i) {
         const auto matches = [&](const auto& v) { return v.pos[0] == expected[i] && (v.matrices[0] & 255) == (i >= 4 ? 3u : 0u); };
-        check(d.pipeline.small_vertices ? matches(f->small[d.first_index]) : matches(f->vertices[d.first_index]),
+        check(small ? matches(f->small[3 * i]) : matches(f->vertices[3 * i]),
               "the primitive uses the current vertex data, array and matrix index");
     }
+    check(f->draws[0].index_count + f->draws[1].index_count == 18, "the two draws draw all six triangles");
     gx::recycle_frame(std::move(f));
 }
 
