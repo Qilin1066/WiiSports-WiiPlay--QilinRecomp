@@ -79,6 +79,16 @@
 #include "qilin/host/ios.hpp"
 #include "qilin/rt/memory.hpp"
 #endif
+#if defined(QILIN_ANDROID)
+// Android: SDL's Java activity (tools/player-kit/android, GameActivity) loads
+// the game's library and calls this file's main (renamed SDL_main) on a
+// thread of its own, with the extracted disc's folder as its argument.
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
+#include <pthread.h>
+#include <exception>
+#include "android_touch.hpp"
+#endif
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -428,8 +438,8 @@ static int check_speaker_decoder() {
     return blocks == exact ? 0 : 1;
 }
 
-#if defined(QILIN_IOS)
-static int run(int argc, char** argv) {  // (main is at the end: the disc from Documents, on a big stack)
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
+static int run(int argc, char** argv) {  // (main is at the end: iOS's disc from Documents, on a big stack; Android's thread)
 #else
 int main(int argc, char** argv) {
 #endif
@@ -487,7 +497,7 @@ int main(int argc, char** argv) {
                              "       %s --check-speaker <folder>\n", exe, exe, exe);
         return 2;
     }
-#if !defined(QILIN_IOS)  // (an app runs once, in a container of its own)
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // (an app runs once, in a container of its own)
     // One copy of the game to a data folder (paths.hpp), taken before the log is turned over: two
     // would overwrite each other's saves, settings and log. A copy started again by the game's
     // reset (restart.cpp) waits for the old one to let go. (Side-by-side runs: RP_SAVE_DIR.)
@@ -664,8 +674,8 @@ int main(int argc, char** argv) {
                 if (const SDL_DisplayMode* m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(w)))
                     h = int(float(m->h) * (m->pixel_density > 0 ? m->pixel_density : 1.0f));
             }
-#if defined(QILIN_IOS)
-            // An iPad's GPU and battery: 3x at most (an iPad Pro's 2048 lines would ask for 5x); the menu goes higher.
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
+            // An iPad's or a phone's GPU and battery: 3x at most (an iPad Pro's 2048 lines would ask for 5x); the menu goes higher.
             scale = h > 0 ? unsigned(std::clamp((h + 479) / 480, 1, 3)) : 2u;
 #else
             scale = h > 0 ? unsigned(std::clamp((h + 479) / 480, 1, 8)) : 3u;
@@ -782,7 +792,7 @@ int main(int argc, char** argv) {
             return !out.empty() && out.size() == size_t{width} * height * 4;
         });
     if (display) start_watchdog();
-#if defined(QILIN_IOS)
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
     bool parked_for_background = false;  // the app in the background: the game parked, its sound paused
 #endif
     for (;;) {
@@ -794,7 +804,7 @@ int main(int argc, char** argv) {
             std::fflush(nullptr);
             std::_Exit(0);  // guest threads are parked on host threads: no static destructors
         }
-#if defined(QILIN_IOS)
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
         // The app in the background (the display saw it at its poll): the
         // game parks at its next retrace with its time stopped (os.hpp), its
         // sound pauses, the controls let go and nothing is drawn (the system
@@ -824,7 +834,14 @@ int main(int argc, char** argv) {
             if (!rp::save_settings(data, settings)) rt::log("the settings can't be saved");
         }
         if (menu) {
+#if defined(QILIN_ANDROID)
+            if (rp::android_touch::take_menu_request()) menu->request_toggle();  // (the app's Settings button)
+#endif
             menu->tick();
+#if defined(QILIN_ANDROID)
+            // The open menu has every touch: the overlay hides, and holds nothing for the game.
+            rp::android_touch::update_ui(menu->is_active(), menu->is_active());
+#endif
             if (menu->quit_requested()) {
                 rt::log("quit from the settings menu");
                 rp::before_exit();
@@ -1174,5 +1191,47 @@ int main(int argc, char** argv) {
             qilin::rt::fatal(nullptr, "an exception nobody caught");
         }
     }, nullptr, 16u << 20);
+}
+#endif
+
+#if defined(QILIN_ANDROID)
+// Android: GameActivity (tools/player-kit/android) passes the extracted disc's
+// folder, which its launcher copied into the app's files. The game in
+// landscape; the main loop's own pause in the background (SDL's would block
+// this thread inside its event poll); a touch is the mouse too (the pointer,
+// and the settings menu's clicks); a fatal error in a dialog before the app
+// closes. Android starts this on a thread with a small stack: the game runs on
+// one of 16 MB, as Windows gives the desktop game, with SDL's video started
+// there (its window and Vulkan surface stay on that thread).
+int main(int argc, char** argv) {
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+    SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE, "0");
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");
+    qilin::rt::on_fatal([](const char* message) { SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, rp::game().title, message, nullptr); });
+    struct Start {
+        int argc;
+        char** argv;
+        int result;
+    } start{argc, argv, 1};
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) qilin::rt::fatal(nullptr, "can't set up the game's thread");
+    const int sized = pthread_attr_setstacksize(&attr, 16u << 20);
+    pthread_t thread;
+    const int created = sized == 0 ? pthread_create(&thread, &attr, [](void* arg) -> void* {
+        auto& s = *static_cast<Start*>(arg);
+        try {
+            if (!SDL_Init(SDL_INIT_VIDEO)) qilin::rt::fatal(nullptr, "SDL can't start: %s", SDL_GetError());
+            s.result = run(s.argc, s.argv);
+        } catch (const std::exception& e) {
+            qilin::rt::fatal(nullptr, "%s", e.what());
+        } catch (...) {
+            qilin::rt::fatal(nullptr, "an exception nobody caught");
+        }
+        return nullptr;
+    }, &start) : sized;
+    pthread_attr_destroy(&attr);
+    if (created != 0) qilin::rt::fatal(nullptr, "can't start the game's thread (error %d)", created);
+    if (pthread_join(thread, nullptr) != 0) qilin::rt::fatal(nullptr, "can't wait for the game's thread");
+    return start.result;
 }
 #endif

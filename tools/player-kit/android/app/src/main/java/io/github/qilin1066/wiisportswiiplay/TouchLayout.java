@@ -1,0 +1,124 @@
+package io.github.qilin1066.wiisportswiiplay;
+
+import java.util.HashMap;
+import java.util.Map;
+
+// Geometry and multi-pointer input without Android dependencies: the same
+// implementation is exercised by the desktop JVM tests (tools/tests/android).
+// The overlay is the Wii Remote as the desktop game plays it: its buttons,
+// the Nunchuk's stick (the cross pad without a Nunchuk), C and Z, and the
+// desktop's motion controls: the Swing pad (drag the way to swing, let go to
+// strike), the Tilt pad (twist and tilt while held), and thrust, flick,
+// shake, sideways and recentre. A touch anywhere else is the pointer (SDL's
+// mouse), which presses A as well unless Tap is switched to aim.
+final class TouchLayout {
+    // The Wii Remote's controls, as rp/src/touch.hpp numbers them.
+    static final int A = 1, B = 1 << 1, ONE = 1 << 2, TWO = 1 << 3, PLUS = 1 << 4, MINUS = 1 << 5, HOME = 1 << 6,
+        C = 1 << 7, Z = 1 << 8, SWING_LEFT = 1 << 9, SWING_RIGHT = 1 << 10, SWING_UP = 1 << 11, SWING_DOWN = 1 << 12,
+        THRUST = 1 << 13, NUNCHUK_THRUST = 1 << 14, FLICK = 1 << 15, SHAKE = 1 << 16, TWIST_LEFT = 1 << 17,
+        TWIST_RIGHT = 1 << 18, TILT_FORWARD = 1 << 19, TILT_BACK = 1 << 20, SIDEWAYS = 1 << 21, RECENTRE = 1 << 22;
+    // Areas that aren't one control: the stick, the two motion pads, and Tap (the overlay's own setting).
+    static final int STICK = -1, SWING = -2, TILT = -3, TAP = -4;
+    // How far from a pad's middle a finger has to go: a third of its radius.
+    static final float PAD_DEAD = 0.35f;
+    static final class Button {
+        final String label;
+        final int code;
+        final float x, y, radius;
+        final boolean nunchuk;  // only there with a Nunchuk
+        Button(String label, int code, float x, float y, float radius, boolean nunchuk) {
+            this.label = label; this.code = code; this.x = x; this.y = y; this.radius = radius; this.nunchuk = nunchuk;
+        }
+        boolean contains(float px, float py) { return (px-x)*(px-x)+(py-y)*(py-y) <= radius*radius; }
+    }
+    private static final class Pointer {
+        final Button button;
+        float x, y;
+        int latched;  // the Swing pad: the swing chosen, held until the finger lifts
+        Pointer(Button button, float x, float y) { this.button = button; this.x = x; this.y = y; }
+    }
+    final float scale;
+    final Button stick, swing, tilt, tap;
+    final Button[] buttons;
+    private final Map<Integer, Pointer> pointers = new HashMap<>();
+    boolean menu, enabled, nunchuk, tapA = true;
+    int held, stickX, stickY;
+    TouchLayout(float width, float height, float density, float left, float top, float right, float bottom) {
+        float w = width-left-right, h = height-top-bottom, edge = height-bottom, end = width-right, middle = left+w/2;
+        float s = scale = Math.min(density*1.1f, Math.min(w/800, h/420)), row = top+32*s;
+        stick = new Button("", STICK, left+96*s, edge-104*s, 74*s, false);
+        tilt = new Button("Tilt", TILT, left+96*s, edge-252*s, 46*s, false);
+        swing = new Button("Swing", SWING, end-184*s, edge-160*s, 46*s, false);
+        tap = new Button("", TAP, left+36*s, row, 26*s, false);
+        buttons = new Button[] {
+            new Button("A", A, end-74*s, edge-84*s, 44*s, false),
+            new Button("B", B, end-74*s, edge-196*s, 34*s, false),
+            new Button("2", TWO, end-176*s, edge-46*s, 28*s, false),
+            new Button("1", ONE, end-240*s, edge-46*s, 28*s, false),
+            new Button("−", MINUS, middle-62*s, row, 24*s, false),
+            new Button("Home", HOME, middle, row, 24*s, false),
+            new Button("+", PLUS, middle+62*s, row, 24*s, false),
+            new Button("Thrust", THRUST, left+96*s, row, 26*s, false),
+            new Button("Flick", FLICK, left+156*s, row, 26*s, false),
+            new Button("Shake", SHAKE, left+216*s, row, 26*s, false),
+            new Button("Sideways", SIDEWAYS, left+276*s, row, 26*s, false),
+            new Button("Recentre", RECENTRE, left+36*s, row+60*s, 26*s, false),
+            new Button("C", C, left+214*s, edge-150*s, 24*s, true),
+            new Button("Z", Z, left+214*s, edge-86*s, 24*s, true),
+            new Button("Thrust", NUNCHUK_THRUST, left+272*s, edge-118*s, 24*s, true)
+        };
+    }
+    // Whether a button is there now: C, Z and the Nunchuk's thrust only with a Nunchuk.
+    boolean shown(Button b) { return !b.nunchuk || nunchuk; }
+    void mode(boolean enabled, boolean menu) {
+        if (this.enabled != enabled || this.menu != menu) clear();
+        this.enabled = enabled; this.menu = menu;
+    }
+    void nunchuk(boolean on) {
+        if (nunchuk == on) return;
+        nunchuk = on;
+        if (!on) pointers.entrySet().removeIf(e -> e.getValue().button.nunchuk);
+        sample();
+    }
+    private boolean free(Button area) { return pointers.values().stream().noneMatch(p -> p.button == area); }
+    boolean down(int id, float x, float y) {
+        Button found = null;
+        if (enabled && !menu) {
+            for (Button area : new Button[] { stick, swing, tilt }) if (area.contains(x,y) && free(area)) found = area;
+            if (tap.contains(x,y)) found = tap;
+            for (Button b : buttons) if (shown(b) && b.contains(x,y)) found = b;
+        }
+        if (found == null) return false;
+        if (found == tap) tapA = !tapA;
+        pointers.put(id,new Pointer(found,x,y)); sample(); return true;
+    }
+    void move(int id, float x, float y) {
+        Pointer p = pointers.get(id);
+        if (p != null) { p.x=x; p.y=y; sample(); }
+    }
+    void up(int id) {
+        pointers.remove(id);
+        sample();
+    }
+    void clear() { pointers.clear(); held=stickX=stickY=0; }
+    private void sample() {
+        held=stickX=stickY=0;
+        for (Pointer p : pointers.values()) {
+            Button b = p.button;
+            float x=(p.x-b.x)/b.radius, y=(b.y-p.y)/b.radius;
+            if (b == stick) {
+                float length=(float)Math.sqrt(x*x+y*y), divisor=Math.max(1,length);
+                stickX=Math.round(x/divisor*100); stickY=Math.round(y/divisor*100);
+            } else if (b == swing) {
+                if (x*x+y*y >= PAD_DEAD*PAD_DEAD)
+                    p.latched = Math.abs(x) >= Math.abs(y) ? (x < 0 ? SWING_LEFT : SWING_RIGHT) : (y < 0 ? SWING_DOWN : SWING_UP);
+                held |= p.latched;
+            } else if (b == tilt) {
+                if (x <= -PAD_DEAD) held |= TWIST_LEFT;
+                else if (x >= PAD_DEAD) held |= TWIST_RIGHT;
+                if (y >= PAD_DEAD) held |= TILT_BACK;
+                else if (y <= -PAD_DEAD) held |= TILT_FORWARD;
+            } else if (b.code > 0 && b.contains(p.x,p.y)) held |= b.code;
+        }
+    }
+}

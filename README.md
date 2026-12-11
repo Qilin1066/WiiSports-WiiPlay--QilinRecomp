@@ -51,7 +51,7 @@ What the runtime offers, for every game in the project:
 - **Sound device:** the output chosen in the menu.
 - **Save protection:** up to five earlier copies of each changed save, restored from the menu.
 - **Settings menu:** in the game (F1 or Esc), pausing it, for every option above.
-- **Platforms:** Windows, Linux on x86-64 and ARM64, macOS on Apple silicon and Intel, and iPad through the Mac download.
+- **Platforms:** Windows, Linux on x86-64 and ARM64, macOS on Apple silicon and Intel, iPad through the Mac download, and experimental Android (ARM64) through a personal APK built on your PC.
 
 ## Playing
 
@@ -70,10 +70,17 @@ Each release will have one download per system, all three games in it, `WiiSport
 | Linux on ARM64: Raspberry Pi 4 or 5 (64-bit Raspberry Pi OS, Trixie or later) | `...-linux-arm64.tar.gz` | unpack it, double-click **`Play Wii Sports and Wii Play`** |
 | macOS 14.5 or newer, Apple silicon or Intel | `...-macos.dmg` | drag **Wii Sports and Wii Play** onto Applications and open it (the first time: System Settings, Privacy & Security, *Open Anyway*) |
 | iPad, iOS 16 or newer, with a controller | through the Mac download | build a game on the Mac, then **Play on iPad** beside it (needs Xcode and your Apple ID; a free one works): each game is an app of its own on the iPad |
+| Android 13 or newer, ARM64 (experimental) | `...-android-setup-windows-x64.zip` on Windows; `...-android-arm64.zip` for manual builds | see [Android](#android) below |
 
 The launcher lists the three games, each with its state (not set up, building, ready), and builds only the ones you have. Click a game's **Choose your disc** and pick its disc image (`.wbfs`, `.iso`, `.rvz`): the launcher has your own Dolphin unpack it (`DolphinTool extract`) into its data folder, finding Dolphin where it is installed or asking you once to drop `Dolphin.exe` (or `Dolphin.app`) onto the window. Or extract the disc yourself in Dolphin (right-click the game, *Properties*, the *Filesystem* tab, right-click the disc, *Extract Entire Disc*) and choose that folder, the one holding `sys` and `files` (or the `DATA` folder inside it). Either can also be dropped onto the window: it finds which game it is and sets that one up, and says at once if it is none of the three, or another region or revision, and what is needed. Each game is then built from its folder with the compiler the download carries (LLVM-MinGW on Windows, zig on Linux; on a Mac, Apple's command line tools, which the launcher offers to install), which takes a few minutes on a PC and longer on a Raspberry Pi; one builds at a time. After that, a game's **Play** starts it at once, and a game's shortcut (Windows desktop, Linux menu) starts it straight away. **Remove** frees a game's build and keeps its saves and settings. The launcher remembers each game's folder, checks GitHub for updates when asked, and after an update rebuilds only the games set up, and only what changed. Each download's `README.txt` has the details.
 
 The downloads hold everything prebuilt except the games' own code, which is made on your computer from your copy and never distributed: the runtime the three share once (`kit/lib/libwii_kit.a`), each game's own small part, plan and description (`kit/games/<game>.txt`). `tools/player-kit/` builds them (`package.sh`, `package-linux.sh`, `package-macos.sh`, with `games.sh` naming the three games), and `tools/player-kit/launcher/` is the launcher, the same files as in the other QilinRecomp projects (Toy Commander's copy is the master: `ADOPTING.md` there, which describes a download with several games).
+
+### Android
+
+An experimental Android download (as Mario Kart: Double Dash!! QilinRecomp's) builds a personal app for one game from your own extracted disc on a Windows PC: extract `...-android-setup-windows-x64.zip`, open **Set up Wii Sports and Wii Play for Android.exe**, choose the disc's folder (the one holding `sys` and `files`) and click **Create Android app**. The setup downloads Python, Java and the Android build tools it needs from their official sources. Save the app (`WiiSports-Android.apk`, `WiiPlay-Android.apk` or `WiiSportsResort-Android.apk`), copy it and the disc's folder to the phone, install it, choose that folder in the app and tap **Play**. Each game is its own app. `...-android-arm64.zip` builds the same on Windows, Linux or macOS by hand ([Android instructions](tools/player-kit/android/README.txt)). No game code or playable app is in the downloads.
+
+**Android disclaimer:** the phone needs a GPU driver with **Vulkan 1.3**. This ARM64 build is experimental and has not been tested on a physical Android device by the maintainer. The touch controls can be switched off in the app, for a controller. A touch on the picture points the Wii Remote there and presses A (the overlay's **Tap** switches to pointing only). The overlay has the remote's A, B, 1, 2, −, Home and +, a stick that is the Nunchuk's when one is plugged in (with C, Z and its thrust) and the cross pad otherwise, and the desktop's motion keys: **Swing** (drag the way to swing, let go to strike), **Tilt** (hold to twist or tilt), Thrust, Flick, Shake, Sideways and Recentre. **Settings** opens the settings menu, which takes touch. The game's reset and restoring a save close the app; open it again.
 
 ### Controls
 
@@ -163,7 +170,7 @@ build/qilin --version
 | `data/<disc ID>/` | `plan.tsv`: the lift / replace / drop plan for each library range, per game |
 | `tools/check/` | Decoder, picture and timing checks; the ARM64 cross-build |
 | `tools/analysis/` | Library identification, hardware access, replacement checks, profiling and FIFO-log tools |
-| `tools/player-kit/` | The Windows, Linux and macOS downloads, and the iOS kit the Mac download carries: packaging, checks, README templates; `launcher/` is the players' launcher |
+| `tools/player-kit/` | The Windows, Linux and macOS downloads, the iOS kit the Mac download carries, and the experimental Android kit (`android/`, `android-builder/`): packaging, checks, README templates; `launcher/` is the players' launcher |
 | `third_party/rhf/` | The Rhythm Heaven Fever decomp's symbols and splits (CC0), for the libraries the games share with it |
 | `docs/` | Roadmap and design targets, prior art, naming, analysis and status notes |
 

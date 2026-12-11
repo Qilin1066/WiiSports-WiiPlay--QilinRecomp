@@ -11,7 +11,8 @@
 # rp/games/select.cpp), so the download carries the shared part once:
 #   <NAME>_kit             kit/lib/lib<NAME>_kit.a, LIBRARIES merged into one
 #                          archive, and each game's own kit/lib/lib<game>.a
-#                          (its GAME_LIBRARIES entry); iOS: <NAME>_ios_kit
+#                          (its GAME_LIBRARIES entry); iOS: <NAME>_ios_kit;
+#                          Android: <NAME>_android_kit (android.cmake)
 #   <game>_kit_link_check  each game's program linked from them with stand-ins
 #                          for the lifted code
 #   install component kit: kit/qilin, kit/lib/lib<NAME>_kit.a, kit/lib/lib<game>.a,
@@ -41,7 +42,10 @@ function(qilin_player_kit)
         message(FATAL_ERROR "qilin_player_kit needs NAME, and GAMES, IDS and GAME_LIBRARIES of the same length")
     endif()
     string(JOIN " " lifted_text ${QILIN_LIFTED_OPTIONS})
-    if(QILIN_IOS)
+    if(ANDROID)
+        qilin_player_kit_android("${name}" "${kit_GAMES}" "${kit_GAME_LIBRARIES}" ${kit_LIBRARIES})
+        return()  # the Android kit has no recompiler, plans or install: package-android.py lays it out
+    elseif(QILIN_IOS)
         qilin_player_kit_ios("${name}" "${lifted_text}" "${kit_GAMES}" "${kit_GAME_LIBRARIES}" ${kit_LIBRARIES})
         return()  # the iOS kit has no recompiler, plans or install: package-ios-kit.sh lays it out
     elseif(APPLE)

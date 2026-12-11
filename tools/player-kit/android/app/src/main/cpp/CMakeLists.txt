@@ -1,0 +1,25 @@
+cmake_minimum_required(VERSION 3.25)
+project(WiiSportsWiiPlayPlayer LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+if(NOT ANDROID OR NOT ANDROID_ABI STREQUAL "arm64-v8a")
+    message(FATAL_ERROR "this APK supports Android arm64-v8a only")
+endif()
+if(NOT QILIN_GAME MATCHES "^[a-z0-9]+$")
+    message(FATAL_ERROR "no game chosen: run build-apk.py with your own disc first")
+endif()
+get_filename_component(kit "${CMAKE_CURRENT_LIST_DIR}/../../../.." ABSOLUTE)
+# The code build-apk.py lifted from the player's own disc (with the modules'
+# folders of their own, where the game has them).
+file(GLOB_RECURSE generated CONFIGURE_DEPENDS "${kit}/generated/*.cpp")
+if(NOT generated)
+    message(FATAL_ERROR "no player-generated sources: run build-apk.py with your own disc first")
+endif()
+add_library(main SHARED ${generated})
+target_include_directories(main PRIVATE "${kit}/generated" "${kit}/include")
+target_compile_options(main PRIVATE -O2 -DNDEBUG -w -ffp-contract=off)
+# The game's own library (which game it is) and the runtime the games share.
+target_link_libraries(main PRIVATE -Wl,--whole-archive "${kit}/lib/lib${QILIN_GAME}.a" "${kit}/lib/libwii_android_kit.a"
+                      -Wl,--no-whole-archive android log OpenSLES dl m)
+target_link_options(main PRIVATE -Wl,--no-undefined -Wl,-z,max-page-size=16384)

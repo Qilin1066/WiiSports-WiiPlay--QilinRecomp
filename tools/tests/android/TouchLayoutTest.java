@@ -1,0 +1,101 @@
+package io.github.qilin1066.wiisportswiiplay;
+
+public final class TouchLayoutTest {
+    static int checks;
+    static void check(boolean value, String message) {
+        ++checks;
+        if (!value) throw new AssertionError(message);
+    }
+    static TouchLayout.Button button(TouchLayout l, int code) {
+        for (TouchLayout.Button b : l.buttons) if (b.code == code) return b;
+        throw new AssertionError("missing button " + code);
+    }
+    static TouchLayout.Button[] areas(TouchLayout l) {
+        TouchLayout.Button[] all = new TouchLayout.Button[l.buttons.length + 4];
+        System.arraycopy(l.buttons, 0, all, 0, l.buttons.length);
+        all[l.buttons.length] = l.stick; all[l.buttons.length+1] = l.swing; all[l.buttons.length+2] = l.tilt; all[l.buttons.length+3] = l.tap;
+        return all;
+    }
+    public static void main(String[] args) {
+        TouchLayout l=new TouchLayout(1920,1080,3,40,0,0,24);
+        l.mode(true,false);
+        TouchLayout.Button a=button(l,TouchLayout.A), b=button(l,TouchLayout.B), one=button(l,TouchLayout.ONE), two=button(l,TouchLayout.TWO);
+        for (int code : new int[] { TouchLayout.PLUS, TouchLayout.MINUS, TouchLayout.HOME, TouchLayout.THRUST, TouchLayout.FLICK,
+                                    TouchLayout.SHAKE, TouchLayout.SIDEWAYS, TouchLayout.RECENTRE, TouchLayout.C, TouchLayout.Z,
+                                    TouchLayout.NUNCHUK_THRUST })
+            check(button(l,code) != null, "every remote button and motion shortcut has a button");
+        check(l.down(10,l.stick.x,l.stick.y),"first finger captures the stick");
+        l.move(10,l.stick.x+l.stick.radius*2,l.stick.y);
+        check(l.stickX == 100 && l.stickY == 0,"dragging beyond the stick clamps its range");
+        check(l.down(21,b.x,b.y) && l.down(37,one.x,one.y),"other fingers can hold B and 1 together");
+        check(l.held == (TouchLayout.B|TouchLayout.ONE) && l.stickX == 100,"stick and buttons coexist");
+        l.down(99,a.x,a.y);
+        check(l.held == (TouchLayout.A|TouchLayout.B|TouchLayout.ONE),"A with the others");
+        l.up(99); check(l.held == (TouchLayout.B|TouchLayout.ONE),"releasing A preserves the other fingers");
+        l.up(21); check(l.held == TouchLayout.ONE && l.stickX == 100,"releasing B preserves the other fingers");
+        l.down(60,two.x,two.y); check(l.held == (TouchLayout.ONE|TouchLayout.TWO),"2 can be held with 1");
+        l.move(60,two.x,two.y-two.radius*3); check(l.held == TouchLayout.ONE,"dragging off a button releases it");
+        l.move(60,two.x,two.y); check(l.held == (TouchLayout.ONE|TouchLayout.TWO),"dragging back onto a held button restores it");
+        l.up(60); l.up(37); l.up(10);
+        check(l.held == 0 && l.stickX == 0,"every finger lifted, nothing is held");
+
+        // Swing: drag the way to swing, held (drawn back) until the finger lifts (struck).
+        check(l.down(5,l.swing.x,l.swing.y) && l.held == 0,"a finger in Swing's middle swings nowhere yet");
+        l.move(5,l.swing.x+l.swing.radius*.8f,l.swing.y+l.swing.radius*.1f);
+        check(l.held == TouchLayout.SWING_RIGHT,"dragged right, a right swing is drawn back");
+        l.move(5,l.swing.x,l.swing.y);
+        check(l.held == TouchLayout.SWING_RIGHT,"back in the middle, the swing is still drawn back");
+        l.move(5,l.swing.x,l.swing.y-l.swing.radius*.9f);
+        check(l.held == TouchLayout.SWING_UP,"dragged up instead, it becomes an upward swing");
+        l.up(5); check(l.held == 0,"letting go strikes (the swing is no longer held)");
+        // Tilt: twist and tilt while held, both at once on a diagonal.
+        l.down(6,l.tilt.x-l.tilt.radius*.7f,l.tilt.y-l.tilt.radius*.7f);
+        check(l.held == (TouchLayout.TWIST_LEFT|TouchLayout.TILT_BACK),"up and left: twisted left and tilted back");
+        l.move(6,l.tilt.x+l.tilt.radius*.6f,l.tilt.y+l.tilt.radius*.1f);
+        check(l.held == TouchLayout.TWIST_RIGHT,"right: twisted right only");
+        l.move(6,l.tilt.x,l.tilt.y+l.tilt.radius*.8f);
+        check(l.held == TouchLayout.TILT_FORWARD,"down: tilted forward");
+        l.up(6);
+        // The Nunchuk's buttons only with one.
+        TouchLayout.Button c=button(l,TouchLayout.C);
+        check(!l.down(7,c.x,c.y) && l.held == 0,"without a Nunchuk, C isn't there (a touch there is the pointer)");
+        l.nunchuk(true);
+        check(l.down(7,c.x,c.y) && l.held == TouchLayout.C,"with a Nunchuk, C is a button");
+        l.nunchuk(false); check(l.held == 0,"a Nunchuk unplugged lets C go");
+        // Tap: the overlay's own setting, never the game's input.
+        boolean before=l.tapA;
+        check(l.down(8,l.tap.x,l.tap.y) && l.tapA != before && l.held == 0,"Tap switches between A and aim, holding nothing");
+        l.up(8); l.down(9,l.tap.x,l.tap.y); l.up(9);
+        check(l.tapA == before,"Tap switches back");
+        // The pointer: anywhere else goes through to SDL.
+        check(!l.down(11,960,500),"the picture's middle is the pointer's");
+        l.mode(true,true); check(l.held == 0 && l.stickX == 0,"opening settings releases every finger");
+        check(!l.down(1,a.x,a.y),"the overlay does not intercept settings taps at the A position");
+        check(!l.down(3,l.stick.x,l.stick.y),"the stick area is transparent to settings too");
+        l.mode(false,false);
+        check(!l.down(4,b.x,b.y),"launcher toggle disables the hit areas");
+        l.clear(); check(l.held == 0 && l.stickX == 0 && l.stickY == 0,"cancel/background cannot leave held input");
+        for (int[] size : new int[][] {{1280,720,2},{1920,1080,3},{2560,1600,2},{800,480,1},{2400,1080,3},{1024,600,1}}) {
+            l=new TouchLayout(size[0],size[1],size[2],32,16,24,16);
+            l.nunchuk(true);
+            TouchLayout.Button[] all=areas(l);
+            for (TouchLayout.Button x : all) {
+                check(x.x-x.radius >= 32 && x.x+x.radius <= size[0]-24 && x.y-x.radius >= 16 && x.y+x.radius <= size[1]-16,
+                      "buttons stay in the safe area");
+                for (TouchLayout.Button y : all) if (x != y)
+                    check(Math.hypot(x.x-y.x,x.y-y.y) > x.radius+y.radius,"hit areas do not overlap: " + x.label + " " + y.label);
+            }
+            // The Settings button (96 x 48 dp at the top right, 8 and 12 dp in) stays clear too.
+            float density=size[2], left=size[0]-24-(12+96)*density, bottom=16+(8+48)*density;
+            for (TouchLayout.Button x : all)
+                check(x.x+x.radius < left || x.y-x.radius > bottom,"controls stay clear of Settings: " + x.label);
+            // And the picture's middle is left for the pointer.
+            for (TouchLayout.Button x : all)
+                check(!x.contains(size[0]/2f,size[1]/2f),"the middle of the screen is the pointer's");
+            l.mode(true,false);
+            l.down(1,l.stick.x,l.stick.y); l.move(1,l.stick.x+l.stick.radius,l.stick.y-l.stick.radius);
+            check(l.stickX > 0 && l.stickY > 0 && Math.hypot(l.stickX,l.stickY) <= 101,"diagonal stick keeps a circular range");
+        }
+        System.out.println("Touch layout: " + checks + " checks passed");
+    }
+}
