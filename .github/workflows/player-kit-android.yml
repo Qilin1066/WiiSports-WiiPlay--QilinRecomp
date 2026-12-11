@@ -87,7 +87,13 @@ jobs:
           mkdir "$kit/generated"
           cp tools/player-kit/link_check.cpp "$kit/generated/"
           chmod +x "$kit/gradlew"
-          (cd "$kit" && ./gradlew --no-daemon --max-workers 2 -PqilinJobs=2 assembleRelease -PqilinGame=wiiplay "-PqilinTitle=Wii Play")
+          # Maven Central answers 429 when GitHub's shared addresses are busy: until
+          # the Gradle cache is filled, retry the build twice, a minute apart.
+          for attempt in 1 2 3; do
+            (cd "$kit" && ./gradlew --no-daemon --max-workers 2 -PqilinJobs=2 assembleRelease -PqilinGame=wiiplay "-PqilinTitle=Wii Play") && break
+            [ "$attempt" = 3 ] && exit 1
+            sleep 60
+          done
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$kit/app/build/outputs/apk/release/app-release.apk"
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$kit/app/build/outputs/apk/release/app-release.apk"
       - uses: actions/upload-artifact@v4
