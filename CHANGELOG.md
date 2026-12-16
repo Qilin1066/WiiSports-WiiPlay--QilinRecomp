@@ -11,7 +11,16 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+## [0.2.13] - 2026-12-16
+
+- The build's version and platform are now the first line of every log and crash report, and of what is printed before a game starts (a mistake on the command line, or the game already running).
+- The settings menu now takes controller and keyboard input every time it is opened, not only the first time (Toy Commander QilinRecomp issue #11, the same menu).
 - Fix A and B (and X and Y) swapped on a Switch Pro Controller or Joy-Cons, and B and X on a GameCube-style pad: a gamepad's A, B, X and Y now mean the buttons printed with those letters, not an Xbox pad's places. Xbox and PlayStation pads are unchanged. Settings are not migrated: anyone who swapped A and B back by hand in the settings file should reset them (settings menu, Controls page, back to the defaults).
+- Find the disc folder in more cases: at a drive's root, with `[ ]` in its name, or given as the disc's `DATA` partition folder. A disc folder that is missing, moved, not a disc or incomplete gets a clear message saying so.
+- Check the disc's ID before building (the Windows build script and `rp.sh`, a build of up to an hour), and ask again instead of building the wrong disc.
+- Report a controller that can't be opened once, not over and over (and again once it is plugged back in), and stop a chosen sound device that is busy or falls quiet from swapping with the default every couple of seconds: it is tried again less and less often.
+- Fix the Linux and Raspberry Pi README naming graphics presets that no longer exist, and the Raspberry Pi advice reading "Set the internal resolution to 1?".
+- Log more clearly: Wii Message Board letters in their real characters instead of `?`, a chosen language that isn't on the disc, a failed write of the MotionPlus movie's "seen" mark, and why a reset failed on Linux and macOS.
 
 ## [0.2.12] - 2026-12-15
 
