@@ -41,7 +41,7 @@ with zipfile.ZipFile(a.kit) as z:
     assert int(vulkan.get(ns+'version'), 0) == (1 << 22) | (3 << 12)
     assert vulkan.get(ns+'required') == 'true'
     gradle = z.read(top + 'app/build.gradle').decode()
-    assert "abiFilters 'arm64-v8a'" in gradle and 'minSdk 33' in gradle
+    assert "getOrElse('arm64-v8a') }" in gradle and 'minSdk 33' in gradle  # arm64-v8a unless -PqilinAbi says
 prefix = 'Java_' + JAVA.replace('/', '_') + '_GameActivity_'
 for game in GAMES:
     library = a.libraries / f'lib{game}_android_link_check.so'
