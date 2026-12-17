@@ -34,6 +34,7 @@ jobs:
     env:
       PACKAGE: WiiSports-WiiPlay--QilinRecomp
       TITLE: Wii Sports and Wii Play
+      DISPLAY_TITLE: Wii Sports, Wii Play and Wii Sports Resort   # (games.sh: game.txt's title)
     steps:
       - uses: actions/checkout@v5
         with:
@@ -83,7 +84,8 @@ jobs:
           tr -d '\r' < "$top/kit/VERSION" | grep -qx "$VERSION"
           tr -d '\r' < "$top/kit/game.txt" > "$RUNNER_TEMP/game.txt"
           grep -qx "game=wiisports-wiiplay" "$RUNNER_TEMP/game.txt"
-          grep -qx "title=$TITLE" "$RUNNER_TEMP/game.txt"
+          grep -qx "title=$DISPLAY_TITLE" "$RUNNER_TEMP/game.txt"
+          grep -qx "old_files=Play $TITLE.bat" "$RUNNER_TEMP/game.txt"
           grep -qx "games=wiisports; wiiplay; wiisportsresort" "$RUNNER_TEMP/game.txt"
           grep -qx "release_asset_prefix=$PACKAGE-" "$RUNNER_TEMP/game.txt"
           grep -qx 'release_tag_prefix=v' "$RUNNER_TEMP/game.txt"

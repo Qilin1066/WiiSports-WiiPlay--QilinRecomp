@@ -7,7 +7,7 @@
 #   <Package>/Play <Title>.exe, README.txt, LICENSES/
 #   <Package>/kit/  qilin.exe, lib/libwii_kit.a (the runtime the games share),
 #                   lib/lib<game>.a (each game's own), lib/icon.o, include/,
-#                   plans/<disc ID>.tsv, build-flags.txt, game.txt,
+#                   plans/<ID>[_<rev>].tsv, build-flags.txt, game.txt,
 #                   games/<game>.txt, files.txt, VERSION,
 #                   toolchain/ (llvm-mingw, trimmed)
 # Nothing in it is made from the games: the player's PC lifts main.dol from

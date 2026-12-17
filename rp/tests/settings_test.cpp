@@ -32,7 +32,7 @@ bool same(const rp::Settings& a, const rp::Settings& b) {
         a.anisotropy != b.anisotropy || a.msaa != b.msaa || a.fsr3 != b.fsr3 || a.fsr3_frame_generation != b.fsr3_frame_generation || a.lod_bias != b.lod_bias || a.true_color != b.true_color || a.vsync != b.vsync || a.low_latency != b.low_latency || a.gpu != b.gpu || a.rumble != b.rumble || a.second_player != b.second_player || a.speaker != b.speaker ||
         a.controller1 != b.controller1 || a.controller2 != b.controller2 || a.stick_threshold != b.stick_threshold ||
         a.trigger_threshold != b.trigger_threshold || a.pointer_deadzone != b.pointer_deadzone || a.rumble_strength != b.rumble_strength ||
-        a.volume != b.volume || a.mute_unfocused != b.mute_unfocused || a.language != b.language || a.widescreen != b.widescreen || a.sound != b.sound ||
+        a.volume != b.volume || a.mute_unfocused != b.mute_unfocused || a.language != b.language || a.widescreen != b.widescreen || a.sound != b.sound || a.eurgb60 != b.eurgb60 ||
         a.aspect_w != b.aspect_w || a.aspect_h != b.aspect_h || a.aspect_auto != b.aspect_auto || a.hud != b.hud || a.sound_device != b.sound_device || a.sound_latency_ms != b.sound_latency_ms || a.hud_placement != b.hud_placement || a.hud_inset_x != b.hud_inset_x || a.hud_inset_y != b.hud_inset_y || a.frame_rate != b.frame_rate ||
         a.texture_dump != b.texture_dump || a.texture_load != b.texture_load)
         return false;
@@ -234,7 +234,7 @@ int main() {
         rp::Settings s = d;
         s.fullscreen = true, s.monitor = "DELL U2720Q", s.scaling = qilin::host::Scaling::integer;
         s.smooth = false, s.look = qilin::host::Look::crt, s.scanlines = 80, s.mask = 0, s.scale = 5, s.anisotropy = 8, s.msaa = 8, s.fsr3 = rp::Fsr3::balanced, s.fsr3_frame_generation = true;
-        s.vsync = false, s.gpu = "AMD Radeon RX 6600", s.rumble = false, s.second_player = 1, s.speaker = false, s.language = 3, s.widescreen = false, s.sound = 0;
+        s.vsync = false, s.gpu = "AMD Radeon RX 6600", s.rumble = false, s.second_player = 1, s.speaker = false, s.language = 3, s.widescreen = false, s.sound = 0, s.eurgb60 = false;
         s.controller1 = "guid:n:70616431:0", s.controller2 = "guid:n:70616432:0";
         s.stick_threshold = 20, s.trigger_threshold = 30, s.pointer_deadzone = 10, s.rumble_strength = 45;
         s.volume = 65, s.mute_unfocused = true;
@@ -333,6 +333,16 @@ int main() {
     check(error_of("[display]\nlook = vhs\n").find("look is plain or crt") != std::string::npos, "an unknown look");
     check(error_of("[display]\nscanlines = 101\n").find("from 0 to 100") != std::string::npos, "scanlines out of range");
     check(error_of("[console]\nlanguage = 0\n").find("language is 1 (English)") != std::string::npos, "a language not on the disc");
+    {
+        rp::Settings t;
+        std::string e;
+        check(rp::Settings{}.eurgb60 && rp::settings_text(rp::Settings{}).find("\neurgb60 = true\n") != std::string::npos,
+              "a European console is EuRGB60 (60 Hz) by default");
+        check(rp::parse_settings("[console]\neurgb60 = false\n", t, e) && !t.eurgb60 &&
+                  rp::settings_text(t).find("\neurgb60 = false\n") != std::string::npos,
+              "eurgb60 off (50 Hz) reads and is written back");
+        check(error_of("[console]\neurgb60 = 50\n").find("eurgb60 is true or false") != std::string::npos, "eurgb60 is a boolean");
+    }
     check(error_of("[controls]\nrumble = maybe\n").find("rumble is true or false") != std::string::npos, "a boolean that isn't");
     check(error_of("[controls]\nsecond_player = third controller\n").find("second_player is off") != std::string::npos, "a second player that isn't");
     {

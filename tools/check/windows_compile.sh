@@ -16,7 +16,7 @@ out=${1:-build-windows-check}
 mkdir -p "$out"
 cxx="x86_64-w64-mingw32-g++-posix -std=c++23 -O2 -Wall -Wextra -Wpedantic -Wshadow -Werror -static"
 inc="-Iruntime/include -Ihost/include -Irp/src"
-games="rp/games/RSPE01.cpp rp/games/RHAE01.cpp rp/games/RZTE01.cpp rp/games/select.cpp -DRP_GAME=wii_play"
+games="rp/games/RSPE01.cpp rp/games/RHAE01.cpp rp/games/RZTE01.cpp rp/games/RSPE01_00.cpp rp/games/RSPP01.cpp rp/games/all.cpp rp/games/select.cpp -DRP_GAME=wii_play"
 $cxx $inc -o "$out/threads_test.exe" rp/tests/threads_test.cpp rp/src/threads.cpp rp/src/os.cpp rp/src/restart.cpp rp/src/priority.cpp $games runtime/src/*.cpp
 $cxx $inc -o "$out/settings_test.exe" rp/tests/settings_test.cpp rp/src/settings.cpp $games runtime/src/*.cpp
 echo "Windows build of the runtime, thread model and settings: ok ($out)"

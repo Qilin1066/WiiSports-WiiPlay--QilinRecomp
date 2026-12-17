@@ -50,6 +50,8 @@ bool supported();
 // one tick while pictures blended from the one before towards it are
 // shown, one a refresh (display) or as fast as they draw (unlimited).
 void set_frame_rate(FrameRate rate, double display_hz);
+// The game's tick, retraces a second: 60, or 50 on a European console set to 50 Hz (sc.hpp).
+void set_tick_rate(double hz);
 // display or unlimited is chosen (and supported): the main loop asks the
 // renderer for pictures between frames (Renderer::render_between).
 bool between_frames();

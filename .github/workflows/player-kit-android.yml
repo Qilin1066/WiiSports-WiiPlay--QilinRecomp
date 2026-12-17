@@ -122,7 +122,7 @@ jobs:
       - name: Build and check desktop window
         shell: pwsh
         run: |
-          $setup = "$PWD/Set up Wii Sports and Wii Play for Android.exe"
+          $setup = "$PWD/Set up Wii Sports, Wii Play and Wii Sports Resort for Android.exe"
           tools/player-kit/android-builder/build.ps1 -Output $setup
           $process = Start-Process -FilePath $setup -ArgumentList @('--smoke-test', "$PWD/ui-check") -WindowStyle Hidden -Wait -PassThru
           if ($process.ExitCode) { exit $process.ExitCode }
@@ -136,7 +136,7 @@ jobs:
           $version = ((Select-String '^project\(WiiSportsWiiPlayQilinRecomp VERSION ([0-9.]+)' CMakeLists.txt).Matches.Groups[1].Value)
           $asset = "WiiSports-WiiPlay--QilinRecomp-$version-android-setup-windows-x64.zip"
           $kit = (Get-ChildItem android-runtime -Filter '*-android-arm64.zip').FullName
-          python tools/player-kit/package-android-windows.py "$kit" --tools build-desktop/Release --builder 'Set up Wii Sports and Wii Play for Android.exe' --output "$asset"
+          python tools/player-kit/package-android-windows.py "$kit" --tools build-desktop/Release --builder 'Set up Wii Sports, Wii Play and Wii Sports Resort for Android.exe' --output "$asset"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "WINDOWS_ASSET=$asset" >> $env:GITHUB_ENV
       - uses: actions/upload-artifact@v4

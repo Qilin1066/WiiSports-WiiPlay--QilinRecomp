@@ -15,6 +15,7 @@
 #include "speaker.hpp"
 #include "gpu.hpp"
 #include "video.hpp"
+#include "sc.hpp"
 #include "os.hpp"
 #include "threads.hpp"
 #include "sdk.hpp"
@@ -29,6 +30,8 @@ constexpr uint64_t kRetraceTicks = kTimerHz / 60;  // 60 Hz until the main threa
 // The retrace period in time-base ticks: set by the main thread, read by the game's.
 std::atomic<uint64_t> g_period{kRetraceTicks};
 constexpr uint32_t kVI_NTSC = 0;
+constexpr uint32_t kVI_PAL = 1;      // VI_PAL: a PAL console's 50 Hz
+constexpr uint32_t kVI_EURGB60 = 5;  // VI_EURGB60: a PAL console's 60 Hz
 constexpr uint32_t kRetraceQueue = 0x00000100u;  // threads in VIWaitForRetrace (a key of our own)
 
 uint32_t g_pre_cb = 0, g_post_cb = 0;
@@ -183,7 +186,7 @@ void poll_retrace() {
             ++g_retraces;
             gx::g_retraces_seen.store(g_retraces, std::memory_order_relaxed);
             if (g_on_retrace) g_on_retrace(g_retraces);
-            if (g_retraces % 300 == 0) report();
+            if (g_retraces % (5 * retrace_hz()) == 0) report();  // every five seconds (300 retraces at 60 Hz, 250 at 50)
             if (g_pre_cb) guest_callback(c, g_pre_cb, g_retraces, 0);
             if (g_flush_pending) g_shown = g_flushed, g_flush_pending = false;  // VIFlush'd settings take effect at the retrace
             show_frame(g_shown.black ? 0 : g_shown.fb, g_shown.width, g_shown.height);
@@ -237,7 +240,8 @@ void VISetNextFrameBuffer(Cpu& c) {
 }
 void VISetBlack(Cpu& c) { g_set.black = c.r[3] != 0; }
 void VIGetRetraceCount(Cpu& c) { c.r[3] = g_retraces; }
-void VIGetTvFormat(Cpu& c) { c.r[3] = kVI_NTSC; }
+// NTSC, or on a European console (sc.hpp) EuRGB60 (60 Hz) or PAL (50 Hz), as its settings say.
+void VIGetTvFormat(Cpu& c) { c.r[3] = eu_rgb60() ? kVI_EURGB60 : pal50() ? kVI_PAL : kVI_NTSC; }
 void VIGetDTVStatus(Cpu& c) { c.r[3] = 1; }  // a component cable: progressive scan offered
 // The scan of the mode last configured (its viTVmode's low bits: 0 interlaced,
 // 1 non-interlaced, 2 progressive), as the hardware's registers say; before
@@ -296,7 +300,7 @@ void apply_period() {
 }  // namespace
 
 void set_retrace_rate(uint32_t num, uint32_t den) {
-    if (num == 0 || den == 0) num = 60, den = 1;
+    if (num == 0 || den == 0) num = retrace_hz(), den = 1;
     g_base_period.store(double(kTimerHz) * double(den) / double(num), std::memory_order_relaxed);
     apply_period();
 }

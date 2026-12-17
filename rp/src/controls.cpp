@@ -37,11 +37,13 @@ constexpr double kTiltFull = 85 * kDeg;   // a tilt control held: nose up nearly
 // Whether a guest pointer is to MEM1 or MEM2 (with room for what is read there).
 bool guest_pointer(uint32_t p) { return (p >= 0x80000000u && p < 0x817FFFE0u) || (p >= 0x90000000u && p < 0x93FFFFE0u); }
 
-// The scene the game is in: RPSysSceneMgr's current scene's ID (+0x18), the manager's pointer at
-// 0x804BF4D8 in Wii Sports and 0x8043C468 in Wii Play; -1 elsewhere, or before it's made.
+// The scene the game is in: RPSysSceneMgr's current scene's ID (+0x18), the manager's pointer
+// where the build's description says (game.hpp's EngineAddresses); -1 elsewhere, or before it's made.
+const EngineAddresses& engine() { return game().main_program().engine; }
+bool is(Family f) { return game().family == f; }
 int scene() {
     if (!rt::guest_base()) return -1;
-    const uint32_t at = &game() == &games::wii_sports ? 0x804BF4D8u : &game() == &games::wii_play ? 0x8043C468u : 0;
+    const uint32_t at = engine().scene_manager;
     if (!at) return -1;
     const uint32_t mgr = rt::peek32(at);
     return guest_pointer(mgr) ? static_cast<int>(rt::peek32(mgr + 0x18)) : -1;
@@ -49,19 +51,20 @@ int scene() {
 // Wii Sports wants the Nunchuk in Boxing (scene 7) and, Boxing chosen, at the player and Nunchuk
 // checks before it (scenes 1 and 2), and out of the way elsewhere: the other sports stop at
 // "Unplug the extension controller" until it is. The scene to come after the checks is the one
-// the Nunchuk check goes on to (0x801E34B4): with the object at 0x804BF708's +8 at 2 (as the main
-// menu leaves it), +8 of the object at 0x804BF4F8; otherwise the sport at its +4 (3: Boxing).
+// the Nunchuk check goes on to (revision 1: 0x801E34B4): with the sport-choice object's +8 at 2 (as
+// the main menu leaves it), +8 of the queued scene's object; otherwise the sport at its +4 (3: Boxing).
 bool sports_nunchuk() {
     const int s = scene();
     if (s == 7) return true;
     if (s != 1 && s != 2) return false;
-    const uint32_t chosen = rt::peek32(0x804BF708), next = rt::peek32(0x804BF4F8);
+    if (!engine().sport_choice || !engine().queued_scene) return false;
+    const uint32_t chosen = rt::peek32(engine().sport_choice), next = rt::peek32(engine().queued_scene);
     if (!guest_pointer(chosen)) return false;
     if (rt::peek32(chosen + 8) == 2) return guest_pointer(next) && rt::peek32(next + 8) == 7;
     return rt::peek32(chosen + 4) == 3;
 }
 
-// Wii Sports Golf (scene 5). Its recogniser (0x802B4794, per sample) follows the club from the remote's
+// Wii Sports Golf (scene 5). Its recogniser (revision 1: 0x802B4794, per sample) follows the club from the remote's
 // gravity: pointing down, a club swings about the remote's right-left axis and the putter about the
 // axis out of its face (so the hold is twisted a quarter for the clubs and square for the putter, and
 // the swing is along the screen). The swing starts once the energy of the downswing (the filtered pull's
@@ -69,12 +72,12 @@ bool sports_nunchuk() {
 // 0.3 to 0.95 for a downswing of 0.9 down to 0.35 s, past 60 degrees back; the putter's from a short
 // backswing (15 degrees), 0.15 to full for 0.6 down to 0.3 s. A held 8 frames still before the club
 // moves (else it starts again), and over 20 frames by the strike (else it is a practice swing).
-bool in_golf() { return &game() == &games::wii_sports && scene() == 5; }
+bool in_golf() { return is(Family::wii_sports) && scene() == 5; }
 constexpr double kGolfDown = 80 * kDeg;  // addressing the ball: pointing down
 constexpr double kGolfAddress = 0.2;     // A held still before the backswing
 motion::GestureCommand golf_club() {
-    // The club in hand: 0 wood, 1 iron, 2 wedge, 3 putter (+28 of the object at 0x804BF900).
-    const uint32_t mgr = rt::peek32(0x804BF900);
+    // The club in hand: 0 wood, 1 iron, 2 wedge, 3 putter (+28 of the golf manager; a wood where it isn't known).
+    const uint32_t mgr = engine().golf_manager ? rt::peek32(engine().golf_manager) : 0;
     const bool putter = guest_pointer(mgr) && rt::peek32(mgr + 28) == 3;
     motion::GestureCommand g{motion::Gesture::swing, putter ? -1.0 : 1.0, 0, putter ? 1.0 : 0.78};
     g.back = (putter ? 15 : 60) * kDeg;
@@ -241,13 +244,13 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         scene_ = now_scene;
     }
     const bool golf = in_golf();
-    const int play_scene = &game() == &games::wii_play ? scene_ : -1;
+    const int play_scene = is(Family::wii_play) ? scene_ : -1;
     const bool charge = play_scene == 0x15;
     if (charge != charge_)
         for (Player& p : players_) p.sideways = charge;
     charge_ = charge;
 
-    const bool nunchuk = s.nunchuk == 1 || (s.nunchuk == 0 && (&game() == &games::wii_sports ? sports_nunchuk() : &game() != &games::wii_play));
+    const bool nunchuk = s.nunchuk == 1 || (s.nunchuk == 0 && (is(Family::wii_sports) ? sports_nunchuk() : !is(Family::wii_play)));
     const uint32_t all = display ? display->buttons() : 0;
     const uint32_t mouse = all & (host::kPadClick | host::kPadMouseRight | host::kPadMouseMiddle);
     float mx = 0, my = 0;
@@ -472,7 +475,7 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         if (stick_holds) tilt -= ps.left_y * static_cast<float>(kTiltFull);
         r.tilt = pl.real ? 0.0f : std::clamp(tilt, static_cast<float>(-kTiltFull), static_cast<float>(kTiltFull));
         // Wii Sports's Nunchuk hand does as the remote's (Boxing's guard and lean are both hands at once).
-        if (&game() == &games::wii_sports) r.nunchuk_twist = r.twist, r.nunchuk_tilt = r.tilt;
+        if (is(Family::wii_sports)) r.nunchuk_twist = r.twist, r.nunchuk_tilt = r.tilt;
 
         // The strokes: swings and thrusts drawn back while held, struck when let go; a flick and a shake at once.
         const motion::GestureCommand kinds[] = {

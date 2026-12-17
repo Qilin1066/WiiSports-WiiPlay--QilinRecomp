@@ -40,7 +40,7 @@ final class DeviceRecipe {
             throws IOException, InterruptedException {
         Build build = chosen(context);
         DeviceBuild.run(context, stage, "Game recompiler", List.of(DeviceBuild.tool(context, "qilin_lift").getPath(),
-            "lift", new File(disc, "sys/main.dol").getPath(), "-o", output.toString(), "--plan",
-            kit.resolve("plans").resolve(build.product + ".tsv").toString(), "--files", build.files));
+            "lift", new File(disc, "sys/main.dol").getPath(), "-o", output.toString(), "--plans",
+            kit.resolve("plans").toString(), "--files", build.files));
     }
 }

@@ -1,5 +1,5 @@
-Wii Sports and Wii Play for Android: setup guide
-================================================
+Wii Sports, Wii Play and Wii Sports Resort for Android: setup guide
+===================================================================
 
 One app per game: Wii Sports, Wii Play or Wii Sports Resort, each from your
 own disc (USA, revision 1: RSPE01, RHAE01 or RZTE01).
@@ -13,7 +13,7 @@ GPU driver. This is an experimental Android build; physical-device testing
 is needed.
 
 1. Download the release's android-setup-windows-x64.zip and extract the
-   WHOLE ZIP. Open "Set up Wii Sports and Wii Play for Android.exe".
+   WHOLE ZIP. Open "Set up Wii Sports, Wii Play and Wii Sports Resort for Android.exe".
 2. Choose your extracted disc's folder (the one holding sys and files, or
    the DATA folder inside it). The game is recognised from it.
 3. Click Create Android app. Missing tools are installed automatically: the

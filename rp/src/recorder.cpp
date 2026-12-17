@@ -640,20 +640,35 @@ size_t decode_columns(const Registers& r, const Format& f, const Plan& pl, const
     return size_t(size) * count;
 }
 
-// Most vertices come in a handful of layouts, every attribute by an index of
-// one size (Punch-Out!!'s fighters: position, normal and three texture
-// coordinates by 16-bit indices, in primitives of hundreds of vertices; Wii
-// Play's: by 8-bit indices). For those, a decoder compiled for the layout: one
-// pass a vertex, each attribute at a constant offset with a constant format,
-// and every byte of the vertex written once (decode_columns' results, the same
-// bytes). As Mario Kart's (docs/graphics.md there).
-enum Code : uint8_t { kCPosMtx, kCPosF3, kCNrmF, kCNrmS8, kCNrmS16, kCColRGBA8, kCUv0S16, kCUv1S16, kCUv2S16, kCUv0F };
-constexpr unsigned code_bytes(Code c, unsigned index) { return c == kCPosMtx ? 1 : index; }
-template <unsigned Index, Code... C>
-constexpr std::array<unsigned, sizeof...(C)> code_offsets() {
-    std::array<unsigned, sizeof...(C)> at{};
+// Most vertices come in a handful of layouts, every attribute by an index
+// (Punch-Out!!'s fighters: position, normal and three texture coordinates by
+// 16-bit indices, in primitives of hundreds of vertices; Wii Play's: by 8-bit
+// indices; Wii Sports' Miis and courts: 16-bit positions and normals, often a
+// 16-bit index for the position and 8-bit ones for the rest). For those, a
+// decoder compiled for the layout: one pass a vertex, each attribute at a
+// constant offset with a constant format and index size, and every byte of the
+// vertex written once (decode_columns' results, the same bytes). As Mario
+// Kart's (docs/graphics.md there).
+enum Code : uint8_t {
+    kCPosMtx, kCTexMtx,  // a matrix index in the vertex (a byte)
+    kCPosF3, kCPosS16,   // three floats; three signed 16-bit, by the format's scale
+    kCNrmF, kCNrmS8, kCNrmS16,
+    kCColRGBA8,          // colour 0, the only one
+    kCUvF, kCUvS16, kCUvU16, kCUvU8,  // a pair (component's rules: 8-bit ones scaled only when the format says)
+};
+// A step of a layout: its code, the bytes of its index (1 or 2; a matrix index is its own byte) and,
+// for a texture coordinate or texture matrix, its number.
+using Op = uint16_t;
+constexpr Op op(Code c, unsigned index, unsigned slot = 0) { return Op(c | index << 8 | slot << 12); }
+constexpr Code op_code(Op o) { return Code(o & 255); }
+constexpr unsigned op_index(Op o) { return (o >> 8) & 15; }
+constexpr unsigned op_slot(Op o) { return o >> 12; }
+constexpr unsigned op_bytes(Op o) { return op_code(o) <= kCTexMtx ? 1 : op_index(o); }
+template <Op... O>
+constexpr std::array<unsigned, sizeof...(O)> op_offsets() {
+    std::array<unsigned, sizeof...(O)> at{};
     unsigned o = 0, i = 0;
-    ((at[i++] = o, o += code_bytes(C, Index)), ...);
+    ((at[i++] = o, o += op_bytes(O)), ...);
     return at;
 }
 struct FusedIn {
@@ -668,13 +683,22 @@ struct FusedIn {
         return array_data(r, array, index, bytes);
     }
 };
-template <unsigned Index, Code C, unsigned At, class V>
+template <Op O, unsigned At, class V>
 QILIN_RECORDER_INLINE void fused_step(const FusedIn& in, const uint8_t* p, V& v) {
+    constexpr Code C = op_code(O);
+    constexpr unsigned Index = op_index(O), slot = op_slot(O);
     if constexpr (C == kCPosMtx) {
         v.matrices[0] = (v.matrices[0] & ~0xFFu) | (p[At] & 63u);
+    } else if constexpr (C == kCTexMtx) {
+        constexpr unsigned m = 1 + slot, word = m / 4, shift = 8 * (m % 4);
+        v.matrices[word] = (v.matrices[word] & ~(0xFFu << shift)) | ((p[At] & 63u) << shift);
     } else if constexpr (C == kCPosF3) {
         const uint8_t* d = in.template element<Index>(0, 12, p + At);
         v.pos[0] = as_float(be32(d)), v.pos[1] = as_float(be32(d + 4)), v.pos[2] = as_float(be32(d + 8));
+    } else if constexpr (C == kCPosS16) {
+        const uint8_t* d = in.template element<Index>(0, 6, p + At);
+        const float scale = in.f.pos_scale;
+        for (unsigned j = 0; j < 3; ++j) v.pos[j] = float(static_cast<int16_t>(be16(d + 2 * j))) * scale;
     } else if constexpr (C == kCNrmF) {
         const uint8_t* d = in.template element<Index>(1, 12, p + At);
         for (unsigned j = 0; j < 3; ++j) v.normal[j] = as_float(be32(d + 4 * j));
@@ -687,28 +711,39 @@ QILIN_RECORDER_INLINE void fused_step(const FusedIn& in, const uint8_t* p, V& v)
     } else if constexpr (C == kCColRGBA8) {  // the only colour: both channels are it
         const uint8_t* d = in.template element<Index>(2, 4, p + At);
         std::memcpy(v.color0, d, 4), std::memcpy(v.color1, d, 4);
-    } else if constexpr (C == kCUv0F) {
-        const uint8_t* d = in.template element<Index>(4, 8, p + At);
-        v.uv[0][0] = as_float(be32(d)), v.uv[0][1] = as_float(be32(d + 4));
-    } else {
-        constexpr unsigned slot = C == kCUv0S16 ? 0 : C == kCUv1S16 ? 1 : 2;
+    } else if constexpr (C == kCUvF) {
+        const uint8_t* d = in.template element<Index>(4 + slot, 8, p + At);
+        v.uv[slot][0] = as_float(be32(d)), v.uv[slot][1] = as_float(be32(d + 4));
+    } else if constexpr (C == kCUvS16) {
         const uint8_t* d = in.template element<Index>(4 + slot, 4, p + At);
         const float scale = in.f.tc_scale[slot];
         v.uv[slot][0] = float(int16_t(be16(d))) * scale;
         v.uv[slot][1] = float(int16_t(be16(d + 2))) * scale;
+    } else if constexpr (C == kCUvU16) {
+        const uint8_t* d = in.template element<Index>(4 + slot, 4, p + At);
+        const float scale = in.f.tc_scale[slot];
+        v.uv[slot][0] = float(be16(d)) * scale;
+        v.uv[slot][1] = float(be16(d + 2)) * scale;
+    } else {
+        static_assert(C == kCUvU8);
+        const uint8_t* d = in.template element<Index>(4 + slot, 2, p + At);
+        const float scale = in.f.dequant ? in.f.tc_scale[slot] : 1.0f;  // (times 1: the same float)
+        v.uv[slot][0] = float(d[0]) * scale;
+        v.uv[slot][1] = float(d[1]) * scale;
     }
 }
 // A vertex's steps, forced inline (as a lambda over the index sequence, MSVC called it for every vertex).
-template <class V, unsigned Index, Code... C, size_t... I>
+template <class V, Op... O, size_t... I>
 QILIN_RECORDER_INLINE void fused_vertex(const FusedIn& in, const uint8_t* p, V& v, std::index_sequence<I...>) {
-    static constexpr auto kAt = code_offsets<Index, C...>();
-    (fused_step<Index, C, kAt[I]>(in, p, v), ...);
+    static constexpr auto kAt = op_offsets<O...>();
+    (fused_step<O, kAt[I]>(in, p, v), ...);
 }
-template <class V, unsigned Index, Code... C>
+template <class V, Op... O>
 size_t decode_fused(const Registers& r, const Format& f, const Plan& pl, const uint8_t* data, uint32_t count, V* out) {
     constexpr bool kFull = std::is_same_v<V, Vertex>;
-    constexpr unsigned kSize = (code_bytes(C, Index) + ...);
-    constexpr bool kNormal = ((C == kCNrmF || C == kCNrmS8 || C == kCNrmS16) || ...), kColor = ((C == kCColRGBA8) || ...);
+    constexpr unsigned kSize = (op_bytes(O) + ...);
+    constexpr bool kNormal = ((op_code(O) == kCNrmF || op_code(O) == kCNrmS8 || op_code(O) == kCNrmS16) || ...);
+    constexpr bool kColor = ((op_code(O) == kCColRGBA8) || ...);
     uint32_t m0 = 0, m1 = 0;
     for (int k = 0; k < 4; ++k) m0 |= uint32_t(pl.mtx[k]) << (8 * k), m1 |= uint32_t(pl.mtx[4 + k]) << (8 * k);
     const uint32_t m2 = pl.mtx[8];
@@ -721,70 +756,102 @@ size_t decode_fused(const Registers& r, const Format& f, const Plan& pl, const u
         if constexpr (!kColor) std::memset(v.color0, 255, 4), std::memset(v.color1, 255, 4);
         std::memset(v.uv, 0, sizeof v.uv);
         v.matrices[0] = m0, v.matrices[1] = m1, v.matrices[2] = m2;
-        fused_vertex<V, Index, C...>(in, p, v, std::make_index_sequence<sizeof...(C)>{});
+        fused_vertex<V, O...>(in, p, v, std::make_index_sequence<sizeof...(O)>{});
     }
     if constexpr (kNormal) std::memcpy(g_last_normal, out[count - 1].normal, 12);
     return size_t(kSize) * count;
 }
 struct Fused {
-    unsigned index;  // the indices' bytes
-    Code codes[6];
+    Op ops[8];
     unsigned n;
     decltype(Plan::fused_small) small;
     decltype(Plan::fused_full) full;
 };
-template <unsigned Index, Code... C>
+template <Op... O>
 constexpr Fused fused() {
-    return {Index, {C...}, sizeof...(C), &decode_fused<SmallVertex, Index, C...>, &decode_fused<Vertex, Index, C...>};
+    static_assert(sizeof...(O) <= 8);
+    return {{O...}, sizeof...(O), &decode_fused<SmallVertex, O...>, &decode_fused<Vertex, O...>};
 }
 // The layouts, as counted in captured frames: Punch-Out!!'s fight (the first two are 98% of its vertices),
-// Wii Play's Shooting Range (the 8-bit ones: 91%).
+// Wii Play's Shooting Range (the 8-bit ones: 91%), and Wii Sports' Tennis, Golf and Bowling with
+// their menus (the rest: 90% of their vertices; without them nearly all took decode_columns, and
+// Bowling's recording, 9 ms a frame, was most of it).
 constexpr Fused kFused[] = {
-    fused<2, kCPosF3, kCNrmF, kCUv0S16, kCUv1S16, kCUv2S16>(),
-    fused<2, kCPosF3, kCNrmS8, kCUv0S16, kCUv1S16, kCUv2S16>(),
-    fused<2, kCPosMtx, kCPosF3, kCNrmF, kCUv0S16>(),
-    fused<2, kCPosF3, kCColRGBA8, kCUv0S16>(),
-    fused<2, kCPosF3, kCColRGBA8, kCUv0F>(),
-    fused<2, kCPosF3, kCNrmF, kCUv0S16>(),
-    fused<2, kCPosF3, kCNrmF>(),
-    fused<2, kCPosF3, kCUv0S16>(),
-    fused<1, kCPosMtx, kCPosF3, kCNrmF, kCUv0F>(),
-    fused<1, kCPosF3, kCNrmF, kCUv0F>(),
-    fused<1, kCPosF3, kCNrmF, kCColRGBA8, kCUv0F>(),
+    fused<op(kCPosF3, 2), op(kCNrmF, 2), op(kCUvS16, 2, 0), op(kCUvS16, 2, 1), op(kCUvS16, 2, 2)>(),
+    fused<op(kCPosF3, 2), op(kCNrmS8, 2), op(kCUvS16, 2, 0), op(kCUvS16, 2, 1), op(kCUvS16, 2, 2)>(),
+    fused<op(kCPosMtx, 0), op(kCPosF3, 2), op(kCNrmF, 2), op(kCUvS16, 2)>(),
+    fused<op(kCPosF3, 2), op(kCColRGBA8, 2), op(kCUvS16, 2)>(),
+    fused<op(kCPosF3, 2), op(kCColRGBA8, 2), op(kCUvF, 2)>(),
+    fused<op(kCPosF3, 2), op(kCNrmF, 2), op(kCUvS16, 2)>(),
+    fused<op(kCPosF3, 2), op(kCNrmF, 2)>(),
+    fused<op(kCPosF3, 2), op(kCUvS16, 2)>(),
+    fused<op(kCPosMtx, 0), op(kCPosF3, 1), op(kCNrmF, 1), op(kCUvF, 1)>(),
+    fused<op(kCPosF3, 1), op(kCNrmF, 1), op(kCUvF, 1)>(),
+    fused<op(kCPosF3, 1), op(kCNrmF, 1), op(kCColRGBA8, 1), op(kCUvF, 1)>(),
+    // Wii Sports, the most vertices first.
+    fused<op(kCPosF3, 2), op(kCNrmF, 1), op(kCColRGBA8, 1), op(kCUvU16, 1)>(),
+    fused<op(kCPosS16, 2), op(kCNrmS16, 2), op(kCUvU8, 1)>(),
+    fused<op(kCPosS16, 2), op(kCNrmS16, 2), op(kCUvU16, 2)>(),
+    fused<op(kCPosS16, 1), op(kCNrmS16, 1), op(kCUvS16, 1)>(),
+    fused<op(kCPosS16, 1), op(kCNrmS16, 1)>(),
+    fused<op(kCPosMtx, 0), op(kCTexMtx, 0, 1), op(kCTexMtx, 0, 2), op(kCPosS16, 2), op(kCNrmS16, 1), op(kCColRGBA8, 1), op(kCUvS16, 1)>(),
+    fused<op(kCPosS16, 1), op(kCNrmS16, 1), op(kCUvU8, 1)>(),
+    fused<op(kCPosF3, 2), op(kCNrmF, 2), op(kCColRGBA8, 1), op(kCUvF, 2)>(),
+    fused<op(kCPosF3, 2), op(kCNrmF, 1), op(kCColRGBA8, 1), op(kCUvF, 2)>(),
+    fused<op(kCPosF3, 2), op(kCNrmS16, 1), op(kCColRGBA8, 1), op(kCUvU16, 1)>(),
+    fused<op(kCPosS16, 2), op(kCNrmS16, 1), op(kCColRGBA8, 1), op(kCUvS16, 1)>(),
+    fused<op(kCPosMtx, 0), op(kCTexMtx, 0, 1), op(kCTexMtx, 0, 2), op(kCPosS16, 1), op(kCNrmS16, 1), op(kCColRGBA8, 1), op(kCUvS16, 1)>(),
+    fused<op(kCPosS16, 1), op(kCNrmS16, 1), op(kCColRGBA8, 1), op(kCUvU16, 1)>(),
+    fused<op(kCPosF3, 2), op(kCNrmS16, 1), op(kCColRGBA8, 1), op(kCUvU8, 1)>(),
+    fused<op(kCPosF3, 1), op(kCNrmF, 1), op(kCColRGBA8, 1), op(kCUvS16, 1)>(),
+    fused<op(kCPosF3, 2), op(kCNrmF, 1), op(kCColRGBA8, 1), op(kCUvF, 1)>(),
+    fused<op(kCPosF3, 2), op(kCNrmS16, 1), op(kCColRGBA8, 1), op(kCUvF, 1)>(),
+    fused<op(kCPosS16, 2), op(kCNrmS8, 2), op(kCUvU16, 2)>(),
+    fused<op(kCPosF3, 2), op(kCNrmS16, 1), op(kCColRGBA8, 1), op(kCUvS16, 1)>(),
+    fused<op(kCPosS16, 2), op(kCNrmS16, 1)>(),
+    fused<op(kCPosS16, 1), op(kCNrmS16, 1), op(kCUvS16, 2)>(),
+    fused<op(kCPosF3, 2), op(kCColRGBA8, 1), op(kCUvF, 2)>(),
+    fused<op(kCPosF3, 2), op(kCNrmS8, 1), op(kCColRGBA8, 1), op(kCUvS16, 1)>(),
+    fused<op(kCPosF3, 2), op(kCNrmF, 1), op(kCColRGBA8, 1), op(kCUvF, 2, 0), op(kCUvS16, 2, 1)>(),
+    fused<op(kCPosF3, 2), op(kCNrmF, 1), op(kCColRGBA8, 1), op(kCUvS16, 2, 0), op(kCUvS16, 2, 1)>(),
+    fused<op(kCPosF3, 1), op(kCNrmF, 1), op(kCColRGBA8, 1), op(kCUvS16, 1, 0), op(kCUvS16, 1, 1)>(),
+    fused<op(kCPosF3, 2), op(kCNrmF, 2), op(kCColRGBA8, 1), op(kCUvS16, 2)>(),
+    fused<op(kCPosF3, 1), op(kCColRGBA8, 1), op(kCUvF, 1)>(),
 };
 void choose_fused(Plan& pl) {
-    if (!pl.usable || pl.count > 6) return;
-    Code codes[6];
-    unsigned how = 0;  // every index of one size
+    if (!pl.usable || pl.count > 8) return;
+    Op ops[8];
     for (unsigned i = 0; i < pl.count; ++i) {
         const Step& st = pl.steps[i];
-        if (st.kind != Step::kPosMtx && st.kind != Step::kTexMtx) {
-            if (how && st.how != how) return;
-            how = st.how;
-        }
-        const bool indexed = st.how >= 2;  // (by an index of either size)
+        const unsigned index = st.how == 2 ? 1 : st.how == 3 ? 2 : 0;  // the index's bytes (0: inline)
         switch (st.kind) {
-            case Step::kPosMtx: codes[i] = kCPosMtx; break;
-            case Step::kTexMtx: return;
-            case Step::kPos: if (!indexed || st.fmt != 4 || st.n != 3) return; codes[i] = kCPosF3; break;
+            case Step::kPosMtx: ops[i] = op(kCPosMtx, 0); continue;
+            case Step::kTexMtx: ops[i] = op(kCTexMtx, 0, st.slot); continue;
+            default: break;
+        }
+        if (!index) return;  // (inline attributes: decode_columns)
+        switch (st.kind) {
+            case Step::kPos:
+                if (st.n != 3 || (st.fmt != 3 && st.fmt != 4)) return;
+                ops[i] = op(st.fmt == 4 ? kCPosF3 : kCPosS16, index);
+                break;
             case Step::kNormal:
-                if (!indexed || st.n != 1 || (st.fmt != 1 && st.fmt != 3 && st.fmt != 4)) return;
-                codes[i] = st.fmt == 1 ? kCNrmS8 : st.fmt == 3 ? kCNrmS16 : kCNrmF;
+                if (st.n != 1 || (st.fmt != 1 && st.fmt != 3 && st.fmt != 4)) return;
+                ops[i] = op(st.fmt == 1 ? kCNrmS8 : st.fmt == 3 ? kCNrmS16 : kCNrmF, index);
                 break;
             case Step::kColor:
-                if (!indexed || st.fmt != 5 || st.slot != 0) return;
-                codes[i] = kCColRGBA8;
+                if (st.fmt != 5 || st.slot != 0) return;
+                ops[i] = op(kCColRGBA8, index);
                 break;
             case Step::kUv:
-                if (!indexed || st.n != 2 || st.slot > 2) return;
-                if (st.fmt == 4 && st.slot == 0) codes[i] = kCUv0F;
-                else if (st.fmt == 3) codes[i] = st.slot == 0 ? kCUv0S16 : st.slot == 1 ? kCUv1S16 : kCUv2S16;
-                else return;
+                if (st.n != 2 || st.slot > 2 || st.fmt == 1) return;
+                ops[i] = op(st.fmt == 4 ? kCUvF : st.fmt == 3 ? kCUvS16 : st.fmt == 2 ? kCUvU16 : kCUvU8, index, st.slot);
                 break;
+            default: return;
         }
     }
     for (const Fused& k : kFused)
-        if (k.index + 1 == how && k.n == pl.count && std::equal(codes, codes + pl.count, k.codes)) {
+        if (k.n == pl.count && std::equal(ops, ops + pl.count, k.ops)) {
             pl.fused_small = k.small, pl.fused_full = k.full;
             return;
         }
@@ -1210,13 +1277,19 @@ static std::unique_ptr<Frame> spare_frame() {
     return f;
 }
 
-std::unique_ptr<Frame> next_frame(unsigned timeout_ms) {
+std::unique_ptr<Frame> next_frame(unsigned timeout_ms, bool (*stop)()) {
     std::unique_lock l(g_queue_lock);
-    if (!g_queue_cv.wait_for(l, std::chrono::milliseconds(timeout_ms), [] { return !g_queue.empty(); })) return nullptr;
+    g_queue_cv.wait_for(l, std::chrono::milliseconds(timeout_ms), [stop] { return !g_queue.empty() || (stop && stop()); });
+    if (g_queue.empty()) return nullptr;
     auto f = std::move(g_queue.front());
     g_queue.pop_front();
     g_queue_cv.notify_all();
     return f;
+}
+
+void wake_frame_waiter() {
+    { std::lock_guard l(g_queue_lock); }  // (a waiter is either before its look at `stop` or waiting: not between)
+    g_queue_cv.notify_all();
 }
 
 void state_changed() { g_dirty = true, g_parts = kPartAll; }

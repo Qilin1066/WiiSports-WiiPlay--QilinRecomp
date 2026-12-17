@@ -20,7 +20,9 @@
 
 #include "cfg.hpp"
 #include "decoder.hpp"
+#include "compressed_disc_test.hpp"
 #include "dol.hpp"
+#include "extract.hpp"
 #include "identify.hpp"
 #include "lift.hpp"
 #include "idle.hpp"
@@ -649,7 +651,11 @@ void test_dol() {
         const KnownBuild* b = known_build(sha);
         CHECK(b && b->disc_id == id && b->revision == 1 && b->title == title);
     }
-    CHECK(known_builds().size() == 3);
+    CHECK(known_builds().size() == 4);
+    {
+        const KnownBuild* eur = known_build("8c07719eda7765dafbd04c0a289b46e01eb89ca1abf0b7b88ee611ebfc9fc15b");
+        CHECK(eur && eur->disc_id == "RSPP01" && eur->revision == 1 && eur->title == "Wii Sports (Europe, Australia)");
+    }
     CHECK(known_build("6ae3388ff644758f030bb28de28f898885dc7c2da76bff082faae9eb60e66137") == nullptr);
     bool threw = false;
     try {
@@ -748,6 +754,7 @@ struct FakeDisc {
 
 void test_identify() {
     const std::string sha = sha256_hex(SyntheticDol().bytes);
+    const std::string hashes = sha + " (SHA-1 " + sha1_hex(SyntheticDol().bytes) + ")";  // as an unknown main.dol is named
     const std::string zeros(64, '0');
     const KnownBuild ours[] = {{sha, "R7PP01", 1, "Fixture!! (Europe, Australia)"}};
     const KnownBuild other[] = {{zeros, "R7PP01", 1, "Fixture!! (Europe, Australia)"}, {sha, "R7PE01", 0, "Fixture!! (USA)"}};
@@ -774,21 +781,35 @@ void test_identify() {
         CHECK(!j.ok && j.code == 2 && j.message.find("sys/boot.bin") != std::string::npos);
     }
 
-    // Another build this port knows.
+    // Another supported build of the same game (another region's): taken by a download for either.
     FakeDisc american("usa");
     american.header("sys/boot.bin", "R7PE01", 0, "Fixture");
     american.header("disc/header.bin", "R7PE01", 0, "Fixture");
     const Identity usa = identify(american.dir, "Fixture!! (Europe, Australia)", other);
-    CHECK(!usa.ok && usa.code == 3 && usa.title == "Fixture!! (USA)" && usa.id == "R7PE01");
-    CHECK(usa.message == "This is Fixture!! (USA), disc R7PE01 revision 0." + for_text);
+    CHECK(usa.ok && usa.code == 0 && usa.checked && usa.title == "Fixture!! (USA)" && usa.id == "R7PE01" && usa.plan == "R7PE01");
+    CHECK(usa.message == "This is Fixture!! (USA), disc R7PE01 revision 0: the right disc.");
+    {
+        // Another game's build this port knows (one download of several games): not this one's.
+        const KnownBuild games[] = {{zeros, "R7PP01", 1, "Fixture!! (Europe, Australia)"}, {sha, "R8QE01", 0, "Other Fixture (USA)"}};
+        FakeDisc d("another-game");
+        d.header("sys/boot.bin", "R8QE01", 0, "Other");
+        d.header("disc/header.bin", "R8QE01", 0, "Other");
+        const Identity i = identify(d.dir, "Fixture!! (Europe, Australia)", games);
+        CHECK(!i.ok && i.code == 3 && i.title == "Other Fixture (USA)" && i.message == "This is Other Fixture (USA), disc R8QE01 revision 0." + for_text);
+        CHECK(identify(d.dir, "Other Fixture (USA)", games).code == 0);
+    }
 
     // Unknown main.dols: named by what the disc's headers say.
     {
         FakeDisc d("revision");
         d.header("disc/header.bin", "R7PP01", 0, "Fixture");
         const Identity i = identify(d.dir, "", none);
-        CHECK(!i.ok && i.code == 3 && i.title == "Fixture" && i.id == "R7PP01" && i.version == "0");
-        CHECK(i.message == "This is Fixture!! (Europe, Australia), disc R7PP01 revision 0. This download is for revision 1 of that disc.");
+        CHECK(!i.ok && i.code == 3 && i.title == "Fixture!! (Europe, Australia)" && i.id == "R7PP01" && i.version == "0" && i.plan == "R7PP01_00" &&
+              !i.checked);
+        CHECK(i.message == "This is Fixture!! (Europe, Australia), disc R7PP01 revision 0, main.dol SHA-256 " + hashes +
+                               ": a build this project has never checked (this project supports Fixture!! (Europe, Australia), disc R7PP01 "
+                               "revision 1). The SDK it needs can't be looked for in it: this project has no shapes for that game. Please "
+                               "report it with its SHA-256.");
         std::filesystem::remove(d.dir / "disc" / "header.bin");  // no revision known
         const Identity j = identify(d.dir, "", none);
         CHECK(j.code == 3 && j.version.empty() && j.message.starts_with("This is disc R7PP01, but its main.dol isn't revision 1's (SHA-256 " + sha));
@@ -802,11 +823,57 @@ void test_identify() {
         d.header("sys/boot.bin", "R7PE01", 0, "Fixture");
         d.header("disc/header.bin", "R7PE01", 0, "Fixture");
         const Identity i = identify(d.dir, "", none);
-        CHECK(i.code == 3 && i.id == "R7PE01" && i.message == "This is Fixture!! for North America (R7PE01)." + for_text);
+        CHECK(i.code == 3 && i.id == "R7PE01" && i.title == "Fixture!! (North America)" && i.version == "0" && i.plan == "R7PE01_00" &&
+              i.message.starts_with("This is Fixture!! (North America), disc R7PE01 revision 0, main.dol SHA-256 " + hashes + ": a build this "
+                                    "project has never checked"));
         d.header("sys/boot.bin", "R7PZ01", 0, "Fixture");
-        CHECK(identify(d.dir, "", none).message == "This is Fixture!! for Europe (R7PZ01)." + for_text);
+        CHECK(identify(d.dir, "", none).title == "Fixture!! (Europe)");
         d.header("sys/boot.bin", "R7PQ01", 0, "Fixture");
-        CHECK(identify(d.dir, "", none).message == "This is Fixture!! for another region (R7PQ01)." + for_text);
+        CHECK(identify(d.dir, "", none).title == "Fixture!! (another region)");
+        d.header("sys/boot.bin", "R7PE01", 0, "Fixture");
+
+        // Another region with its SDK found (the matcher knows the game) and a plan of its own: accepted, unchecked.
+        const sdk::Build table[] = {{0, "R7PP01", 1, zeros, "", true, "a fixture table"}};
+        const sdk::Fingerprints known{table, {}, {}, {}, {}};
+        const std::string_view plans[] = {"R7PP01", "R7PE01_00"};
+        const Identity planned = identify(d.dir, "", none, known, plans);
+        CHECK(planned.ok && planned.code == 0 && !planned.checked && planned.plan == "R7PE01_00" && planned.id == "R7PE01" &&
+              planned.message.contains("Every SDK function and variable the game needs was found in its main.dol by its shape.") &&
+              planned.message.ends_with("It has a library plan of its own (data/R7PE01_00/plan.tsv): it is recompiled unchecked, with "
+                                        "Fixture!!'s description at its own addresses; what is known only of Fixture!! (Europe, Australia), "
+                                        "disc R7PP01 revision 1 stays off."));
+        const Identity unplanned = identify(d.dir, "", none, known, std::span<const std::string_view>(plans, 1));
+        CHECK(unplanned.code == 3 && unplanned.plan == "R7PE01_00" &&
+              unplanned.message.ends_with("It can't be built yet: it needs a library plan of its own (data/R7PE01_00/plan.tsv, made from "
+                                          "this main.dol with tools/analysis/identify_libraries.py --plan-out). Please report it with its "
+                                          "SHA-256."));
+        // The SDK not found: refused, with what is missing, whatever the plan.
+        const sdk::Row rows[] = {{"OSInit", false}};
+        const sdk::Pin pins[] = {{0, "OSInit", 0x80003100}};
+        const sdk::Fingerprints lacking{table, rows, pins, {}, {}};
+        const Identity missing = identify(d.dir, "", none, lacking, plans);
+        CHECK(missing.code == 3 && missing.message.contains("1 of the 1 SDK functions and variables the game needs weren't found in its "
+                                                            "main.dol by their shape (OSInit)"));
+        // With the plan but not the whole disc: exit 2.
+        std::filesystem::remove_all(d.dir / "files");
+        const Identity partial = identify(d.dir, "", none, known, plans);
+        CHECK(partial.code == 2 && partial.message.contains("this folder doesn't hold the rest of the disc"));
+    }
+    {
+        // A build described from a decompilation's map, by its main.dol's SHA-1: named, built once it has a plan.
+        const std::string sha1 = sha1_hex(SyntheticDol().bytes);
+        const sdk::Build map[] = {{0, "R7PP01", 0, "", sha1, false, "a fixture map"}};
+        const sdk::Fingerprints described{map, {}, {}, {}, {}};
+        const Identity i = identify(disc.dir, "", none, described, {});
+        CHECK(i.code == 3 && i.id == "R7PP01" && i.version == "0" && i.plan == "R7PP01_00" &&
+              i.message.starts_with("This is Fixture!! (Europe, Australia), disc R7PP01 revision 0, main.dol SHA-256 " + hashes +
+                                    ": described from a decompilation (a fixture map), never played here (this project supports Fixture!! "
+                                    "(Europe, Australia), disc R7PP01 revision 1).") &&
+              i.message.contains("data/R7PP01_00/plan.tsv"));
+        const std::string_view plans[] = {"R7PP01_00"};
+        const Identity j = identify(disc.dir, "", none, described, plans);
+        CHECK(j.ok && j.code == 0 && !j.checked && j.plan == "R7PP01_00" && j.version == "0");
+        CHECK(to_json(j).contains("\"checked\": false, \"plan\": \"R7PP01_00\""));
     }
     {
         FakeDisc d("game");
@@ -816,7 +883,8 @@ void test_identify() {
         std::filesystem::remove(d.dir / "sys" / "boot.bin");
         std::filesystem::remove(d.dir / "disc" / "header.bin");
         const Identity j = identify(d.dir, "", none);
-        CHECK(j.code == 3 && j.title.empty() && j.message == "This folder's main.dol isn't a version this download knows (SHA-256 " + sha + ")." + for_text);
+        CHECK(j.code == 3 && j.title.empty() && j.message == "This folder's main.dol isn't a version this download knows (SHA-256 " + sha + ", SHA-1 " +
+                                                           sha1_hex(SyntheticDol().bytes) + ")." + for_text);
     }
 
     // Unreadable, or not the folder: exit 2, saying what to choose.
@@ -826,7 +894,104 @@ void test_identify() {
     const Identity dol_alone = identify(disc.dir / "sys" / "main.dol", "", ours);
     CHECK(dol_alone.code == 2 && dol_alone.message.starts_with("This is main.dol on its own"));
     disc.write("game.WBFS", {1, 2, 3});
-    CHECK(identify(disc.dir / "game.WBFS", "", ours).message.starts_with("This is a disc image"));
+    CHECK(identify(disc.dir / "game.WBFS", "", ours).code == 2);
+    CHECK(identify(disc.dir / "game.WBFS", "", ours).message.starts_with("This file isn't a Wii or GameCube disc image"));
+
+    // A disc image: its plain disc header, in each format that keeps one (no decryption).
+    {
+        const auto header = [](std::string_view id, uint8_t revision) {
+            std::vector<uint8_t> h(0x60, 0);
+            std::copy(id.begin(), id.end(), h.begin());
+            h[7] = revision;
+            const std::string_view name = "FIXTURE";
+            std::copy(name.begin(), name.end(), h.begin() + 0x20);
+            h[0x18] = 0x5D, h[0x19] = 0x1C, h[0x1A] = 0x9E, h[0x1B] = 0xA3;  // a Wii disc
+            return h;
+        };
+        const auto image = [&](std::string_view format, std::string_view id, uint8_t revision) {
+            const std::vector<uint8_t> h = header(id, revision);
+            std::vector<uint8_t> out;
+            if (format == "iso") out = h;
+            if (format == "wbfs") {
+                out.assign(0x200, 0);
+                out[0] = 'W', out[1] = 'B', out[2] = 'F', out[3] = 'S', out[8] = 9;  // 512-byte sectors
+                out.insert(out.end(), h.begin(), h.end());
+            }
+            if (format == "rvz" || format == "wia") {
+                out.assign(0x58, 0);
+                const char* magic = format == "rvz" ? "RVZ" : "WIA";
+                std::copy(magic, magic + 3, out.begin());
+                out[3] = 1;
+                out.insert(out.end(), h.begin(), h.end());
+            }
+            if (format == "ciso") {
+                out.assign(0x8000, 0);
+                out[0] = 'C', out[1] = 'I', out[2] = 'S', out[3] = 'O', out[6] = 0x20, out[8] = 1;  // 2 MiB blocks, the first stored
+                out.insert(out.end(), h.begin(), h.end());
+            }
+            if (format == "gcz") {
+                std::vector<uint8_t> disc = h;
+                disc.resize(0x48000, 0);  // past the partition table (none)
+                out = compressed::testing::write_gcz(disc, 0x4000);
+            }
+            out.resize(out.size() + 0x100, 0);
+            return out;
+        };
+        for (const std::string_view format : {"iso", "wbfs", "rvz", "wia", "ciso", "gcz"}) {
+            const std::string name = std::format("game.{}", format);
+            std::string upper(format);
+            for (char& c : upper) c = static_cast<char>(c - 'a' + 'A');
+            disc.write(name, image(format, "R7PP01", 1));
+            const Identity i = identify(disc.dir / name, "", ours);
+            const std::string article = upper == "ISO" || upper == "RVZ" ? "an " : "a ";
+            const std::string how = upper == "RVZ" || upper == "WIA" ? "It is read directly"
+                                                                     : "Dolphin's disc tool unpacks it (fetched automatically)";
+            CHECK(i.ok && i.code == 0 && i.id == "R7PP01" && i.version == "1" &&
+                  i.message == "This is Fixture!! (Europe, Australia), disc R7PP01 revision 1, " + article + upper +
+                                   " image: the right disc. " + how + ", and its main.dol is checked then.");
+        }
+        // The same game in another revision or region: not refused before it is unpacked (its folder is checked then).
+        disc.write("game.wbfs", image("wbfs", "R7PP01", 0));
+        const Identity revision = identify(disc.dir / "game.wbfs", "", ours);
+        CHECK(revision.ok && revision.code == 0 && revision.version == "0" && !revision.checked && revision.plan == "R7PP01_00" &&
+              revision.message ==
+                  "This is Fixture!! (Europe, Australia), disc R7PP01 revision 0, a WBFS image: a build this project has never checked (this "
+                  "project supports Fixture!! (Europe, Australia), disc R7PP01 revision 1). Dolphin's disc tool unpacks it (fetched "
+                  "automatically), then its main.dol is checked: whether the SDK the game needs is found in it, and whether there is a "
+                  "library plan for it. There is no plan for it yet (data/R7PP01_00/plan.tsv), so it can't be built yet, but unpacking it "
+                  "names its main.dol's SHA-256: please report it.");
+        disc.write("game.rvz", image("rvz", "R7PE01", 0));
+        const Identity region = identify(disc.dir / "game.rvz", "", ours);
+        CHECK(region.code == 0 && region.id == "R7PE01" && region.title == "Fixture!! (North America)" &&
+              region.message.starts_with("This is Fixture!! (North America), disc R7PE01 revision 0, an RVZ image: a build this project "
+                                         "has never checked") &&
+              region.message.contains("It is read directly, then its main.dol is checked"));
+        const sdk::Build map[] = {{0, "R7PE01", 0, "", "", false, "a fixture map"}};
+        const std::string_view plans[] = {"R7PE01_00"};
+        const Identity mapped = identify(disc.dir / "game.rvz", "", ours, sdk::Fingerprints{map, {}, {}, {}, {}}, plans);
+        CHECK(mapped.code == 0 && mapped.message.contains(": a build described from a decompilation (a fixture map), never played here") &&
+              mapped.message.ends_with("This download has its plan (data/R7PE01_00/plan.tsv)."));
+        disc.write("game.iso", image("iso", "RSPP01", 1));
+        const Identity game = identify(disc.dir / "game.iso", "", ours);
+        CHECK(game.code == 3 && game.title == "FIXTURE" && game.message == "This is FIXTURE (RSPP01), revision 1, an ISO image: another game." + for_text);
+        // Another supported build of the same game (another region's): the right disc for either.
+        disc.write("game.iso", image("iso", "R7PE01", 0));
+        const Identity usa_image = identify(disc.dir / "game.iso", "Fixture!! (Europe, Australia)", other);
+        CHECK(usa_image.code == 0 && usa_image.checked && usa_image.title == "Fixture!! (USA)" && usa_image.plan == "R7PE01" &&
+              usa_image.message.starts_with("This is Fixture!! (USA), disc R7PE01 revision 0, an ISO image: the right disc."));
+        CHECK(identify(disc.dir / "game.iso", "Fixture!! (USA)", other).code == 0);
+        // Another game's build this port knows (one game of several, wanted by --build): refused.
+        const KnownBuild games[] = {{zeros, "R7PP01", 1, "Fixture!! (Europe, Australia)"}, {sha, "R8QE01", 0, "Other Fixture (USA)"}};
+        disc.write("game.iso", image("iso", "R8QE01", 0));
+        const Identity other_game = identify(disc.dir / "game.iso", "Fixture!! (Europe, Australia)", games);
+        CHECK(other_game.code == 3 && other_game.title == "Other Fixture (USA)" &&
+              other_game.message == "This is Other Fixture (USA), disc R8QE01 revision 0, an ISO image." + for_text);
+        std::vector<uint8_t> broken_gcz(0x100, 0);
+        broken_gcz[0] = 0x01, broken_gcz[1] = 0xC0, broken_gcz[2] = 0x0B, broken_gcz[3] = 0xB1;
+        disc.write("game.gcz", broken_gcz);
+        const Identity gcz = identify(disc.dir / "game.gcz", "", ours);
+        CHECK(gcz.code == 2 && gcz.message.starts_with("This is a GCZ image whose disc header can't be read"));
+    }
     const Identity sys = identify(disc.dir / "sys", "", ours);
     CHECK(sys.code == 2 && sys.message.starts_with("This is the disc's sys folder"));
     {
@@ -857,7 +1022,7 @@ void test_identify() {
     Identity quoted = right;
     quoted.message = "a \"quote\"\\ and\na line\x01";
     CHECK(to_json(quoted) == "{\"ok\": true, \"title\": \"Fixture!! (Europe, Australia)\", \"id\": \"R7PP01\", \"version\": \"1\", "
-                             "\"message\": \"a \\\"quote\\\"\\\\ and\\na line\\u0001\"}\n");
+                             "\"checked\": true, \"plan\": \"R7PP01\", \"message\": \"a \\\"quote\\\"\\\\ and\\na line\\u0001\"}\n");
     CHECK(to_json(Identity{}).starts_with("{\"ok\": false, "));
 }
 
@@ -948,6 +1113,16 @@ void test_command_line(const std::filesystem::path& qilin_exe) {
     CHECK(json.find("\"version\": \"1\"") != std::string::npos);
     CHECK(json.find("If your disc is revision 1, extract it again.") != std::string::npos);
     if (failures) std::println(stderr, "  qilin identify said: {}", json);
+    // Another region of the same game: named with its SHA-256, its SDK looked for with the real shapes (the fixture has none of
+    // it), and refused, with the plan it would need.
+    disc.header("sys/boot.bin", "RHAP01", 0, "Fixture");
+    disc.header("disc/header.bin", "RHAP01", 0, "Fixture");
+    CHECK(run_program(qilin_exe, {"identify", disc.dir, "--json", "--build", "Wii Play (USA)"}, out) == 3);
+    const std::string region_json = file_text(out);
+    CHECK(region_json.contains("\"id\": \"RHAP01\"") && region_json.contains("\"checked\": false, \"plan\": \"RHAP01_00\"") &&
+          region_json.contains("main.dol SHA-256 " + sha256_hex(SyntheticDol().bytes)) &&
+          region_json.contains("weren't found in its main.dol by their shape"));
+    if (failures) std::println(stderr, "  qilin identify said: {}", region_json);
     // A name that isn't there is told apart (so the case above did find the folder).
     CHECK(run_program(qilin_exe, {"identify", disc.dir / u8"\u4fdd", "--json"}, out) == 2);
 
@@ -956,10 +1131,15 @@ void test_command_line(const std::filesystem::path& qilin_exe) {
     CHECK(run_program(qilin_exe, {"info", disc.dir / "sys" / "main.dol", "--json", info}, disc.dir / "info.txt") == 0);
     CHECK(file_text(info).find(sha256_hex(SyntheticDol().bytes)) != std::string::npos);
 
-    // lift's output folder.
+    // lift's output folder. (A main.dol with no disc header beside it: the fixture's is Wii Play's, whose
+    // SDK the made-up program hasn't, and lift would stop naming it, as the next case checks.)
     const fs::path gen = disc.dir / u8"gen \u4fdd\u5b58 \u00e9";
-    CHECK(run_program(qilin_exe, {"lift", disc.dir / "sys" / "main.dol", "-o", gen}, disc.dir / "lift.txt") == 0);
-    CHECK(fs::exists(gen / "functions.hpp") && fs::exists(gen / "table.cpp"));
+    fs::create_directories(disc.dir / u8"loose \u4fdd");
+    fs::copy_file(disc.dir / "sys" / "main.dol", disc.dir / u8"loose \u4fdd" / "main.dol");
+    CHECK(run_program(qilin_exe, {"lift", disc.dir / u8"loose \u4fdd" / "main.dol", "-o", gen}, disc.dir / "lift.txt") == 0);
+    CHECK(fs::exists(gen / "functions.hpp") && fs::exists(gen / "table.cpp") && fs::exists(gen / "build_record.cpp"));
+    CHECK(run_program(qilin_exe, {"lift", disc.dir / "sys" / "main.dol", "-o", disc.dir / "gen2"}, disc.dir / "lift2.txt") == 1);
+    CHECK(!fs::exists(disc.dir / "gen2" / "build_record.cpp"));  // (it stops before writing anything)
 }
 
 // ---------------------------------------------------------------- decoder
@@ -2295,6 +2475,86 @@ void test_int_to_float() {
     CHECK(words({kStwLo, 0x7C0B1FECu, kStwHi, kLfd, kFsub, kBlr}) == kLowRead);              // dcbz r11,r3
 }
 
+// ---------------------------------------------------------------- compressed images, `qilin extract`
+
+std::vector<uint8_t> slurp(const std::filesystem::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+}
+
+void test_extract() {
+    namespace fs = std::filesystem;
+    namespace t = compressed::testing;
+    failures += t::run_compressed_disc_tests();
+    const fs::path root = fs::temp_directory_path() / std::format("qilin-extract-{}", std::random_device{}());
+    fs::create_directories(root);
+    const auto write = [&](const std::string& name, const std::vector<uint8_t>& bytes) {
+        std::ofstream(root / name, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+        return root / name;
+    };
+    std::vector<t::WiiFile> files;
+    const t::Source wii = t::wii_sample(&files);
+    const auto part = [&](uint64_t at, uint64_t n) { return std::vector<uint8_t>(wii.data.begin() + std::ptrdiff_t(at), wii.data.begin() + std::ptrdiff_t(at + n)); };
+    const auto disc = [&](uint64_t at, uint64_t n) { return std::vector<uint8_t>(wii.iso.begin() + std::ptrdiff_t(at), wii.iso.begin() + std::ptrdiff_t(at + n)); };
+    const uint64_t p = wii.partition;
+    for (const t::Spec& spec : {t::Spec{true, t::kZstd, 0x8000}, t::Spec{false, t::kLzma2, 0x200000}}) {
+        const fs::path image = write(spec.rvz ? "game.rvz" : "game.wia", t::write_wia(wii, spec));
+        const fs::path out = root / (spec.rvz ? "rvz" : "wia");
+        const Extracted e = extract_image(image, out);
+        CHECK(e.code == 0);
+        if (e.code != 0) {
+            std::println(stderr, "extract: {}", e.message);
+            continue;
+        }
+        CHECK(e.message.starts_with(std::format("Extracted game.{} ({}, disc RQLE01 revision 1): 4 files", spec.rvz ? "rvz" : "wia",
+                                                spec.rvz ? "RVZ" : "WIA")));
+        CHECK(slurp(out / "sys/boot.bin") == part(0, 0x440));
+        CHECK(slurp(out / "sys/bi2.bin") == part(0x440, 0x2000));
+        CHECK(slurp(out / "sys/apploader.img") == part(0x2440, 0x230));
+        CHECK(slurp(out / "sys/main.dol") == part(0x4000, 0x500));
+        const uint32_t fst_size = uint32_t{wii.data[0x428]} << 24 | uint32_t{wii.data[0x429]} << 16 | uint32_t{wii.data[0x42A]} << 8 | wii.data[0x42B];
+        CHECK(slurp(out / "sys/fst.bin") == part(0x6000, uint64_t{fst_size} << 2));
+        for (const t::WiiFile& f : files) CHECK(slurp(out / "files" / f.path) == part(f.offset, f.size));
+        CHECK(fs::is_directory(out / "files" / "data"));
+        CHECK(slurp(out / "disc/header.bin") == disc(0, 0x100));
+        CHECK(slurp(out / "disc/region.bin") == disc(0x4E000, 0x20));
+        CHECK(slurp(out / "ticket.bin") == disc(p, 0x2A4));
+        CHECK(slurp(out / "tmd.bin") == disc(p + 0x2C0, 0x208));
+        CHECK(slurp(out / "cert.bin") == disc(p + 0x500, 0x400));
+        CHECK(slurp(out / "h3.bin") == disc(p + 0x8000, 0x18000));
+        CHECK(!fs::exists(root / ("." + out.filename().string() + ".partial")));
+        // identify reads the folder: the disc's ID and revision (its main.dol is no build this port knows).
+        const Identity id = identify(out, "");
+        CHECK(id.code == 3 && id.id == "RQLE01" && id.version == "1");
+    }
+    // Into a folder that isn't empty: refused.
+    const Extracted again = extract_image(root / "game.rvz", root / "rvz");
+    CHECK(again.code == 2 && again.message.find("isn't empty") != std::string::npos);
+    // An empty folder is fine.
+    fs::create_directories(root / "empty");
+    CHECK(extract_image(root / "game.rvz", root / "empty").code == 0 && fs::is_regular_file(root / "empty" / "sys" / "main.dol"));
+    // Encrypted Wii images: exit 4, Dolphin's disc tool unpacks them.
+    std::vector<uint8_t> wbfs(0x400, 0);
+    std::memcpy(wbfs.data(), "WBFS", 4);
+    for (const fs::path& image : {write("game.iso", wii.iso), write("game.gcz", t::write_gcz(wii.iso, 0x8000)), write("game.wbfs", wbfs)}) {
+        const Extracted e = extract_image(image, root / "encrypted");
+        CHECK(e.code == 4 && e.message.find("Dolphin's disc tool unpacks it") != std::string::npos);
+        CHECK(!fs::exists(root / "encrypted"));
+    }
+    // Damaged: exit 2, and no folder (a chunk late in the image, past the system files).
+    std::vector<uint8_t> damaged = t::write_wia(wii, {true, t::kZstd, 0x8000});
+    std::vector<size_t> frames;
+    for (size_t i = 0; i + 4 <= damaged.size(); ++i)
+        if (damaged[i] == 0x28 && damaged[i + 1] == 0xB5 && damaged[i + 2] == 0x2F && damaged[i + 3] == 0xFD) frames.push_back(i);
+    CHECK(frames.size() > 6);
+    if (frames.size() > 6) damaged[frames[frames.size() - 6]] ^= 0xFF;  // data/big.bin's (the last two frames are the tables)
+    const Extracted bad = extract_image(write("damaged.rvz", damaged), root / "damaged");
+    CHECK(bad.code == 2 && !fs::exists(root / "damaged") && !fs::exists(root / ".damaged.partial"));
+    CHECK(extract_image(root / "missing.rvz", root / "missing").code == 2);
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
 int main(int argc, char** argv) {
     // qilin_tests --qilin <qilin>: only the real qilin's command line (a test of its own in CTest).
     const qilin::CommandLine command_line(argc, argv);
@@ -2314,6 +2574,7 @@ int main(int argc, char** argv) {
     test_native_memory_model();
     test_dol();
     test_identify();
+    test_extract();
     test_decoder();
     test_cfg();
     test_cfg_ori_table_address();

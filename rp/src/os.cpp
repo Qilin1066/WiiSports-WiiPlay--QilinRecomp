@@ -480,7 +480,11 @@ const auto g_boot = std::chrono::steady_clock::now();
 const uint64_t g_epoch = [] {
     if (replay()) return static_cast<uint64_t>(days_from_civil(2026, 1, 1) - days_from_civil(2000, 1, 1)) * 86400 * kTimerHz;
     const std::time_t now = std::time(nullptr);
-    const std::tm local = *std::localtime(&now);  // before any other thread
+    // (Null for a time it can't convert: a clock that failed (time_t -1, which MSVC's localtime
+    // refuses) or one set far outside its range. The console's clock starts at 2000 then.)
+    const std::tm* const converted = now == std::time_t(-1) ? nullptr : std::localtime(&now);  // before any other thread
+    if (!converted) return uint64_t{0};
+    const std::tm local = *converted;
     const int64_t days = days_from_civil(local.tm_year + 1900, unsigned(local.tm_mon + 1), unsigned(local.tm_mday)) -
                          days_from_civil(2000, 1, 1);
     const int64_t seconds = days * 86400 + local.tm_hour * 3600 + local.tm_min * 60 + std::min(local.tm_sec, 59);

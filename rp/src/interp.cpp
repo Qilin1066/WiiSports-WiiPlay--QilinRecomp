@@ -593,10 +593,13 @@ void Blender::states(const gx::Frame& cur, float phase, gx::State* out) {
 namespace {
 std::atomic<uint8_t> g_rate{uint8_t(FrameRate::original)};
 std::atomic<double> g_display_hz{0.0};
-constexpr double kTickNs = 1e9 / 60.0;  // the game's tick: the retrace's 60 a second (NTSC, vi.cpp)
+// The game's tick: a retrace, 60 a second (50 on a European console set to 50 Hz: set_tick_rate).
+std::atomic<double> g_tick_hz{60.0};
+double tick_ns() { return 1e9 / g_tick_hz.load(std::memory_order_relaxed); }
 }  // namespace
 
 bool supported() { return mtxtag::installed(); }
+void set_tick_rate(double hz) { g_tick_hz.store(hz > 0 ? hz : 60.0, std::memory_order_relaxed); }
 void set_frame_rate(FrameRate rate, double display_hz) {
     g_rate.store(uint8_t(rate), std::memory_order_relaxed);
     g_display_hz.store(display_hz, std::memory_order_relaxed);
@@ -607,10 +610,10 @@ bool between_frames() {
 }
 bool unlimited() { return supported() && FrameRate(g_rate.load(std::memory_order_relaxed)) == FrameRate::unlimited; }
 double phase(uint64_t arrived_ns, uint64_t now_ns) {
-    double p = now_ns > arrived_ns ? double(now_ns - arrived_ns) / kTickNs : 0.0;
+    double p = now_ns > arrived_ns ? double(now_ns - arrived_ns) / tick_ns() : 0.0;
     if (FrameRate(g_rate.load(std::memory_order_relaxed)) == FrameRate::display) {
         // A display at n times the game's rate (within half a percent): n even steps.
-        const double per_tick = g_display_hz.load(std::memory_order_relaxed) * kTickNs / 1e9, n = std::round(per_tick);
+        const double per_tick = g_display_hz.load(std::memory_order_relaxed) * tick_ns() / 1e9, n = std::round(per_tick);
         if (n >= 1 && std::fabs(per_tick - n) < 0.005 * n) p = std::ceil(p * n - 0.5) / n;
     }
     return std::clamp(p, 1.0 / 64.0, 1.0);

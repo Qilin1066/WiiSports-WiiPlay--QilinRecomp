@@ -7,7 +7,7 @@
     {
       "id": "wiisports",
       "label": "Wii Sports (RSPE01, revision 1)",
-      "help": "Select the extracted Wii disc folder containing sys and files, or choose a supported image if DolphinTool is available. Keep your disc copy for updates.",
+      "help": "Your disc image (.wbfs, .iso, .rvz, .wia, .gcz or .ciso), or the folder you extracted the disc into (the one holding sys and files). Read on this computer, nothing uploaded: .rvz and .wia by this setup itself, the others by Dolphin's disc tool, which setup downloads once from dolphin-emu.org. Keep it for updates.",
       "role": "disc",
       "formats": [
         {
@@ -22,19 +22,23 @@
             "wia",
             "gcz",
             "ciso"
+          ],
+          "requires": [
+            "dolphin"
           ]
         }
       ],
       "check": {
         "ids": [
-          "RSPE01"
+          "RSPE01",
+          "RSPP01"
         ]
       }
     },
     {
       "id": "wiiplay",
       "label": "Wii Play (RHAE01, revision 1)",
-      "help": "Select the extracted Wii disc folder containing sys and files, or choose a supported image if DolphinTool is available. Keep your disc copy for updates.",
+      "help": "Your disc image (.wbfs, .iso, .rvz, .wia, .gcz or .ciso), or the folder you extracted the disc into (the one holding sys and files). Read on this computer, nothing uploaded: .rvz and .wia by this setup itself, the others by Dolphin's disc tool, which setup downloads once from dolphin-emu.org. Keep it for updates.",
       "role": "disc",
       "formats": [
         {
@@ -49,6 +53,9 @@
             "wia",
             "gcz",
             "ciso"
+          ],
+          "requires": [
+            "dolphin"
           ]
         }
       ],
@@ -61,7 +68,7 @@
     {
       "id": "wiisportsresort",
       "label": "Wii Sports Resort (RZTE01, revision 1)",
-      "help": "Select the extracted Wii disc folder containing sys and files, or choose a supported image if DolphinTool is available. Keep your disc copy for updates.",
+      "help": "Your disc image (.wbfs, .iso, .rvz, .wia, .gcz or .ciso), or the folder you extracted the disc into (the one holding sys and files). Read on this computer, nothing uploaded: .rvz and .wia by this setup itself, the others by Dolphin's disc tool, which setup downloads once from dolphin-emu.org. Keep it for updates.",
       "role": "disc",
       "formats": [
         {
@@ -76,6 +83,9 @@
             "wia",
             "gcz",
             "ciso"
+          ],
+          "requires": [
+            "dolphin"
           ]
         }
       ],
@@ -84,6 +94,21 @@
           "RZTE01"
         ]
       }
+    },
+    {
+      "id": "dolphin",
+      "label": "Dolphin (optional: only if this computer is offline)",
+      "help": "Not needed: setup reads .rvz and .wia images itself, and downloads Dolphin's disc tool (once, from dolphin-emu.org) for the others. Pick an installed Dolphin here (Dolphin.exe, Dolphin.app or the folder holding it) only if setup can't download it, or on Linux, where Dolphin has no download to fetch.",
+      "role": "other",
+      "optional": true,
+      "formats": [
+        {
+          "type": "file"
+        },
+        {
+          "type": "folder"
+        }
+      ]
     }
   ],
   "start": {
@@ -108,7 +133,8 @@
       "--save-env=RP_SAVE_DIR",
       "--disc=wiisports:{input:wiisports}",
       "--disc=wiiplay:{input:wiiplay}",
-      "--disc=wiisportsresort:{input:wiisportsresort}"
+      "--disc=wiisportsresort:{input:wiisportsresort}",
+      "--dolphin={input:dolphin}"
     ],
     "label": "Build the recomp from your game files"
   },
@@ -171,7 +197,7 @@
       "in": "wiisports",
       "group": "Wii Sports",
       "slider": {
-        "key": "sound/volume",
+        "key": "controls/volume",
         "min": 0,
         "max": 100,
         "step": 1
@@ -206,7 +232,7 @@
       "in": "wiiplay",
       "group": "Wii Play",
       "slider": {
-        "key": "sound/volume",
+        "key": "controls/volume",
         "min": 0,
         "max": 100,
         "step": 1
@@ -241,7 +267,7 @@
       "in": "wiisportsresort",
       "group": "Wii Sports Resort",
       "slider": {
-        "key": "sound/volume",
+        "key": "controls/volume",
         "min": 0,
         "max": 100,
         "step": 1

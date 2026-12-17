@@ -137,6 +137,19 @@ int main() {
     check(call("NANDWrite", info, buffer, 8) == 8 && content() == "old-save", "safe write keeps old save until close");
     check(call("NANDSafeCloseAsync", info, 123, block) == 0 && content() == "new-save", "safe close commits complete replacement");
     check(fs::is_empty(folder / "nand/tmp"), "successful safe save leaves no temporary copies");
+    // One home for every region (nand.cpp's one_home): the European, Japanese and Korean title folders
+    // of the same game are the USA one's; another game's, or a longer ID, is its own.
+    for (const char* other : {"/title/00010000/52484150/data/save.dat", "/title/00010000/5248414a/data/save.dat",
+                              "/title/00010000/5248414b/data/save.dat"}) {
+        std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(path)), other);
+        check(call("NANDOpen", path, info, 1) == 0 && call("NANDRead", info, buffer + 16, 8) == 8 &&
+                  std::memcmp(rt::guest_ptr(buffer + 16), "new-save", 8) == 0 && call("NANDClose", info) == 0,
+              "another region's title folder is the same save");
+    }
+    std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(path)), "/title/00010000/52535045/data/save.dat");
+    check(call("NANDOpen", path, info, 1) == -12, "another game's title folder is its own");
+    std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(path)), "/title/00010000/52484145/data/save.dat");
+    check(rp::take_save_warning().empty(), "a save that is written leaves nothing to tell the player");
     check(call("NANDOpen", path, info, 1) == 0 && call("NANDRead", info, buffer, 32) == 8 &&
           std::memcmp(rt::guest_ptr(buffer), "new-save", 8) == 0, "short read at EOF returns bytes, not an error");
     call("NANDClose", info);
@@ -158,6 +171,12 @@ int main() {
             for (auto& fn : pending) fn(cpu);
             pending.clear();
             check(int32_t(last_callback_result) == -1, "failed safe close reaches its callback");
+            {
+                const std::string said = rp::take_save_warning();
+                check(said.find("save.dat") != std::string::npos && said.find("disk space") != std::string::npos,
+                      "a failed write is told to the player, naming the save and what to do");
+                check(rp::take_save_warning().empty(), "and told once");
+            }
         } else { call("NANDClose", info); }
         std::signal(SIGXFSZ, signal_before);
     } else { call("NANDClose", info); }
@@ -172,6 +191,7 @@ int main() {
     for (auto& fn : pending) fn(cpu);
     pending.clear();
     check(int32_t(last_callback_result) == -1 && content() == "new-save", "backup failure aborts save replacement");
+    check(rp::take_save_warning().find("save.dat") != std::string::npos, "a save that can't be swapped in is told to the player");
     fs::remove(folder / "save-backups"); fs::rename(folder / "saved-history", folder / "save-backups");
     // Descriptor limit, followed by reuse of a released slot.
     for (uint32_t i = 0; i < 15; ++i) check(call("NANDOpen", path, info + i * 4, 1) == 0, "open within descriptor limit");

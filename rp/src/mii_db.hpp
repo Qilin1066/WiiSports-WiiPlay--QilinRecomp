@@ -152,7 +152,8 @@ using Log = std::function<void(const std::string&)>;
 
 // Where the database shared by the three games is: qilin/miis beside the
 // games' data folders (qilin/<game>), or <RP_SAVE_DIR>/miis when that names
-// the data folder.
+// the data folder (QILIN_SAVE_DIR, the launcher's, names <its folder>/<game>:
+// the Miis are <its folder>/miis).
 std::filesystem::path shared_folder();
 std::filesystem::path shared_file(const std::filesystem::path& shared_dir);  // <dir>/database/RFL_DB.dat
 

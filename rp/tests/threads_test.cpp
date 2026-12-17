@@ -139,6 +139,15 @@ void lifted_loop(Cpu& c, int ms) {
     while (std::chrono::steady_clock::now() < end)
         if (rt::poll_due()) c.hooks->poll(c);
 }
+// The same loop until the log holds `awaited` (a thread an alarm readied has run at a safe point).
+// A fixed 100 ms window failed when this thread or the poll clock got no core for that long (a
+// computer busy with builds); 30 s only bounds a hang. The order of the notes is still checked.
+void lifted_loop_until(Cpu& c, const std::string& awaited) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    const auto seen = [&] { return std::find(g_log.begin(), g_log.end(), awaited) != g_log.end(); };
+    while (!seen() && std::chrono::steady_clock::now() < end)
+        if (rt::poll_due()) c.hooks->poll(c);
+}
 
 void fn_high(Cpu& c) {  // runs as soon as it's resumed, and returns a value
     note("high " + std::to_string(c.r[3]));
@@ -746,13 +755,18 @@ void test_periodic_backlog(Cpu& c) {
     const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(6);
     while (std::chrono::steady_clock::now() < until) rp::poll_loop(c);  // periods pass; delivery waits
     note(g_periodic == 0 ? "held" : "ran with interrupts off");
+    rt::call(c, kGetTime);  // just before the firing: it comes no earlier than this
+    const uint64_t restored = uint64_t{c.r[3]} << 32 | c.r[4];
     os(c, kRestoreInterrupts, was);  // the firing arrives here
     const int fired = g_periodic;
     rt::call(c, kGetTime);
     const uint64_t now = uint64_t{c.r[3]} << 32 | c.r[4];
     const uint64_t next = uint64_t{rt::peek32(kAlarm + 8)} << 32 | rt::peek32(kAlarm + 12);
     note("fired " + std::to_string(fired));
-    note(next > now - period && (next - start) % period == 0 ? "next after then" : "next behind");
+    // Its next time is the first period after the firing: after `restored`, and no more than a period
+    // after `now`. (next > now - period alone failed whenever this thread lost its core for a period
+    // between the firing and reading the time, as on a computer busy with builds.)
+    note(next > restored && next <= now + period && (next - start) % period == 0 ? "next after then" : "next behind");
     os(c, kCancelAlarm, kAlarm);
     expect("a periodic alarm held by interrupts off fires once, then goes on from then",
            {"held", "fired 1", "next after then"});
@@ -791,7 +805,7 @@ void test_safe_points(Cpu& c) {
     create(c, kThreadA, kFnHigh, 7, kStackA, 8);
     alarm_in(3 * ms, kFnResumeA);
     note("looping");
-    lifted_loop(c, 100);
+    lifted_loop_until(c, "high 7");
     note("loop-done");
     os(c, kJoinThread, kThreadA, kOut);
     expect("a loop's back edge is a safe point: an alarm's thread runs inside it", {"looping", "high 7", "loop-done"});
@@ -809,7 +823,7 @@ void test_safe_points(Cpu& c) {
     create(c, kThreadA, kFnHigh, 9, kStackA, 8);
     alarm_in(3 * ms, kFnLoopingHandler);
     note("looping");
-    lifted_loop(c, 100);
+    lifted_loop_until(c, "high 9");
     note("loop-done");
     os(c, kJoinThread, kThreadA, kOut);
     expect("a handler's loop switches nothing: the thread it readied runs after it",

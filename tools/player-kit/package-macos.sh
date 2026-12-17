@@ -10,7 +10,7 @@
 #                           Frameworks/libMoltenVK.dylib   Vulkan over Metal
 #                           Resources/AppIcon.icns, LICENSES/
 #                           Resources/kit/  qilin, lib/libwii_kit.a, lib/lib<game>.a,
-#                                           include/, plans/<disc ID>.tsv,
+#                                           include/, plans/<ID>[_<rev>].tsv,
 #                                           build-flags.txt, game.txt, games/<game>.txt,
 #                                           files.txt, VERSION
 #                           Resources/ios-kit/  the iOS kit, for "Play on iPad" with
@@ -86,7 +86,7 @@ cat > "$contents/Info.plist" <<EOF
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>$TITLE</string>
+	<string>$DISPLAY_TITLE</string>
 	<key>CFBundleExecutable</key>
 	<string>$launcher</string>
 	<key>CFBundleIconFile</key>

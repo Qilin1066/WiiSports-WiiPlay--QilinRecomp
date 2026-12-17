@@ -59,18 +59,11 @@ constexpr RealSample kStillRemote{{0, 0, 1}, {}};
 // puts the pointer where the player points has to use the same: it is read from KPAD's channel (the level KPADSetSensorHeight
 // keeps, negated, after the zero it keeps for x), else the console's usual 0.2.
 double sensor_height(uint32_t ch) {
-    struct Kpad {
-        const char* id;
-        uint32_t base, stride, offset;
-    };
-    static constexpr Kpad kKpad[] = {{"RSPE01", 0x8040E158u, 1316, 188}, {"RHAE01", 0x803A2BD8u, 1316, 188},
-                                     {"RZTE01", 0x8076A018u, 1640, 296}};
-    if (rt::guest_base())
-        for (const Kpad& k : kKpad)
-            if (std::strcmp(game().id, k.id) == 0) {
-                const float h = std::bit_cast<float>(rt::peek32(k.base + ch * k.stride + k.offset));
-                if (std::isfinite(h) && std::fabs(h) < 0.7f) return h;
-            }
+    // (KPAD's channels: where the build's description says, game.hpp's KpadLayout.)
+    if (const KpadLayout& k = game().main_program().kpad; rt::guest_base() && k.base) {
+        const float h = std::bit_cast<float>(rt::peek32(k.base + ch * k.stride + k.height));
+        if (std::isfinite(h) && std::fabs(h) < 0.7f) return h;
+    }
     return console_settings().sensor_bar_top ? -0.2 : 0.2;
 }
 

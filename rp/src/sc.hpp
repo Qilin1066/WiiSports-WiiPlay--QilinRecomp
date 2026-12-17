@@ -16,6 +16,7 @@ struct ConsoleSettings {
     uint8_t ir_sensitivity = 3;   // SCGetBtDpdSensibility: 1-5, the Wii Menu's default 3
     uint8_t speaker_volume = 88;  // SCGetWpadSpeakerVolume: 0-127, the Wii Menu's default 0x58
     bool rumble = true;           // SCGetWpadMotorMode
+    bool eurgb60 = true;          // a European console: EuRGB60 (60 Hz), else PAL at 50 Hz (SCGetEuRgb60Mode)
 };
 
 // Before the game starts (and the menu may change them while it runs).
@@ -28,11 +29,19 @@ const ConsoleSettings& console_settings();
 bool mpls_movie_seen();
 void set_mpls_movie_seen();
 
-// Fixed, as the console reports them: a USA console (SC_PRODUCT_AREA_USA),
-// 60 Hz with progressive scan on and a component cable connected, so the
-// games pick their 480p mode without asking.
+// As the console reports them: a console of the disc's region (game.hpp's
+// area_of: SC_PRODUCT_AREA_JPN 0, USA 1, EUR 2, KOR 7), 60 Hz with progressive
+// scan on and a component cable connected, so the games pick their 480p mode
+// without asking. A European console is set to 60 Hz (EuRGB60: its TV format
+// VI_EURGB60, vi.cpp), as a modern television takes it, so a PAL disc runs at
+// the same rate as the others; with [console] eurgb60 off it is the Wii's
+// "50Hz" (VI_PAL, 50 retraces a second, no progressive scan: the PAL Wii has
+// no 576p), as a European disc's game was made for first.
 inline constexpr uint32_t kProductAreaUsa = 1;
 inline constexpr uint32_t kProgressive = 1;
-inline constexpr uint32_t kEuRgb60 = 0;  // a PAL console's setting: none on an NTSC one
+uint32_t product_area();  // SCGetProductArea's, for the game's region
+uint32_t eu_rgb60();      // SCGetEuRgb60Mode's: 1 on a European console set to EuRGB60, else 0
+bool pal50();             // a European console set to 50 Hz
+uint32_t retrace_hz();    // the retraces a second the console's TV format gives: 50 (pal50), else 60
 
 }  // namespace rp

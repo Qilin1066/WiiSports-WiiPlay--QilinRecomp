@@ -50,8 +50,10 @@
 #include "profile.hpp"
 #include "settings.hpp"
 #include "save_history.hpp"
+#include "sc.hpp"
 #include "speaker.hpp"
 #include "game.hpp"
+#include "qilin/rt/lifted_build.hpp"
 #include "qilin/command_line.hpp"
 #include "qilin/host/paths.hpp"
 #include "qilin/path.hpp"
@@ -114,7 +116,12 @@ extern const ::qilin::rt::FunctionEntry kFunctions[];
 extern const unsigned kFunctionCount;
 extern const ::qilin::rt::ReplacedEntry kReplaced[];
 extern const unsigned kReplacedCount;
+// The build lifted (its build_record.cpp, lifted_build.hpp): what game() describes.
+extern const ::qilin::lifted::Build kLiftedBuild;
 }  // namespace qilin::gen
+namespace {
+[[maybe_unused]] const bool g_lifted_build_known = (qilin::lifted::g_build = &qilin::gen::kLiftedBuild, true);
+}  // namespace
 
 namespace {
 bool g_display_locked = false;  // the retraces run at the display's refresh (or a whole fraction of it)
@@ -175,7 +182,8 @@ void steer_to_vblank() {
 void match_retrace_to_display(qilin::host::Display& display) {
     namespace rt = qilin::rt;
     static uint64_t chosen = 0;  // num << 32 | den
-    uint32_t num = 60, den = 1;
+    const uint32_t hz = rp::retrace_hz();  // 60, or 50 on a European console set to 50 Hz (sc.hpp)
+    uint32_t num = hz, den = 1;
     double display_hz = 0;
     bool matched = false;
     if (display.picture().vsync && !display.picture().variable_refresh) {  // variable refresh follows the game's own 60 Hz
@@ -187,9 +195,14 @@ void match_retrace_to_display(qilin::host::Display& display) {
             display_hz = d ? double(n) / double(d) : 0;
             // (Fullscreen may pick a 300, 360 or 480 Hz mode as even: locking only to
             // multiples up to 4 left such a mode free-running, with uneven frames.)
-            if (const qilin::host::RetraceRate r = qilin::host::retrace_rate(n, d, true, false); r.locked) {
-                num = r.num, den = r.den;
-                matched = true;
+            if (hz == 60) {
+                if (const qilin::host::RetraceRate r = qilin::host::retrace_rate(n, d, true, false); r.locked) {
+                    num = r.num, den = r.den;
+                    matched = true;
+                }
+            } else {  // 50 Hz: a refresh within half a percent of 50 Hz or a multiple of it (up to eight)
+                for (uint32_t k = 1; k <= 8 && !matched && n && d; ++k)
+                    if (const double each = display_hz / k; each >= 49.75 && each <= 50.25) num = n, den = d * k, matched = true;
             }
         }
     }
@@ -199,8 +212,10 @@ void match_retrace_to_display(qilin::host::Display& display) {
     if (key == chosen) return;
     chosen = key;
     rp::set_retrace_rate(num, den);
-    if (num == 60 && den == 1)
-        rt::log("retraces at 60 Hz%s", display_hz > 0 ? " (the display's refresh isn't near a multiple of 60 Hz)" : "");
+    if (num == hz && den == 1)
+        rt::log("retraces at %u Hz%s", hz, display_hz > 0 ? (hz == 60 ? " (the display's refresh isn't near a multiple of 60 Hz)"
+                                                                     : " (the display's refresh isn't near a multiple of 50 Hz)")
+                                                           : "");
     else
         rt::log("retraces at %.3f Hz, matching the display's %.3f Hz refresh", double(num) / double(den), display_hz);
 }
@@ -463,7 +478,7 @@ int main(int argc, char** argv) {
     // sleep to a retrace could end a whole frame late. Ended with the process.
     timeBeginPeriod(1);
 #endif
-    rp::tune_process();  // Windows 11: no throttling when the window is hidden or covered
+    rp::tune_process();  // Windows: above-normal priority; no throttling when the window is hidden or covered
     // The main loop presents frames: ahead of shader compiles and cache saves.
     rp::set_this_thread_priority(rp::Priority::high);
     bool headless = false, offscreen = false;
@@ -563,6 +578,22 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+#if defined(_WIN32)
+    // A fatal error (a disc folder that isn't one, a file that can't be read) in a box too, when
+    // the game has a window and nobody reads its output: started from Explorer, a shortcut or the
+    // Play .bat files, its console closes with it and takes the message along. Not when stderr
+    // goes to a file or a pipe: the launcher shows run-errors.log itself, and the tests read it.
+    // (From Wii Fit QilinRecomp.)
+    if (!headless && !offscreen && !bench_dff && !render_dff && !check_speaker) {
+        const HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
+        if (err == nullptr || err == INVALID_HANDLE_VALUE || GetFileType(err) == FILE_TYPE_CHAR) {
+            static const std::string where = "\n\nThe log has more: " + qilin::utf8_path(qilin::host::user_folder() / (std::string(exe) + ".log"));
+            rt::on_fatal([](const char* message) {
+                SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, rp::game().title, (message + where).c_str(), nullptr);
+            });
+        }
+    }
+#endif
     rt::log("%s", rt::build());  // (the build, first in the log)
     rt::init({std::span(qilin::gen::kFunctions, qilin::gen::kFunctionCount),
               std::span(qilin::gen::kReplaced, qilin::gen::kReplacedCount)});
@@ -635,14 +666,17 @@ int main(int argc, char** argv) {
     std::string restore_error;
     if (!rp::apply_save_restore(qilin::host::user_folder(), restore_error))
         rt::fatal(nullptr, "save recovery: %s", restore_error.c_str());
+    // The settings first: the console's (sc.cpp) are in the low memory load_game writes (its TV format).
+    const std::filesystem::path data = qilin::host::user_folder();
+    std::vector<std::string> settings_problems;
+    rp::Settings settings = rp::load_settings(data, &settings_problems);
+    rp::set_console(settings.language, settings.widescreen, settings.sound, settings.eurgb60);
+    rp::set_retrace_rate(rp::retrace_hz(), 1);  // 50 Hz on a European console set to it, until the display is matched
+    rp::interp::set_tick_rate(rp::retrace_hz());
     rp::load_game(qilin::native_path(folder));
     rp::nand_init();  // the flash and the shared Miis: the games open NAND files without NANDInit
     if (check_speaker) std::_Exit(check_speaker_decoder());
 
-    const std::filesystem::path data = qilin::host::user_folder();
-    std::vector<std::string> settings_problems;
-    rp::Settings settings = rp::load_settings(data, &settings_problems);
-    rp::set_console(settings.language, settings.widescreen, settings.sound);
     // The console's own shape, as it tells the game (sc.cpp); a frame with a scene is shown wider
     // where the settings ask (enhance.hpp): each frame buffer keeps the shape of the frame copied to it.
     const float console_shape = rp::console_aspect(settings);
@@ -748,7 +782,7 @@ int main(int argc, char** argv) {
     }();
     if (rp::replay() || hashes)
         rp::g_on_retrace = [&controls, &settings](uint32_t retrace) {
-            if (rp::replay()) controls.update(settings, nullptr, rp::frame_count() / 60.0);
+            if (rp::replay()) controls.update(settings, nullptr, rp::frame_count() / double(rp::retrace_hz()));
             if (hashes) hashes->retrace(retrace);
             if (replay_end && retrace >= replay_end) {
                 rt::log("RP_REPLAY_RETRACES: retrace %u, the end", retrace);
@@ -774,6 +808,13 @@ int main(int argc, char** argv) {
     }
     const uint64_t every = std::max<uint64_t>(1, rt::env_integer<uint64_t>("RP_DUMP_EVERY").value_or(60));
     uint64_t sequence = 0, shown = 0;
+    // The wait for a frame to draw ends at VI's next retrace too, which is then shown at once: a
+    // retrace while the main thread waited showed its picture only when a frame came or the
+    // wait's 4 ms ran out, so pictures reached the screen 0-5 ms after their retrace (as measured
+    // in Punch-Out!! QilinRecomp, whose fights' 1% low went from 47 to 54-57 fps with this).
+    static const uint64_t* vi_seen = nullptr;
+    vi_seen = &sequence;
+    const auto vi_ahead = +[] { return rp::xfb_sequence() != *vi_seen; };
     // Pictures between frames (interp.hpp): when the newest frame came, what VI shows, and the
     // clock for presents that nothing else paces. RP_PRESENT_HZ stands in for a display's
     // refresh where there is none (--offscreen), for tests; RP_DUMP_BURST: see the dump.
@@ -855,6 +896,8 @@ int main(int argc, char** argv) {
             if (rp::android_touch::take_menu_request()) menu->request_toggle();  // (the app's Settings button)
 #endif
             menu->tick();
+            // A save that couldn't be written (nand.cpp): on screen, with what to do about it.
+            if (const std::string warning = rp::take_save_warning(); !warning.empty()) menu->notify(warning, 30000);
 #if defined(QILIN_ANDROID)
             // The open menu has every touch: the overlay hides, and holds nothing for the game.
             rp::android_touch::update_ui(menu->is_active(), menu->is_active());
@@ -889,7 +932,7 @@ int main(int argc, char** argv) {
         }
         rp::g_speakers_on = settings.speaker;  // (read by the guest's sound thread: a bool, set from here alone)
         // The players' Wii Remotes (without a display, --headless: the scripted presses and pointer alone).
-        if (!rp::replay()) controls.update(settings, display.get(), rp::frame_count() / 60.0);  // (game time: see the top)
+        if (!rp::replay()) controls.update(settings, display.get(), rp::frame_count() / double(rp::retrace_hz()));  // (game time: see the top)
         if (!renderer) {  // headless: nothing shows the frames, so they're only waited for, not converted
             if (audio) report_timing(nullptr, nullptr, audio.get());  // (RP_AUDIO: the sound queue's numbers)
             uint32_t xfb, w, h;
@@ -901,7 +944,7 @@ int main(int argc, char** argv) {
         static const double specialize_from = [] {
             return rt::env_finite_real("RP_SPECIALIZE_FROM").value_or(-1.0);
         }();
-        if (specialize_from >= 0) renderer->set_specialization(rp::frame_count() / 60.0 >= specialize_from);
+        if (specialize_from >= 0) renderer->set_specialization(rp::frame_count() / double(rp::retrace_hz()) >= specialize_from);
         // The frame rate (interp.hpp): the game's own, or pictures between its frames at the
         // display's rate (or as fast as they draw, without vsync). The display's refresh as last
         // looked at (below), or RP_PRESENT_HZ's stand-in.
@@ -909,7 +952,7 @@ int main(int argc, char** argv) {
         if (rp::interp::supported()) rp::interp::set_frame_rate(settings.frame_rate, present_hz);
         // (At the display's rate on a display no faster than the game there is nothing to put
         // between: the frames as they come, with no tick of latency added.)
-        const bool between = !rp::replay() && rp::interp::between_frames() && (rp::interp::unlimited() || present_hz > 60.5);
+        const bool between = !rp::replay() && rp::interp::between_frames() && (rp::interp::unlimited() || present_hz > double(rp::retrace_hz()) + 0.5);
         if (between != was_between) {
             renderer->discard_held();
             arrived_ns = next_present_ns = 0;
@@ -929,7 +972,7 @@ int main(int argc, char** argv) {
         bool frame_came = false;
         // Draw what the guest recorded, then show what VI shows.
         for (int i = 0; i < 2; ++i)  // what's queued (two at most), then on to showing
-            if (auto f = waiting_frame ? std::move(waiting_frame) : rp::gx::next_frame(between ? 0 : i == 0 ? 4 : 0)) {
+            if (auto f = waiting_frame ? std::move(waiting_frame) : rp::gx::next_frame(between ? 0 : i == 0 ? 4 : 0, vi_ahead)) {
                 for (const auto& c : f->copies)
                     if (c.to_xfb) xfb_widening[c.dest & 0x1FFFFFFFu] = f->widening;
                 if (between) {  // drawn as ever, and kept: the pictures until the next one are blended towards it
@@ -1002,7 +1045,10 @@ int main(int argc, char** argv) {
             } else if (vsynced) {
                 // The present itself waits for the display; the picture is seen at the next vblank.
                 uint64_t vblank = 0, period = 0;
-                if (rp::display_vblank(vblank, period) && period) seen = vblank + ((now > vblank ? (now - vblank) / period : 0) + 1) * period;
+                // The first vblank from now: DWM's may be one still ahead (priority.cpp), which is that one
+                // itself, not a refresh after it (that put every picture's phase a whole refresh late).
+                if (rp::display_vblank(vblank, period) && period)
+                    seen = now >= vblank ? vblank + ((now - vblank) / period + 1) * period : vblank - (vblank - now) / period * period;
             } else {
                 // No vsync, or no window: a clock at the display's rate (60 if that isn't known).
                 const uint64_t period = static_cast<uint64_t>(1e9 / (present_hz > 0 ? present_hz : 60.0));
@@ -1064,7 +1110,7 @@ int main(int argc, char** argv) {
                 dump_index << name << ',' << sequence << '\n';
                 dump_index.flush();
                 if (!dump_index) rt::fatal(nullptr, "capture frame index write failed");
-                rt::log("dumped %s at %.1f s of game time (phase %.3f)", name, rp::frame_count() / 60.0, phase);
+                rt::log("dumped %s at %.1f s of game time (phase %.3f)", name, rp::frame_count() / double(rp::retrace_hz()), phase);
             };
             char name[80];
             std::snprintf(name, sizeof name, "frame%05llu.ppm", static_cast<unsigned long long>(shown / every));

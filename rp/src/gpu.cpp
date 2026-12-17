@@ -32,6 +32,7 @@
 #include <bit>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <mutex>
 #include <memory>
 #include <string>
@@ -137,7 +138,7 @@ unsigned index_size(unsigned how) { return how == 2 ? 1 : 2; }                  
 
 // The size of one vertex in format `vat`, from the vertex descriptor and the
 // attribute table (VertexLoaderBase::GetVertexSize's rules).
-unsigned vertex_size(unsigned vat) {
+unsigned vertex_size_of(unsigned vat) {
     const uint32_t lo = g_cpmem[0x50], hi = g_cpmem[0x60];
     const uint32_t a = g_cpmem[0x70 + vat], b = g_cpmem[0x80 + vat], c = g_cpmem[0x90 + vat];
     unsigned size = std::popcount(lo & 0x1FFu);  // position and texture matrix indices
@@ -157,6 +158,22 @@ unsigned vertex_size(unsigned vat) {
     const unsigned tc_fmt[8] = {(a >> 22) & 7, (b >> 1) & 7, (b >> 10) & 7, (b >> 19) & 7, (b >> 28) & 7, (c >> 6) & 7, (c >> 15) & 7, (c >> 24) & 7};
     for (unsigned i = 0; i < 8; ++i) size += part((hi >> (2 * i)) & 3, (tc_count[i] ? 2 : 1) * component_size(tc_fmt[i]));
     return size;
+}
+// vertex_size_of, kept for each format while its registers stay as they were: every primitive
+// asks (a frame of Wii Sports' Bowling has thousands), and the answer only changes with them.
+unsigned vertex_size(unsigned vat) {
+    struct Known {
+        uint32_t lo, hi, a, b, c;
+        unsigned size;
+        bool valid;
+    };
+    static Known known[8];  // (the decoder's thread, as g_cpmem)
+    Known& k = known[vat];
+    const uint32_t lo = g_cpmem[0x50], hi = g_cpmem[0x60];
+    const uint32_t a = g_cpmem[0x70 + vat], b = g_cpmem[0x80 + vat], c = g_cpmem[0x90 + vat];
+    if (k.valid && k.lo == lo && k.hi == hi && k.a == a && k.b == b && k.c == c) [[likely]] return k.size;
+    k = {lo, hi, a, b, c, vertex_size_of(vat), true};
+    return k.size;
 }
 
 const bool g_trace = [] {
@@ -423,7 +440,7 @@ namespace {
 struct LoadedDff {
     std::vector<uint8_t> file, commands;
     uint64_t bp_at = 0, cp_at = 0;
-    uint32_t u32(uint64_t at) const { uint32_t v = 0; if (at + 4 <= file.size()) std::memcpy(&v, file.data() + at, 4); return v; }
+    uint32_t u32(uint64_t at) const { uint32_t v = 0; if (at <= file.size() && file.size() - at >= 4) std::memcpy(&v, file.data() + at, 4); return v; }
     void registers() const {
         for (int b = 0; b < 256; ++b) g_bp[size_t(b)] = u32(bp_at + 4ull * b), g_cpmem[size_t(b)] = u32(cp_at + 4ull * b);
     }
@@ -437,29 +454,32 @@ LoadedDff load_dff(const char* dff_path) {
     for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) file.insert(file.end(), buf, buf + n);
     const bool complete = std::feof(f) && !std::ferror(f);
     if (std::fclose(f) != 0 || !complete) rt::fatal(nullptr, "cannot finish reading FIFO log %s", dff_path);
-    const auto u32 = [&](uint64_t at) { uint32_t v = 0; if (at + 4 <= file.size()) std::memcpy(&v, file.data() + at, 4); return v; };
-    const auto u64 = [&](uint64_t at) { uint64_t v = 0; if (at + 8 <= file.size()) std::memcpy(&v, file.data() + at, 8); return v; };
+    // (Offsets come from the file: compared without a sum that could wrap.)
+    const auto fits = [&](uint64_t at, uint64_t size) { return at <= file.size() && size <= file.size() - at; };
+    const auto u32 = [&](uint64_t at) { uint32_t v = 0; if (fits(at, 4)) std::memcpy(&v, file.data() + at, 4); return v; };
+    const auto u64 = [&](uint64_t at) { uint64_t v = 0; if (fits(at, 8)) std::memcpy(&v, file.data() + at, 8); return v; };
     if (file.size() < 128 || u32(0) != 0x0d01f1f0u) rt::fatal(nullptr, "%s isn't a FIFO log", dff_path);
     const uint64_t bp_at = u64(12), cp_at = u64(24), xfm_at = u64(36), xfr_at = u64(48), frame_at = u64(60);
     out.bp_at = bp_at, out.cp_at = cp_at;
     const uint64_t fifo_at = u64(frame_at), upd_at = u64(frame_at + 20);
     const uint32_t fifo_size = u32(frame_at + 8), updates = u32(frame_at + 28);
-    if (fifo_at + fifo_size > file.size()) rt::fatal(nullptr, "%s is cut short", dff_path);
+    if (!fits(fifo_at, fifo_size) || !fits(upd_at, 24ull * updates)) rt::fatal(nullptr, "%s is cut short", dff_path);
     // The memory as the frame starts, then the later updates (their order in
     // the frame doesn't matter for timing).
     for (uint32_t i = 0; i < updates; ++i) {
         const uint64_t e = upd_at + 24ull * i;
         const uint32_t address = u32(e + 4), size = u32(e + 16);
         const uint64_t data = u64(e + 8);
-        if (data + size > file.size()) rt::fatal(nullptr, "%s is cut short", dff_path);
-        const bool mem1 = address < 0x01800000u && address + size <= 0x01800000u;
-        const bool mem2 = address >= 0x10000000u && address + size <= 0x14000000u;
+        if (!fits(data, size)) rt::fatal(nullptr, "%s is cut short", dff_path);
+        const uint64_t end = uint64_t{address} + size;
+        const bool mem1 = address < 0x01800000u && end <= 0x01800000u;
+        const bool mem2 = address >= 0x10000000u && end <= 0x14000000u;
         if (mem1 || mem2) std::memcpy(rt::guest_ptr(0x80000000u | address), file.data() + data, size);
     }
     for (int i = 0; i < 256; ++i) g_bp[size_t(i)] = u32(bp_at + 4ull * i), g_cpmem[size_t(i)] = u32(cp_at + 4ull * i);
     for (int i = 0; i < 4096; ++i) g_xf[size_t(i)] = u32(xfm_at + 4ull * i);
     for (int i = 0; i < 88; ++i) g_xf[0x1000 + size_t(i)] = u32(xfr_at + 4ull * i);
-    out.commands.assign(file.begin() + long(fifo_at), file.begin() + long(fifo_at + fifo_size));
+    out.commands.assign(file.begin() + std::ptrdiff_t(fifo_at), file.begin() + std::ptrdiff_t(fifo_at + fifo_size));  // (not long: 32 bits on Windows)
     return out;
 }
 }  // namespace
@@ -602,7 +622,9 @@ void dff_write(const DffCapture& d) {
             static_cast<unsigned long long>(d.bytes.size()), static_cast<unsigned long long>(d.updates.size()),
             static_cast<unsigned long long>(updated));
     // The primitives' places, and the frame's last XFB copy (the registers a cut log ends with).
-    if (FILE* pf = std::fopen((d.path + ".prims").c_str(), "w")) {
+    // (By its UTF-16 name on Windows, as the log itself: d.path is UTF-8, which a narrow fopen reads in
+    // the ANSI code page, and dff_cut.py found no .prims beside a log in a folder named outside it.)
+    if (FILE* pf = rt::open_file(qilin::native_path(d.path + ".prims"), "w")) {
         std::fprintf(pf, "# serial kind(fifo: offset in the commands; dl: physical address) location size\n%s", d.prims.c_str());
         std::fprintf(pf, "xfb %06X %06X %06X %06X %06X %06X\n", g_bp[0x49], g_bp[0x4A], g_bp[0x4B], g_bp[0x4D], g_bp[0x4E], g_bp[0x52]);
         std::fclose(pf);
@@ -672,6 +694,11 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
                     changed |= g_xf[addr + i] != v;
                     g_xf[addr + i] = v;
                 }
+            // The matrix indices, XF's 0x1018 and 0x1019, are the CP's 0x30 and 0x40 as well: a vertex
+            // without indices of its own takes the last written of either (as Dolphin's XF state has
+            // it). Wii Sports' golf writes only XF's for the ground's shadow texgens, from the view matrix.
+            for (uint32_t i = 0; i < count; ++i)
+                if (addr + i == 0x1018 || addr + i == 0x1019) g_cpmem[addr + i == 0x1018 ? 0x30 : 0x40] = g_xf[addr + i];
             // (The same values again change nothing, except a position matrix's: a load replaces
             // what drew with the old one, for pictures between frames.)
             if (changed || addr < 120) gx::xf_changed(addr, count);

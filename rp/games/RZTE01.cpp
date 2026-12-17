@@ -20,6 +20,7 @@ constexpr Program kPrograms[] = {
                  .rom_copy_info = 0x80006624u, .bss_init_info = 0x800066B4u, .init_user = 0x800523F0u,
                  .main = 0x8022E3A8u, .exit = 0x80052460u, .db_init = 0x800999A0u, .os_init = 0x80044460u},
         .gx_load_pos_mtx_imm = 0x80039AE0u,  // GXLoadPosMtxImm
+        .kpad = {.base = 0x8076A018u, .stride = 1640, .height = 296},  // KPAD's channels (read in its code)
     },
     {
         // The MotionPlus introduction movie: a program of its own, with its
@@ -41,6 +42,7 @@ const Game wii_sports_resort = {
     .region = "USA",
     .plan = "data/RZTE01/plan.tsv",
     .sdk = Sdk::rvl_2009,
+    .family = Family::wii_sports_resort,
     .languages = kLanguages,
     .programs = kPrograms,
 };

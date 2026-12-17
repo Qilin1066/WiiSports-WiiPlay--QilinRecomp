@@ -27,7 +27,7 @@ KIT = Path(__file__).resolve().parent
 # This download's names: its builder's folder, its setup program, its runtime
 # and the desktop tools it builds with.
 ROOT_NAME = "wiisports-wiiplay-android-builder"
-SETUP = "Set up Wii Sports and Wii Play for Android.exe"
+SETUP = "Set up Wii Sports, Wii Play and Wii Sports Resort for Android.exe"
 KIT_LIBRARY = "libwii_android_kit.a"
 TOOLS = ("qilin",)
 

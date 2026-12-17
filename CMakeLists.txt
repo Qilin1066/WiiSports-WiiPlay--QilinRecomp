@@ -154,6 +154,51 @@ add_library(qilin_dol STATIC recomp/src/dol.cpp recomp/src/sha256.cpp)
 target_include_directories(qilin_dol PUBLIC recomp/src)
 target_link_libraries(qilin_dol PUBLIC qilin_paths PRIVATE qilin_warnings)
 
+# ---- Compressed disc images (compressed_disc.hpp): GCZ, WIA and RVZ, read in place ----
+# The decompressors come from libchdr (BSD-3-Clause) v0.3.0, fetched and
+# pinned as in Toy Commander, of which only the libraries it bundles are built:
+# the LZMA SDK's decoder (public domain; LZMA, and LZMA2's chunks on top of
+# it), miniz (Unlicense; zlib, for GCZ) and zstd's decompressor (taken under
+# its BSD licence; RVZ). Its own CMake project is added by hand (SOURCE_SUBDIR
+# points nowhere) so its test programs stay out of the build; its CHD library
+# is never built (nothing links it). Runtime code: no std::format.
+include(FetchContent)
+FetchContent_Declare(libchdr
+    URL https://github.com/rtissera/libchdr/archive/93d8c239ff0d4e8d7722985992649fce12d2463b.tar.gz
+    URL_HASH SHA256=f38fb1b3e907c8927271a57ad6e3c02347eaa2d5803f910880b4b3c3021b3657
+    SOURCE_SUBDIR no-cmake)
+FetchContent_MakeAvailable(libchdr)
+set(qilin_saved_shared ${BUILD_SHARED_LIBS})
+set(BUILD_SHARED_LIBS OFF)
+set(WITH_SYSTEM_ZLIB OFF CACHE BOOL "" FORCE)
+set(WITH_SYSTEM_ZSTD OFF CACHE BOOL "" FORCE)
+set(WITH_LZMA_ASM OFF CACHE BOOL "" FORCE)  # plain C: no assembler needed on any target
+add_subdirectory(${libchdr_SOURCE_DIR} ${libchdr_BINARY_DIR} EXCLUDE_FROM_ALL SYSTEM)
+set(BUILD_SHARED_LIBS ${qilin_saved_shared})
+set(QILIN_DECOMPRESSORS chdr-lzma miniz zstd)
+foreach(library IN LISTS QILIN_DECOMPRESSORS)
+    set_target_properties(${library} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    if(MSVC)
+        target_compile_options(${library} PRIVATE /W0)  # third-party code: its warnings aren't ours
+    else()
+        target_compile_options(${library} PRIVATE -w)
+    endif()
+endforeach()
+add_library(qilin_compressed STATIC recomp/src/compressed_disc.cpp)
+target_include_directories(qilin_compressed PUBLIC recomp/src)
+target_include_directories(qilin_compressed SYSTEM PRIVATE ${libchdr_SOURCE_DIR}/deps/lzma-25.01/include
+                           ${libchdr_SOURCE_DIR}/deps/miniz-3.1.1 ${libchdr_SOURCE_DIR}/deps/zstd-1.5.7)
+target_link_libraries(qilin_compressed PRIVATE ${QILIN_DECOMPRESSORS} qilin_warnings)
+set_target_properties(qilin_compressed PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# zstd's licence text, which libchdr's copy of its code doesn't carry: for the
+# downloads' LICENSES folder (libchdr's LICENSE.txt, the LZMA SDK's LICENSE and
+# miniz's notice at the top of miniz.c are in ${libchdr_SOURCE_DIR}).
+set(QILIN_ZSTD_LICENSE "${CMAKE_BINARY_DIR}/_deps/zstd-LICENSE.txt")
+if(NOT EXISTS "${QILIN_ZSTD_LICENSE}")
+    file(DOWNLOAD https://raw.githubusercontent.com/facebook/zstd/v1.5.7/LICENSE "${QILIN_ZSTD_LICENSE}"
+         EXPECTED_HASH SHA256=7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8)
+endif()
+
 # ---- Recompiler core ----
 add_library(qilin_core STATIC
     recomp/src/dol_json.cpp
@@ -162,10 +207,19 @@ add_library(qilin_core STATIC
     recomp/src/lift.cpp
     recomp/src/idle.cpp
     recomp/src/identify.cpp
+    recomp/src/extract.cpp
+    recomp/src/sdk_match.cpp
 )
 target_include_directories(qilin_core PUBLIC recomp/src)
-target_link_libraries(qilin_core PUBLIC qilin_dol PRIVATE qilin_warnings)
+target_link_libraries(qilin_core PUBLIC qilin_dol qilin_compressed PRIVATE qilin_warnings)
 qilin_tool(qilin_core)
+# identify accepts a build other than the supported ones once it has a library plan of its own
+# (data/<ID>_<revision>/plan.tsv): the plans' folders, as this qilin is built.
+file(GLOB qilin_plan_files RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/data" CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/data/*/plan.tsv")
+list(TRANSFORM qilin_plan_files REPLACE "/plan\\.tsv$" "")
+list(SORT qilin_plan_files)
+list(JOIN qilin_plan_files "," qilin_plans)
+set_property(SOURCE recomp/src/identify.cpp APPEND PROPERTY COMPILE_DEFINITIONS "QILIN_PLANS=\"${qilin_plans}\"")
 
 add_executable(qilin recomp/src/main.cpp)
 target_link_libraries(qilin PRIVATE qilin_core qilin_warnings)
@@ -315,6 +369,8 @@ if(QILIN_HOST)
     add_executable(qilin_paths_test host/tests/paths_test.cpp)
     target_link_libraries(qilin_paths_test PRIVATE qilin_host qilin_rt qilin_warnings)
     add_test(NAME qilin_paths_test COMMAND qilin_paths_test)
+    # QILIN_SAVE_DIR, as the player kit's launcher passes the data folder (the game's own variable unset).
+    add_test(NAME qilin_paths_launcher_test COMMAND qilin_paths_test launcher)
     # v0.17.0's folder moved to the new place, or played from while the move fails.
     add_test(NAME qilin_paths_move_test COMMAND qilin_paths_test move)
 
@@ -403,6 +459,13 @@ add_executable(qilin_tests recomp/tests/tests.cpp)
 target_link_libraries(qilin_tests PRIVATE qilin_core qilin_rt qilin_warnings)
 qilin_tool(qilin_tests)
 add_test(NAME qilin_tests COMMAND qilin_tests)
+# The SDK matcher (recomp/src/sdk_match.hpp): its shapes against the table the runtime has
+# (rp/src/sdk_symbols.inc), and matching on a made-up program. No game files.
+add_executable(qilin_sdk_match_test recomp/tests/sdk_match_test.cpp)
+target_include_directories(qilin_sdk_match_test PRIVATE rp/src)
+target_link_libraries(qilin_sdk_match_test PRIVATE qilin_core qilin_warnings)
+qilin_tool(qilin_sdk_match_test)
+add_test(NAME qilin_sdk_match_test COMMAND qilin_sdk_match_test)
 # Paired singles as vectors (cpu.hpp, ps::V) against the scalar single-mode helpers: the
 # implementation this build uses, the plain pairs every other host gets, and on x86 the NEON
 # one's logic over x86 stand-ins for its intrinsics.
@@ -479,12 +542,15 @@ target_include_directories(rp_threads_test PRIVATE rp/src)
 target_link_libraries(rp_threads_test PRIVATE rp_test_game qilin_rt qilin_warnings)
 qilin_tool(rp_threads_test)
 add_test(NAME rp_threads_test COMMAND rp_threads_test)
-set_tests_properties(rp_threads_test PROPERTIES TIMEOUT 30)
+# The thread model's tests: 0.3 s on an idle computer, 107 s measured (2026-12-17, Wii Sports) while a
+# parallel build (-j 32 on 16 cores) loaded every core: each guest thread switch waits for a host thread
+# to be woken. 300 s leaves room for a slower runner.
+set_tests_properties(rp_threads_test PROPERTIES TIMEOUT 300)
 add_test(NAME rp_threads_test_shutdown COMMAND rp_threads_test)
-set_tests_properties(rp_threads_test_shutdown PROPERTIES TIMEOUT 30 ENVIRONMENT THREADS_TEST_LEAVE=shutdown
+set_tests_properties(rp_threads_test_shutdown PROPERTIES TIMEOUT 300 ENVIRONMENT THREADS_TEST_LEAVE=shutdown
                      PASS_REGULAR_EXPRESSION "the game chose to power off: closing")
 add_test(NAME rp_threads_test_restart COMMAND rp_threads_test)
-set_tests_properties(rp_threads_test_restart PROPERTIES TIMEOUT 30 ENVIRONMENT THREADS_TEST_LEAVE=restart
+set_tests_properties(rp_threads_test_restart PROPERTIES TIMEOUT 300 ENVIRONMENT THREADS_TEST_LEAVE=restart
                      PASS_REGULAR_EXPRESSION "OSRestart started the program again(.|\n)*all passed")
 # The same with Wii Sports Resort's 2009 OS, which replaces OSDisableScheduler too.
 add_executable(rp_threads_test_resort rp/tests/threads_test.cpp rp/src/threads.cpp rp/src/os.cpp rp/src/restart.cpp
@@ -493,7 +559,7 @@ target_include_directories(rp_threads_test_resort PRIVATE rp/src)
 target_link_libraries(rp_threads_test_resort PRIVATE rp_test_game_resort qilin_rt qilin_warnings)
 qilin_tool(rp_threads_test_resort)
 add_test(NAME rp_threads_test_resort COMMAND rp_threads_test_resort)
-set_tests_properties(rp_threads_test_resort PROPERTIES TIMEOUT 30)
+set_tests_properties(rp_threads_test_resort PROPERTIES TIMEOUT 300)
 
 # The guest's clock: pauses and host stops (sleep, a debugger) left out of the time base.
 add_executable(rp_guest_clock_test rp/tests/guest_clock_test.cpp)
@@ -602,7 +668,8 @@ if(ANDROID)
     list(APPEND rp_runtime_sources rp/src/android_touch.cpp)  # the app's touch controls and their JNI natives
 endif()
 # The games' descriptions (game.hpp): data only, in the runtime and in the tests.
-set(rp_game_descriptions rp/games/RSPE01.cpp rp/games/RHAE01.cpp rp/games/RZTE01.cpp)
+set(rp_game_descriptions rp/games/RSPE01.cpp rp/games/RHAE01.cpp rp/games/RZTE01.cpp rp/games/RSPE01_00.cpp rp/games/RSPP01.cpp
+    rp/games/all.cpp)
 # The games: program name, the name of its description in rp::games, its
 # disc ID, its title, how many files its lifted code is split into (by its
 # size: Resort's main.dol is about twice the others'), and the cache variable
@@ -657,7 +724,8 @@ if(QILIN_HOST)
         target_link_libraries(rp_wpad_test PRIVATE rp_runtime qilin_warnings)
         add_test(NAME rp_wpad_test COMMAND rp_wpad_test)
         set_tests_properties(rp_wpad_test PROPERTIES TIMEOUT 30)
-        set_tests_properties(rp_gpu_test PROPERTIES TIMEOUT 30)
+        # 0.1 s idle; it waits up to 30 s for the renderer thread (a bound on a hang, for a computer busy with builds).
+        set_tests_properties(rp_gpu_test PROPERTIES TIMEOUT 120)
         # The texture cache's page watch, and each writer of guest memory against it (77: protection can't be used here).
         add_test(NAME rp_watch_test COMMAND rp_gpu_test --watch-test)
         set_tests_properties(rp_watch_test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
@@ -708,6 +776,26 @@ function(rp_game exe description id title lift_files dol_variable)
     endif()
     set(dol "${${dol_variable}}")
     set(plan "${CMAKE_CURRENT_SOURCE_DIR}/data/${id}/plan.tsv")
+    # Another region's or revision's disc of the game (its sys/boot.bin beside main.dol): its own plan,
+    # data/<its ID>/plan.tsv (a supported build) or data/<its ID>_<revision>/plan.tsv, where there is one;
+    # else the supported build's, which qilin lift refuses for it, saying how to make its own.
+    get_filename_component(dol_dir "${dol}" DIRECTORY)
+    if(dol AND EXISTS "${dol_dir}/boot.bin")
+        file(READ "${dol_dir}/boot.bin" disc_id LIMIT 6)
+        file(READ "${dol_dir}/boot.bin" disc_revision OFFSET 7 LIMIT 1 HEX)
+        math(EXPR disc_revision "0x${disc_revision}")
+        if(disc_revision LESS 10)
+            set(disc_revision "0${disc_revision}")
+        endif()
+        string(SUBSTRING "${id}" 0 3 family)
+        if(disc_id MATCHES "^${family}" AND NOT disc_id STREQUAL id)
+            if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/${disc_id}/plan.tsv")
+                set(plan "${CMAKE_CURRENT_SOURCE_DIR}/data/${disc_id}/plan.tsv")
+            elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/${disc_id}_${disc_revision}/plan.tsv")
+                set(plan "${CMAKE_CURRENT_SOURCE_DIR}/data/${disc_id}_${disc_revision}/plan.tsv")
+            endif()
+        endif()
+    endif()
     if(dol AND NOT EXISTS "${plan}")
         message(WARNING "${dol_variable} is set but there is no library plan for ${title} (data/${id}/plan.tsv): ${exe} isn't built")
         set(dol "")
@@ -728,7 +816,7 @@ function(rp_game exe description id title lift_files dol_variable)
         message(FATAL_ERROR "iOS builds make the iOS kit only: the game is linked by its Xcode project (tools/player-kit/ios)")
     endif()
     set(gen ${CMAKE_CURRENT_BINARY_DIR}/generated/${exe})
-    set(gen_sources ${gen}/table.cpp ${gen}/replaced.cpp)
+    set(gen_sources ${gen}/table.cpp ${gen}/replaced.cpp ${gen}/build_record.cpp)
     math(EXPR last "${lift_files} - 1")
     foreach(i RANGE ${last})
         string(LENGTH "${i}" len)
@@ -741,7 +829,7 @@ function(rp_game exe description id title lift_files dol_variable)
     endforeach()
     add_custom_command(
         OUTPUT ${gen}/functions.hpp ${gen_sources}
-        COMMAND qilin lift ${dol} -o ${gen} --plan ${plan} --files ${lift_files}
+        COMMAND qilin lift ${dol} -o ${gen} --plan ${plan} --files ${lift_files} --game ${id}
         DEPENDS qilin ${dol} ${plan}
         COMMENT "Lifting ${title}'s main.dol to C++"
         VERBATIM)
@@ -770,6 +858,12 @@ endfunction()
 set(QILIN_MSVC_MP 6 CACHE STRING "Files of a game MSVC compiles at once (/MP<n>)")
 foreach(exe IN LISTS rp_games)
     rp_game(${exe} ${rp_game_${exe}_args})
+    # With the player's main.dol: the SDK found by its shape there is the table's, exactly (qilin sdk).
+    list(GET rp_game_${exe}_args 1 id)
+    list(GET rp_game_${exe}_args 4 dol_variable)
+    if(${dol_variable})
+        add_test(NAME qilin_sdk_match_${exe} COMMAND qilin sdk ${${dol_variable}} --game ${id})
+    endif()
 endforeach()
 
 # ---- The player kit: everything the games' programs need but the code lifted from main.dol ----
@@ -813,6 +907,12 @@ add_test(NAME rp_nand_test COMMAND rp_nand_test)
 
 # The console's settings (sc.cpp) and WiiConnect24 offline (nwc24.cpp): what the games are told,
 # the language a disc doesn't have, the MotionPlus movie's mark, and the Message Board's letters in the log.
+# Which description a lifted build gets (rp/games/all.cpp, game.hpp's choose_game), and the regions.
+add_executable(rp_game_choice_test rp/tests/game_choice_test.cpp)
+target_include_directories(rp_game_choice_test PRIVATE rp/src)
+target_link_libraries(rp_game_choice_test PRIVATE rp_test_game qilin_rt qilin_warnings)
+qilin_tool(rp_game_choice_test)
+add_test(NAME rp_game_choice_test COMMAND rp_game_choice_test)
 add_executable(rp_console_test rp/tests/console_test.cpp rp/src/sc.cpp rp/src/nwc24.cpp)
 target_include_directories(rp_console_test PRIVATE rp/src host/include)
 target_link_libraries(rp_console_test PRIVATE rp_test_game qilin_rt qilin_warnings)

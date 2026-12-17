@@ -109,14 +109,14 @@ internal sealed class Builder : Form
     public Builder(string rootOverride = null)
     {
         if (rootOverride != null) root = Path.GetFullPath(rootOverride);
-        Text = "Set up Wii Sports and Wii Play for Android";
+        Text = "Set up Wii Sports, Wii Play and Wii Sports Resort for Android";
         Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         Font = new Font("Segoe UI", 10F); BackColor = Color.FromArgb(246, 248, 252);
         ClientSize = new Size(860, 660); MinimumSize = new Size(760, 620);
         StartPosition = FormStartPosition.CenterScreen; AutoScaleMode = AutoScaleMode.Dpi;
         var page = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(22), FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true };
         Controls.Add(page);
-        page.Controls.Add(new Label { Text = "Wii Sports and Wii Play for Android", Font = new Font(Font.FontFamily, 22, FontStyle.Bold), AutoSize = true });
+        page.Controls.Add(new Label { Text = "Wii Sports, Wii Play and Wii Sports Resort for Android", Font = new Font(Font.FontFamily, 22, FontStyle.Bold), AutoSize = true });
         page.Controls.Add(new Label { Text = "Use this Windows PC to create the app for your phone.", AutoSize = true, Margin = new Padding(3, 4, 3, 12) });
         page.Controls.Add(new Label { Text = "PC: 64-bit Windows (Intel / AMD). Phone: Android 13+, ARM64, Vulkan 1.3.\nExperimental Android build. Your game files stay on this PC and your phone.", AutoSize = true, Margin = new Padding(3, 0, 3, 14) });
 

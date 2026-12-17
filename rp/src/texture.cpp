@@ -498,7 +498,8 @@ uint64_t PageWatch::protect(const uint8_t* p, size_t bytes) {
         while (end <= last && end < pages_ && !protected_[end].load(std::memory_order_relaxed))
             protected_[end].store(1, std::memory_order_relaxed), run_[end++] = run;
         if (!os_protect(base_ + i * page_, (end - i) * page_, false))
-            rt::fatal(nullptr, "the texture cache can't write-protect guest memory (pages %zu-%zu): RP_TEXTURE_WATCH=0 hashes instead", i, end - 1);
+            rt::fatal(nullptr, "the texture cache can't write-protect guest memory (pages %zu-%zu): start the game with the environment "
+                      "variable RP_TEXTURE_WATCH=0 set, and textures are hashed instead (docs/runtime.md)", i, end - 1);
         i = end;
     }
     lock_.clear(std::memory_order_release);
@@ -1540,7 +1541,24 @@ void textures_end_frame(Frame& frame) {
         }
     };
     expire_unused(g_cache);
-    expire_unused(g_copies);
+    // An EFB copy is only on the GPU: its memory never got what the console's copy writes, so once
+    // dropped it can't be decoded again (a blank texture, or whatever the memory held before). So,
+    // as Dolphin's texture cache, a copy unused that long goes only when its memory no longer holds
+    // what it did (the game wrote over it: it can never be found again); otherwise it stays, and is
+    // looked at again a sweep later. Wii Sports makes each player's Mii face (eyes, eyebrows and
+    // mouth: a copy) as the game starts, then shows it at "Play with this Mii" a minute later.
+    for (auto it = g_copies.begin(); it != g_copies.end();) {
+        const uint64_t age = g_frame - it->second.used;
+        if (age <= kKeep) {
+            until_sweep = std::min(until_sweep, kKeep + 1 - age);
+            ++it;
+        } else if (it->second.ram != ram_hash(it->first, it->second.width, it->second.height, it->second.bits)) {
+            frame.released.push_back(it->second.id);
+            it = g_copies.erase(it);
+        } else {
+            ++it;  // (checked again at the next sweep, at most kKeep + 1 frames on)
+        }
+    }
 }
 
 }  // namespace rp::gx

@@ -55,7 +55,7 @@ for game in $GAMES; do
     grep -qx "title=$GAME_TITLE" "$kit/games/$game.txt" || fail "games/$game.txt: title"
     grep -qx "exe=$game" "$kit/games/$game.txt" || fail "games/$game.txt: exe"
     grep -qx "build=$BUILD_TITLE" "$kit/games/$game.txt" || fail "games/$game.txt: build"
-    grep -q "^step.1=.*--plan {kit}/plans/$PRODUCT.tsv" "$kit/games/$game.txt" || fail "games/$game.txt: step.1"
+    grep -q "^step.1=.*--plans {kit}/plans " "$kit/games/$game.txt" || fail "games/$game.txt: step.1"
     [ "$(lipo -archs "$ios_kit/lib/lib${game}_ios.a")" = arm64 ] || fail "the iOS kit's lib${game}_ios.a isn't arm64 only"
 done
 # The iOS kit: arm64 devices (tools/player-kit/check-ios-kit.sh builds an app from it in CI).
@@ -68,7 +68,7 @@ grep -q 'MoltenVK-ios.tar' "$contents/Resources/LICENSES/MoltenVK/ABOUT.txt" || 
 plutil -lint "$contents/Info.plist" >/dev/null
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$contents/Info.plist")" = "Play $TITLE" ] || fail "CFBundleExecutable"
 grep -qx "game=$DOWNLOAD" "$kit/game.txt" || fail "game.txt: game"
-grep -qx "title=$TITLE" "$kit/game.txt" || fail "game.txt: title"
+grep -qx "title=$DISPLAY_TITLE" "$kit/game.txt" || fail "game.txt: title"
 grep -qx "games=wiisports; wiiplay; wiisportsresort" "$kit/game.txt" || fail "game.txt: games"
 grep -qx "input=folder" "$kit/game.txt" || fail "game.txt: input"
 grep -qx "compiler=/usr/bin/clang++" "$kit/game.txt" || fail "game.txt: compiler"

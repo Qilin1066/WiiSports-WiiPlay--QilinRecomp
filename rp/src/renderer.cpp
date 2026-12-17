@@ -15,9 +15,13 @@
 // (a tiled GPU writes the resolved pixels from its tile memory): colour averaged, depth from
 // sample 0. Every reader reads those as without. (From Billy Hatcher QilinRecomp's renderer.)
 //
-// Two frames are in flight at most: each has its own command buffer, fence,
-// buffers and descriptor pool, and frees what the guest released once its
-// fence says the GPU is done with it.
+// Three frames are in flight at most (RP_GPU_SLOTS=2 for two): each has its own command
+// buffer, fence, buffers and descriptor pool, and frees what the guest released once its fence
+// says the GPU is done with it. With two, a GPU that took longer than usual over one frame (a
+// busy GPU: other programs, a high internal resolution) had the main thread wait for it before
+// it could record the next, the GPU thread wait for the main thread, and the game for the GPU
+// thread; at 60 frames a second with the GPU keeping up the third is never filled, so it adds
+// no latency. (From Grabbed by the Ghoulies QilinRecomp's renderer.)
 //
 // Runtime code: no std::format (macOS 10.15).
 #include "renderer.hpp"
@@ -137,6 +141,14 @@ constexpr VkImageUsageFlags kDepthUsage =
 constexpr VkImageUsageFlags kXfb = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;  // sampled: the window draws it through a look
 constexpr uint64_t kSpareFrames = 120;  // spares unused for two seconds are destroyed
 constexpr size_t kMaxSpares = 64;
+constexpr unsigned kMaxSlots = 3;  // frames in flight at most (slot_count: 3, or RP_GPU_SLOTS's 2)
+unsigned slot_count() {
+    static const unsigned n = [] {
+        const char* e = std::getenv("RP_GPU_SLOTS");
+        return e && std::atoi(e) == 2 ? 2u : kMaxSlots;
+    }();
+    return n;
+}
 
 struct Slot {
     VkCommandPool pool = VK_NULL_HANDLE;
@@ -218,6 +230,32 @@ VkShaderModule module(VkDevice dev, const uint32_t* code, size_t bytes) {
     VkShaderModule m;
     check(vkCreateShaderModule(dev, &ci, nullptr, &m), "vkCreateShaderModule");
     return m;
+}
+
+// What interrupted cache writes left beside the cache (host/src/cache_file.cpp's temporary,
+// ".qilin.tmp.cache.<pid>.<n>", and "pipelines.bin.tmp.<pid>.<n>" of earlier builds): a whole copy
+// of the pipelines each, tens of MB, that nothing removed (a data folder was found holding twenty,
+// 570 MB). One copy of the game runs on a data folder at a time (main.cpp's lock), and a write
+// takes seconds: one an hour old is no running copy's.
+void remove_stale_cache_temporaries(const std::filesystem::path& folder) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto now = fs::file_time_type::clock::now();
+    unsigned removed = 0;
+    uintmax_t bytes = 0;
+    for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = qilin::utf8_path(it->path().filename());
+        if (!name.starts_with(".qilin.tmp.cache.") && !name.starts_with("pipelines.bin.tmp.")) continue;
+        std::error_code e;
+        if (!it->is_regular_file(e) || e) continue;
+        const auto written = it->last_write_time(e);
+        if (e || now - written < std::chrono::hours(1)) continue;
+        const uintmax_t size = it->file_size(e);
+        if (fs::remove(it->path(), e) && !e) ++removed, bytes += size;
+    }
+    if (removed)
+        rt::log("render: removed %u temporary files that interrupted cache writes left in %s (%llu MB)", removed,
+                qilin::utf8_path(folder).c_str(), static_cast<unsigned long long>(bytes >> 20));
 }
 
 }  // namespace
@@ -327,13 +365,13 @@ struct Renderer::Impl {
         efb_resolve = was;
         barrier(cmd);
     }
-    Slot slots[2];
+    Slot slots[kMaxSlots];
     unsigned slot = 0;
     // GPU time per frame: two timestamps a slot, where the queue has them.
     VkQueryPool timestamps = VK_NULL_HANDLE;
     double ns_per_tick = 0;
     uint64_t tick_mask = 0;
-    bool timed[2] = {};
+    bool timed[kMaxSlots] = {};
     uint64_t frames = 0;
     // Pictures between frames (render_held, render_between; Mario Kart's): the two frames
     // held, how the newer one's draws were drawn (to draw them again), an EFB of their own,
@@ -596,13 +634,13 @@ struct Renderer::Impl {
             if (bits && gpu.properties.limits.timestampPeriod > 0) {
                 VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
                 qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-                qi.queryCount = 8;  // two a slot, and two for each of the slots pictures between frames use
+                qi.queryCount = 2 * kMaxSlots + 4;  // two a slot, and two for each of the slots pictures between frames use
                 check(vkCreateQueryPool(gpu.device, &qi, nullptr, &timestamps), "vkCreateQueryPool");
                 ns_per_tick = gpu.properties.limits.timestampPeriod;
                 tick_mask = bits >= 64 ? ~uint64_t{0} : (uint64_t{1} << bits) - 1;
             }
         }
-        for (Slot* each : {&slots[0], &slots[1], &between[0], &between[1]}) {
+        for (Slot* each : {&slots[0], &slots[1], &slots[2], &between[0], &between[1]}) {
             Slot& s = *each;
             VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
             pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -1228,7 +1266,8 @@ struct Renderer::Impl {
         if (vkGetPipelineCacheData(gpu.device, pipeline_cache, &size, nullptr) != VK_SUCCESS || size == 0)
             return {keys_written, false};
         std::vector<char> data(size);
-        if (vkGetPipelineCacheData(gpu.device, pipeline_cache, &size, data.data()) != VK_SUCCESS)
+        const VkResult result = vkGetPipelineCacheData(gpu.device, pipeline_cache, &size, data.data());
+        if ((result != VK_SUCCESS && result != VK_INCOMPLETE) || size == 0 || size > data.size())
             return {keys_written, false};
         return {keys_written, host::cache_file::write(cache_path, {data.data(), size})};
     }
@@ -1243,6 +1282,7 @@ struct Renderer::Impl {
         std::vector<char> data;
         if (specialize != Specialize::kOff) {
             cache_path = host::user_folder() / "pipelines.bin";
+            remove_stale_cache_temporaries(host::user_folder());
             if (FILE* f = rt::open_file(cache_path, "rb")) {
                 char buf[65536];
                 for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) data.insert(data.end(), buf, buf + n);
@@ -1810,9 +1850,9 @@ struct Renderer::Impl {
             check(vkWaitForFences(gpu.device, 2, fences, VK_TRUE, UINT64_MAX), "vkWaitForFences");
         }
         if (keep_replay) replay.assign(f.draws.size(), Replay{});
-        slot = (slot + 1) % 2;
+        slot = (slot + 1) % slot_count();
         Slot& s = slots[slot];
-        const uint64_t w0 = gx::now_ns();  // the GPU finishing the frame before last
+        const uint64_t w0 = gx::now_ns();  // the GPU finishing the frame slot_count() frames back
         check(vkWaitForFences(gpu.device, 1, &s.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
         gx::recorder_stats().gpu_wait_ns.fetch_add(gx::now_ns() - w0, std::memory_order_relaxed);
         if (timed[slot]) {  // the frame this slot drew last: done (its fence passed)
@@ -2150,7 +2190,7 @@ struct Renderer::Impl {
             dev.storage_without_format = gpu.storage_without_format;
             host::fsr3_upscale_init(dev);
             if (!host::fsr3_upscale_available()) why = "no FSR 3 upscaler (its formats or features)";
-            if (why.empty() && !fsr3_inputs.init(gpu.physical, gpu.device, pipeline_cache, 2u, &why)) fsr3_inputs.destroy();
+            if (why.empty() && !fsr3_inputs.init(gpu.physical, gpu.device, pipeline_cache, slot_count(), &why)) fsr3_inputs.destroy();
             if (why.empty() && !make_motion()) why = "no motion pipelines";
             fsr3_ready = why.empty() ? 1 : 0;
             if (!fsr3_ready) rt::log("render: FSR 3 is off: this device has %s", why.c_str());
@@ -2516,7 +2556,7 @@ struct Renderer::Impl {
         fg_picture = nullptr;
         if (fg_ready < 0) {
             std::string why;
-            fg_ready = host::fsr3_fg_init(gpu.physical, gpu.device, pipeline_cache, 2u, &why) ? 1 : 0;
+            fg_ready = host::fsr3_fg_init(gpu.physical, gpu.device, pipeline_cache, slot_count(), &why) ? 1 : 0;
             if (!fg_ready) rt::log("render: FSR 3 frame generation is off: %s", why.c_str());
         }
         if (fg_ready != 1) return;
@@ -2688,7 +2728,7 @@ struct Renderer::Impl {
         Slot& s = between[between_slot];
         check(vkWaitForFences(gpu.device, 1, &s.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
         recycle(s);  // (a picture made again at a new size left its old image here)
-        const unsigned q = 4 + 2 * between_slot;
+        const unsigned q = 2 * kMaxSlots + 2 * between_slot;
         if (between_timed[between_slot]) {
             uint64_t t[2];
             if (vkGetQueryPoolResults(gpu.device, timestamps, q, 2, sizeof t, t, sizeof t[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
@@ -2849,7 +2889,7 @@ struct Renderer::Impl {
         for (VkShaderModule m : {motion_vs, motion_fs})
             if (m) vkDestroyShaderModule(gpu.device, m, nullptr);
         if (motion_prev) gx::recycle_frame(std::move(motion_prev));
-        for (Slot* each : {&slots[0], &slots[1], &between[0], &between[1]}) {
+        for (Slot* each : {&slots[0], &slots[1], &slots[2], &between[0], &between[1]}) {
             Slot& s = *each;
             for (Spare& g : s.garbage) g.image.destroy(gpu);
             s.vertices.destroy(gpu);

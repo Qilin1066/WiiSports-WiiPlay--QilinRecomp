@@ -225,7 +225,13 @@ bool Menu::take_reload_textures() {
 
 void Menu::save() {
     s_.fullscreen = display_.fullscreen();
-    if (!save_settings(folder_, s_)) qilin::rt::log("the settings can't be saved to %s", qilin::utf8_path(settings_file(folder_)).c_str());
+    if (save_settings(folder_, s_)) return;
+    const std::string file = qilin::utf8_path(settings_file(folder_));
+    qilin::rt::log("the settings can't be saved to %s", file.c_str());
+    // (When saving is off for this run, the start said so already: settings.cpp's load_settings.)
+    if (s_.save_allowed)
+        notify("The settings couldn't be saved: they last until the game closes. Check that the data folder can be\n"
+               "written (not read-only, nor held by a sync or backup program, with some disk space free):\n" + file);
 }
 
 bool Menu::handle(const void* event) {
@@ -726,7 +732,12 @@ void Menu::controls_page() {
     static const char* const kSecond[] = {"None: every controller is player one's", "The second controller to press a button",
                                           "The first controller (player one on the keyboard)"};
     int second = static_cast<int>(std::min(s_.second_player, 2u));
-    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 22);
+    // As wide as its longest choice (a fixed 22 characters cut "player one's" short), the label kept in the window.
+    float second_width = 0.0f;
+    for (const char* choice : kSecond) second_width = std::max(second_width, ImGui::CalcTextSize(choice).x);
+    second_width += ImGui::GetFrameHeight() + 2.0f * ImGui::GetStyle().FramePadding.x;
+    const float second_room = ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize("Second player").x - ImGui::GetStyle().ItemInnerSpacing.x;
+    ImGui::SetNextItemWidth(std::max(std::min(second_width, second_room), ImGui::GetFontSize() * 8.0f));
     if (ImGui::Combo("Second player", &second, kSecond, 3)) s_.second_player = static_cast<unsigned>(second);
     if (s_.second_player == 1)
         ImGui::TextDisabled("Player one: the first controller to have a button pressed, and the keyboard and mouse. "
@@ -1102,6 +1113,11 @@ void Menu::game_page() {
     static constexpr const char* kSound[] = {"Mono", "Stereo"};
     int sound = std::clamp(int(s_.sound), 0, 1);
     if (ImGui::Combo("Sound", &sound, kSound, 2)) s_.sound = unsigned(sound);
+    if (area_of(game().id) == Area::europe) {  // a European disc: the Wii's 60 Hz (EuRGB60) or 50 Hz
+        static constexpr const char* kTv[] = {"50 Hz", "EuRGB60 (60 Hz)"};
+        int tv = s_.eurgb60 ? 1 : 0;
+        if (ImGui::Combo("TV", &tv, kTv, 2)) s_.eurgb60 = tv == 1;
+    }
 
     ImGui::SeparatorText("About");
     ImGui::TextWrapped("%s QilinRecomp %s: a static recompilation, the game's own code compiled for this computer.",

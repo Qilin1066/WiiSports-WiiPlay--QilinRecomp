@@ -521,6 +521,7 @@ fs::path shared_folder() {
     const char* env = std::getenv("RP_SAVE_DIR");
 #endif
     const fs::path data = qilin::host::user_folder();
+    // (QILIN_SAVE_DIR, the launcher's, names <its folder>/<game>, as qilin/<game>: the Miis beside it, shared.)
     return (env && *env ? data : data.parent_path()) / "miis";
 }
 

@@ -16,6 +16,28 @@ SDK's function names. Each game's addresses come from `rp/src/sdk_symbols.inc`
 Variables the runtime sets (the arenas, the default thread, the main stack)
 are read out of the code that uses them (`VARIABLES` in the script).
 
+**At lift time, by their shape.** The table is the supported builds'; any
+build is matched again when it is lifted (`recomp/src/sdk_match.hpp`), so
+another revision or region gets its own addresses.
+`tools/analysis/sdk_fingerprints.py` turns the table into shapes
+(`recomp/src/sdk_fingerprints.inc`): for each function of each supported
+build, its length and a 64-bit hash of its code with the same fields masked
+out, and for one whose shape isn't unique (a one-instruction stub, a function
+linked twice), its distance from the nearest unique ones before and after it;
+lengths, hashes and distances only, no code. `qilin lift` (and `qilin sdk
+<main.dol>`, which prints the result) finds each in the main.dol by them, the
+game's own builds' first: a shape found exactly once is that function; one
+next to a found function is checked where the distance says; the variables
+come from the functions that use them, as above. A supported build (by
+SHA-256) must come out exactly as the table says; a described one (by SHA-1:
+Wii Sports revision 0, from ogws `config/RSPE01_00`) must agree with its map
+wherever the map names the function; any other build of the game is taken
+unchecked. Lifting stops naming every function and variable the game needs
+that wasn't found. On the three USA discs the lift's table is the committed
+one, every row of every column (the `qilin_sdk_match_<game>` tests, with a
+disc configured); Wii Sports' shapes alone find 243 of Wii Play's 245, and
+Wii Play's 243 of Wii Sports' 244, every one where the table has it.
+
 Guest structures the replacements touch (OSThread 0x318 bytes, OSAlarm,
 OSMutex, OSMessageQueue, DVDCommandBlock/DVDFileInfo, NANDFileInfo,
 NANDCommandBlock, NANDBanner) have the same layouts in the 2007 SDK as in the

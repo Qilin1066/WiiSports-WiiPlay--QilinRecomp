@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 # This download's names: the setup program, the runtime's archive in lib/.
-SETUP = "Set up Wii Sports and Wii Play for Android.exe"
+SETUP = "Set up Wii Sports, Wii Play and Wii Sports Resort for Android.exe"
 KIT_LIBRARY = "libwii_android_kit.a"
 # What a build copies from the kit (where present), and what its fingerprint covers.
 KIT_FOLDERS = ("app", "gradle", "lib", "include", "games", "plans")

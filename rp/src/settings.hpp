@@ -142,6 +142,7 @@ struct Settings {
     unsigned language = 1;   // 1 English, 2 German, 3 French, 4 Spanish, 5 Italian (SC's codes; a USA disc has 1, 3 and 4)
     bool widescreen = true;  // 16:9 rather than 4:3
     unsigned sound = 1;      // 0 mono, 1 stereo
+    bool eurgb60 = true;     // a European disc: the Wii's EuRGB60 (60 Hz); false, 50 Hz (PAL)
 
     // Session state, never written to the INI. A failed recovery must not
     // let a later menu save or autosave discard the original file.

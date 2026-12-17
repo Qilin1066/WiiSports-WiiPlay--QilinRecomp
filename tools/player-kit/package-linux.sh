@@ -12,7 +12,7 @@
 # (-mcpu=baseline), not this computer's. Then lays out:
 #   <Package>/Play <Title>, README.txt, LICENSES/
 #   <Package>/kit/  qilin, lib/libwii_kit.a, lib/lib<game>.a, include/,
-#                   plans/<disc ID>.tsv, build-flags.txt, game.txt,
+#                   plans/<ID>[_<rev>].tsv, build-flags.txt, game.txt,
 #                   games/<game>.txt, files.txt, VERSION, icon.png,
 #                   toolchain/zig/ (the zig release, less other systems' C libraries)
 # Nothing in it is made from the games: the player's computer lifts main.dol

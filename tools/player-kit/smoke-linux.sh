@@ -31,6 +31,10 @@ kit="$top/kit"
 title=$(smoke_flag_value title "$kit/game.txt" || true)
 games=$(smoke_flag_value games "$kit/game.txt" | tr ';,' '  ')
 [ -n "$title" ] && [ -n "$games" ] || fail "kit/game.txt has no title or games"
+# The launcher's file is named by games.sh's TITLE; game.txt's title is the one shown (DISPLAY_TITLE).
+. "$here/games.sh"
+[ "$title" = "$DISPLAY_TITLE" ] || fail "kit/game.txt's title is \"$title\", not \"$DISPLAY_TITLE\""
+title=$TITLE
 grep -qx 'compiler=toolchain/zig/zig' "$kit/game.txt" && grep -qx 'compiler_args=c++' "$kit/game.txt" || fail "game.txt doesn't name zig as the compiler"
 grep -qx 'input=folder' "$kit/game.txt" || fail "game.txt's input isn't a folder"
 for f in "Play $title" README.txt kit/qilin kit/lib/libwii_kit.a kit/build-flags.txt kit/files.txt kit/VERSION kit/icon.png \
@@ -45,8 +49,10 @@ for game in $games; do
     exe=$(smoke_flag_value exe "$def" || true)
     [ "$exe" = "$game" ] || fail "games/$game.txt's exe is $exe, not $game (no .exe on Linux)"
     [ -f "$kit/lib/lib$game.a" ] || fail "no kit/lib/lib$game.a"
-    plan=$(sed -n 's|^step\.1=.*--plan {kit}/\([^ ]*\).*|\1|p' "$def")
-    [ -n "$plan" ] && [ -f "$kit/$plan" ] || fail "games/$game.txt's plan ($plan) isn't in the kit"
+    # step.1 takes main.dol's own build's plan from kit/plans (--plans): the supported disc's, by its ID.
+    grep -q '^step\.1=.*--plans {kit}/plans ' "$def" || fail "games/$game.txt's step.1 doesn't take its plan from kit/plans (--plans)"
+    product=$(smoke_flag_value product "$def" || true)
+    [ -n "$product" ] && [ -f "$kit/plans/$product.tsv" ] || fail "kit/plans/$product.tsv, $game's plan, isn't in the kit"
     grep -q '^title=.' "$def" && grep -q '^build=.' "$def" || fail "games/$game.txt has no title or build"
 done
 [ -n "$(ls "$top/LICENSES")" ] || fail "LICENSES is empty"

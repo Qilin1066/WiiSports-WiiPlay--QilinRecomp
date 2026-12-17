@@ -522,8 +522,10 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (v == "mono") s.sound = 0;
                 else if (v == "stereo") s.sound = 1;
                 else return fail("sound is mono or stereo");
+            } else if (name == "eurgb60") {
+                if (!boolean(s.eurgb60)) return false;
             } else {
-                return fail("[console] has no '" + name + "' (language widescreen sound)");
+                return fail("[console] has no '" + name + "' (language widescreen sound eurgb60)");
             }
             return true;
         }
@@ -795,12 +797,15 @@ std::string settings_text(const Settings& s) {
     t += "\n"
          "[console]\n"
          "# What the game reads as the Wii's own settings, from the next start.\n"
-         "# language: 1 English, 2 German, 3 French, 4 Spanish, 5 Italian (a USA disc has 1, 3 and 4).\n"
+         "# language: 1 English, 2 German, 3 French, 4 Spanish, 5 Italian (a USA disc has 1, 3 and 4; a European one all five).\n"
          "language = " + std::to_string(s.language) + "\n"
          "# widescreen: 16:9; false, 4:3.\n"
          "widescreen = " + b(s.widescreen) + "\n"
          "# sound: mono or stereo.\n"
-         "sound = " + (s.sound == 0 ? "mono" : "stereo") + "\n";
+         "sound = " + (s.sound == 0 ? "mono" : "stereo") + "\n"
+         "# eurgb60: a European disc's console is set to EuRGB60 (60 Hz); false, 50 Hz, as a PAL television's\n"
+         "# (the game's own 50 Hz picture, interlaced). Other regions' discs are 60 Hz either way.\n"
+         "eurgb60 = " + b(s.eurgb60) + "\n";
     return t;
 }
 

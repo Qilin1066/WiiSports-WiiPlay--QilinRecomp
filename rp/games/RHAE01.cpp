@@ -20,6 +20,9 @@ constexpr Program kPrograms[] = {
                  .rom_copy_info = 0x80006420u, .bss_init_info = 0x800064B0u, .init_user = 0x800F6938u,
                  .main = 0x80183B1Cu, .exit = 0x800F69A0u, .db_init = 0x80138400u, .os_init = 0x800EC4A0u},
         .gx_load_pos_mtx_imm = 0x800E3004u,  // GXLoadPosMtxImm
+        // RPSysSceneMgr's instance and KPAD's channels (read in the game's code).
+        .engine = {.scene_manager = 0x8043C468u},
+        .kpad = {.base = 0x803A2BD8u, .stride = 1316, .height = 188},
     },
 };
 
@@ -33,6 +36,7 @@ const Game wii_play = {
     .region = "USA",
     .plan = "data/RHAE01/plan.tsv",
     .sdk = Sdk::rvl_2007,
+    .family = Family::wii_play,
     .languages = kLanguages,
     .programs = kPrograms,
 };
