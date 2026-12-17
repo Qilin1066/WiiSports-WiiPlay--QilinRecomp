@@ -68,8 +68,9 @@ endif()
 # QILIN_ANDROID is defined for every compile: the host layer's Android side
 # (the app's files, the background), SDL_main and the touch controls (rp/src).
 if(ANDROID)
-    if(NOT CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
-        message(FATAL_ERROR "the experimental Android kit supports arm64-v8a only")
+    # x86_64 only for CI's self-test APK (android-apk.yml), which the emulator runs natively
+    if(NOT CMAKE_ANDROID_ARCH_ABI MATCHES "^(arm64-v8a|x86_64)$")
+        message(FATAL_ERROR "the experimental Android kit supports arm64-v8a (and x86_64, for CI's self-test) only")
     endif()
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
     add_compile_definitions(QILIN_ANDROID=1)

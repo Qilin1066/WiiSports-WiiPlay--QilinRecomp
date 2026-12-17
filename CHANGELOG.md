@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+- Android: every release now has an APK for each game (`-<game>-android.apk`) that builds the game on the phone from your own extracted disc, with no PC needed. They're signed with the same key every release, so updates install over them; the earlier on-device preview APKs must be uninstalled first. CI builds the APKs and runs their on-device toolchain (the recompiler on a tiny program, then zig's compiler and linker with the game's runtime) in an Android emulator before each release. The PC-assisted Android setup stays, as the older way.
+
 ## [0.2.13] - 2026-12-16
 
 - The build's version and platform are now the first line of every log and crash report, and of what is printed before a game starts (a mistake on the command line, or the game already running).
