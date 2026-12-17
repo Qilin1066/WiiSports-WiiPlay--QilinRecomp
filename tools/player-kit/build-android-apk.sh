@@ -7,7 +7,8 @@
 #
 #   build-android-apk.sh <version> <output folder>
 #
-# Writes <PACKAGE>-<version>-<game>-android.apk for each game (ARM64, release, signed when QILIN_KEYSTORE is set) and
+# Writes <PACKAGE>-<version>-android.apk (ARM64, release, signed when QILIN_KEYSTORE is set: one
+# app for every game, which identifies the player's disc as the desktop launcher does) and
 # <PACKAGE>-<version>-android-selftest.apk (x86_64, debug: CI's emulator check,
 # LauncherActivity's qilin.selftest extra, which runs without ARM translation;
 # under it zig's static compiler doesn't start) to the output folder.
@@ -28,19 +29,20 @@ here=$root/tools/player-kit
 builds=${QILIN_ANDROID_BUILD:-$root/build-android}
 
 # This project's part: the kit's targets (each game's runtime, linked whole as a
-# check, and the recompiler), the games' descriptions and the apps' names.
+# check, and the recompiler), the games' descriptions and the app's names.
 . "$here/games.sh"
 kit_targets="wiisports_android_link_check wiiplay_android_link_check wiisportsresort_android_link_check qilin"
-apk_games=$GAMES
-# The games' descriptions for package-android.py (games.sh's write_game_txt), and each
-# game's app: its own APK (applicationId io.github.qilin1066.<game>.device), as the PC
-# builds one per game.
+# The games' descriptions for package-android.py (games.sh's write_game_txt), and the app:
+# one APK for every game, as the PC downloads are one for every system; it identifies the
+# disc's game (DeviceRecipe). Its applicationId is the first game's,
+# io.github.qilin1066.wiisports.device, so that game's earlier one-game app updates in place.
 game_descriptions() {
     write_game_txt "$1" "" android-ndk
     descriptions=(--games "$1")
 }
-game_properties() { game_details "$1"; properties=("-PqilinGame=$1" "-PqilinTitle=$GAME_TITLE"); }
-apk_name() { echo "$PACKAGE-$version-$1-android.apk"; }
+set -- $GAMES
+properties=("-PqilinGame=$1" "-PqilinTitle=$DISPLAY_TITLE")
+apk_name="$PACKAGE-$version-android.apk"
 # Gradle's licence, as the PC kit's (player-kit-android.yml)
 gradle_licence() {
     curl -sSfL --retry 3 https://raw.githubusercontent.com/gradle/gradle/v8.12.0/LICENSE -o "$1/Gradle-LICENSE.txt"
@@ -85,32 +87,25 @@ kit() {
     chmod +x "$project/gradlew"
 }
 
-# One game's APK from the project for an ABI, built with gradle's tasks: apk <abi> <game> <tasks...>
+# The APK from the project for an ABI, built with gradle's tasks: apk <abi> <tasks...>
 apk() {
-    abi=$1; g=$2; shift 2
-    game_properties "$g"
+    abi=$1; shift
     (cd "$stage/project-$abi" && ./gradlew --no-daemon --max-workers 2 -PqilinDeviceBuilder=device-builder \
         ${properties[@]+"${properties[@]}"} -PqilinVersion="$version" -PqilinVersionCode="$code" \
         -PqilinNdk="$ANDROID_NDK" -PqilinAbi="$abi" "$@")
 }
 
 kit arm64-v8a "$DEVICE_ZIG"
-apks=$stage/project-arm64-v8a/app/build/outputs/apk
-for g in $apk_games; do
-    rm -rf "$apks"
-    apk arm64-v8a "$g" assembleRelease
-    release=$apks/release/app-release.apk
-    [ -f "$release" ] || release=$apks/release/app-release-unsigned.apk
-    name=$(apk_name "$g")
-    cp "$release" "$out/$name"
-    "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$out/$name"
-    if [ -n "${QILIN_KEYSTORE:-}" ]; then
-        "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$out/$name"
-    fi
-done
-# The self-test: the toolchain is the same for every game, so one game's APK checks it.
+apk arm64-v8a assembleRelease
+release=$stage/project-arm64-v8a/app/build/outputs/apk/release/app-release.apk
+[ -f "$release" ] || release=${release%.apk}-unsigned.apk
+cp "$release" "$out/$apk_name"
+"$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$out/$apk_name"
+if [ -n "${QILIN_KEYSTORE:-}" ]; then
+    "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$out/$apk_name"
+fi
+# The self-test: the same app for the emulator's CPU (it links the first game's runtime).
 kit x86_64 "$DEVICE_ZIG_X86_64"
-set -- $apk_games
-apk x86_64 "$1" assembleDebug
+apk x86_64 assembleDebug
 cp "$stage/project-x86_64/app/build/outputs/apk/debug/app-debug.apk" "$out/$PACKAGE-$version-android-selftest.apk"
 ls -l "$out"

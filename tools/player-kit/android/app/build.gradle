@@ -1,7 +1,10 @@
 plugins { id 'com.android.application' }
 def deviceBuilder = providers.gradleProperty('qilinDeviceBuilder').orNull
 
-// build-apk.py passes the game's name and title from the kit's game.txt.
+// build-apk.py passes the game's name and title from the kit's game.txt. The on-device builder
+// (build-android-apk.sh) is one app for every game, its game chosen from the player's disc: it
+// passes the download's title and its first game's name, for the app's id only (that game's
+// earlier, one-game app updates in place to it).
 def game = providers.gradleProperty('qilinGame').getOrElse('wiiplay')
 def title = providers.gradleProperty('qilinTitle').getOrElse('Wii Play')
 android {
@@ -20,7 +23,7 @@ android {
         versionName providers.gradleProperty('qilinVersion').getOrElse('development')
         manifestPlaceholders = [qilinGameProcess: deviceBuilder == null ? 'io.github.qilin1066.wiisportswiiplay' : ':game']
         resValue 'string', 'app_name', title
-        resValue 'string', 'qilin_game', game
+        resValue 'string', 'qilin_game', deviceBuilder == null ? game : ''
         // arm64-v8a for phones; x86_64 only for CI's self-test APK (the on-device builder's),
         // which the emulator runs natively
         ndk { abiFilters providers.gradleProperty('qilinAbi').getOrElse('arm64-v8a') }

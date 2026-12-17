@@ -119,6 +119,18 @@ final class DeviceBuild {
 
     static void run(Context context, Path directory, String stage, List<String> args)
             throws IOException, InterruptedException {
+        int code = start(context, directory, stage, args, null);
+        if (code != 0) throw new IOException(stage + " failed (" + code + "). See the build log.");
+    }
+
+    static void appendLog(Context context, String text) throws IOException {
+        Files.write(log(context).toPath(), text.getBytes(StandardCharsets.UTF_8),
+            StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+    }
+
+    // A program's exit code, its output appended to the build log, or written to `output` if given.
+    static int start(Context context, Path directory, String stage, List<String> args, File output)
+            throws IOException, InterruptedException {
         // The self-test APK runs each program under its tracer (selftest-trace.c): a call the system
         // call filter refuses is named in the log.
         File tracer = tool(context, "qilin_trace");
@@ -136,9 +148,8 @@ final class DeviceBuild {
         process.environment().put("ZIG_GLOBAL_CACHE_DIR", home + "/zig-cache");
         process.environment().put("ZIG_LOCAL_CACHE_DIR", home + "/zig-cache");
         process.redirectErrorStream(true);
-        process.redirectOutput(ProcessBuilder.Redirect.appendTo(log(context)));
-        Files.write(log(context).toPath(), ("\n" + stage + "\n").getBytes(StandardCharsets.UTF_8),
-            StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        process.redirectOutput(output != null ? ProcessBuilder.Redirect.to(output) : ProcessBuilder.Redirect.appendTo(log(context)));
+        appendLog(context, "\n" + stage + "\n");
         Process child;
         try {
             child = process.start();
@@ -146,8 +157,7 @@ final class DeviceBuild {
             throw new IOException(stage + " could not start: " + e.getMessage(), e);
         }
         try {
-            int code = child.waitFor();
-            if (code != 0) throw new IOException(stage + " failed (" + code + "). See the build log.");
+            return child.waitFor();
         } catch (InterruptedException e) {
             child.destroyForcibly();
             // Keep the job directory and lock until the native process has actually stopped.
@@ -164,8 +174,9 @@ final class DeviceBuild {
         }
     }
 
-    static void checkDisc(Context context, File disc) throws IOException, InterruptedException {
-        DeviceRecipe.checkDisc(context, work(context), disc);
+    // Which game the extracted disc is, written into the folder `into` (DeviceRecipe.identify).
+    static void identify(Context context, File disc, File into) throws IOException, InterruptedException {
+        DeviceRecipe.identify(context, work(context), disc, into);
     }
 
     interface LockedOperation {
@@ -294,7 +305,8 @@ final class DeviceBuild {
 
     // The generated code compiled and linked with the runtime into libmain.so in the stage folder:
     // the same steps for the game and for the self-test.
-    private static Path compileAndLink(Context context, Path kit, Path stage, Path generated, Consumer<String> progress)
+    private static Path compileAndLink(Context context, Path kit, Path stage, Path generated, String game,
+                                       Consumer<String> progress)
             throws IOException, InterruptedException {
         List<Path> sources;
         try (Stream<Path> entries = Files.walk(generated)) {
@@ -330,7 +342,7 @@ final class DeviceBuild {
         link.addAll(List.of("-z", "now", "-z", "relro", "-z", "max-page-size=16384", "-soname", "libmain.so",
             "-o", output.toString(), apiLib.resolve("crtbegin_so.o").toString()));
         link.addAll(objects);
-        link.addAll(List.of("--whole-archive", kit.resolve("games").resolve(context.getString(R.string.qilin_game)+".a").toString(), kit.resolve("runtime.a").toString(),
+        link.addAll(List.of("--whole-archive", kit.resolve("games").resolve(game + ".a").toString(), kit.resolve("runtime.a").toString(),
             "--no-whole-archive", "-L" + apiLib, "-L" + abiLib,
             "-landroid", "-llog", "-lOpenSLES", "--start-group", "-l:libc++_static.a",
             "-l:libc++abi.a", "-l:libunwind.a", kit.resolve("builtins.a").toString(),
@@ -353,7 +365,8 @@ final class DeviceBuild {
                 run(context, job.stage, "Self-test compiler version", List.of(tool(context, "qilin_clang").getPath(), "version"));
                 Path generated = Files.createDirectory(job.stage.resolve("generated"));
                 DeviceRecipe.selfTest(context, job.stage, generated);
-                Path output = compileAndLink(context, root.resolve("kit"), job.stage, generated, progress);
+                Path output = compileAndLink(context, root.resolve("kit"), job.stage, generated,
+                    DeviceRecipe.selfTestGame(), progress);
                 if (Files.size(output) == 0) throw new IOException("The self-test linked an empty library.");
             }
         });
@@ -367,7 +380,9 @@ final class DeviceBuild {
         writeText(log(context).toPath(), "Preparing the game on this device\n");
         File disc = DeviceRecipe.input(context);
         progress.accept("Checking your game image…");
-        checkDisc(context, disc);
+        // Again at each build: a disc copied in by an earlier, one-game version of this app has no game yet.
+        identify(context, disc, LauncherActivity.discRoot(context));
+        String game = DeviceRecipe.game(context);
         progress.accept("Preparing compiler files…");
         unpack(context, kit);
         try (BuildJob job = new BuildJob(root.resolve("job"))) {
@@ -375,7 +390,7 @@ final class DeviceBuild {
             Path generated = Files.createDirectory(stage.resolve("generated"));
             progress.accept("Recompiling your game image…");
             DeviceRecipe.generate(context, disc, kit, stage, generated);
-            Path output = compileAndLink(context, kit, stage, generated, progress);
+            Path output = compileAndLink(context, kit, stage, generated, game, progress);
             if (!input.equals(inputId(context))) throw new IOException("The game image changed during compilation.");
             if (Files.size(output) == 0 || !output.toFile().setReadOnly())
                 throw new IOException("Could not make the game runtime read-only.");

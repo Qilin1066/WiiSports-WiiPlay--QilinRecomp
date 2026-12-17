@@ -22,7 +22,9 @@ import java.io.OutputStream;
 
 // The app's first screen: the game's extracted disc copied in from the
 // phone's storage (the folder the player extracted with Dolphin on their PC),
-// Play, the touch controls' switch, help, and the last run's log.
+// Play, the touch controls' switch, help, and the last run's log. The
+// on-device app is one for all the games: the disc copied in says which game
+// it builds and plays (DeviceRecipe.identify), one game at a time.
 public final class LauncherActivity extends Activity {
     private static final int IMPORT = 1, EXPORT_LOG = 2;
     private Button play, choose, log;
@@ -67,7 +69,9 @@ public final class LauncherActivity extends Activity {
         status.setTypeface(null, android.graphics.Typeface.BOLD); view.addView(status);
         TextView instruction = new TextView(this);
         instruction.setText(DeviceBuild.installed(this)
-            ? "Choose your own extracted disc folder. The app will copy it and build the game on this device."
+            ? "Choose your own extracted disc folder: " + DeviceRecipe.names() + ". The app tells which game it is, "
+              + "copies it and builds that game on this device. It holds one game at a time: choosing another game's disc "
+              + "replaces the copy here and builds that game instead; each game keeps its own saves."
             : "Choose the folder of your extracted disc: the same one you built this app from on your PC, "
               + "the folder holding sys and files. It is copied onto this phone, so allow space for a full copy.");
         instruction.setPadding(0, 8, 0, 12); view.addView(instruction);
@@ -127,7 +131,8 @@ public final class LauncherActivity extends Activity {
         }, "self-test").start();
     }
     private File logFile() {
-        String game = getString(R.string.qilin_game);
+        String game = DeviceRecipe.game(this);
+        if (game.isEmpty()) return DeviceBuild.log(this);
         File gameLog = new File(getFilesDir(), "qilin/" + game + "/" + game + ".log");
         return !DeviceBuild.installed(this) || gameLog.isFile() && DeviceBuild.ready(this)
             ? gameLog : DeviceBuild.log(this);
@@ -137,8 +142,11 @@ public final class LauncherActivity extends Activity {
         if (copying) { play.setEnabled(false); return; }
         boolean supported = hasVulkan13(), imported = complete(gameFolder(this));
         boolean ready = imported && DeviceBuild.ready(this);
+        String game = DeviceBuild.installed(this) ? DeviceRecipe.name(this) : null;
         status.setText(!supported ? "This device needs a Vulkan 1.3 driver to play."
-            : ready ? "Ready to play" : imported ? "Ready to build your game" : "Choose your game's folder to get started");
+            : ready ? (game != null ? game + ": ready to play" : "Ready to play")
+            : imported ? (game != null ? game + ": ready to build" : "Ready to build your game")
+            : "Choose your game's folder to get started");
         choose.setText(imported ? "Change game folder" : "Choose game folder");
         play.setText(DeviceBuild.installed(this) && !ready ? "Build game" : "Play");
         play.setEnabled(supported && imported);
@@ -183,7 +191,7 @@ public final class LauncherActivity extends Activity {
                             throw new IOException("This folder isn't a whole extracted disc: it needs sys/main.dol, sys/boot.bin, "
                                 + "sys/fst.bin and files (or the DATA folder holding them). Extract the entire disc with Dolphin.");
                         if (DeviceBuild.installed(this))
-                            DeviceBuild.checkDisc(this, complete(inside) ? inside : temporary);
+                            DeviceBuild.identify(this, complete(inside) ? inside : temporary, temporary);
                     });
                 } else if (request == EXPORT_LOG) {
                     try (InputStream in = new FileInputStream(logFile());

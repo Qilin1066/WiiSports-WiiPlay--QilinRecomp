@@ -129,7 +129,7 @@ jobs:
         with:
           name: android-apk
           path: apk
-      - name: Attach the APKs to the release
+      - name: Attach the APK to the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
