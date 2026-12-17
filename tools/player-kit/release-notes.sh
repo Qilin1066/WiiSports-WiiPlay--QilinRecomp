@@ -5,14 +5,14 @@
 set -eu
 version=$1
 cat <<TEXT
-Wii Sports, Wii Play and Wii Sports Resort in one download for each system. You need your own copy of each game you want to play (the USA release, revision 1: Wii Sports RSPE01, Wii Play RHAE01, Wii Sports Resort RZTE01), extracted into a folder with Dolphin (Properties, Filesystem, Extract Entire Disc). The launcher lists the three games: choose a game's folder, or drag any of them onto the window, and it builds that game from it in a few minutes. No game data is in the downloads.
+Wii Sports, Wii Play and Wii Sports Resort in one download for each system. You need your own copy of each game you want to play, the USA release, revision 1: Wii Sports RSPE01, Wii Play RHAE01, Wii Sports Resort RZTE01; the European Wii Sports (RSPP01, revision 1) is supported too. Another region or revision is recognised but can't be built yet: each needs a library plan of its own (see the README). A disc can be an image (.rvz, .wia, .wbfs, .iso, .gcz or .ciso) or the folder you extracted it into with Dolphin (the one holding sys and files). The download reads .rvz and .wia itself; for the encrypted .wbfs, .iso, .gcz and .ciso, the launcher downloads Dolphin's disc tool once and runs it in the background: nothing to install, and nothing is uploaded. On Linux, those four need an installed Dolphin (Flatpak or your distribution's package), or convert the image to .rvz once (Dolphin: right-click the game, Convert File). The launcher lists the three games: choose a game's disc, or drag any of them onto the window, and it builds that game from it in a few minutes. No game data is in the downloads.
 
 | System | Download |
 |---|---|
 | Windows | WiiSports-WiiPlay--QilinRecomp-$version-windows-x64.zip |
 | Linux | WiiSports-WiiPlay--QilinRecomp-$version-linux-x86_64.tar.gz, -linux-arm64.tar.gz |
 | Mac (and iPad through it) | WiiSports-WiiPlay--QilinRecomp-$version-macos.dmg |
-| Android (experimental, ARM64) | WiiSports-WiiPlay--QilinRecomp-$version-android-setup-windows-x64.zip, -android-arm64.zip |
+| Android (experimental, ARM64) | WiiSports-WiiPlay--QilinRecomp-$version-wiisports-android.apk (Wii Sports), WiiSports-WiiPlay--QilinRecomp-$version-wiiplay-android.apk (Wii Play), WiiSports-WiiPlay--QilinRecomp-$version-wiisportsresort-android.apk (Wii Sports Resort) |
 
 On Windows: unzip it, open the folder and double-click Play Wii Sports and Wii Play.
 
@@ -20,7 +20,7 @@ On Linux: unpack it and double-click Play Wii Sports and Wii Play. The arm64 tar
 
 On a Mac (macOS 14.5 or newer, Apple silicon or Intel): open the dmg and drag Wii Sports and Wii Play onto Applications, then open it. The app isn't signed by an Apple developer account, so the first time macOS stops it: open System Settings, Privacy & Security, click Open Anyway beside the app's name and confirm; macOS asks only once. The games are compiled with Apple's own compiler: if the Mac doesn't have Apple's command line tools yet, the app offers Apple's installer.
 
-On Android (experimental: Android 13 or newer, ARM64, a Vulkan 1.3 GPU driver; not yet tested on a physical device by the maintainer): extract the android-setup-windows-x64.zip on a Windows PC, open Set up Wii Sports, Wii Play and Wii Sports Resort for Android, choose your extracted disc's folder and it builds a personal app for that game, which you copy to your phone with the folder. android-arm64.zip builds the same by hand (its README.txt). No game code or playable app is distributed.
+On Android (experimental: Android 13 or newer, an ARM64 phone or tablet with a Vulkan 1.3 driver; not yet tested on a real device by the maintainer): each game is its own app; install the APK on the phone (Android asks you to allow installs from your browser or file manager), choose your extracted disc's folder (the one holding sys and files; the app takes an extracted folder only) and tap Build game: the phone builds the game from your disc with the compiler the app carries, which takes a while and needs several GB of free space. Then tap Play.
 
 Changes: CHANGELOG.md.
 TEXT
