@@ -137,11 +137,38 @@ Identity answer(int code, std::string message) {
     return i;
 }
 
+// The length of the valid UTF-8 sequence at s[i], or 0 if it isn't one.
+size_t utf8_length(std::string_view s, size_t i) {
+    const auto at = [&](size_t k) { return i + k < s.size() ? static_cast<unsigned char>(s[i + k]) : 0u; };
+    const unsigned lead = at(0);
+    const auto follows = [&](size_t k, unsigned lo = 0x80, unsigned hi = 0xBF) { return at(k) >= lo && at(k) <= hi; };
+    if (lead >= 0xC2 && lead <= 0xDF) return follows(1) ? 2 : 0;
+    if (lead >= 0xE0 && lead <= 0xEF) {
+        const bool second = lead == 0xE0 ? follows(1, 0xA0) : lead == 0xED ? follows(1, 0x80, 0x9F) : follows(1);
+        return second && follows(2) ? 3 : 0;
+    }
+    if (lead >= 0xF0 && lead <= 0xF4) {
+        const bool second = lead == 0xF0 ? follows(1, 0x90) : lead == 0xF4 ? follows(1, 0x80, 0x8F) : follows(1);
+        return second && follows(2) && follows(3) ? 4 : 0;
+    }
+    return 0;
+}
+
 std::string json_string(std::string_view s) {
     std::string out = "\"";
-    for (const char c : s) {
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
         const auto u = static_cast<unsigned char>(c);
-        if (c == '"' || c == '\\') {
+        if (u >= 0x80) {
+            // UTF-8 as it is; a byte that isn't (a Latin-1 folder name on Linux) as U+FFFD, so the
+            // answer is still JSON the launcher can read.
+            if (const size_t n = utf8_length(s, i); n) {
+                out.append(s.substr(i, n));
+                i += n - 1;
+            } else {
+                out += "\\ufffd";
+            }
+        } else if (c == '"' || c == '\\') {
             out += '\\';
             out += c;
         } else if (c == '\n') {
@@ -153,7 +180,7 @@ std::string json_string(std::string_view s) {
         } else if (u < 0x20) {
             out += std::format("\\u{:04x}", u);
         } else {
-            out += c;  // UTF-8 as it is
+            out += c;
         }
     }
     return out + "\"";
@@ -257,7 +284,9 @@ Identity identify_image(const fs::path& input, const KnownBuild* wanted, std::sp
     for (const KnownBuild& b : builds)
         if (b.disc_id == h->id && b.revision == h->revision &&
             (!wanted || wanted == &b || sdk::family(wanted->disc_id) == sdk::family(b.disc_id))) {
-            const bool direct = format == "RVZ" || format == "WIA";
+            // (A WIA image compressed with bzip2, its method at 0x4C, is one Dolphin's disc tool unpacks: extract says 4.)
+            const auto method = format == "WIA" ? read_range(input, 0x4C, 4) : std::nullopt;
+            const bool direct = format == "RVZ" || (format == "WIA" && !(method && read_be32(method->data()) == 2));
             i = answer(0, std::format("This is {}, {}: the right disc. {}, and its main.dol is checked then.", describe(b), kind,
                                       direct ? "It is read directly" : "Dolphin's disc tool unpacks it (fetched automatically)"));
             i.title = std::string(b.title);

@@ -1024,6 +1024,11 @@ void test_identify() {
     CHECK(to_json(quoted) == "{\"ok\": true, \"title\": \"Fixture!! (Europe, Australia)\", \"id\": \"R7PP01\", \"version\": \"1\", "
                              "\"checked\": true, \"plan\": \"R7PP01\", \"message\": \"a \\\"quote\\\"\\\\ and\\na line\\u0001\"}\n");
     CHECK(to_json(Identity{}).starts_with("{\"ok\": false, "));
+    // A message with bytes that aren't UTF-8 (a Latin-1 path on Linux): still JSON, each such byte U+FFFD;
+    // real UTF-8 (two, three and four bytes) kept as it is.
+    Identity latin1 = right;
+    latin1.message = "caf\xE9 \xC3\xA9 \xE4\xBF\x9D \xF0\x9F\x8E\xAE \xC3 \xED\xA0\x80";
+    CHECK(to_json(latin1).contains("\"message\": \"caf\\ufffd \xC3\xA9 \xE4\xBF\x9D \xF0\x9F\x8E\xAE \\ufffd \\ufffd\\ufffd\\ufffd\""));
 }
 
 // ---------------------------------------------------------------- qilin's command line
@@ -1140,6 +1145,34 @@ void test_command_line(const std::filesystem::path& qilin_exe) {
     CHECK(fs::exists(gen / "functions.hpp") && fs::exists(gen / "table.cpp") && fs::exists(gen / "build_record.cpp"));
     CHECK(run_program(qilin_exe, {"lift", disc.dir / "sys" / "main.dol", "-o", disc.dir / "gen2"}, disc.dir / "lift2.txt") == 1);
     CHECK(!fs::exists(disc.dir / "gen2" / "build_record.cpp"));  // (it stops before writing anything)
+
+    // An output named as the input itself is refused, and the game's main.dol is left as it was.
+    const fs::path loose = disc.dir / u8"loose \u4fdd" / "main.dol";
+    const std::string before = file_text(loose);
+    CHECK(run_program(qilin_exe, {"insns", loose, "-o", loose}, disc.dir / "insns.txt") != 0);
+    CHECK(run_program(qilin_exe, {"info", loose, "--json", loose}, disc.dir / "info2.txt") != 0);
+    CHECK(run_program(qilin_exe, {"cfg", loose, "--json", loose}, disc.dir / "cfg.txt") != 0);
+    CHECK(file_text(loose) == before);
+    // A disc header cut short is said, not taken for a missing one (the lift then went on without the SDK).
+    fs::create_directories(disc.dir / "short");
+    fs::copy_file(loose, disc.dir / "short" / "main.dol");
+    std::ofstream(disc.dir / "short" / "boot.bin", std::ios::binary).write("RFN", 3);
+    CHECK(run_program(qilin_exe, {"lift", disc.dir / "short" / "main.dol", "-o", disc.dir / "gen3"}, disc.dir / "lift3.txt") != 0);
+    CHECK(!fs::exists(disc.dir / "gen3" / "build_record.cpp"));
+    // With no disc header, a revision isn't "-1": the game's ID from --game, its revision unknown.
+    run_program(qilin_exe, {"sdk", loose, "--game", "RSPE01"}, disc.dir / "sdk.txt");
+    CHECK(file_text(disc.dir / "sdk.txt").contains("RSPE01 revision unknown"));
+    // --help is asked for (exit 0); a command that isn't one is an error, even with arguments.
+    CHECK(run_program(qilin_exe, {"--help"}, disc.dir / "help.txt") == 0);
+    CHECK(run_program(qilin_exe, {"infos", loose}, disc.dir / "typo.txt") == 2);
+    // identify without --json answers in words, with the JSON's exit code (it said only "needs --json").
+    CHECK(run_program(qilin_exe, {"identify", disc.dir / "no such folder"}, disc.dir / "identify.txt") == 2);
+    CHECK(!file_text(disc.dir / "identify.txt").empty() && !file_text(disc.dir / "identify.txt").contains("needs --json") &&
+          !file_text(disc.dir / "identify.txt").starts_with("{"));
+    // A plan's bad address is said with its file and line.
+    std::ofstream(disc.dir / "bad.tsv") << "# start\tend\tplan\tlibrary\n80003100\t8000zz00\tlift\tgame\n";
+    CHECK(run_program(qilin_exe, {"lift", loose, "-o", disc.dir / "gen4", "--plan", disc.dir / "bad.tsv"}, disc.dir / "lift4.txt") != 0);
+    CHECK(!fs::exists(disc.dir / "gen4" / "build_record.cpp"));
 }
 
 // ---------------------------------------------------------------- decoder
@@ -2540,6 +2573,26 @@ void test_extract() {
         const Extracted e = extract_image(image, root / "encrypted");
         CHECK(e.code == 4 && e.message.find("Dolphin's disc tool unpacks it") != std::string::npos);
         CHECK(!fs::exists(root / "encrypted"));
+    }
+    // A bzip2 WIA image: Dolphin's disc tool reads it, so exit 4 (the launcher hands it over), not "damaged".
+    {
+        std::vector<uint8_t> bzip2 = t::write_wia(wii, {false, t::kNone, 0x200000});
+        t::put32(bzip2, 0x48 + 4, t::kBzip2);
+        const Extracted e = extract_image(write("bzip2.wia", bzip2), root / "bzip2");
+        CHECK(e.code == 4 && e.message.find("Dolphin's disc tool unpacks it") != std::string::npos && !fs::exists(root / "bzip2"));
+    }
+    // The folder given with a trailing separator (a shell's completion): extracted into it, not failed at the end.
+    {
+        const Extracted e = extract_image(root / "game.rvz", fs::path((root / "slash").native() + fs::path::value_type('/')));
+        CHECK(e.code == 0 && fs::is_regular_file(root / "slash" / "sys" / "main.dol"));
+        if (e.code != 0) std::println(stderr, "extract: {}", e.message);
+    }
+    // A folder named outside the ANSI code page (its scratch folder's name built as a path, not in a std::string).
+    {
+        const fs::path unicode = root / fs::path(u8"\u4fdd\u5b58 Wii Fit");
+        const Extracted e = extract_image(root / "game.rvz", unicode);
+        CHECK(e.code == 0 && fs::is_regular_file(unicode / "sys" / "main.dol"));
+        if (e.code != 0) std::println(stderr, "extract: {}", e.message);
     }
     // Damaged: exit 2, and no folder (a chunk late in the image, past the system files).
     std::vector<uint8_t> damaged = t::write_wia(wii, {true, t::kZstd, 0x8000});
