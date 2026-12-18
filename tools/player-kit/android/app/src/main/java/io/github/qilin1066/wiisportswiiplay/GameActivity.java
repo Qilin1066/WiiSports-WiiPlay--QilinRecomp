@@ -17,6 +17,8 @@ import android.widget.RelativeLayout;
 public final class GameActivity extends SDLActivity {
     // The game to start (DeviceRecipe.games), from LauncherActivity.
     static final String GAME = "io.github.qilin1066.wiisportswiiplay.game";
+    // The game process's own settings (the overlay's Tap): written by it alone.
+    private static final String GAME_CONTROLS = "game-controls";
     // The game library this process has loaded: one only, never a second game's beside it.
     private static String loaded;
     static native void nativeTouch(int buttons, int x, int y);
@@ -44,7 +46,10 @@ public final class GameActivity extends SDLActivity {
         if (mBrokenLibraries || mLayout == null) return;
         android.content.SharedPreferences preferences = getSharedPreferences("controls", MODE_PRIVATE);
         touch = preferences.getBoolean("touch", true);
-        boolean tapA = preferences.getBoolean("tapA", true);
+        // Tap is kept in a file of its own, which only the game writes: in "controls" too, the launcher
+        // (another process, holding its own copy of that file) wrote its stale Tap back over the game's
+        // when "Use touch controls" was changed. An earlier version's setting is read from there once.
+        boolean tapA = getSharedPreferences(GAME_CONTROLS, MODE_PRIVATE).getBoolean("tapA", preferences.getBoolean("tapA", true));
         nativeConfigure(touch, tapA);
         controls = new TouchControls(this, touch, tapA);
         mLayout.addView(controls, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -66,7 +71,7 @@ public final class GameActivity extends SDLActivity {
     }
     // The overlay's Tap: whether a touch on the picture presses A, kept for the next start.
     void tapChanged(boolean tapA) {
-        getSharedPreferences("controls", MODE_PRIVATE).edit().putBoolean("tapA", tapA).apply();
+        getSharedPreferences(GAME_CONTROLS, MODE_PRIVATE).edit().putBoolean("tapA", tapA).apply();
         nativeConfigure(touch, tapA);
     }
     @Override protected void onResume() {

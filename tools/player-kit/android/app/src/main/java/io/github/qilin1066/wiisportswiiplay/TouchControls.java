@@ -17,6 +17,15 @@ final class TouchControls extends View {
     private Insets safe = Insets.NONE;
     private TouchLayout layout;
     private boolean menu, nunchuk, tapA;
+    // Fingers that landed on the picture while another held a control: Android gives them to this
+    // full-screen layer (it already has the gesture), so they are passed on to SDL here, as its surface
+    // would (they were swallowed: no pointing or Tap-A while holding A, B or the stick).
+    private final java.util.Set<Integer> passed = new java.util.HashSet<>();
+    private void pass(MotionEvent event, int i, int action) {
+        float p = Math.min(event.getPressure(i), 1f);
+        float x = getWidth() > 1 ? event.getX(i) / (getWidth() - 1) : .5f, y = getHeight() > 1 ? event.getY(i) / (getHeight() - 1) : .5f;
+        org.libsdl.app.SDLActivity.onNativeTouch(event.getDeviceId(), event.getPointerId(i), action, x, y, p);
+    }
     TouchControls(Context context, boolean enabled, boolean tapA) {
         super(context); this.enabled=enabled; this.tapA=tapA;
         setContentDescription("Game controls and settings");
@@ -54,14 +63,31 @@ final class TouchControls extends View {
         layout.mode(enabled,menu);
         int action=event.getActionMasked(), at=event.getActionIndex();
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
-            if (!layout.down(event.getPointerId(at),event.getX(at),event.getY(at)) && action == MotionEvent.ACTION_DOWN) return false;
+            if (action == MotionEvent.ACTION_DOWN) passed.clear();
+            if (!layout.down(event.getPointerId(at),event.getX(at),event.getY(at))) {
+                if (action == MotionEvent.ACTION_DOWN) return false;
+                passed.add(event.getPointerId(at));
+                pass(event, at, MotionEvent.ACTION_DOWN);
+            }
         } else if (action == MotionEvent.ACTION_MOVE) {
-            for (int i=0;i<event.getPointerCount();++i) layout.move(event.getPointerId(i),event.getX(i),event.getY(i));
+            for (int i=0;i<event.getPointerCount();++i) {
+                if (passed.contains(event.getPointerId(i))) pass(event, i, MotionEvent.ACTION_MOVE);
+                else layout.move(event.getPointerId(i),event.getX(i),event.getY(i));
+            }
         } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) {
-            layout.move(event.getPointerId(at),event.getX(at),event.getY(at));
-            layout.up(event.getPointerId(at));
+            if (passed.remove(event.getPointerId(at))) {
+                pass(event, at, MotionEvent.ACTION_UP);
+            } else {
+                layout.move(event.getPointerId(at),event.getX(at),event.getY(at));
+                layout.up(event.getPointerId(at));
+            }
             if (action == MotionEvent.ACTION_UP) performClick();
-        } else if (action == MotionEvent.ACTION_CANCEL) layout.clear();
+        } else if (action == MotionEvent.ACTION_CANCEL) {
+            layout.clear();
+            for (int i=0;i<event.getPointerCount();++i)
+                if (passed.contains(event.getPointerId(i))) pass(event, i, MotionEvent.ACTION_CANCEL);
+            passed.clear();
+        }
         if (layout.tapA != tapA) {  // Tap switched: kept for the next start too
             tapA=layout.tapA;
             ((GameActivity)getContext()).tapChanged(tapA);

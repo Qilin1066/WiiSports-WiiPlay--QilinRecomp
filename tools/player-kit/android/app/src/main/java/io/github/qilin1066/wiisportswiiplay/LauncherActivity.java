@@ -63,8 +63,6 @@ public final class LauncherActivity extends Activity {
     private String title() { return getString(R.string.app_name); }
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        // An earlier version of this app held one disc copy: it becomes its game's.
-        DeviceBuild.adoptSingleGameInstall(this, new File(discs(this), "disc"), game -> importDestination(this, game));
         LinearLayout view = new LinearLayout(this);
         view.setOrientation(LinearLayout.VERTICAL);
         int pad = Math.round(20 * getResources().getDisplayMetrics().density);
@@ -110,7 +108,10 @@ public final class LauncherActivity extends Activity {
             + "Recentre are the desktop's motion keys.\n\n"
             + "Tap Settings in-game for the touch-operated settings menu. Switch off touch controls to play with a controller; "
             + "Settings stays available either way.\n\n"
-            + "The game's reset, and restoring a save, close the app. Open it again to restart. Device testing is still needed."));
+            + (DeviceBuild.installed(this)
+                ? "The game's reset, and restoring a save, close the game and bring you back here: tap Play again to restart. "
+                : "The game's reset, and restoring a save, close the app. Open it again to restart. ")
+            + "Device testing is still needed."));
         log = new Button(this); log.setText("Save troubleshooting log"); log.setAllCaps(false); view.addView(log);
         log.setOnClickListener(v -> {
             if (!logFile().isFile()) { message("No log yet", "Build or start the game first."); return; }
@@ -119,10 +120,39 @@ public final class LauncherActivity extends Activity {
         });
         android.widget.ScrollView scroll = new android.widget.ScrollView(this);
         scroll.addView(view); setContentView(scroll);
-        update();
         // CI's check of the toolchain in an emulator (a debug APK only): see DeviceBuild.selfTest.
         // Once per launch: not again when the activity is recreated (a rotation, say).
-        if (BuildConfig.DEBUG && state == null && getIntent().getBooleanExtra("qilin.selftest", false)) selfTest();
+        boolean selfTest = BuildConfig.DEBUG && state == null && getIntent().getBooleanExtra("qilin.selftest", false);
+        // An earlier version of this app held one disc copy: it becomes its game's. Off the UI thread: an
+        // interrupted earlier build's files (hundreds of MB) are deleted with it, and Android ends an app
+        // whose screen doesn't answer for five seconds.
+        copying = true;
+        update();
+        status.setText("Getting ready…");
+        boolean fresh = state == null;
+        new Thread(() -> {
+            try {
+                DeviceBuild.adoptSingleGameInstall(this, new File(discs(this), "disc"), game -> importDestination(this, game));
+            } catch (RuntimeException e) {
+                android.util.Log.w("QilinImport", "Cannot take over the earlier app's game copy", e);
+            }
+            if (fresh) DeviceBuild.clearInterruptedImports(this, incoming(this), "disc.importing", game -> importDestination(this, game));
+            runOnUiThread(() -> {
+                copying = false;
+                update();
+                if (selfTest) selfTest();
+            });
+        }, "earlier-install").start();
+    }
+    // What went wrong, in words: an exception's own message (some have none, and an empty box said
+    // nothing), a full phone said as such rather than as "ENOSPC".
+    static String reason(Throwable e) {
+        String text = e.getMessage();
+        if (text == null || text.isEmpty()) text = e.toString();
+        if (text.contains("ENOSPC") || text.contains("No space left"))
+            return "This phone is out of free space. Free some (a whole extracted disc needs room for its copy, and a build "
+                + "needs several GB more), then try again.";
+        return text;
     }
     private void selfTest() {
         copying = true; update();
@@ -183,7 +213,7 @@ public final class LauncherActivity extends Activity {
                 runOnUiThread(() -> {
                     copying = false;
                     update();
-                    message("Could not build the game", e.getMessage());
+                    message("Could not build the game", reason(e));
                 });
             }
         }, "device-build").start();
@@ -213,9 +243,9 @@ public final class LauncherActivity extends Activity {
     private void message(String title, String text) {
         new AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton("OK", null).show();
     }
-    private long copyTree(Uri tree, String id, File into, long copied) throws IOException {
+    private long copyTree(Uri tree, String id, File into, long copied, java.util.Set<String> skip) throws IOException {
         return DocumentTree.copy(getContentResolver(), tree, id, into, copied, true, 64L << 20,
-            total -> runOnUiThread(() -> status.setText("Preparing your game… " + (total >> 20) + " MB copied")));
+            total -> runOnUiThread(() -> status.setText("Preparing your game… " + (total >> 20) + " MB copied")), skip);
     }
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
@@ -227,8 +257,37 @@ public final class LauncherActivity extends Activity {
         new Thread(() -> {
             try {
                 if (request == IMPORT) {
-                    DeviceBuild.importDisc(this, incoming(this), game -> importDestination(this, game), "disc.importing", temporary -> {
-                        copyTree(uri, DocumentsContract.getTreeDocumentId(uri), temporary, 0);
+                    String added = DeviceBuild.importDisc(this, incoming(this), game -> importDestination(this, game), "disc.importing", temporary -> {
+                        // The disc's sys folder first, and which game it is, then its files (the gigabytes).
+                        String top = DocumentsContract.getTreeDocumentId(uri);
+                        DocumentTree.Entry files = DocumentTree.folder(getContentResolver(), uri, top, "files");
+                        DocumentTree.Entry dataFolder = DocumentTree.folder(getContentResolver(), uri, top, "DATA");
+                        DocumentTree.Entry dataFiles = dataFolder == null ? null : DocumentTree.folder(getContentResolver(), uri, dataFolder.id, "files");
+                        java.util.Set<String> later = new java.util.HashSet<>();
+                        if (files != null) later.add(files.id);
+                        if (dataFiles != null) later.add(dataFiles.id);
+                        long copied = copyTree(uri, top, temporary, 0, later);
+                        File discFolder = new File(temporary, "sys").isDirectory() || dataFolder == null ? temporary : new File(temporary, "DATA");
+                        DocumentTree.Entry discFiles = discFolder == temporary ? files : dataFiles;
+                        if (discFiles != null && new File(discFolder, "sys").isDirectory()) {
+                            File filesFolder = new File(discFolder, "files");
+                            if (DeviceBuild.installed(this)) {
+                                runOnUiThread(() -> status.setText("Checking which game it is…"));
+                                if (!filesFolder.mkdir()) throw new IOException("Cannot prepare the game's copy.");
+                                DeviceBuild.identifyEarly(this, discFolder);
+                                if (!filesFolder.delete()) throw new IOException("Cannot prepare the game's copy.");
+                            }
+                            // Room for it, said before the copy rather than as "no space" gigabytes into it
+                            // (with 1 GB to spare: the build needs its own room after, which it checks).
+                            long needed = DocumentTree.size(getContentResolver(), uri, discFiles.id), free = temporary.getUsableSpace();
+                            if (needed + (1L << 30) > free)
+                                throw new IOException(String.format(java.util.Locale.ROOT,
+                                    "The disc's files need %.1f GB free on this device and %.1f GB are free. Free some space, then add the disc again.",
+                                    (needed + (1L << 30)) / 1e9, free / 1e9));
+                            copied = copyTree(uri, discFiles.id, filesFolder, copied, java.util.Set.of());
+                        }
+                        // (Another layout's files folder, not the disc's: copied too, as before.)
+                        if (files != null && discFiles != files) copyTree(uri, files.id, new File(temporary, "files"), copied, java.util.Set.of());
                         File inside = new File(temporary, "DATA");
                         if (!complete(temporary) && !complete(inside))
                             throw new IOException("This folder isn't a whole extracted disc: it needs sys/main.dol, sys/boot.bin, "
@@ -236,6 +295,13 @@ public final class LauncherActivity extends Activity {
                         if (DeviceBuild.installed(this)) runOnUiThread(() -> status.setText("Checking which game it is…"));
                         return complete(inside) ? inside : temporary;
                     });
+                    // Said which game the disc is (the app tells, as the README says), and what's next.
+                    if (added != null) {
+                        String name = DeviceRecipe.title(this, added);
+                        String next = DeviceBuild.installed(this) ? " Tap Build " + name + " to build it." : "";
+                        runOnUiThread(() -> { copying = false; update(); status.setText(name + " is added." + next); });
+                        return;
+                    }
                 } else if (request == EXPORT_LOG) {
                     try (InputStream in = new FileInputStream(logFile());
                          OutputStream out = getContentResolver().openOutputStream(uri)) {
@@ -246,7 +312,8 @@ public final class LauncherActivity extends Activity {
                 }
                 runOnUiThread(() -> { copying = false; update(); });
             } catch (Exception e) {
-                runOnUiThread(() -> { copying = false; update(); message("Could not complete the copy", e.toString()); });
+                String title = request == IMPORT ? "Could not use this folder" : "Could not save the log";
+                runOnUiThread(() -> { copying = false; update(); message(title, reason(e)); });
             }
         }, "disc-copy").start();
     }
