@@ -257,5 +257,23 @@ int main(int argc, char** argv) {
         }
     }
     folder = original_folder;
+    // A name with a letter outside ASCII (Windows-1252 on the disc): read from the file an extractor
+    // named in Unicode (Dolphin's "café€.dat"), not through the system's code page (Windows) or as
+    // bytes that are no UTF-8 (elsewhere), where it "wasn't there".
+    {
+        Bytes accented = Bytes(2*12 + 10); accented[0] = 1; put(accented,8,2);
+        put(accented,16,0x40); put(accented,20,4);
+        std::memcpy(accented.data()+24, "caf\xE9\x80.dat", 10);
+        check(accented,true,"a name outside ASCII");
+        { std::ofstream file(folder/"files"/qilin::native_path("caf\xC3\xA9\xE2\x82\xAC.dat"),std::ios::binary); file.write("CAFE",4); }
+        bool read_ok = false;
+        try { read_ok = rp::read_file(cpu, 0x40, buffer, 4, 0) == 4 && std::memcmp(qilin::rt::guest_ptr(buffer), "CAFE", 4) == 0; }
+        catch (const std::runtime_error&) {}
+        if (!read_ok) {
+            std::fprintf(stderr, "FAIL a disc file named outside ASCII isn't read from its Unicode name\n");
+            ++failures;
+        }
+        fs::remove(folder/"files"/qilin::native_path("caf\xC3\xA9\xE2\x82\xAC.dat"));
+    }
     return failures ? 1 : 0;
 }
