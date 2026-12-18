@@ -385,6 +385,7 @@ if(QILIN_HOST)
     add_executable(qilin_padtest host/tests/padtest.cpp)
     target_link_libraries(qilin_padtest PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
     add_test(NAME qilin_padtest COMMAND qilin_padtest)
+    add_test(NAME qilin_motion_sensors_test COMMAND qilin_padtest --motion-sensors)
     set_tests_properties(qilin_padtest PROPERTIES SKIP_RETURN_CODE 77)
     # The game's renderer end to end, without the game: GX register writes through
     # the recorder and renderer, the frame read back (skipped without Vulkan 1.3).

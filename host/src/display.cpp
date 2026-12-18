@@ -32,6 +32,7 @@
 #include <cstring>
 
 #include "post.hpp"
+#include "gamepad_sensors.hpp"
 #include "qilin/host/pacing.hpp"
 #include "qilin/host/viewport.hpp"
 #include "qilin/host/paths.hpp"
@@ -321,6 +322,7 @@ struct Display::Impl {
         bool accel_ready = false;
         WiiRemoteState wii;
         bool gyro = false;
+        SDL_SensorType accel_sensor = SDL_SENSOR_ACCEL, gyro_sensor = SDL_SENSOR_GYRO;
         bool awaiting_release = false;
         bool pressed = false;  // a button seen since it was opened (said once; it has joined)
         uint64_t used = 0;     // when last in use (SDL_GetTicksNS; 0: not yet)
@@ -387,14 +389,18 @@ struct Display::Impl {
             retry = true;
             return false;
         };
-        const bool gyro = enable(SDL_SENSOR_GYRO, true);
-        const bool motion = enable(SDL_SENSOR_ACCEL, entry.wii.present || gyro);
+        const auto [accel_sensor, gyro_sensor] = gamepad_sensors(entry.pad, entry.wii.present);
+        const bool gyro = enable(gyro_sensor, true);
+        const bool motion = enable(accel_sensor, entry.wii.present || gyro);
         const bool nunchuk = entry.wii.present && SDL_GamepadHasSensor(entry.pad, SDL_SENSOR_ACCEL_L);
         const bool nunchuk_accel = enable(SDL_SENSOR_ACCEL_L, nunchuk);
-        if (remapped || gyro != entry.gyro || motion != entry.state.motion ||
+        if (remapped || accel_sensor != entry.accel_sensor || gyro_sensor != entry.gyro_sensor ||
+            gyro != entry.gyro || motion != entry.state.motion ||
             nunchuk_accel != entry.nunchuk_accel_enabled || nunchuk != entry.wii.nunchuk) entry.reset_motion();
         if (motion && !entry.state.motion) say("controllers: its motion sensors are on");
         entry.gyro = entry.wii.motion_plus = gyro;
+        entry.accel_sensor = accel_sensor;
+        entry.gyro_sensor = gyro_sensor;
         entry.state.motion = motion;
         entry.wii.nunchuk = nunchuk;
         entry.nunchuk_accel_enabled = nunchuk_accel;
@@ -1428,9 +1434,9 @@ bool Display::poll() {
                 }
                 if (!pad.state.motion) break;
                 MotionReading& r = pad.pending;
-                const bool gyro = sensor.sensor == SDL_SENSOR_GYRO;
+                const bool gyro = sensor.sensor == pad.gyro_sensor;
                 constexpr uint64_t kGyroTimeoutNs = 100'000'000;
-                if (sensor.sensor == SDL_SENSOR_ACCEL) {
+                if (sensor.sensor == pad.accel_sensor) {
                     if (event_ns < pad.accel_event_ns) break;
                     if (!pad.accel_ready) pad.gyro_event_ns = event_ns;
                     std::copy_n(sensor.data, 3, r.accel);
