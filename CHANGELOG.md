@@ -11,7 +11,9 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
-- Bowling and Golf respond to the swing button on standard controllers and keyboards. A held button charges the swing, and release takes the shot.
+## [0.3.1] - 2026-12-18
+
+- The swing button bowls with automatic grip and release. In Golf, hold the swing button to draw the club back and release it to take the shot.
 - Pick up left- and right-specific accelerometer and gyroscope readings from single Joy-Cons.
 - Keep Wii Remote motion and pointer readings when the connected extension cannot be identified. Native Wii Remote input uses a Bluetooth connection. The DolphinBar can provide infrared light in that setup.
 
