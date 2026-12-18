@@ -672,6 +672,11 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
                     changed |= g_xf[addr + i] != v;
                     g_xf[addr + i] = v;
                 }
+            // The matrix indices, XF's 0x1018 and 0x1019, are the CP's 0x30 and 0x40 as well: a vertex
+            // without indices of its own takes the last written of either (as Dolphin's XF state has
+            // it). Wii Sports' golf writes only XF's for the ground's shadow texgens, from the view matrix.
+            for (uint32_t i = 0; i < count; ++i)
+                if (addr + i == 0x1018 || addr + i == 0x1019) g_cpmem[addr + i == 0x1018 ? 0x30 : 0x40] = g_xf[addr + i];
             // (The same values again change nothing, except a position matrix's: a load replaces
             // what drew with the old one, for pictures between frames.)
             if (changed || addr < 120) gx::xf_changed(addr, count);
