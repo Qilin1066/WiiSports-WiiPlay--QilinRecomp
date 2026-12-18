@@ -44,16 +44,16 @@ final class DeviceBuild {
 
     static boolean installed(Context context) { return context.getPackageName().endsWith(".device"); }
 
-    // A game runs in a process of its own (GameActivity's, ":game"), which ends itself when the
-    // game's screen closes. Before a game starts, the last game's process, should it still be
-    // ending, is waited for, and ended if it lingers: a game's library is only ever loaded into a
-    // new process, never beside another game's. False if it would not end.
+    // A game runs in a process of its own (GameActivity's, ":game", in every kind of APK), which ends
+    // itself when the game's screen closes. Before a game starts, the last game's process, should it
+    // still be ending, is waited for, and ended if it lingers: a game's library is only ever loaded
+    // into a new process, never beside another game's, and SDL never starts twice in one process.
+    // The wait outlasts the game's own (GameActivity.EXIT_WAIT_MS, then SDL's 1 s), so that a game
+    // ending normally is never cut off. False if it would not end.
     static boolean endGameProcess(Context context) throws InterruptedException {
-        // A personal APK holds one game only.
-        if (!installed(context)) return true;
         ActivityManager manager = context.getSystemService(ActivityManager.class);
         String name = context.getPackageName() + ":game";
-        long deadline = SystemClock.uptimeMillis() + 5000;
+        long deadline = SystemClock.uptimeMillis() + GameActivity.EXIT_WAIT_MS + 3000;
         boolean ended = false;
         for (;;) {
             int pid = 0;
@@ -308,15 +308,22 @@ final class DeviceBuild {
     // game's own (files/qilin/<game>) and stay where they are.
     // A disc copy the app was closed in the middle of (swiped away, the phone restarted): its partial
     // copy, gigabytes, stayed until that game's next import. Cleared at the app's start, when no
-    // import holds the lock.
-    static void clearInterruptedImports(Context context, File incoming, String stagingName, Destination destination) {
+    // import holds the lock: incoming, each game's staging folders, and an earlier one-game version's
+    // (beside oldOriginal, which no import uses now: they stayed for good), with an alternate folder
+    // left empty.
+    static void clearInterruptedImports(Context context, File incoming, String stagingName, Destination destination,
+                                        File oldOriginal) {
         try {
             withBuildLock(root(context), () -> {
                 clearTree(incoming.toPath());
-                for (String game : DeviceRecipe.games(context)) {
-                    File original = destination.of(game);
+                List<File> originals = new ArrayList<>();
+                originals.add(oldOriginal);
+                for (String game : DeviceRecipe.games(context)) originals.add(destination.of(game));
+                for (File original : originals) {
+                    Path alternate = imagePath(original, "1:");
                     clearTree(original.toPath().resolveSibling(stagingName));
-                    clearTree(imagePath(original, "1:").resolveSibling(stagingName));
+                    clearTree(alternate.resolveSibling(stagingName));
+                    removeIfEmpty(alternate.getParent());
                 }
             });
         } catch (IOException | InterruptedException | RuntimeException e) {
@@ -426,6 +433,14 @@ final class DeviceBuild {
         withBuildLock(root(context), () -> {
             if (!ready(context, game)) buildLocked(context, game, progress);
         });
+    }
+
+    private static void removeIfEmpty(Path directory) throws IOException {
+        if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) return;
+        try (Stream<Path> entries = Files.list(directory)) {
+            if (entries.findAny().isPresent()) return;
+        }
+        Files.deleteIfExists(directory);
     }
 
     private static void clearTree(Path root) throws IOException {

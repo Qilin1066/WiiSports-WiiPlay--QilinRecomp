@@ -62,16 +62,17 @@ void restart_program() {
     std::fflush(nullptr);
     std::_Exit(0);  // guest threads are parked on host threads: no static destructors
 #elif defined(QILIN_ANDROID)
-    // Android's app can't start itself again either: as iPadOS's, it closes,
-    // and the player opens it again (a save chosen in the menu is restored then).
+    // Android's game can't start itself again either: its process ends (the
+    // game runs in a process of its own, GameActivity's, in every kind of APK)
+    // and the player is back on the app's screen, where Play starts it afresh
+    // (a save chosen in the menu is restored then).
     std::error_code ec;
     const bool restoring = std::filesystem::exists(qilin::host::user_folder() / "restore-save.txt", ec);
-    qilin::rt::log("reset: the app closes; opened again, the game starts afresh");
+    qilin::rt::log("reset: the game closes; started again (Play), it starts afresh");
     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, game().title,
-                             // (The phone-built app's game ends to its own screen, Play there; a PC-built app closes.)
-                             restoring ? "The save you chose is restored when the game starts again. It closes now: start it again "
-                                         "(Play, or open the app again)."
-                                       : "The game asked to start again. It closes now: start it again (Play, or open the app again).",
+                             restoring ? "The save you chose is restored when the game starts again. It closes now: tap Play "
+                                         "to start it again."
+                                       : "The game asked to start again. It closes now: tap Play to start it again.",
                              nullptr);
     std::fflush(nullptr);
     std::_Exit(0);

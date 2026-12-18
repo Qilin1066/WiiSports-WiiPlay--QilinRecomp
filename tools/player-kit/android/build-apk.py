@@ -16,7 +16,7 @@ SETUP = "Set up Wii Sports, Wii Play and Wii Sports Resort for Android.exe"
 KIT_LIBRARY = "libwii_android_kit.a"
 # What a build copies from the kit (where present), and what its fingerprint covers.
 KIT_FOLDERS = ("app", "gradle", "lib", "include", "games", "plans")
-KIT_FILES = ("VERSION", "game.txt", "plan.tsv", "build.gradle", "settings.gradle", "gradle.properties")
+KIT_FILES = ("VERSION", "game.txt", "build.gradle", "settings.gradle", "gradle.properties")
 
 
 def run(args, **kwargs):

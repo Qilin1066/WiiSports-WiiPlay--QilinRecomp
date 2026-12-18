@@ -42,6 +42,11 @@ with zipfile.ZipFile(a.kit) as z:
     assert vulkan.get(ns+'required') == 'true'
     gradle = z.read(top + 'app/build.gradle').decode()
     assert "getOrElse('arm64-v8a') }" in gradle and 'minSdk 33' in gradle  # arm64-v8a unless -PqilinAbi says
+    # The game in a process of its own (":game") in every kind of APK, a personal one too: SDL's System.exit
+    # on a second start in one process would otherwise close the launcher.
+    game_activity = next(x for x in manifest.find('application').findall('activity') if x.get(ns+'name') == '.GameActivity')
+    assert game_activity.get(ns+'process') == ':game', game_activity.get(ns+'process')
+    assert 'qilinGameProcess' not in gradle
 prefix = 'Java_' + JAVA.replace('/', '_') + '_GameActivity_'
 for game in GAMES:
     library = a.libraries / f'lib{game}_android_link_check.so'

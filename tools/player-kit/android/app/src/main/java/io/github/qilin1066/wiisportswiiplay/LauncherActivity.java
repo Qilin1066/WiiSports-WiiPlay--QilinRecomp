@@ -108,9 +108,7 @@ public final class LauncherActivity extends Activity {
             + "Recentre are the desktop's motion keys.\n\n"
             + "Tap Settings in-game for the touch-operated settings menu. Switch off touch controls to play with a controller; "
             + "Settings stays available either way.\n\n"
-            + (DeviceBuild.installed(this)
-                ? "The game's reset, and restoring a save, close the game and bring you back here: tap Play again to restart. "
-                : "The game's reset, and restoring a save, close the app. Open it again to restart. ")
+            + "The game's reset, and restoring a save, close the game and bring you back here: tap Play again to restart. "
             + "Device testing is still needed."));
         log = new Button(this); log.setText("Save troubleshooting log"); log.setAllCaps(false); view.addView(log);
         log.setOnClickListener(v -> {
@@ -136,7 +134,8 @@ public final class LauncherActivity extends Activity {
             } catch (RuntimeException e) {
                 android.util.Log.w("QilinImport", "Cannot take over the earlier app's game copy", e);
             }
-            if (fresh) DeviceBuild.clearInterruptedImports(this, incoming(this), "disc.importing", game -> importDestination(this, game));
+            if (fresh) DeviceBuild.clearInterruptedImports(this, incoming(this), "disc.importing", game -> importDestination(this, game),
+                new File(discs(this), "disc"));
             runOnUiThread(() -> {
                 copying = false;
                 update();
@@ -235,7 +234,9 @@ public final class LauncherActivity extends Activity {
             runOnUiThread(() -> {
                 copying = false;
                 update();
-                if (start) startActivity(new Intent(this, GameActivity.class).putExtra(GameActivity.GAME, game));
+                // The touch switch goes with the game: the game's process never reads this one's settings.
+                if (start) startActivity(new Intent(this, GameActivity.class).putExtra(GameActivity.GAME, game)
+                    .putExtra(GameActivity.TOUCH, getSharedPreferences("controls", MODE_PRIVATE).getBoolean("touch", true)));
                 else message("Could not start the game", "The last game is still closing. Try again in a moment.");
             });
         }, "game-start").start();

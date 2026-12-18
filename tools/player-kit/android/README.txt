@@ -56,7 +56,7 @@ the way to swing and let go to strike; hold Tilt to twist or tilt the
 remote; Thrust, Flick, Shake, Sideways (held like a NES pad) and Recentre.
 Tap Settings in-game for the touch-operated settings menu. Controls & setup
 help has the details. The game's reset, and restoring a save, close the
-app; open it again to restart.
+game and bring you back to the app's screen; tap Play to restart.
 
 MANUAL BUILD: WINDOWS, LINUX OR MACOS
 Advanced users can download android-arm64.zip instead of the Windows setup.

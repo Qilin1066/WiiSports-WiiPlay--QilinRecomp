@@ -17,10 +17,15 @@ import android.widget.RelativeLayout;
 public final class GameActivity extends SDLActivity {
     // The game to start (DeviceRecipe.games), from LauncherActivity.
     static final String GAME = "io.github.qilin1066.wiisportswiiplay.game";
+    // Whether the touch controls are shown, from LauncherActivity's "Use touch controls" (its own setting,
+    // which this process never reads: each process holds its own copy of a preferences file).
+    static final String TOUCH = "io.github.qilin1066.wiisportswiiplay.touch";
     // The game process's own settings (the overlay's Tap): written by it alone.
     private static final String GAME_CONTROLS = "game-controls";
-    // The game library this process has loaded: one only, never a second game's beside it.
-    private static String loaded;
+    // How long the game's own ending (rp/src/main.cpp's before_exit: the saves' last write) is waited for
+    // when the screen closes, before the process ends. SDL's onDestroy waits 1 s only. LauncherActivity
+    // waits longer for the process (DeviceBuild.endGameProcess).
+    static final long EXIT_WAIT_MS = 5000;
     static native void nativeTouch(int buttons, int x, int y);
     static native void nativeConfigure(boolean touch, boolean tapA);
     static native void nativeResumed(boolean resumed);
@@ -44,12 +49,14 @@ public final class GameActivity extends SDLActivity {
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         if (mBrokenLibraries || mLayout == null) return;
-        android.content.SharedPreferences preferences = getSharedPreferences("controls", MODE_PRIVATE);
-        touch = preferences.getBoolean("touch", true);
+        touch = getIntent().getBooleanExtra(TOUCH, true);
         // Tap is kept in a file of its own, which only the game writes: in "controls" too, the launcher
         // (another process, holding its own copy of that file) wrote its stale Tap back over the game's
-        // when "Use touch controls" was changed. An earlier version's setting is read from there once.
-        boolean tapA = getSharedPreferences(GAME_CONTROLS, MODE_PRIVATE).getBoolean("tapA", preferences.getBoolean("tapA", true));
+        // when "Use touch controls" was changed. An earlier version's setting is read from there (never
+        // written) until Tap is next changed.
+        android.content.SharedPreferences own = getSharedPreferences(GAME_CONTROLS, MODE_PRIVATE);
+        boolean tapA = own.contains("tapA") ? own.getBoolean("tapA", true)
+            : getSharedPreferences("controls", MODE_PRIVATE).getBoolean("tapA", true);
         nativeConfigure(touch, tapA);
         controls = new TouchControls(this, touch, tapA);
         mLayout.addView(controls, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -83,9 +90,25 @@ public final class GameActivity extends SDLActivity {
         if (controls != null) { controls.release(); nativeResumed(false); }
         super.onPause();
     }
+    // The game's screen closing ends its process (":game", app/build.gradle, for every kind of APK): the
+    // next Play starts the game afresh in a new one, as SDL can't start twice in one process (its onCreate
+    // would System.exit instead). The game is told to end and given EXIT_WAIT_MS to do so (its main
+    // returned, its last saves written) before SDL's onDestroy, which waits 1 s only and then frees what
+    // a still-running SDL thread would use; then the process ends.
     @Override protected void onDestroy() {
+        boolean ending = isFinishing();
+        Thread main = mSDLThread;
+        if (ending && !mBrokenLibraries && main != null && main.isAlive()) {
+            nativeSendQuit();
+            try {
+                main.join(EXIT_WAIT_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            if (!main.isAlive()) mSDLThread = null;  // (SDL's onDestroy then doesn't tell it again)
+        }
         super.onDestroy();
-        if (isFinishing() && DeviceBuild.installed(this)) android.os.Process.killProcess(android.os.Process.myPid());
+        if (ending) android.os.Process.killProcess(android.os.Process.myPid());
     }
     private String game() {
         String game = getIntent().getStringExtra(GAME);
@@ -94,14 +117,9 @@ public final class GameActivity extends SDLActivity {
     @Override protected String[] getLibraries() { return new String[] { "main" }; }
     @Override public void loadLibraries() {
         if (!DeviceBuild.installed(this)) { super.loadLibraries(); return; }
-        String library = getMainSharedObject();
-        // LauncherActivity starts a game only once the last game's process has ended; should this
-        // process still hold another game's library, SDL shows this and the screen closes (and,
-        // finishing, ends the process) instead of loading a second game into it.
-        if (loaded != null && !loaded.equals(library))
-            throw new UnsatisfiedLinkError("The last game was still closing. Start this one again.");
-        System.load(library);
-        loaded = library;
+        // Always a new process (LauncherActivity starts a game only once the last game's process has
+        // ended, DeviceBuild.endGameProcess): never a second game's library beside another's.
+        System.load(getMainSharedObject());
     }
     @Override protected String getMainSharedObject() {
         return DeviceBuild.installed(this) ? DeviceBuild.library(this, game()).getAbsolutePath() : super.getMainSharedObject();

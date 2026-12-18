@@ -984,6 +984,8 @@ if(Python3_FOUND)
     add_test(NAME rp_android_builder_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_builder_test.py)
     # The Android app's table of the games against games.sh's and package-android.py's (they're kept by hand).
     add_test(NAME rp_android_games_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_games_test.py)
+    # The Android app's launcher and game processes: Tap the game's own, touch passed along, the game's process ended.
+    add_test(NAME rp_android_app_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_app_test.py)
     # The Android overlay's own pointer handling and layout, on a desktop Java where there is one.
     find_package(Java QUIET COMPONENTS Runtime Development)
     if(Java_FOUND)
