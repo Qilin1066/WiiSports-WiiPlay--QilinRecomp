@@ -980,6 +980,8 @@ endif()
 
 if(Python3_FOUND)
     add_test(NAME rp_timing_check_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/timing_check_test.py)
+    # tools/shader_build_common.py's generated files: a new one's mode (the umask's, not 0600), the script its messages name.
+    add_test(NAME rp_shader_build_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shader_build_test.py)
     # The Android setup's scripts (downloads, the SDK Manager's prompts, recovery), without downloading anything.
     add_test(NAME rp_android_builder_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_builder_test.py)
     # The Android app's table of the games against games.sh's and package-android.py's (they're kept by hand).
