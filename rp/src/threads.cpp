@@ -905,6 +905,18 @@ void wake_all(Cpu& c, uint32_t queue) {
     if (wake_waiters(queue)) reschedule(c);
 }
 
+void io_wait(Cpu& c, uint64_t ticks) {
+    // Not from an interrupt's work, with interrupts off or the scheduler off (no switch is taken
+    // there), nor before the threads are set up: those run on, as the call has finished anyway.
+    if (ticks == 0 || !g_current || in_interrupt() || !interrupts_enabled() || g_scheduler_off > 0) return;
+    const uint32_t r3 = c.r[3], r4 = c.r[4];
+    c.r[3] = static_cast<uint32_t>(ticks >> 32);
+    c.r[4] = static_cast<uint32_t>(ticks);
+    OSSleepTicks(c);  // an OSResumeThread from elsewhere ends it early, as it would the console's wait
+    c.r[3] = r3;
+    c.r[4] = r4;
+}
+
 void wait_on(Cpu& c, uint32_t queue) { sleep_on(c, queue); }
 
 void run_on_host_thread(void (*fn)(void*), void* arg) {

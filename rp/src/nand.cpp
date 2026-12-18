@@ -43,6 +43,18 @@
 #include "mii_db.hpp"
 #include "qilin/host/paths.hpp"
 #include "sdk.hpp"
+#include "threads.hpp"
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 namespace rp {
 namespace rt = qilin::rt;
@@ -177,6 +189,73 @@ fs::path safe_copy(const fs::path& target, size_t fd) {
     return g_root / "tmp" / name;
 }
 
+// The longest name the console's file system takes (ISFS: 12 characters; the SDK's NAND says
+// INVALID for a longer one, and Dolphin refuses it too). A host takes longer, so a game could make
+// a file here a console couldn't, and its save would not copy back to one.
+constexpr size_t kNameMax = 12;
+std::string last_name(const std::string& guest) {
+    const std::string a = absolute(guest);
+    return a.substr(a.rfind('/') + 1);
+}
+
+// A save file opened for the game. On Windows shared for deletion and renaming too (CRT fopen shares
+// only reading and writing): as on the console, a file the game holds open, say a save it reads,
+// can then still be replaced by a safe close or a move, or deleted (swap_in). Elsewhere fopen.
+FILE* open_save(const fs::path& p, const char* mode) {
+#if defined(_WIN32)
+    const bool write = std::strchr(mode, '+') != nullptr;
+    if (!qilin::rt::valid_file_path(p) || std::strchr(mode, 'w') || std::strchr(mode, 'a')) return rt::open_file(p, mode);
+    const HANDLE h = CreateFileW(p.c_str(), GENERIC_READ | (write ? GENERIC_WRITE : 0), FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD error = GetLastError();
+        errno = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? ENOENT : EACCES;
+        return nullptr;
+    }
+    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), (write ? _O_RDWR : _O_RDONLY) | _O_BINARY);
+    if (fd < 0) {
+        CloseHandle(h);
+        return nullptr;
+    }
+    FILE* f = _fdopen(fd, mode);
+    if (!f) _close(fd);
+    return f;
+#else
+    return rt::open_file(p, mode);
+#endif
+}
+// `from` renamed over `to`, on the disk before it returns (rt::rename_file). On Windows first with
+// POSIX semantics, which replace a file that is still open (open_save shares it for that), as the
+// console's rename does; MoveFileEx refused that with ACCESS_DENIED, after a second of retries, and
+// the save failed. A volume that doesn't take it (FAT) gets rt::rename_file.
+void swap_in(const fs::path& from, const fs::path& to, std::error_code& ec) {
+#if defined(_WIN32)
+    ec.clear();
+    if (qilin::rt::valid_file_path(from) && qilin::rt::valid_file_path(to)) {
+        const fs::path target = fs::absolute(to, ec);
+        if (!ec) {
+            const HANDLE h = CreateFileW(from.c_str(), DELETE | GENERIC_WRITE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                         nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+            if (h != INVALID_HANDLE_VALUE) {
+                const std::wstring& name = target.native();
+                std::vector<unsigned char> buffer(sizeof(FILE_RENAME_INFO) + name.size() * sizeof(wchar_t));
+                auto* info = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
+                info->Flags = 0x1 | 0x2;  // FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS
+                info->RootDirectory = nullptr;
+                info->FileNameLength = static_cast<DWORD>(name.size() * sizeof(wchar_t));
+                std::memcpy(info->FileName, name.data(), name.size() * sizeof(wchar_t));
+                const bool renamed = SetFileInformationByHandle(h, FileRenameInfoEx, info, static_cast<DWORD>(buffer.size())) != 0;
+                if (renamed) (void)FlushFileBuffers(h);  // (the rename on the disk, as MOVEFILE_WRITE_THROUGH)
+                CloseHandle(h);
+                if (renamed) return;
+            }
+        }
+        ec.clear();
+    }
+#endif
+    rt::rename_file(from, to, ec);
+}
+
 void init_root() {
     if (!g_root.empty()) return;
     g_root = qilin::host::user_folder() / "nand";
@@ -218,7 +297,7 @@ FILE* file_of(uint32_t info) {
 
 // ---- the operations, each giving a NAND result
 int32_t do_create(const std::string& path) {
-    if (odd_path(path)) return kInvalid;
+    if (odd_path(path) || last_name(path).size() > kNameMax) return kInvalid;
     const fs::path p = host_path(path);
     std::error_code ec;
     if (fs::exists(p, ec)) return kExists;
@@ -241,15 +320,12 @@ int32_t do_create_dir(const std::string& path) {
     save_failed(p, "creating its folder failed: " + ec.message());
     return kAccess;
 }
-int32_t do_delete(const std::string& path) {
-    if (odd_path(path) || absolute(path) == "/") return kInvalid;
-    const fs::path p = host_path(path);
+// A host file or folder removed, each file in it kept in the save history first, as a write's old
+// file is (and a delete on the GameCube ports' memory cards): a game that deletes its save before
+// making it again would leave no copy of the one before. Not /tmp's files (a safe write's own
+// copies). A file that can't be kept isn't removed.
+int32_t remove_kept(const fs::path& p) {
     std::error_code ec;
-    if (!fs::exists(p, ec)) return kNoExists;
-    // What is deleted goes to the save history first, as a write's old file does (and a delete on the
-    // GameCube ports' memory cards): a game that deletes its save before making it again would leave
-    // no copy of the one before. Not /tmp's files (a safe write's own copies). A file that can't be
-    // kept isn't deleted.
     std::vector<fs::path> files;
     if (fs::is_regular_file(p, ec)) files.push_back(p);
     else
@@ -257,8 +333,7 @@ int32_t do_delete(const std::string& path) {
             if (it->is_regular_file(ec)) files.push_back(it->path());
     if (ec) return kAccess;
     for (const fs::path& file : files) {
-        const fs::path relative = file.lexically_relative(g_root);
-        if (relative.empty() || *relative.begin() == "tmp") continue;
+        if (in_tmp(file)) continue;
         std::string error;
         if (!backup_save(g_root, file, error)) {
             rt::log("saves: %s: %s isn't deleted", error.c_str(), qilin::utf8_path(p).c_str());
@@ -267,6 +342,13 @@ int32_t do_delete(const std::string& path) {
     }
     fs::remove_all(p, ec);
     return ec ? kAccess : kOk;
+}
+int32_t do_delete(const std::string& path) {
+    if (odd_path(path) || absolute(path) == "/") return kInvalid;
+    const fs::path p = host_path(path);
+    std::error_code ec;
+    if (!fs::exists(p, ec)) return kNoExists;
+    return remove_kept(p);
 }
 // A NANDFileInfo opened again while it is still open. The SDK's NANDOpen (and its private, async
 // and safe opens) never looks at what the info held: on success it writes the new descriptor over
@@ -321,7 +403,7 @@ int32_t do_open(const std::string& path, uint32_t info, uint32_t mode, bool safe
         // then couldn't be opened to write: the copy is the game's to write, whatever the save was.
         fs::permissions(open_path, fs::perms::owner_write, fs::perm_options::add, ec);
     }
-    FILE* f = rt::open_file(open_path, mode == 1 ? "rb" : "r+b");
+    FILE* f = open_save(open_path, mode == 1 ? "rb" : "r+b");
     if (!f) {
         // (A save the game can't open to write is said on screen, as a write that fails is.)
         if (mode != 1) save_failed(p, "opening it for writing failed: " + errno_text(errno));
@@ -381,7 +463,7 @@ int32_t do_close(uint32_t info) {
         std::string error;
         if (!backup_save(g_root, target, error)) { rt::log("saves: %s", error.c_str()); synced = false; }
     }
-    if (synced) rt::rename_file(copy, target, ec);
+    if (synced) swap_in(copy, target, ec);
     if (!synced || ec) {
         if (!g_warned[fd])
             save_failed(target, (synced ? "replacing it failed: " + ec.message() : std::string("writing, flushing or backing it up failed")) +
@@ -477,12 +559,29 @@ int32_t do_move(const std::string& path, const std::string& dir) {
     const fs::path from = host_path(path), to = host_path(dir) / from.filename();
     std::error_code ec;
     if (!fs::exists(from, ec) || !fs::is_directory(host_path(dir), ec)) return kNoExists;
-    if (fs::exists(to, ec)) return kExists;
+    // Onto a name that is taken: the console's rename replaces what is there when it's of the same
+    // kind, a file over a file, a folder over a folder (IOS's FS; Dolphin's HostFileSystem::Rename,
+    // "if there is already something of the same type at the new path, delete it"), and refuses a
+    // file over a folder or the other way (INVALID). It said EXISTS, so a save the game made in /tmp
+    // and moved home over the one before never arrived. What is replaced goes to the save history.
+    if (fs::exists(to, ec)) {
+        if (fs::equivalent(from, to, ec)) return kOk;
+        const bool file = fs::is_regular_file(from, ec);
+        if (file != fs::is_regular_file(to, ec) || (!file && fs::is_directory(from, ec) != fs::is_directory(to, ec))) return kInvalid;
+        if (file) {
+            std::string error;
+            if (!in_tmp(to) && !backup_save(g_root, to, error)) {
+                rt::log("saves: %s: %s isn't replaced", error.c_str(), qilin::utf8_path(to).c_str());
+                return kAccess;
+            }
+        } else if (const int32_t removed = remove_kept(to); removed != kOk) {
+            return removed;
+        }
+    }
     // The new name is on the disk before the game hears "moved" (write-through on Windows, the folder
-    // synced elsewhere: rt::rename_file, as the safe close's), so a power cut just after a save made in
-    // /tmp and moved home can't leave it in /tmp, where the game doesn't look for it. (A plain rename,
-    // as Rhythm Heaven Fever's was. Never over a file: that is EXISTS, above.)
-    rt::rename_file(from, to, ec);
+    // synced elsewhere: swap_in, as the safe close's), so a power cut just after a save made in /tmp
+    // and moved home can't leave it in /tmp, where the game doesn't look for it.
+    swap_in(from, to, ec);
     return ec ? kAccess : kOk;
 }
 int32_t do_change_dir(const std::string& path) {
@@ -508,7 +607,16 @@ void NANDDelete(Cpu& c) { reply(c, do_delete(guest_string(c.r[3]))); }
 void NANDDeleteAsync(Cpu& c) { reply_async(c, do_delete(guest_string(c.r[3])), c.r[4], c.r[5]); }  // (path, cb, block)
 void NANDRead(Cpu& c) { reply(c, do_read(c.r[3], c.r[4], c.r[5])); }                           // (info, buf, len)
 void NANDReadAsync(Cpu& c) { reply_async(c, do_read(c.r[3], c.r[4], c.r[5]), c.r[6], c.r[7]); }
-void NANDWrite(Cpu& c) { reply(c, do_write(c.r[3], c.r[4], c.r[5])); }
+// The console's flash takes its time to write (about 2 MB a second, and a millisecond's round trip
+// to IOS): the calling thread waits that long (io_wait), as the game's save code expects.
+uint64_t write_ticks(int32_t written) {
+    return written <= 0 ? 0 : kTimerHz / 1000 + uint64_t(uint32_t(written)) * kTimerHz / (2u << 20);
+}
+void NANDWrite(Cpu& c) {
+    const int32_t result = do_write(c.r[3], c.r[4], c.r[5]);
+    io_wait(c, write_ticks(result));
+    reply(c, result);
+}
 void NANDWriteAsync(Cpu& c) { reply_async(c, do_write(c.r[3], c.r[4], c.r[5]), c.r[6], c.r[7]); }
 void NANDSeek(Cpu& c) { reply(c, do_seek(c.r[3], static_cast<int32_t>(c.r[4]), c.r[5])); }       // (info, offset, whence)
 void NANDSeekAsync(Cpu& c) { reply_async(c, do_seek(c.r[3], static_cast<int32_t>(c.r[4]), c.r[5]), c.r[6], c.r[7]); }
