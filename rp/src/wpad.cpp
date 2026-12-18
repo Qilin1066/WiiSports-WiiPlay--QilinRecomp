@@ -157,6 +157,12 @@ void connect(uint32_t ch) {
         if (p.connect_cb) guest_callback(c, p.connect_cb, ch, kErrNone);
         if (p.extension_cb) guest_callback(c, p.extension_cb, ch, p.dev);
     });
+    // Taken at the game's next chance (a loop going round, interrupts let in), as a raised line is: left
+    // for the poll clock's next tick, it waited a varying while, and now and then the game had gone on
+    // into the code that set the callback's handler up and not yet what the handler reads. Wii Sports
+    // sets its handler in RPSysCoreControllerMgr::create (revision 1: 0x801A6D54) and creates the sound
+    // manager the handler reads only after: taken in between, the connect crashed the game at start.
+    rt::g_poll_due.store(true, std::memory_order_relaxed);
 }
 void disconnect(uint32_t ch) {
     if (g_ch[ch].disconnecting) return;

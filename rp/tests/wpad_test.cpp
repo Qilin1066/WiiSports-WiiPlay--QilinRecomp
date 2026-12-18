@@ -55,7 +55,11 @@ int main() {
     rp::g_remote_input[0].nunchuk = true;
     call(c, "WPADInit");
     call(c, "WPADSetExtensionCallback", kCallback);
+    rt::g_poll_due.store(false);
     call(c, "WPADSetConnectCallback", kCallback);
+    // The connect is taken at the game's next chance, not left for the poll clock's next tick (Wii Sports
+    // went on meanwhile into code that set the handler up but not yet what it reads: a crash at start).
+    check(rt::g_poll_due.load(), "the remote's connect asks for the game's next safe point");
     rp::deliver_interrupts_idle(c);
     call(c, "WPADiControlMpls", 5);
     sample(c, 60);
