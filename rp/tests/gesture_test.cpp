@@ -287,7 +287,7 @@ Bowling bowl(double hold, double release, double strength = 1) {
     body.reset(rest);
     Bowling bw;
     const GestureCommand g{Gesture::swing, 0, 1, strength};
-    const int b_at = 200, wind_at = b_at + 40, strike_at = wind_at + int(hold * kSampleHz),
+    const int b_at = 200, wind_at = b_at + int(kBowlingGripSeconds * kSampleHz), strike_at = wind_at + int(hold * kSampleHz),
               release_at = strike_at + int(release * kSampleHz);
     Vec3 sum;
     int in_frame = 0;
@@ -308,6 +308,9 @@ Bowling bowl(double hold, double release, double strength = 1) {
 }
 
 void test_bowling() {
+    const Bowling assisted = bowl(kBowlingWindSeconds, kBowlingReleaseSeconds);
+    check(assisted.result == Bowling::kThrown && assisted.speed > 2,
+          "Bowling: the assisted timing throws forward at full speed");
     for (const double release : {0.1, 0.15, 0.2}) {
         const Bowling b = bowl(0.8, release);
         std::printf("  backswing held 0.8 s, B let go %.2f s after the stroke: result %d, speed %.2f g, at %.0f degrees\n", release,

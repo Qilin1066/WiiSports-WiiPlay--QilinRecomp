@@ -80,6 +80,8 @@ In F1, tick **Original** to compare the original picture with your current displ
 
 On a gamepad, the right stick turns the virtual Wii Remote and supplies its MotionPlus gyro. The left stick controls the Nunchuk. The Recentre binding resets the remote's direction and can be assigned to a controller button in F1. The Nunchuk checkbox plugs or unplugs the virtual attachment when the menu closes.
 
+In Wii Sports Bowling, press the right stick in or tap **I** to bowl with automatic grip and release. Hold Wii Remote B before starting the swing if you want to release it yourself. In Golf, hold the right stick in or hold **I** to draw the club back, then let go to swing. The right stick click uses the rebindable **Thrust** control.
+
 For a real Wii Remote on desktop, connect it through the operating system's Bluetooth settings, then press a button to join. F1 shows the controller and whether MotionPlus is detected. Pointing uses a powered sensor bar. Wii Sports Resort requires MotionPlus or a Wii Remote Plus. The remote's own buttons, infrared dots, motion and physical Nunchuk feed the game directly, and rumble goes back to the remote.
 
 ### The downloads
