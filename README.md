@@ -78,7 +78,7 @@ In F1, tick **Original** to compare the original picture with your current displ
 
 ## Playing
 
-On a gamepad, the right stick turns the virtual Wii Remote and supplies its MotionPlus gyro. The left stick controls the Nunchuk. The Recentre binding resets the remote's direction and can be assigned to a controller button in F1. The Nunchuk checkbox plugs or unplugs the virtual attachment when the menu closes.
+On a gamepad, the right stick turns the virtual Wii Remote and supplies its MotionPlus gyro. The left stick controls the Nunchuk. The Recentre binding resets the remote's direction and can be assigned to a controller button in F1. The Nunchuk checkbox plugs or unplugs the virtual attachment when the menu closes. Wii Sports plugs it in for Boxing by itself; Wii Sports Resort starts without it, and Archery, Cycling and Power Cruising ask for it: tick the box there (and untick it, or **As the game has it**, afterwards).
 
 For a real Wii Remote on desktop, connect it through the operating system's Bluetooth settings, then press a button to join. F1 shows the controller and whether MotionPlus is detected. Pointing uses a powered sensor bar. Wii Sports Resort requires MotionPlus or a Wii Remote Plus. The remote's own buttons, infrared dots, motion and physical Nunchuk feed the game directly, and rumble goes back to the remote.
 

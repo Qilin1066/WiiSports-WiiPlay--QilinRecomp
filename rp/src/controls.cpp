@@ -250,7 +250,12 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         for (Player& p : players_) p.sideways = charge;
     charge_ = charge;
 
-    const bool nunchuk = s.nunchuk == 1 || (s.nunchuk == 0 && (is(Family::wii_sports) ? sports_nunchuk() : !is(Family::wii_play)));
+    // As the game has it: Wii Sports plugs it in for Boxing; Wii Play never. Wii Sports Resort runs its MotionPlus
+    // as a pass-through for a Nunchuk the whole time (KPADEnableMpls mode 5, revision 1: 0x80284D2C) and asks for
+    // the Nunchuk only in Archery, Cycling and Power Cruising: everywhere else, from its first MotionPlus check
+    // after the save is made, it stops at "Disconnect the extension controller" until it is out. So it starts
+    // unplugged, and the settings menu's Nunchuk box plugs it in where it is asked for.
+    const bool nunchuk = s.nunchuk == 1 || (s.nunchuk == 0 && is(Family::wii_sports) && sports_nunchuk());
     const uint32_t all = display ? display->buttons() : 0;
     const uint32_t mouse = all & (host::kPadClick | host::kPadMouseRight | host::kPadMouseMiddle);
     float mx = 0, my = 0;

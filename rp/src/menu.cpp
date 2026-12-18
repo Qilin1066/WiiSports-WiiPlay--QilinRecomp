@@ -759,7 +759,7 @@ void Menu::controls_page() {
     if (s_.nunchuk != 0 && !real_remote.present) {  // back to the game's usual (the file's nunchuk = game)
         ImGui::SameLine();
         if (ImGui::SmallButton("As the game has it")) s_.nunchuk = 0;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Wii Sports: plugged in for Boxing; Resort: for the sports that use it; Wii Play: never.");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Wii Sports: plugged in for Boxing; Resort and Wii Play: unplugged (tick it for Resort's Archery, Cycling and Power Cruising).");
     }
     if (real_remote.present)
         ImGui::TextDisabled("Real Wii Remote connected. Its physical Nunchuk is used automatically. MotionPlus %s.",
