@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-18
+
 - Launcher: choosing or dropping the disc's `sys` folder or its `sys/main.dol` is taken for the disc's folder (`input_inside` in `kit/game.txt`); it was refused with "That's a file, not a folder".
 - Tests: `qilin_padtest` runs on SDL's offscreen video driver by default, so a plain `ctest` on a desktop shows no window and takes no focus (skipped, exit 77, where Vulkan has no `VK_EXT_headless_surface`, as with most Windows drivers); a real window only with `QILIN_WINDOW_TESTS=1` or `QILIN_REQUIRE_GRAPHICS`, which CI's Test steps set.
 - **A save that a sync, backup or antivirus program is reading no longer fails on Windows** (after a second's retries, "replacing it failed"): saves are opened shared for deletion and replaced with a rename that takes an open file, as the console's does. A save the game moves home over an older one replaces it as on a Wii (it said "exists" and the new save never arrived), the older one kept in **Previous saves** first. A file name longer than the console's 12 characters is refused as on a Wii. Choosing a save to restore and a new save's tidying of old copies no longer race (the copy chosen could be deleted under the request). `rp_nand_test`.
