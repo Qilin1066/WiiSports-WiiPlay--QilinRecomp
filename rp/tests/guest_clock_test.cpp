@@ -54,6 +54,14 @@ int main() {
         check(c.host_at(paused_at + 5 * ms) == host + 5 * ms, "a guest reading maps back to the host's clock");
     }
     {
+        // The first reading comes seconds after the clock's start (the program starting up): no gap.
+        GuestClock c;
+        g_gaps = 0;
+        c.on_gap = [](int64_t) { ++g_gaps; };
+        check(c.read_at(3 * s) == 3 * s && g_gaps == 0 && c.left_out_ns() == 0, "a slow start isn't a gap");
+        check(c.read_at(6 * s) == 3 * s + 2 * GuestClock::kNote && g_gaps == 1, "a stop after it still is");
+    }
+    {
         // A freeze long after the last read (the menu opened just after a stop) closes the gap too.
         GuestClock c;
         g_gaps = g_gap_ns = 0;

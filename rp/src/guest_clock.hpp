@@ -88,7 +88,11 @@ private:
     int64_t advance_locked(int64_t host_ns, int64_t& gap) {
         const int64_t seen = seen_.load(std::memory_order_relaxed);
         int64_t guest_ns = std::max(host_ns - offset_.load(std::memory_order_relaxed), seen);
-        if (guest_ns - seen >= kGap) {
+        // (Before the first reading the program was starting, loading its settings, the Miis and the
+        // shaders, seconds on a busy computer: that is no gap, and was reported as the PC asleep.)
+        const bool first = !read_once_;
+        read_once_ = true;
+        if (!first && guest_ns - seen >= kGap) {
             const int64_t restart = seen + 2 * kNote;
             gap = guest_ns - restart;
             offset_.store(host_ns - restart, std::memory_order_release);
@@ -104,6 +108,7 @@ private:
     std::atomic<int64_t> seen_{0};      // the newest reading handed out, to within kNote
     std::atomic<int64_t> left_out_{0};  // the gaps left out so far
     std::mutex lock_;                   // publishing samples and clock transitions
+    bool read_once_ = false;            // (under lock_) a reading has been handed out
 };
 
 }  // namespace rp
