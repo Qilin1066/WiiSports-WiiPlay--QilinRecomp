@@ -15,6 +15,10 @@ import android.widget.RelativeLayout;
 // SDL's activity, with the touch controls over it and a Settings button for
 // the game's settings menu (rp/src/android_touch.cpp has the natives).
 public final class GameActivity extends SDLActivity {
+    // The game to start (DeviceRecipe.games), from LauncherActivity.
+    static final String GAME = "io.github.qilin1066.wiisportswiiplay.game";
+    // The game library this process has loaded: one only, never a second game's beside it.
+    private static String loaded;
     static native void nativeTouch(int buttons, int x, int y);
     static native void nativeConfigure(boolean touch, boolean tapA);
     static native void nativeResumed(boolean resumed);
@@ -37,7 +41,7 @@ public final class GameActivity extends SDLActivity {
     };
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
-        if (mLayout == null) return;
+        if (mBrokenLibraries || mLayout == null) return;
         android.content.SharedPreferences preferences = getSharedPreferences("controls", MODE_PRIVATE);
         touch = preferences.getBoolean("touch", true);
         boolean tapA = preferences.getBoolean("tapA", true);
@@ -78,15 +82,26 @@ public final class GameActivity extends SDLActivity {
         super.onDestroy();
         if (isFinishing() && DeviceBuild.installed(this)) android.os.Process.killProcess(android.os.Process.myPid());
     }
+    private String game() {
+        String game = getIntent().getStringExtra(GAME);
+        return game != null ? game : DeviceRecipe.games(this).get(0);
+    }
     @Override protected String[] getLibraries() { return new String[] { "main" }; }
     @Override public void loadLibraries() {
-        if (DeviceBuild.installed(this)) System.load(getMainSharedObject());
-        else super.loadLibraries();
+        if (!DeviceBuild.installed(this)) { super.loadLibraries(); return; }
+        String library = getMainSharedObject();
+        // LauncherActivity starts a game only once the last game's process has ended; should this
+        // process still hold another game's library, SDL shows this and the screen closes (and,
+        // finishing, ends the process) instead of loading a second game into it.
+        if (loaded != null && !loaded.equals(library))
+            throw new UnsatisfiedLinkError("The last game was still closing. Start this one again.");
+        System.load(library);
+        loaded = library;
     }
     @Override protected String getMainSharedObject() {
-        return DeviceBuild.installed(this) ? DeviceBuild.library(this).getAbsolutePath() : super.getMainSharedObject();
+        return DeviceBuild.installed(this) ? DeviceBuild.library(this, game()).getAbsolutePath() : super.getMainSharedObject();
     }
     @Override protected String[] getArguments() {
-        return new String[] { LauncherActivity.gameFolder(this).getAbsolutePath() };
+        return new String[] { LauncherActivity.gameFolder(this, game()).getAbsolutePath() };
     }
 }

@@ -19,29 +19,37 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.List;
 
-// The app's first screen: the game's extracted disc copied in from the
-// phone's storage (the folder the player extracted with Dolphin on their PC),
-// Play, the touch controls' switch, help, and the last run's log. The
-// on-device app is one for all the games: the disc copied in says which game
-// it builds and plays (DeviceRecipe.identify), one game at a time.
+// The app's first screen: the games' extracted discs copied in from the
+// phone's storage (the folders the player extracted with Dolphin on their PC),
+// each game's Build or Play, the touch controls' switch, help, and the last
+// run's log. The on-device app is one for all the games: each disc copied in
+// is told which game it is (DeviceRecipe.gameOf) and kept as that game's, with
+// its own build and saves, beside the other games'.
 public final class LauncherActivity extends Activity {
     private static final int IMPORT = 1, EXPORT_LOG = 2;
-    private Button play, choose, log;
+    private Button choose, log;
+    // Each game's Build or Play button (DeviceRecipe.games), shown once its disc is copied in.
+    private final List<Button> games = new ArrayList<>();
     private boolean copying;
     private TextView status;
-    // The copied disc: <the app's external files>/disc, holding sys and files
-    // (or the DATA folder Dolphin's "Extract Entire Disc" makes, inside it).
-    static File discRoot(Context c) {
-        return DeviceBuild.importedImage(c, importDestination(c));
-    }
-    private static File importDestination(Context c) {
+    private static File discs(Context c) {
         File dir = c.getExternalFilesDir(null);
-        return new File(dir != null ? dir : c.getFilesDir(), "disc");
+        return dir != null ? dir : c.getFilesDir();
     }
-    static File gameFolder(Context c) {
-        File data = new File(discRoot(c), "DATA");
-        return complete(data) ? data : discRoot(c);
+    // A game's copied disc: <the app's external files>/<game>/disc, holding sys and files
+    // (or the DATA folder Dolphin's "Extract Entire Disc" makes, inside it).
+    private static File discRoot(Context c, String game) {
+        return DeviceBuild.importedImage(c, game, importDestination(c, game));
+    }
+    private static File importDestination(Context c, String game) { return new File(discs(c), game + "/disc"); }
+    // A chosen disc's copy, until it is told which game it is (DeviceBuild.importDisc).
+    private static File incoming(Context c) { return new File(discs(c), "disc.incoming"); }
+    static File gameFolder(Context c, String game) {
+        File data = new File(discRoot(c, game), "DATA");
+        return complete(data) ? data : discRoot(c, game);
     }
     private static boolean complete(File folder) {
         return new File(folder, "sys/main.dol").isFile() && new File(folder, "sys/boot.bin").isFile()
@@ -55,6 +63,8 @@ public final class LauncherActivity extends Activity {
     private String title() { return getString(R.string.app_name); }
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        // An earlier version of this app held one disc copy: it becomes its game's.
+        DeviceBuild.adoptSingleGameInstall(this, new File(discs(this), "disc"), game -> importDestination(this, game));
         LinearLayout view = new LinearLayout(this);
         view.setOrientation(LinearLayout.VERTICAL);
         int pad = Math.round(20 * getResources().getDisplayMetrics().density);
@@ -69,19 +79,21 @@ public final class LauncherActivity extends Activity {
         status.setTypeface(null, android.graphics.Typeface.BOLD); view.addView(status);
         TextView instruction = new TextView(this);
         instruction.setText(DeviceBuild.installed(this)
-            ? "Choose your own extracted disc folder: " + DeviceRecipe.names() + ". The app tells which game it is, "
-              + "copies it and builds that game on this device. It holds one game at a time: choosing another game's disc "
-              + "replaces the copy here and builds that game instead; each game keeps its own saves."
+            ? "Choose your own extracted disc folder: " + DeviceRecipe.names() + ". The app tells which game it is "
+              + "and copies it in; then build that game on this device. With several discs, add each: every game keeps "
+              + "its own copy, build and saves."
             : "Choose the folder of your extracted disc: the same one you built this app from on your PC, "
               + "the folder holding sys and files. It is copied onto this phone, so allow space for a full copy.");
         instruction.setPadding(0, 8, 0, 12); view.addView(instruction);
         choose = new Button(this); choose.setAllCaps(false); view.addView(choose);
         choose.setOnClickListener(v -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), IMPORT));
-        play = new Button(this); play.setText("Play"); play.setAllCaps(false); view.addView(play);
-        play.setOnClickListener(v -> {
-            if (DeviceBuild.ready(this)) startActivity(new Intent(this, GameActivity.class));
-            else buildGame();
-        });
+        for (String game : DeviceRecipe.games(this)) {
+            Button play = new Button(this); play.setAllCaps(false); view.addView(play); games.add(play);
+            play.setOnClickListener(v -> {
+                if (DeviceBuild.ready(this, game)) startGame(game);
+                else buildGame(game);
+            });
+        }
         android.content.SharedPreferences preferences = getSharedPreferences("controls", MODE_PRIVATE);
         CheckBox touch = new CheckBox(this); touch.setText("Use touch controls");
         touch.setChecked(preferences.getBoolean("touch", true)); view.addView(touch);
@@ -130,33 +142,42 @@ public final class LauncherActivity extends Activity {
             runOnUiThread(() -> { copying = false; update(); status.setText(shown); });
         }, "self-test").start();
     }
+    // The newest of the build log and the games' own logs: the one the last "See the build log", or
+    // the game last played, meant.
     private File logFile() {
-        String game = DeviceRecipe.game(this);
-        if (game.isEmpty()) return DeviceBuild.log(this);
-        File gameLog = new File(getFilesDir(), "qilin/" + game + "/" + game + ".log");
-        return !DeviceBuild.installed(this) || gameLog.isFile() && DeviceBuild.ready(this)
-            ? gameLog : DeviceBuild.log(this);
+        File newest = DeviceBuild.log(this);
+        for (String game : DeviceRecipe.games(this)) {
+            File log = new File(getFilesDir(), "qilin/" + game + "/" + game + ".log");
+            if (log.isFile() && (!newest.isFile() || log.lastModified() > newest.lastModified())) newest = log;
+        }
+        return newest;
     }
     private void update() {
         choose.setEnabled(!copying); log.setEnabled(!copying);
-        if (copying) { play.setEnabled(false); return; }
-        boolean supported = hasVulkan13(), imported = complete(gameFolder(this));
-        boolean ready = imported && DeviceBuild.ready(this);
-        String game = DeviceBuild.installed(this) ? DeviceRecipe.name(this) : null;
+        if (copying) { for (Button play : games) play.setEnabled(false); return; }
+        boolean supported = hasVulkan13();
+        int imported = 0, ready = 0;
+        for (int i = 0; i < games.size(); ++i) {
+            String game = DeviceRecipe.games(this).get(i);
+            boolean has = complete(gameFolder(this, game));
+            boolean built = has && DeviceBuild.ready(this, game);
+            if (has) ++imported;
+            if (built) ++ready;
+            Button play = games.get(i);
+            play.setVisibility(has ? android.view.View.VISIBLE : android.view.View.GONE);
+            play.setText((DeviceBuild.installed(this) && !built ? "Build " : "Play ") + DeviceRecipe.title(this, game));
+            play.setEnabled(supported && has);
+        }
         status.setText(!supported ? "This device needs a Vulkan 1.3 driver to play."
-            : ready ? (game != null ? game + ": ready to play" : "Ready to play")
-            : imported ? (game != null ? game + ": ready to build" : "Ready to build your game")
-            : "Choose your game's folder to get started");
-        choose.setText(imported ? "Change game folder" : "Choose game folder");
-        play.setText(DeviceBuild.installed(this) && !ready ? "Build game" : "Play");
-        play.setEnabled(supported && imported);
+            : imported == 0 ? "Choose your game's folder to get started" : ready == imported ? "Ready to play" : "Ready to build your game");
+        choose.setText(imported == 0 ? "Choose game folder" : DeviceBuild.installed(this) ? "Add or change a game folder" : "Change game folder");
     }
-    private void buildGame() {
+    private void buildGame(String game) {
         copying = true;
         update();
         new Thread(() -> {
             try {
-                DeviceBuild.build(this, value -> runOnUiThread(() -> status.setText(value)));
+                DeviceBuild.build(this, game, value -> runOnUiThread(() -> status.setText(value)));
                 runOnUiThread(() -> { copying = false; update(); });
             } catch (Exception e) {
                 runOnUiThread(() -> {
@@ -166,6 +187,28 @@ public final class LauncherActivity extends Activity {
                 });
             }
         }, "device-build").start();
+    }
+    // The game in a new :game process: the last game's, should it still be ending, ends first
+    // (DeviceBuild.endGameProcess), so that no process ever holds two games' libraries.
+    private void startGame(String game) {
+        copying = true;
+        update();
+        status.setText("Starting " + DeviceRecipe.title(this, game) + "…");
+        new Thread(() -> {
+            boolean ended;
+            try {
+                ended = DeviceBuild.endGameProcess(this);
+            } catch (InterruptedException e) {
+                ended = false;
+            }
+            boolean start = ended;
+            runOnUiThread(() -> {
+                copying = false;
+                update();
+                if (start) startActivity(new Intent(this, GameActivity.class).putExtra(GameActivity.GAME, game));
+                else message("Could not start the game", "The last game is still closing. Try again in a moment.");
+            });
+        }, "game-start").start();
     }
     private void message(String title, String text) {
         new AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton("OK", null).show();
@@ -184,14 +227,14 @@ public final class LauncherActivity extends Activity {
         new Thread(() -> {
             try {
                 if (request == IMPORT) {
-                    DeviceBuild.importImage(this, importDestination(this), "disc.importing", temporary -> {
+                    DeviceBuild.importDisc(this, incoming(this), game -> importDestination(this, game), "disc.importing", temporary -> {
                         copyTree(uri, DocumentsContract.getTreeDocumentId(uri), temporary, 0);
                         File inside = new File(temporary, "DATA");
                         if (!complete(temporary) && !complete(inside))
                             throw new IOException("This folder isn't a whole extracted disc: it needs sys/main.dol, sys/boot.bin, "
                                 + "sys/fst.bin and files (or the DATA folder holding them). Extract the entire disc with Dolphin.");
-                        if (DeviceBuild.installed(this))
-                            DeviceBuild.identify(this, complete(inside) ? inside : temporary, temporary);
+                        if (DeviceBuild.installed(this)) runOnUiThread(() -> status.setText("Checking which game it is…"));
+                        return complete(inside) ? inside : temporary;
                     });
                 } else if (request == EXPORT_LOG) {
                     try (InputStream in = new FileInputStream(logFile());

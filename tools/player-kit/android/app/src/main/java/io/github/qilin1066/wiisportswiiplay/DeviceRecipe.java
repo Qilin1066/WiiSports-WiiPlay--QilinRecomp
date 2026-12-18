@@ -26,15 +26,16 @@ final class DeviceRecipe {
         }
     }
 
-    // The games this app builds, as games.sh's game_details has them: the game's name, its title,
-    // the build `qilin identify --build` is asked for, and its lift's file count. The app is one
-    // for all of them (build-android-apk.sh): a disc is identified as one when it is copied in.
+    // The games this app builds, as games.sh's game_details has them: the game's name (its data
+    // folder, files/qilin/<name>, its saves), its title, the build `qilin identify --build` is asked
+    // for, and its lift's file count. The app is one for all of them (build-android-apk.sh): each
+    // disc copied in is identified as one of them and kept as that game's, beside the others'.
     private static final Build[] BUILDS = {
         new Build("wiisports", "Wii Sports", "Wii Sports (USA)", "32"),
         new Build("wiiplay", "Wii Play", "Wii Play (USA)", "32"),
         new Build("wiisportsresort", "Wii Sports Resort", "Wii Sports Resort (USA)", "64"),
     };
-    // The copied disc's game, written beside it (in its folder) when it is identified.
+    // The game an earlier version of this app, one game at a time, wrote in its disc copy's folder.
     private static final String GAME_FILE = ".qilin-game";
 
     private static Build find(String game) {
@@ -42,22 +43,33 @@ final class DeviceRecipe {
         return null;
     }
 
-    // The copied disc's game ("" until one is identified); a personal APK built on a PC is its own game's.
-    static String game(Context context) {
-        if (!DeviceBuild.installed(context)) return context.getString(R.string.qilin_game);
+    // The games this app holds, in the desktop launcher's order; a personal APK built on a PC is
+    // its own game's only.
+    static List<String> games(Context context) {
+        if (!DeviceBuild.installed(context)) return List.of(context.getString(R.string.qilin_game));
+        List<String> games = new ArrayList<>();
+        for (Build build : BUILDS) games.add(build.game);
+        return games;
+    }
+
+    static String title(Context context, String game) {
+        Build build = find(game);
+        return build != null ? build.name : context.getString(R.string.app_name);
+    }
+
+    // The game recorded in an earlier version's disc copy (folder), or null.
+    static String recordedGame(File folder) {
         try {
-            String game = new String(Files.readAllBytes(new File(LauncherActivity.discRoot(context), GAME_FILE).toPath()),
-                StandardCharsets.UTF_8).trim();
-            return find(game) != null ? game : "";
+            String game = new String(Files.readAllBytes(new File(folder, GAME_FILE).toPath()), StandardCharsets.UTF_8).trim();
+            return find(game) != null ? game : null;
         } catch (IOException e) {
-            return "";
+            return null;
         }
     }
 
-    // The copied disc's game's title, or null.
-    static String name(Context context) {
-        Build build = find(game(context));
-        return build != null ? build.name : null;
+    // That record, once the copy is that game's (DeviceBuild.adoptSingleGameInstall).
+    static void forgetRecordedGame(File folder) throws IOException {
+        Files.deleteIfExists(new File(folder, GAME_FILE).toPath());
     }
 
     // "Wii Sports, Wii Play or Wii Sports Resort".
@@ -71,45 +83,63 @@ final class DeviceRecipe {
     // The game the self-test links with: the toolchain is the same for every game.
     static String selfTestGame() { return BUILDS[0].game; }
 
-    private static Build chosen(Context context) {
-        Build build = find(game(context));
-        if (build == null) throw new IllegalStateException("No on-device recipe for this game.");
+    private static Build chosen(String game) {
+        Build build = find(game);
+        if (build == null) throw new IllegalStateException("No on-device recipe for " + game + ".");
         return build;
     }
 
-    static File input(Context context) { return LauncherActivity.gameFolder(context); }
-    static File identityFile(Context context) { return new File(input(context), "sys/main.dol"); }
+    static File input(Context context, String game) { return LauncherActivity.gameFolder(context, game); }
+    static File identityFile(Context context, String game) { return new File(input(context, game), "sys/main.dol"); }
     static List<String> compilerFlags() { return List.of(); }
 
-    // Which game the extracted disc is, as the desktop launcher tells (each game's `qilin identify
-    // --build`, the first that takes it), written into the folder `into` (the copied disc's): an
-    // IOException with what the disc check says when it is none of them.
-    static void identify(Context context, Path work, File disc, File into) throws IOException, InterruptedException {
+    private static final class Answer {
+        final int code;
+        final String message;
+        Answer(int code, String message) { this.code = code; this.message = message; }
+    }
+
+    // `qilin identify --build` on the extracted disc: its exit code (0 when it is that build) and its
+    // message for the player (what the disc is and what's needed).
+    private static Answer identify(Context context, Path work, File disc, Build build) throws IOException, InterruptedException {
         Path answer = work.resolve("identify.json");
+        int code = DeviceBuild.start(context, work, "Disc check: " + build.name, List.of(
+            DeviceBuild.tool(context, "qilin_lift").getPath(), "identify", disc.getPath(), "--json", "--build", build.title),
+            answer.toFile());
+        String text = new String(Files.readAllBytes(answer), StandardCharsets.UTF_8);
+        Files.deleteIfExists(answer);
+        DeviceBuild.appendLog(context, text);
+        String message;
+        try {
+            message = new JSONObject(text).optString("message", "This is not a supported disc.");
+        } catch (JSONException e) {
+            message = "The disc check could not read the folder (" + code + "). See the troubleshooting log.";
+        }
+        return new Answer(code, message);
+    }
+
+    // Which game the extracted disc is, as the desktop launcher tells (each game's `qilin identify
+    // --build`, the first that takes it): an IOException with what the disc check says when it is
+    // none of them.
+    static String gameOf(Context context, Path work, File disc) throws IOException, InterruptedException {
         List<String> reasons = new ArrayList<>();
         for (Build build : BUILDS) {
-            int code = DeviceBuild.start(context, work, "Disc check: " + build.name, List.of(
-                DeviceBuild.tool(context, "qilin_lift").getPath(), "identify", disc.getPath(), "--json", "--build", build.title),
-                answer.toFile());
-            String text = new String(Files.readAllBytes(answer), StandardCharsets.UTF_8);
-            Files.deleteIfExists(answer);
-            DeviceBuild.appendLog(context, text);
-            if (code == 0) {
-                Files.write(new File(into, GAME_FILE).toPath(), build.game.getBytes(StandardCharsets.UTF_8));
-                return;
-            }
-            try {
-                reasons.add(new JSONObject(text).optString("message", "This is not a supported disc."));
-            } catch (JSONException e) {
-                reasons.add("The disc check could not read the folder (" + code + "). See the troubleshooting log.");
-            }
+            Answer answer = identify(context, work, disc, build);
+            if (answer.code == 0) return build.game;
+            reasons.add(answer.message);
         }
         throw new IOException(String.join(" / ", new LinkedHashSet<>(reasons)));
     }
 
-    static void generate(Context context, File disc, Path kit, Path stage, Path output)
+    // The game's own check of its disc copy, again at each build.
+    static void checkDisc(Context context, String game, Path work, File disc) throws IOException, InterruptedException {
+        Answer answer = identify(context, work, disc, chosen(game));
+        if (answer.code != 0) throw new IOException(answer.message);
+    }
+
+    static void generate(Context context, String game, File disc, Path kit, Path stage, Path output)
             throws IOException, InterruptedException {
-        Build build = chosen(context);
+        Build build = chosen(game);
         DeviceBuild.run(context, stage, "Game recompiler", List.of(DeviceBuild.tool(context, "qilin_lift").getPath(),
             "lift", new File(disc, "sys/main.dol").getPath(), "-o", output.toString(), "--plans",
             kit.resolve("plans").toString(), "--files", build.files));

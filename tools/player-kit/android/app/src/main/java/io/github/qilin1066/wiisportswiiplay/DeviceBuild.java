@@ -1,6 +1,8 @@
 package io.github.qilin1066.wiisportswiiplay;
 
+import android.app.ActivityManager;
 import android.content.Context;
+import android.os.SystemClock;
 import android.util.Log;
 import java.io.BufferedInputStream;
 import java.io.File;
@@ -42,24 +44,61 @@ final class DeviceBuild {
 
     static boolean installed(Context context) { return context.getPackageName().endsWith(".device"); }
 
+    // A game runs in a process of its own (GameActivity's, ":game"), which ends itself when the
+    // game's screen closes. Before a game starts, the last game's process, should it still be
+    // ending, is waited for, and ended if it lingers: a game's library is only ever loaded into a
+    // new process, never beside another game's. False if it would not end.
+    static boolean endGameProcess(Context context) throws InterruptedException {
+        // A personal APK holds one game only.
+        if (!installed(context)) return true;
+        ActivityManager manager = context.getSystemService(ActivityManager.class);
+        String name = context.getPackageName() + ":game";
+        long deadline = SystemClock.uptimeMillis() + 5000;
+        boolean ended = false;
+        for (;;) {
+            int pid = 0;
+            List<ActivityManager.RunningAppProcessInfo> processes = manager.getRunningAppProcesses();
+            if (processes != null)
+                for (ActivityManager.RunningAppProcessInfo process : processes)
+                    if (name.equals(process.processName)) pid = process.pid;
+            if (pid == 0) return true;
+            if (SystemClock.uptimeMillis() >= deadline) {
+                if (ended) return false;
+                android.os.Process.killProcess(pid);
+                ended = true;
+                deadline = SystemClock.uptimeMillis() + 3000;
+            }
+            Thread.sleep(50);
+        }
+    }
+
     static File log(Context context) { return new File(context.getFilesDir(), "device-build.log"); }
 
-    private static Path work(Context context) {
+    // The compiler kit, the build lock and the self-test, which the games share.
+    private static Path root(Context context) {
         return context.getDir("recompile", Context.MODE_PRIVATE).toPath();
     }
 
-    static File library(Context context) { return work(context).resolve("libmain.so").toFile(); }
+    // One game's build: its library, its receipt and its disc selection (DeviceRecipe.games).
+    private static Path work(Context context, String game) throws IOException {
+        if (!DeviceRecipe.games(context).contains(game)) throw new IOException("Unknown game " + game + ".");
+        return Files.createDirectories(root(context).resolve("games").resolve(game));
+    }
+
+    static File library(Context context, String game) {
+        return root(context).resolve("games").resolve(game).resolve("libmain.so").toFile();
+    }
 
     private static String kitId(Context context) {
         File apk = new File(context.getApplicationInfo().sourceDir);
         return apk.getPath() + ":" + apk.length() + ":" + apk.lastModified();
     }
 
-    private static String inputId(Context context) throws IOException {
-        String selection = imageSelection(context);
+    private static String inputId(Context context, String game) throws IOException {
+        String selection = imageSelection(context, game);
         String apk = kitId(context);
         if (!selection.isEmpty()) apk += ":" + selection;
-        File disc = DeviceRecipe.identityFile(context);
+        File disc = DeviceRecipe.identityFile(context, game);
         return apk + ":" + disc.length() + ":" + disc.lastModified();
     }
 
@@ -71,12 +110,12 @@ final class DeviceBuild {
         Files.write(file, contents.getBytes(StandardCharsets.UTF_8));
     }
 
-    static boolean ready(Context context) {
+    static boolean ready(Context context, String game) {
         if (!installed(context)) return true;
         try {
-            File built = library(context);
-            return DeviceRecipe.identityFile(context).exists() && built.isFile() && built.length() > 0 &&
-                   readText(work(context).resolve("complete")).equals(inputId(context));
+            File built = library(context, game);
+            return DeviceRecipe.identityFile(context, game).exists() && built.isFile() && built.length() > 0 &&
+                   readText(work(context, game).resolve("complete")).equals(inputId(context, game));
         } catch (IOException e) {
             return false;
         }
@@ -174,11 +213,6 @@ final class DeviceBuild {
         }
     }
 
-    // Which game the extracted disc is, written into the folder `into` (DeviceRecipe.identify).
-    static void identify(Context context, File disc, File into) throws IOException, InterruptedException {
-        DeviceRecipe.identify(context, work(context), disc, into);
-    }
-
     interface LockedOperation {
         void run() throws IOException, InterruptedException;
     }
@@ -194,9 +228,9 @@ final class DeviceBuild {
         }
     }
 
-    private static String imageSelection(Context context) throws IOException {
+    private static String imageSelection(Context context, String game) throws IOException {
         try {
-            String selection = readText(work(context).resolve("image-selection"));
+            String selection = readText(work(context, game).resolve("image-selection"));
             if (!selection.matches("[01]:[0-9a-f-]{36}")) throw new IOException("Invalid imported game selection.");
             return selection;
         } catch (NoSuchFileException e) {
@@ -209,12 +243,12 @@ final class DeviceBuild {
         return selection.startsWith("1:") ? primary.resolveSibling(".qilin-alternate").resolve(primary.getFileName()) : primary;
     }
 
-    static File importedImage(Context context, File original) {
+    static File importedImage(Context context, String game, File original) {
         try {
-            return imagePath(original, imageSelection(context)).toFile();
+            return imagePath(original, imageSelection(context, game)).toFile();
         } catch (IOException e) {
             Log.w("QilinImport", "Cannot read the imported game selection", e);
-            return work(context).resolve("unavailable-image").toFile();
+            return root(context).resolve("unavailable-image").toFile();
         }
     }
 
@@ -222,41 +256,121 @@ final class DeviceBuild {
         void copy(File temporary) throws IOException, InterruptedException;
     }
 
-    static void importImage(Context context, File original, String stagingName, ImportCopy copy)
-            throws IOException, InterruptedException {
-        Path root = work(context);
-        withBuildLock(root, () -> {
-            String selection = imageSelection(context);
-            Path active = imagePath(original, selection);
-            String nextSelection = (selection.startsWith("1:") ? "0:" : "1:") + UUID.randomUUID();
-            Path next = imagePath(original, nextSelection);
-            Path staged = next.resolveSibling(stagingName);
-            Path receipt = root.resolve("image-selection.pending");
-            Files.createDirectories(next.getParent());
-            clearTree(staged);
-            clearTree(next);
+    // Copies the player's extracted disc into incoming (a new folder) and returns its game folder (the
+    // one holding sys and files: incoming or the DATA folder in it).
+    interface DiscCopy {
+        File copy(File incoming) throws IOException, InterruptedException;
+    }
 
-            boolean copied = false;
+    // Where a game's copied disc goes (LauncherActivity), beside incoming.
+    interface Destination {
+        File of(String game);
+    }
+
+    // The disc the player chose: copied to incoming, told which game it is (DeviceRecipe.gameOf, as
+    // the desktop launcher tells) and moved to that game's place, replacing that game's earlier disc
+    // only. A personal APK's disc is its own game's. Returns the game.
+    static String importDisc(Context context, File incoming, Destination destination, String stagingName, DiscCopy copy)
+            throws IOException, InterruptedException {
+        Path root = root(context);
+        String[] game = new String[1];
+        withBuildLock(root, () -> {
+            clearTree(incoming.toPath());
             try {
-                copy.copy(staged.toFile());
-                if (!Files.isDirectory(staged) && !presentFile(staged))
-                    throw new IOException("The game copy is empty or missing.");
-                Files.move(staged, next, StandardCopyOption.ATOMIC_MOVE);
-                copied = true;
-                writeText(receipt, nextSelection);
-                Files.move(receipt, root.resolve("image-selection"), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            } catch (IOException | InterruptedException | RuntimeException error) {
-                discardFailedImport(staged, error);
-                discardFailedImport(receipt, error);
-                if (copied) discardFailedImport(next, error);
-                throw error;
-            }
-            try {
-                clearTree(active);
-            } catch (IOException e) {
-                Log.w("QilinImport", "Cannot remove the previous game copy", e);
+                File folder = copy.copy(incoming);
+                game[0] = installed(context) ? DeviceRecipe.gameOf(context, root, folder) : DeviceRecipe.games(context).get(0);
+                importLocked(context, game[0], destination.of(game[0]), stagingName,
+                    staged -> Files.move(incoming.toPath(), staged.toPath(), StandardCopyOption.ATOMIC_MOVE));
+            } finally {
+                try {
+                    clearTree(incoming.toPath());
+                } catch (IOException e) {
+                    Log.w("QilinImport", "Cannot remove the incoming game copy", e);
+                }
             }
         });
+        return game[0];
+    }
+
+    // An earlier version of this app kept one disc copy and one build at the top of these folders:
+    // 0.3.0's Wii Sports app (its application id is this app's, app/build.gradle), or this app when
+    // it held one game at a time, which wrote the copy's game in it (DeviceRecipe.recordedGame). The
+    // copy becomes that game's (without a record, the first game's: the Wii Sports app's; a personal
+    // APK's, its own game's). The build is redone anyway (an update changes kitId); the saves are the
+    // game's own (files/qilin/<game>) and stay where they are.
+    static void adoptSingleGameInstall(Context context, File oldOriginal, Destination destination) {
+        Path root = root(context);
+        Path selection = root.resolve("image-selection");
+        Path[] discs = { oldOriginal.toPath(), imagePath(oldOriginal, "1:") };
+        boolean found = Files.exists(selection, LinkOption.NOFOLLOW_LINKS);
+        for (Path disc : discs) found |= Files.exists(disc, LinkOption.NOFOLLOW_LINKS);
+        if (!found) return;
+        try {
+            withBuildLock(root, () -> {
+                String selected = "";
+                if (Files.exists(selection, LinkOption.NOFOLLOW_LINKS)) {
+                    selected = readText(selection);
+                    if (!selected.matches("[01]:[0-9a-f-]{36}")) selected = "";
+                }
+                // The copy in use names the game; the other copy, if any, is a leftover of an
+                // import and goes with it.
+                String game = DeviceRecipe.recordedGame(imagePath(oldOriginal, selected).toFile());
+                if (game == null || !DeviceRecipe.games(context).contains(game)) game = DeviceRecipe.games(context).get(0);
+                Path work = work(context, game);
+                File newOriginal = destination.of(game);
+                Path[] moved = { newOriginal.toPath(), imagePath(newOriginal, "1:") };
+                for (int i = 0; i < discs.length; ++i) {
+                    if (Files.notExists(discs[i], LinkOption.NOFOLLOW_LINKS)) continue;
+                    Files.createDirectories(moved[i].getParent());
+                    clearTree(moved[i]);
+                    Files.move(discs[i], moved[i], StandardCopyOption.ATOMIC_MOVE);
+                    DeviceRecipe.forgetRecordedGame(moved[i].toFile());
+                }
+                if (Files.exists(selection, LinkOption.NOFOLLOW_LINKS))
+                    Files.move(selection, work.resolve("image-selection"), StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING);
+                Files.deleteIfExists(root.resolve("complete"));
+                Files.deleteIfExists(root.resolve("libmain.so"));
+                clearTree(root.resolve("job"));
+            });
+        } catch (IOException | InterruptedException e) {
+            Log.w("QilinImport", "Cannot take over the earlier app's game copy", e);
+        }
+    }
+
+    private static void importLocked(Context context, String game, File original, String stagingName, ImportCopy copy)
+            throws IOException, InterruptedException {
+        Path root = work(context, game);
+        String selection = imageSelection(context, game);
+        Path active = imagePath(original, selection);
+        String nextSelection = (selection.startsWith("1:") ? "0:" : "1:") + UUID.randomUUID();
+        Path next = imagePath(original, nextSelection);
+        Path staged = next.resolveSibling(stagingName);
+        Path receipt = root.resolve("image-selection.pending");
+        Files.createDirectories(next.getParent());
+        clearTree(staged);
+        clearTree(next);
+
+        boolean copied = false;
+        try {
+            copy.copy(staged.toFile());
+            if (!Files.isDirectory(staged) && !presentFile(staged))
+                throw new IOException("The game copy is empty or missing.");
+            Files.move(staged, next, StandardCopyOption.ATOMIC_MOVE);
+            copied = true;
+            writeText(receipt, nextSelection);
+            Files.move(receipt, root.resolve("image-selection"), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException | InterruptedException | RuntimeException error) {
+            discardFailedImport(staged, error);
+            discardFailedImport(receipt, error);
+            if (copied) discardFailedImport(next, error);
+            throw error;
+        }
+        try {
+            clearTree(active);
+        } catch (IOException e) {
+            Log.w("QilinImport", "Cannot remove the previous game copy", e);
+        }
     }
 
     private static void discardFailedImport(Path file, Exception failure) {
@@ -267,10 +381,9 @@ final class DeviceBuild {
         }
     }
 
-    static void build(Context context, Consumer<String> progress) throws IOException, InterruptedException {
-        Path root = work(context);
-        withBuildLock(root, () -> {
-            if (!ready(context)) buildLocked(context, root, progress);
+    static void build(Context context, String game, Consumer<String> progress) throws IOException, InterruptedException {
+        withBuildLock(root(context), () -> {
+            if (!ready(context, game)) buildLocked(context, game, progress);
         });
     }
 
@@ -355,7 +468,7 @@ final class DeviceBuild {
     // game: the recompiler, the compiler and the linker, as a build runs them. CI runs it in an
     // emulator (a debug APK, LauncherActivity's qilin.selftest extra); no game data is needed.
     static void selfTest(Context context, Consumer<String> progress) throws IOException, InterruptedException {
-        Path root = work(context);
+        Path root = root(context);
         withBuildLock(root, () -> {
             writeText(log(context).toPath(), "Self-test\n");
             unpack(context, root.resolve("kit"));
@@ -372,32 +485,31 @@ final class DeviceBuild {
         });
     }
 
-    private static void buildLocked(Context context, Path root, Consumer<String> progress)
+    private static void buildLocked(Context context, String game, Consumer<String> progress)
             throws IOException, InterruptedException {
-        Path kit = root.resolve("kit");
-        Path done = root.resolve("complete");
-        String input = inputId(context);
-        writeText(log(context).toPath(), "Preparing the game on this device\n");
-        File disc = DeviceRecipe.input(context);
+        Path kit = root(context).resolve("kit");
+        Path work = work(context, game);
+        Path done = work.resolve("complete");
+        String input = inputId(context, game);
+        writeText(log(context).toPath(), "Preparing " + DeviceRecipe.title(context, game) + " on this device\n");
+        File disc = DeviceRecipe.input(context, game);
         progress.accept("Checking your game image…");
-        // Again at each build: a disc copied in by an earlier, one-game version of this app has no game yet.
-        identify(context, disc, LauncherActivity.discRoot(context));
-        String game = DeviceRecipe.game(context);
+        DeviceRecipe.checkDisc(context, game, root(context), disc);
         progress.accept("Preparing compiler files…");
         unpack(context, kit);
-        try (BuildJob job = new BuildJob(root.resolve("job"))) {
+        try (BuildJob job = new BuildJob(work.resolve("job"))) {
             Path stage = job.stage;
             Path generated = Files.createDirectory(stage.resolve("generated"));
             progress.accept("Recompiling your game image…");
-            DeviceRecipe.generate(context, disc, kit, stage, generated);
+            DeviceRecipe.generate(context, game, disc, kit, stage, generated);
             Path output = compileAndLink(context, kit, stage, generated, game, progress);
-            if (!input.equals(inputId(context))) throw new IOException("The game image changed during compilation.");
+            if (!input.equals(inputId(context, game))) throw new IOException("The game image changed during compilation.");
             if (Files.size(output) == 0 || !output.toFile().setReadOnly())
                 throw new IOException("Could not make the game runtime read-only.");
             Path receipt = stage.resolve("complete");
             writeText(receipt, input);
             Files.deleteIfExists(done);
-            Files.move(output, library(context).toPath(), StandardCopyOption.REPLACE_EXISTING,
+            Files.move(output, library(context, game).toPath(), StandardCopyOption.REPLACE_EXISTING,
                 StandardCopyOption.ATOMIC_MOVE);
             Files.move(receipt, done, StandardCopyOption.ATOMIC_MOVE);
         }
