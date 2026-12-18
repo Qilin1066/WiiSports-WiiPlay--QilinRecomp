@@ -63,7 +63,9 @@ jobs:
           echo "QILIN_ANDROID_BUILD=/mnt/build-android" >> "$GITHUB_ENV"
       - name: Version
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"
+          # (A tag that isn't CMakeLists.txt's version stops here, as on the other platforms: the APK
+          # was built and its release job waited 30 minutes for a release the others never made.)
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"; tools/player-kit/check-tag.sh "$version"
           else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Release key

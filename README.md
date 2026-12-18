@@ -138,7 +138,7 @@ The whole project (recompiler, runtime and generated code) is C++23. You need CM
 | GCC | 14 | Debian 13 / Raspberry Pi OS (Trixie) and Ubuntu 24.04 (`g++-14`) have it |
 | Clang | 19 | Older Clang can't use libstdc++'s `std::expected` |
 | Apple Clang | Xcode 16 | |
-| MSVC | Visual Studio 2022 17.10 | |
+| MSVC | Visual Studio 2022 17.10 | or Visual Studio 2026 |
 
 CMake stops with a message if the compiler is older or the target is 32-bit. It fetches the rest at pinned versions and builds it in: SDL3, the Vulkan headers, volk, Dear ImGui, and the few source files of SMAA and AMD FSR 1 that the picture's passes are built from (pinned in `host/shaders/post/third_party.txt`). Running needs a Vulkan 1.3 driver.
 
@@ -159,12 +159,14 @@ cmake --build build-game --parallel --target wiisports   # or wiiplay, wiisports
 build-game/wiisports "<Wii Sports disc>"
 ```
 
+With Visual Studio's generator (Windows) add `--config Release` to the build, and the programs are in `build-game\Release\`. Or let a script do all of it: on Windows double-click `Play Wii Sports.bat`, `Play Wii Play.bat` or `Play Wii Sports Resort.bat` (it asks for the extracted disc's folder the first time, builds, and starts the game; `Update.bat` gets the latest code and rebuilds the games built before), and on Linux or macOS run `./rp.sh sports|play|resort` (`./rp.sh --help` for its options). Each remembers its game's disc, and each takes another region's disc of the game that has a library plan of its own (the European Wii Sports).
+
 `-DQILIN_SANITIZE=address,undefined` builds with the sanitizers (GCC, Clang). CI builds and tests on every platform in the Status table (graphics tests under Xvfb and Mesa on Linux), runs the scheduler, save and audio tests under ASan/UBSan and the decoder sweep, and checks the committed SPIR-V shaders against their sources.
 
 **Raspberry Pi 4** (4 GB or more, 64-bit Raspberry Pi OS based on Debian 13 "Trixie"):
 
 ```sh
-sudo apt install git cmake g++-14 libx11-dev libxext-dev libwayland-dev libxkbcommon-dev libegl-dev \
+sudo apt install git cmake make g++-14 libx11-dev libxext-dev libwayland-dev libxkbcommon-dev libegl-dev \
                  libasound2-dev libpulse-dev libudev-dev libdbus-1-dev
 git clone https://github.com/Qilin1066/WiiSports-WiiPlay--QilinRecomp && cd WiiSports-WiiPlay--QilinRecomp
 ```

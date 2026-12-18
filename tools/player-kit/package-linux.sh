@@ -25,7 +25,9 @@
 #   CMAKE_EXTRA    more cmake arguments (e.g. -DFETCHCONTENT_SOURCE_DIR_IMGUI=...)
 set -eu
 version=$1
-out=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+# (Apart: in one line set -e saw basename's status only, and a missing folder gave /<name>.)
+outdir=$(cd "$(dirname "$2")" && pwd)
+out=$outdir/$(basename "$2")
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 . "$here/games.sh"
