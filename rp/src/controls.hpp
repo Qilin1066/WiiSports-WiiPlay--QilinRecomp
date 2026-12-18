@@ -66,6 +66,7 @@ private:
         uint32_t held_before = 0;     // the controls held at the last update
         uint32_t recentre_seq = 0;
         motion::GestureCommand wind[2];
+        std::optional<double> bowling_since;  // game time at the start of an assisted delivery
         bool golf_addressing = false;   // Golf's swing control is held, addressing or winding the club
         double golf_since = 0, golf_until = 0;  // game time at address and end of follow-through
         motion::GestureCommand golf_stroke;

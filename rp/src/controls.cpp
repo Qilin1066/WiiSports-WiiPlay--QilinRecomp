@@ -211,6 +211,7 @@ void Controls::release_all(host::Display* display) {
     }
     for (Player& p : players_) {
         p.wind[0] = p.wind[1] = {};
+        p.bowling_since.reset();
         p.golf_addressing = false;
         p.golf_until = 0;
     }
@@ -246,6 +247,7 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         scene_ = now_scene;
     }
     const bool golf = in_golf();
+    const bool bowling = is(Family::wii_sports) && scene_ == 4;
     const int play_scene = is(Family::wii_play) ? scene_ : -1;
     const bool charge = play_scene == 0x15;
     if (charge != charge_)
@@ -293,7 +295,12 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         const uint32_t controller_instance = display && at >= 0 ? display->player_controller_instance(at) : 0;
         const bool controller_changed = pl.controller_instance != controller_instance;
         pl.controller_instance = controller_instance;
-        if (!r.present || focus_lost || controller_changed) pl.wind[0] = pl.wind[1] = {}, pl.golf_addressing = false, pl.golf_until = 0;
+        if (!r.present || focus_lost || controller_changed) {
+            pl.wind[0] = pl.wind[1] = {};
+            pl.bowling_since.reset();
+            pl.golf_addressing = false;
+            pl.golf_until = 0;
+        }
         if (!r.present) {  // (a controller gone: what it held is let go of, and a stroke it drew back dropped)
             pl.held_before = 0;
             continue;
@@ -511,12 +518,36 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
             const size_t hand = drawn[k] == kCtlNunchukThrust ? 1 : 0;
             if (on(drawn[k]) && wind[hand].kind == motion::Gesture::none) wind[hand] = kinds[k];
         }
+        // The default gamepad maps the right stick click to Thrust. Use it as a swing in Bowling and Golf.
+        constexpr uint32_t bowl_controls = bit(kCtlSwingUp) | bit(kCtlThrust);
+        bool assisted_bowling = false;
+        if (bowling && !r.native) {
+            if ((pressed & bowl_controls) && !on(kCtlB) && !pl.bowling_since)
+                pl.bowling_since = seconds;
+            if (pl.bowling_since) {
+                constexpr double delivery = motion::kBowlingGripSeconds + motion::kBowlingWindSeconds;
+                const double elapsed = seconds - *pl.bowling_since;
+                assisted_bowling = true;
+                r.real = false;
+                r.turn = {};
+                wind[0] = elapsed >= motion::kBowlingGripSeconds && elapsed < delivery ? kinds[2] : motion::GestureCommand{};
+                if (elapsed < delivery + motion::kBowlingReleaseSeconds) r.buttons |= kB;
+                else r.buttons &= ~kB;
+                if (elapsed >= delivery + motion::gesture_length(kinds[2])) pl.bowling_since.reset();
+            } else if (held & bowl_controls) {
+                wind[0] = on(kCtlB) ? kinds[2] : motion::GestureCommand{};
+            }
+        } else if (pl.bowling_since) {
+            pl.bowling_since.reset();
+            pl.wind[0] = {};
+        }
         // Wii Sports Golf: a swing key addresses the ball (A held, the remote pointing down) for a moment, then
         // draws the club back (longer, harder), and strikes when let go; A stays held through the shot.
         bool assisted_golf = false;
         if (golf) {
-            const bool swing = (held & kSwingControls) != 0;
-            if (swing && !(pl.held_before & kSwingControls) && seconds >= pl.golf_until) {
+            const uint32_t swing_controls = kSwingControls | (r.native ? 0u : bit(kCtlThrust));
+            const bool swing = (held & swing_controls) != 0;
+            if (swing && !(pl.held_before & swing_controls) && seconds >= pl.golf_until) {
                 pl.golf_addressing = true;
                 pl.golf_since = seconds;
                 pl.golf_stroke = golf_club();
@@ -549,8 +580,8 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
             pl.golf_addressing = false;
             pl.golf_until = 0;
         }
-        if (!assisted_golf && (pressed & bit(kCtlFlick))) ++pl.strike_seq[0], pl.strike[0] = {motion::Gesture::flick, 0, 0, 1};
-        if (!assisted_golf && (pressed & bit(kCtlShake))) ++pl.strike_seq[0], pl.strike[0] = {motion::Gesture::shake, 0, 0, 1};
+        if (!assisted_golf && !assisted_bowling && (pressed & bit(kCtlFlick))) ++pl.strike_seq[0], pl.strike[0] = {motion::Gesture::flick, 0, 0, 1};
+        if (!assisted_golf && !assisted_bowling && (pressed & bit(kCtlShake))) ++pl.strike_seq[0], pl.strike[0] = {motion::Gesture::shake, 0, 0, 1};
         for (size_t hand = 0; hand < 2; ++hand) {
             const motion::GestureCommand& was = pl.wind[hand];
             const bool same = was.kind == wind[hand].kind && was.dir_x == wind[hand].dir_x && was.dir_y == wind[hand].dir_y;
