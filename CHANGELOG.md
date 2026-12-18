@@ -11,6 +11,10 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+- Bowling and Golf respond to the swing button on standard controllers and keyboards. A held button charges the swing, and release takes the shot.
+- Pick up left- and right-specific accelerometer and gyroscope readings from single Joy-Cons.
+- Keep Wii Remote motion and pointer readings when the connected extension cannot be identified. Native Wii Remote input uses a Bluetooth connection. The DolphinBar can provide infrared light in that setup.
+
 - **Android: one APK for the three games**, `WiiSports-WiiPlay--QilinRecomp-<version>-android.apk`, instead of one per game: as the desktop downloads, the app tells which game the disc you choose is (each game's `qilin identify --build`, as the launcher asks it) and builds that game on the phone. It holds the three games at once, as the Toy Commander and Tokyo Bus Guide apps do: each disc added is kept as its game's, with its own copy, build, **Build**/**Play** button and saves, the compiler kit shared; choosing a game's disc again replaces that game's copy only. Starting a game first ends the last game's process if it is still closing, so a game always starts in a process of its own. One build per release instead of three, and one download.
 - **If you installed 0.3.0's per-game APKs:** the new app's id is the Wii Sports app's (`io.github.qilin1066.wiisports.device`), so it updates that app in place, its disc copy (taken as Wii Sports', or as the game this app recorded for it) and saves kept (tap **Build Wii Sports** once). The Wii Play and Wii Sports Resort apps (`io.github.qilin1066.wiiplay.device`, `...wiisportsresort.device`) are left as they are and keep working; their saves are in each app's private storage, which the new app can't read, and uninstalling one deletes them: keep it installed while you want those saves.
 
