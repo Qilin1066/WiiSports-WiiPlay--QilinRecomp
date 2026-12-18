@@ -277,6 +277,8 @@ int main() {
         rp::Settings s;
         std::string e;
         check(d.aspect_w == 0 && d.aspect_h == 0 && !d.aspect_auto && d.hud == rp::Hud::edges, "the console's shape by default");
+        check(rp::aspect_ratio(d, 3.0f, 4.0f / 3.0f) == 4.0f / 3.0f,
+              "a console that started 4:3 stays 4:3 when Widescreen is ticked before its next start");
         check(rp::aspect_ratio(d, 3.0f) == 16.0f / 9.0f, "by default the console's 16:9 whatever the screen");
         check(rp::parse_settings("[display]\naspect = 21:9\nhud = middle\n", s, e) && s.aspect_w == 21 && s.aspect_h == 9 &&
                   s.hud == rp::Hud::middle && rp::aspect_ratio(s, 1.0f) == 21.0f / 9.0f,
@@ -414,9 +416,30 @@ int main() {
     }
     check(error_of("[controls]\na = pad:A\na = pad:B\n").rfind("line 3: 'a' is set twice", 0) == 0, "a control set twice");
     check(error_of("[controls]\r\na = pad:A\r\n").empty(), "Windows line endings");
+    {
+        // A file saved as UTF-16 (Notepad's "Unicode", either byte order) or with CR-only line ends reads.
+        const std::string plain = "[display]\r\nlook = crt\r\n[controls]\r\nvolume = 40\r\n";
+        std::string le = "\xFF\xFE", be = "\xFE\xFF";
+        for (char ch : plain) le += ch, le += '\0', be += '\0', be += ch;
+        rp::Settings u;
+        std::string e;
+        check(rp::parse_settings(le, u, e) && u.look == qilin::host::Look::crt && u.volume == 40, "a UTF-16 (little-endian) settings file reads");
+        u = rp::Settings{};
+        check(rp::parse_settings(be, u, e) && u.look == qilin::host::Look::crt && u.volume == 40, "a UTF-16 (big-endian) settings file reads");
+        u = rp::Settings{};
+        check(rp::parse_settings("[display]\rlook = crt\r[controls]\rvolume = 40\r", u, e) && u.look == qilin::host::Look::crt && u.volume == 40,
+              "a settings file with CR-only line ends reads");
+        check(!error_of(le + "x").empty(),
+              "a UTF-16 file cut in the middle of a character is refused, not read as something else");
+    }
 
-    check(error_of("[controls]\ncontroller1 = same\ncontroller2 = same\n").find("same explicit controller") != std::string::npos,
+    check(error_of("[controls]\nsecond_player = second controller\ncontroller1 = same\ncontroller2 = same\n").find("same explicit controller") !=
+              std::string::npos,
           "one device cannot be assigned to both players");
+    check(error_of("[controls]\ncontroller1 = same\ncontroller2 = same\n").empty() &&
+              error_of("[controls]\nsecond_player = first controller\ncontroller1 = same\ncontroller2 = same\n").empty() &&
+              !error_of("[controls]\nsecond_player = first controller\ncontroller2 = same\ncontroller4 = same\n").empty(),
+          "a place the second-player mode doesn't play may name a used place's controller (the file isn't refused for it)");
     check(error_of("[controls]\nstick_threshold = 0\n").find("from 5 to 95") != std::string::npos, "stick threshold range");
     check(error_of("[controls]\nvolume = 101\n").find("from 0 to 100") != std::string::npos, "volume range");
     {
@@ -476,7 +499,7 @@ int main() {
         std::vector<std::string> errors;
         const rp::Settings kept = rp::parse_settings_keeping_going(
             "[display]\nlook = crt\nvsync = maybe\nanisotropy = 3\n[nonsense]\nvolume = 3\n[controls]\nvolume = 40\n"
-            "a = key:Q, pad:Nope\none = key:W\ncontroller1 = same\ncontroller2 = same\n", errors);
+            "a = key:Q, pad:Nope\none = key:W\nsecond_player = second controller\ncontroller1 = same\ncontroller2 = same\n", errors);
         check(kept.look == qilin::host::Look::crt && kept.vsync == d.vsync && kept.anisotropy == d.anisotropy && kept.volume == 40 &&
                   kept.controls[rp::kCtlA].size() == d.controls[rp::kCtlA].size() &&
                   kept.controls[rp::kCtlOne].size() == 1 && kept.controls[rp::kCtlOne][0].key == "W" &&
@@ -518,6 +541,16 @@ int main() {
         const rp::Settings unwritable = rp::load_settings(dir / "not-a-folder", &problems);
         check(same(unwritable, d) && !problems.empty(), "a folder that can't be written: the defaults, without stopping, and said");
         check(!rp::save_settings(dir / "not-a-folder", kept), "and saving there says it failed");
+        // An earlier version's settings.ini that can't be read (here: a folder) doesn't stop every start.
+        {
+            const auto fresh = dir / "legacy";
+            std::filesystem::create_directories(fresh / "settings.ini");
+            problems.clear();
+            const rp::Settings legacy = rp::load_settings(fresh, &problems);
+            check(same(legacy, d) && !problems.empty() && std::filesystem::is_directory(fresh / "settings.ini") &&
+                      std::filesystem::exists(rp::settings_file(fresh)),
+                  "an unreadable old settings.ini: the defaults, said, and the old one left alone");
+        }
         std::filesystem::remove_all(dir);
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");

@@ -6,6 +6,7 @@
 // progressive scan on (sc.hpp), so the games choose their 480p modes.
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <atomic>
 
 #include "boot.hpp"
@@ -305,7 +306,8 @@ void set_retrace_rate(uint32_t num, uint32_t den) {
     apply_period();
 }
 void set_retrace_speed(double speed) {
-    g_speed.store(std::clamp(speed, 0.99, 1.01), std::memory_order_relaxed);
+    // (Not a number, from a steering loop gone wrong, made the period undefined: the clock's own speed instead.)
+    g_speed.store(std::isfinite(speed) ? std::clamp(speed, 0.99, 1.01) : 1.0, std::memory_order_relaxed);
     apply_period();
 }
 

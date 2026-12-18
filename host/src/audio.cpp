@@ -11,11 +11,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <mutex>
 #include <string>
 
 namespace qilin::host {
 
 namespace {
+// SDL counts its subsystems' users without a lock: the settings menu lists the devices (main thread)
+// while the sound thread may reopen its device, each starting and stopping SDL's audio.
+std::mutex g_audio_subsystem;
 // Through the host's fatal path (vulkan.hpp's die), so the message reaches the log.
 [[noreturn]] void fail(const char* what) { die("sound: %s: %s", what, SDL_GetError()); }
 // SDL holds this recursive lock while calling feed(). Public methods take
@@ -37,6 +41,7 @@ AudioOut::AudioOut(std::string device, unsigned latency_ms)
 
 std::vector<std::string> AudioOut::playback_devices() {
     std::vector<std::string> out;
+    std::lock_guard subsystem(g_audio_subsystem);
     const bool started = SDL_InitSubSystem(SDL_INIT_AUDIO);
     int n = 0;
     if (SDL_AudioDeviceID* ids = started ? SDL_GetAudioPlaybackDevices(&n) : nullptr) {
@@ -56,7 +61,10 @@ void AudioOut::close() {
     if (stream_) SDL_DestroyAudioStream(stream_);
     stream_ = nullptr;
     queue_.clear();
-    if (audio_initialized_) SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    if (audio_initialized_) {
+        std::lock_guard subsystem(g_audio_subsystem);
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    }
     audio_initialized_ = false;
 }
 
@@ -170,7 +178,12 @@ bool AudioOut::try_preferred_device(uint64_t now) {
 bool AudioOut::try_open() {
     if (std::chrono::steady_clock::now() < retry_at_) return false;
     SDL_SetHint(SDL_HINT_APP_NAME, app_title());  // the stream's name in the system's volume mixer
-    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) { unavailable("SDL audio cannot start"); return false; }
+    bool started = false;
+    {
+        std::lock_guard subsystem(g_audio_subsystem);
+        started = SDL_InitSubSystem(SDL_INIT_AUDIO);
+    }
+    if (!started) { unavailable("SDL audio cannot start"); return false; }
     audio_initialized_ = true;
     // The device asked for, if it's there (Billy Hatcher's); else the system's default, which SDL
     // moves to the new default device when the system's changes.

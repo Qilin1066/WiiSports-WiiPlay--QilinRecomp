@@ -227,7 +227,14 @@ namespace {
 Vec3 swing_axis(const GestureCommand& g, Vec3 f) {
     Vec3 d{g.dir_x, 0, g.dir_y};
     d = d - f * dot(d, f);
-    if (d.length() < 1e-6) d = Vec3{1, 0, 0} - f * f.x;
+    if (d.length() < 1e-6) {
+        // Pointing along the swing (a sideways remote swung left or right): across it, on the side
+        // asked for (the old fallback, x again, was left to rounding: both swings went the same way,
+        // or NaN when it came out exactly 0).
+        d = cross(Vec3{0, 0, 1}, f) * (g.dir_x < 0 ? -1.0 : 1.0);
+        if (d.length() < 1e-6) d = Vec3{0, 1, 0} - f * f.y;
+        if (d.length() < 1e-6) d = Vec3{0, 0, 1};
+    }
     const Vec3 axis = cross(f, d * (1 / d.length()));
     return axis * (1 / axis.length());
 }

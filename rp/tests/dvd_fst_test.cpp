@@ -206,6 +206,19 @@ int main(int argc, char** argv) {
         ++failures;
     }
 
+    // A file shorter than the disc says (an extraction cut short) stops at once, not after the
+    // 6.3 s of tries meant for a drive that stopped answering.
+    {
+        { std::ofstream file(folder/"files"/"b.dat", std::ios::binary | std::ios::trunc); file.write("BBB", 3); }
+        const auto start = std::chrono::steady_clock::now();
+        bool failed = false;
+        try { (void)rp::read_file(cpu, 0x12, buffer, 8, 0); } catch (const std::runtime_error&) { failed = true; }
+        if (!failed || std::chrono::steady_clock::now() - start > std::chrono::seconds(2)) {
+            std::fprintf(stderr, "FAIL a disc file cut short was not refused at once\n");
+            ++failures;
+        }
+        { std::ofstream file(folder/"files"/"b.dat", std::ios::binary | std::ios::trunc); file.write("BBBBBBBB", 8); }
+    }
     // A missing-file report can be temporarily unwritable. A later read
     // retries logging, and the first successful append marks it as reported.
     fs::remove(folder/"files"/"b.dat");

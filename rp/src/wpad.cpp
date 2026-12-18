@@ -377,7 +377,12 @@ void WPADProbe(Cpu& c) {  // (chan, s32* type) -> error
     if (c.r[4]) rt::poke32(c.r[4], on ? uint32_t{g_ch[c.r[3]].dev} : uint32_t{kDevNotFound});
     c.r[3] = on ? kErrNone : kErrNoController;
 }
-void WPADDisconnect(Cpu& c) { c.r[3] = here(c.r[3]) ? kErrNone : kErrNoController; }  // (the player's controller stays: so does the remote)
+void WPADDisconnect(Cpu& c) {  // (the player's controller stays: so does the remote)
+    // A disconnected remote's motor stops (the game does this before leaving for the Wii Menu):
+    // a rumble on at that moment kept the player's controller buzzing.
+    if (here(c.r[3])) g_rumble[c.r[3] & 3].store(false, std::memory_order_relaxed);
+    c.r[3] = here(c.r[3]) ? kErrNone : kErrNoController;
+}
 void WPADGetDataFormat(Cpu& c) { c.r[3] = g_ch[c.r[3] & 3].format; }
 void WPADSetDataFormat(Cpu& c) {
     g_ch[c.r[3] & 3].format = c.r[4];
@@ -392,9 +397,17 @@ void WPADGetInfoAsync(Cpu& c) {  // (chan, WPADInfo*, cb) -> error
     rt::poke32(info + 0, g_ch[ch].dpd != 0);
     rt::poke32(info + 4, g_ch[ch].speaker);
     rt::poke32(info + 8, g_ch[ch].dev != kDevCore);  // something plugged in
-    rt::poke32(info + 12, 0);  // battery not low
-    rt::poke32(info + 16, 0);
-    rt::poke8(info + 20, 4);   // battery: full
+    // The battery: a real remote's as it reports it (the HOME Menu's bars, the low-battery warning);
+    // a virtual one's full. It was full for a real remote too, whose batteries then died unwarned.
+    int percent = -1;
+    {
+        std::lock_guard lock(g_input_lock);
+        percent = g_remote_input[ch & 3].battery;
+    }
+    const uint8_t level = percent < 0 ? 4 : percent >= 75 ? 4 : percent >= 50 ? 3 : percent >= 25 ? 2 : percent >= 10 ? 1 : 0;
+    rt::poke32(info + 12, level <= 1);  // low
+    rt::poke32(info + 16, level == 0);  // nearly empty
+    rt::poke8(info + 20, level);        // 0 to 4
     rt::poke8(info + 21, static_cast<uint8_t>(1u << ch));  // its player's light
     later(cb, ch, kErrNone);
     c.r[3] = kErrNone;
@@ -467,7 +480,7 @@ void WPADSendStreamData(Cpu& c) {  // (chan, data, length): 20 bytes of 4-bit AD
         c.r[3] = kErrNoController;
         return;
     }
-    if (n > 64) rt::fatal(&c, "WPADSendStreamData(%u, %08X, %u): more than a report holds", ch, c.r[4], n);
+    if (n > 64) rt::fatal(&c, "WPADSendStreamData(%u, %08X, %u): more than 64 bytes (a speaker report holds 20)", ch, c.r[4], n);
     if (g_ch[ch].speaker) g_speakers[ch].send(rt::guest_ptr(c.r[4]), n);
     c.r[3] = kErrNone;
 }

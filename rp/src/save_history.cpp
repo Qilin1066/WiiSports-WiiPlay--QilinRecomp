@@ -360,6 +360,10 @@ bool make_snapshot(const fs::path& nand, const fs::path& file, Snapshot& snapsho
 }  // namespace
 
 bool backup_save(const fs::path& nand, const fs::path& file, std::string& error) {
+    // An empty file (one just created, before its first write) is no save to go back to: kept, it
+    // took one of the five places, pushing a real save out, and restoring it wiped the save.
+    std::error_code ec;
+    if (fs::is_regular_file(fs::symlink_status(file, ec)) && fs::file_size(file, ec) == 0 && !ec) return true;
     Snapshot snapshot;
     return make_snapshot(nand, file, snapshot, error) && prune(nand.parent_path(), snapshot.directory, error);
 }
@@ -369,8 +373,18 @@ std::vector<SaveBackup> save_backups(const fs::path& folder) {
     const fs::path root = folder / "save-backups";
     std::error_code ec;
     if (!fs::exists(root, ec)) return out;
+    // (A copy being made or pruned while the list is read, by the game's saving, made the walk stop
+    // part way and the list come back short: the staging folders aren't entered, and a walk an
+    // entry vanished from is begun again, a few times.)
+    for (int attempt = 0; attempt < 4; ++attempt) {
+    out.clear();
+    ec.clear();
     for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
          !ec && it != end; it.increment(ec)) {
+        if (qilin::utf8_path(it->path().filename()).starts_with(".qilin-")) {
+            it.disable_recursion_pending();
+            continue;
+        }
         if (!is_backup_entry(*it)) continue;
         fs::path relative, target;
         std::string error;
@@ -404,6 +418,8 @@ std::vector<SaveBackup> save_backups(const fs::path& folder) {
             const std::string kind = game_save ? "Game save: " : "Wii data: ";
             out.push_back({it->path(), kind + qilin::utf8_path(target.filename()) + " / " + label});
         }
+    }
+    if (!ec) break;
     }
     std::sort(out.begin(), out.end(), [](const SaveBackup& a, const SaveBackup& b) {
         const auto a_name = a.file.filename();
@@ -478,7 +494,8 @@ bool active_restore(const fs::path& folder, RestorePreparation& preparation, std
     return read_restore_backup(folder, folder / "restore-save.applying.txt", backup, error, &preparation);
 }
 
-bool apply_request(const fs::path& folder, const fs::path& request, bool& restored, bool& retry, fs::path& stage, std::string& error) {
+bool apply_request(const fs::path& folder, const fs::path& request, bool& restored, bool& retry, fs::path& stage, std::string& error,
+                   fs::path* restored_file) {
     std::error_code ec;
     fs::path backup, relative, target;
     RestorePreparation preparation;
@@ -488,6 +505,7 @@ bool apply_request(const fs::path& folder, const fs::path& request, bool& restor
 
     const auto finish_request = [&] {
         restored = true;
+        if (restored_file) *restored_file = target;
         // Clear the superseded request before discarding the in-progress proof.
         const auto queued = folder / "restore-save.txt";
         const auto status = fs::symlink_status(queued, ec);
@@ -567,6 +585,12 @@ bool apply_request(const fs::path& folder, const fs::path& request, bool& restor
     Snapshot snapshot;
     if (preparation.had_save && !make_snapshot(folder / "nand", target, snapshot, error))
         return false;
+    // A save made read-only (copied from a disc or an archive) can't be replaced on Windows: writable
+    // first (its copy is kept already, in the snapshot).
+    if (target_exists) {
+        std::error_code permission_error;
+        fs::permissions(target, fs::perms::owner_write, fs::perm_options::add, permission_error);
+    }
     qilin::rt::rename_file(temporary, target, ec);
     if (ec) {
         const auto replacement_error = ec;
@@ -669,7 +693,8 @@ bool cancel_save_restore(const fs::path& folder, std::string& error) {
     return true;
 }
 
-bool apply_save_restore(const fs::path& folder, std::string& error) {
+bool apply_save_restore(const fs::path& folder, std::string& error, fs::path* restored_file) {
+    if (restored_file) restored_file->clear();
     RestorePreparation preparation;
     std::string inspection;
     std::error_code request_error;
@@ -681,7 +706,7 @@ bool apply_save_restore(const fs::path& folder, std::string& error) {
     fs::path request, stage;
     bool restored = false, retry = false;
     if (claim_restore(folder, request, error)) {
-        if (request.empty() || apply_request(folder, request, restored, retry, stage, error)) {
+        if (request.empty() || apply_request(folder, request, restored, retry, stage, error, restored_file)) {
             error.clear();
             return true;
         }

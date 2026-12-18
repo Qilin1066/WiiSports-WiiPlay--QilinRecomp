@@ -289,8 +289,9 @@ host::Picture picture_of(const Settings& s) {
 
 float console_aspect(const Settings& s) { return s.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f; }
 
-float aspect_ratio(const Settings& s, float screen) {
-    const float console = console_aspect(s);
+float aspect_ratio(const Settings& s, float screen) { return aspect_ratio(s, screen, console_aspect(s)); }
+
+float aspect_ratio(const Settings& s, float screen, float console) {
     const float wanted = s.aspect_auto ? screen : s.aspect_w && s.aspect_h ? float(s.aspect_w) / float(s.aspect_h) : console;
     return wanted > console ? (wanted < 4.0f ? wanted : 4.0f) : console;
 }
@@ -308,10 +309,57 @@ std::string lod_text(int quarters) {
 // The frame rates, in FrameRate's order.
 constexpr const char* kFrameRates[] = {"original", "display", "unlimited"};
 
+// A file saved as UTF-16 with its byte-order mark (Notepad's "Unicode" and "Unicode big endian",
+// PowerShell 5's Out-File) as UTF-8, and one whose lines end in a carriage return alone (an old
+// Mac editor's) with line feeds; anything else as it is. Read as bytes, every line of a UTF-16 file
+// had a NUL in it and the whole file went back to the defaults; a CR-only file was one long line.
+// An odd byte at the end, or half of a surrogate pair alone, is U+FFFD, which the line's check names.
+std::string as_utf8_lines(const std::string& text) {
+    std::string out;
+    const auto b0 = text.size() >= 2 ? static_cast<unsigned char>(text[0]) : 0, b1 = text.size() >= 2 ? static_cast<unsigned char>(text[1]) : 0;
+    const bool le = b0 == 0xFF && b1 == 0xFE, be = b0 == 0xFE && b1 == 0xFF;
+    if (le || be) {
+        out.reserve(text.size());
+        const auto put = [&](uint32_t cp) {
+            if (cp < 0x80) {
+                out += static_cast<char>(cp);
+            } else if (cp < 0x800) {
+                out += static_cast<char>(0xC0 | cp >> 6), out += static_cast<char>(0x80 | (cp & 0x3F));
+            } else if (cp < 0x10000) {
+                out += static_cast<char>(0xE0 | cp >> 12), out += static_cast<char>(0x80 | (cp >> 6 & 0x3F)), out += static_cast<char>(0x80 | (cp & 0x3F));
+            } else {
+                out += static_cast<char>(0xF0 | cp >> 18), out += static_cast<char>(0x80 | (cp >> 12 & 0x3F));
+                out += static_cast<char>(0x80 | (cp >> 6 & 0x3F)), out += static_cast<char>(0x80 | (cp & 0x3F));
+            }
+        };
+        const auto unit = [&](size_t at) {
+            const auto lo = static_cast<unsigned char>(text[at + (le ? 0 : 1)]), hi = static_cast<unsigned char>(text[at + (le ? 1 : 0)]);
+            return static_cast<uint32_t>(hi << 8 | lo);
+        };
+        size_t at = 2;
+        for (; at + 1 < text.size(); at += 2) {
+            const uint32_t u = unit(at);
+            if (u >= 0xD800 && u < 0xDC00 && at + 3 < text.size()) {
+                if (const uint32_t next = unit(at + 2); next >= 0xDC00 && next < 0xE000) {
+                    put(0x10000 + ((u - 0xD800) << 10) + (next - 0xDC00));
+                    at += 2;
+                    continue;
+                }
+            }
+            put(u >= 0xD800 && u < 0xE000 ? 0xFFFD : u);
+        }
+        if (at < text.size()) put(0xFFFD);
+    } else {
+        out = text;
+    }
+    if (out.find('\r') != std::string::npos && out.find('\n') == std::string::npos) std::replace(out.begin(), out.end(), '\r', '\n');
+    return out;
+}
+
 // Every line; a bad one stops it, or with keep_going is said and skipped (the rest still read).
 bool parse_lines(const std::string& text, Settings& out, std::vector<std::string>& errors, bool legacy, bool keep_going) {
     Settings s = default_settings();
-    std::istringstream in(text);
+    std::istringstream in(as_utf8_lines(text));
     std::string line, section;
     std::set<std::string> seen;
     for (int n = 1; std::getline(in, line); ++n) {
@@ -593,9 +641,13 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
     }
     {
         std::string* chosen[4] = {&s.controller1, &s.controller2, &s.controller3, &s.controller4};
+        // Only the places the second-player mode reads (controls.cpp): off, player one's alone; with player
+        // one on the keyboard (first controller), players two to four's. An unused place may name the same
+        // controller as a used one (it did after the mode changed, and the file was refused for it).
+        const auto used = [&](int player) { return s.second_player == 1 || (s.second_player == 2 ? player > 0 : player == 0); };
         for (int i = 1; i < 4; ++i)
             for (int j = 0; j < i; ++j)
-                if (!chosen[i]->empty() && *chosen[i] == *chosen[j]) {
+                if (used(i) && used(j) && !chosen[i]->empty() && *chosen[i] == *chosen[j]) {
                     errors.push_back(i == 1 ? "player one and player two cannot use the same explicit controller"
                                             : "two players cannot use the same explicit controller");
                     if (!keep_going) return false;
@@ -876,8 +928,10 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
             s = report_recovery(old, std::move(recovered), errors, {}, true);
         }
     } else if (!legacy_missing) {
-        qilin::rt::fatal(nullptr, "cannot read the legacy settings %s (the existing settings have been kept)",
-                         qilin::utf8_path(old).c_str());
+        // (Not a reason to stop every start, as it was: the defaults, and the old file left as it is.)
+        qilin::rt::log("settings: cannot read the old settings %s: left as it is, and the defaults used", qilin::utf8_path(old).c_str());
+        if (problems) problems->push_back("settings.ini (an earlier version's settings) can't be read: playing with the defaults");
+        text.clear();
     }
     // A folder that can't be written (read-only, full) needn't stop the game: the defaults, said so.
     if (!save_settings(folder, s)) {

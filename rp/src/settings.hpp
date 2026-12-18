@@ -3,10 +3,10 @@
 // [console] sections, written with every key and its comments the first time
 // the game runs. The settings menu (F1 or Esc in the game) changes them and
 // saves them back; the file can be edited by hand too. A preset sets the
-// enhancements' defaults and any key after it overrides one. A line that
-// can't be read stops the program, naming the line, rather than being
-// ignored. Up to v0.17.0 the file was settings.ini: it's read once and
-// replaced.
+// enhancements' defaults and any key after it overrides one. A file with a
+// line that can't be read is kept as <name>.bad and the rest of it used, the
+// line named on screen. Up to v0.17.0 the file was settings.ini: it's read
+// once and replaced.
 //
 // Runtime code: no std::format (macOS 10.15).
 #pragma once
@@ -159,6 +159,9 @@ float console_aspect(const Settings& s);
 // shape `screen`: the aspect setting's, never narrower than the console's own
 // nor wider than 4:1.
 float aspect_ratio(const Settings& s, float screen);
+// The same for a console set to `console` (the shape the game started with: a Widescreen ticked in the
+// menu is the game's only at its next start, and widened its 4:3 picture at once).
+float aspect_ratio(const Settings& s, float screen, float console);
 
 // Read settings from text. On a problem: false, with `error` saying what
 // and where ("line 12: ..."). `legacy`: v0.17.0's settings.ini ([video]

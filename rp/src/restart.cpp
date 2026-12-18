@@ -68,8 +68,10 @@ void restart_program() {
     const bool restoring = std::filesystem::exists(qilin::host::user_folder() / "restore-save.txt", ec);
     qilin::rt::log("reset: the app closes; opened again, the game starts afresh");
     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, game().title,
-                             restoring ? "The save you chose is restored when the game starts again. It closes now: open it again."
-                                       : "The game asked to start again. It closes now: open it again.",
+                             // (The phone-built app's game ends to its own screen, Play there; a PC-built app closes.)
+                             restoring ? "The save you chose is restored when the game starts again. It closes now: start it again "
+                                         "(Play, or open the app again)."
+                                       : "The game asked to start again. It closes now: start it again (Play, or open the app again).",
                              nullptr);
     std::fflush(nullptr);
     std::_Exit(0);

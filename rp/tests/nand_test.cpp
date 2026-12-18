@@ -86,6 +86,13 @@ int main() {
     std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(buffer)), "C:outside.dat");
     check(call("NANDCreate", buffer) == -8 && call("NANDGetType", buffer, result) == -8 && call("NANDChangeDir", buffer) == -8,
           "a path with a colon is invalid");
+    // Names Windows reads as a device, or with a trailing dot or space it drops, never reach the host.
+    for (const char* odd : {"CON", "aux.dat", "nul.txt", "COM1", "lpt9.bin", "save.", "save "}) {
+        std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(buffer)), odd);
+        check(call("NANDCreate", buffer) == -8 && call("NANDOpen", buffer, info, 1) == -8, odd);
+    }
+    std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(buffer)), "console.dat");
+    check(call("NANDCreate", buffer) == 0 && call("NANDDelete", buffer) == 0, "a name merely starting like a device is fine");
     check(call("NANDOpen", path, info, 3) == 0, "read-write open");
     rt::poke32(result, 0xEEEEEEEE);
     check(call("NANDGetLength", info, result) == 0 && rt::peek32(result) == 0, "the open descriptor is usable");
@@ -119,6 +126,13 @@ int main() {
     check(call("NANDClose", info) == -8 && call("NANDRead", info, buffer, 1) == -8 &&
               call("NANDSeek", info, 0, 0) == -8 && call("NANDGetLength", info, result) == -8,
           "operations on a closed descriptor report INVALID");
+    {
+        // The new file was empty when first written: no copy of nothing in the history (it took one
+        // of the five places and restoring it wiped the save).
+        size_t copies = 0;
+        for (const auto& b : rp::save_backups(folder)) copies += b.label.find("save.dat") != std::string::npos;
+        check(copies == 0, "a new file's first write keeps no empty copy in the history");
+    }
     const size_t backups = rp::save_backups(folder).size();
     check(call("NANDOpen", path, info, 1) == 0, "read-only open");
     check(call("NANDWrite", info, buffer, 8) == -1, "a write of a file opened for reading is refused (ACCESS)");

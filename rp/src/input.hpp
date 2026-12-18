@@ -35,6 +35,7 @@ struct RemoteInput {
     motion::Vec3 turn;               // virtual gyro from the right stick, radians per second
     uint32_t recentre_seq = 0;       // reset the accumulated virtual rotation
     bool native = false, motion_plus = false;
+    int battery = -1;                // a real remote's battery, percent (-1: not told, a virtual remote: full)
     bool native_idle = false;        // a real remote lying idle while the others play: the pointer and Nunchuk are virtual
     std::array<motion::Dot, 4> dots{};  // physical IR camera reports
     motion::Vec3 nunchuk_force{0, 0, 1};  // physical Nunchuk, in body axes and g

@@ -50,6 +50,7 @@
 
 #include "priority.hpp"
 #include "qilin/host/image.hpp"
+#include "qilin/path.hpp"
 #include "qilin/rt/system.hpp"
 
 namespace rp::gx {
@@ -800,10 +801,7 @@ bool make_levels(Replacement& r) {
     return true;
 }
 
-std::string utf8(const std::filesystem::path& p) {
-    const std::u8string s = p.u8string();
-    return std::string(reinterpret_cast<const char*>(s.data()), s.size());
-}
+std::string utf8(const std::filesystem::path& p) { return qilin::utf8_path(p); }  // (never throws: odd Windows names)
 
 // The packs' thread. Never destroyed (a dump still queued at exit is lost; the game's thread may
 // be using it as static destructors run).
@@ -993,7 +991,7 @@ private:
             PackFile candidate{it->path(), stamp, size};
             const auto [at, added] = files->emplace(id, candidate);
             if (!added) {
-                if (candidate.path.lexically_relative(load).generic_u8string() < at->second.path.lexically_relative(load).generic_u8string())
+                if (utf8(candidate.path.lexically_relative(load)) < utf8(at->second.path.lexically_relative(load)))
                     std::swap(candidate, at->second);
                 rt::log("texture packs: using %s; ignoring duplicate %s", utf8(at->second.path).c_str(), utf8(candidate.path).c_str());
             }
@@ -1475,7 +1473,9 @@ static int32_t texture_lookup(const uint32_t*, unsigned, Frame& frame, uint32_t&
     bool waiting = false;
     if (g_packs.active) [[unlikely]] waiting = pack_texture(t, pack, format, address, data, bytes, palette, palette_bytes, tf);
     if (it != g_cache.end()) frame.released.push_back(it->second.id);
-    g_cache[key] = {t.id, hash, g_frame, pack, waiting, total};
+    // (The bytes it holds now: a pack's replacement, perhaps many times the original's, counts
+    // against the cache's limit as what it is.)
+    g_cache[key] = {t.id, hash, g_frame, pack, waiting, std::max(total, t.rgba.size())};
     frame.textures.push_back(std::move(t));
     return g_cache[key].id;
 }
