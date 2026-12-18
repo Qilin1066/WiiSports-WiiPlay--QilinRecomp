@@ -162,6 +162,7 @@ struct Slot {
     std::vector<VkDescriptorPool> more_descriptors;
     size_t more_used = 0;
     std::vector<Spare> garbage;  // images this frame stopped using: spare once its fence has passed
+    uint32_t staging_quiet = 0;  // frames in a row whose uploads needed under a quarter of a large staging
 };
 
 struct SamplerKey {
@@ -500,6 +501,8 @@ struct Renderer::Impl {
     bool fsr3_fg_wanted = false;  // ... its frame generation for the pictures between frames
     float fsr3_sharpness = 0.8f;
     int fsr3_ready = -1, fg_ready = -1;  // made (1), not on this device (0), not tried yet (-1)
+    uint32_t fsr3_off_frames = 0;  // frames since FSR 3 was turned off (release_fsr3)
+    bool fsr3_released = true;     // its images given back (or never made)
     host::fsr3::Inputs fsr3_inputs;      // the motion image and the upscaler's output
     VkPipelineLayout motion_layout = VK_NULL_HANDLE;
     VkPipeline motion_pipelines[2] = {};  // the full and the compact vertices
@@ -602,7 +605,10 @@ struct Renderer::Impl {
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(gpu.physical, VK_FORMAT_D32_SFLOAT, &fp);
         if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) depth_format = VK_FORMAT_X8_D24_UNORM_PACK32;
-        gx::set_largest_texture(gpu.properties.limits.maxImageDimension2D);  // (texture packs' replacements)
+        // (Texture packs' replacements: at most 8192 a side, halved to fit. At the device's limit,
+        // 16384 on most, one replacement took 1 GB decoded, 2 GB of staging and 1.3 GB on the GPU,
+        // and running out of either ended the game.)
+        gx::set_largest_texture(std::min(gpu.properties.limits.maxImageDimension2D, 8192u));
         {  // the samples the EFB's colour and depth can both have
             const VkPhysicalDeviceLimits& l = gpu.properties.limits;
             VkSampleCountFlags counts = l.framebufferColorSampleCounts & l.framebufferDepthSampleCounts;
@@ -1426,6 +1432,19 @@ struct Renderer::Impl {
     void upload(VkCommandBuffer cmd, Slot& s, std::vector<gx::Texture>& list) {
         VkDeviceSize total = 0;
         for (auto& t : list) total += t.rgba.size();
+        // The staging grows to the frame with the most texture bytes (a pack's large replacements,
+        // a scene's loading: hundreds of MB of host memory, per frame slot) and stayed that size for
+        // the rest of the run. Given back once ten seconds of frames have needed under a quarter of
+        // it (the slot's fence has passed: nothing reads it).
+        constexpr VkDeviceSize kKeptStaging = VkDeviceSize(64) << 20;
+        if (s.staging.size > kKeptStaging && total * 4 < s.staging.size) {
+            if (++s.staging_quiet >= 600) {
+                s.staging.destroy(gpu);
+                s.staging_quiet = 0;
+            }
+        } else {
+            s.staging_quiet = 0;
+        }
         if (!total) return;
         ensure(s.staging, total, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         VkDeviceSize at = 0;
@@ -2181,8 +2200,30 @@ struct Renderer::Impl {
     // ---- AMD FSR 3 (docs/enhancements.md, C)
 
     // Whether FSR 3 is to run (set, and the device has it: made on the first call).
+    // FSR 3 turned off in the menu kept its images (the upscaler's history and work images at the
+    // display size, frame generation's, the scene copies: hundreds of MB of GPU memory at 4K) for the
+    // rest of the run. Given back once it has stayed off for five seconds of frames (not at once:
+    // a player trying it on and off doesn't wait for them made again each time); made again when
+    // it's turned on, as at the first time.
+    void release_fsr3() {
+        vkDeviceWaitIdle(gpu.device);
+        host::fsr3_upscale_release();
+        if (fg_ready == 1) host::fsr3_fg_release();
+        for (Image* x : {&fg_made[0], &fg_made[1], &fg_made[2], &fg_with_hud, &fg_out, &fsr3_color_small, &fsr3_depth_small})
+            if (x->image) x->destroy(gpu);
+        fg_picture = nullptr;
+        fsr3_reset = true;  // (its history is gone)
+        fsr3_released = true;
+        rt::log("render: FSR 3 is off: its GPU memory is given back");
+    }
     bool fsr3_on() {
-        if (fsr3_div <= 0.0f || fsr3_ready == 0) return false;
+        if (fsr3_div <= 0.0f) {
+            if (fsr3_ready == 1 && !fsr3_released && ++fsr3_off_frames >= 300) release_fsr3();
+            return false;
+        }
+        fsr3_off_frames = 0;
+        fsr3_released = false;
+        if (fsr3_ready == 0) return false;
         if (fsr3_ready < 0) {
             std::string why;
             host::Fsr3UpscaleDevice dev;
@@ -2193,7 +2234,7 @@ struct Renderer::Impl {
             if (why.empty() && !fsr3_inputs.init(gpu.physical, gpu.device, pipeline_cache, slot_count(), &why)) fsr3_inputs.destroy();
             if (why.empty() && !make_motion()) why = "no motion pipelines";
             fsr3_ready = why.empty() ? 1 : 0;
-            if (!fsr3_ready) rt::log("render: FSR 3 is off: this device has %s", why.c_str());
+            if (!fsr3_ready) rt::log("render: FSR 3 is off (%s)", why.c_str());  // (why is a reason or a failed call, not always a lack)
             else rt::log("render: FSR 3 %s", fsr3_div > 1.0f ? "upscaling" : "at the internal resolution");
             VkFormatProperties fp;
             vkGetPhysicalDeviceFormatProperties(gpu.physical, depth_format, &fp);
@@ -2675,6 +2716,10 @@ struct Renderer::Impl {
             return c.to_xfb && c.clear && c.clear_color && c.clear_depth;
         };
         start_wanted = held && !held->copies.empty() && held->copies.back().to_xfb && !clears(*held);
+        // The frame generation's picture belongs to the held frame: this one makes its own or has
+        // none (no 3D scene, frame generation switched off, a failed upscale). Kept, the last one
+        // made was shown again between every later frame, a frozen picture flashing.
+        fg_picture = nullptr;
         keep_replay = true;
         render(*f);
         keep_replay = false;
@@ -2949,6 +2994,7 @@ void Renderer::set_fsr3(Fsr3 mode, bool frame_generation, float sharpness) {
 void Renderer::finished(std::unique_ptr<gx::Frame> frame) { impl_->finished(std::move(frame)); }
 unsigned Renderer::msaa() const { return impl_->wanted_samples; }
 unsigned Renderer::max_msaa() const { return impl_->max_samples; }
+bool Renderer::fsr3_holding() const { return impl_->fsr3_ready == 1 && !impl_->fsr3_released; }
 void Renderer::save_now() {
     if (impl_->saves_off.load(std::memory_order_relaxed)) return;
     std::vector<uint8_t> keys;

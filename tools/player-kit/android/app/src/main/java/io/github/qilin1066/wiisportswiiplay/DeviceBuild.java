@@ -44,16 +44,16 @@ final class DeviceBuild {
 
     static boolean installed(Context context) { return context.getPackageName().endsWith(".device"); }
 
-    // A game runs in a process of its own (GameActivity's, ":game"), which ends itself when the
-    // game's screen closes. Before a game starts, the last game's process, should it still be
-    // ending, is waited for, and ended if it lingers: a game's library is only ever loaded into a
-    // new process, never beside another game's. False if it would not end.
+    // A game runs in a process of its own (GameActivity's, ":game", in every kind of APK), which ends
+    // itself when the game's screen closes. Before a game starts, the last game's process, should it
+    // still be ending, is waited for, and ended if it lingers: a game's library is only ever loaded
+    // into a new process, never beside another game's, and SDL never starts twice in one process.
+    // The wait outlasts the game's own (GameActivity.EXIT_WAIT_MS, then SDL's 1 s), so that a game
+    // ending normally is never cut off. False if it would not end.
     static boolean endGameProcess(Context context) throws InterruptedException {
-        // A personal APK holds one game only.
-        if (!installed(context)) return true;
         ActivityManager manager = context.getSystemService(ActivityManager.class);
         String name = context.getPackageName() + ":game";
-        long deadline = SystemClock.uptimeMillis() + 5000;
+        long deadline = SystemClock.uptimeMillis() + GameActivity.EXIT_WAIT_MS + 3000;
         boolean ended = false;
         for (;;) {
             int pid = 0;
@@ -292,12 +292,45 @@ final class DeviceBuild {
         return game[0];
     }
 
+    // Which game a disc copy is, before the rest of it is copied (LauncherActivity: its sys folder and an
+    // empty files folder are enough for qilin identify): a wrong disc is refused in seconds, not after
+    // minutes of copying gigabytes, nor with "no space" on a phone that couldn't hold it. Nothing for a
+    // personal APK, whose disc is its own game's. Called inside importDisc's copy (its lock held).
+    static void identifyEarly(Context context, File disc) throws IOException, InterruptedException {
+        if (installed(context)) DeviceRecipe.gameOf(context, root(context), disc);
+    }
+
     // An earlier version of this app kept one disc copy and one build at the top of these folders:
     // 0.3.0's Wii Sports app (its application id is this app's, app/build.gradle), or this app when
     // it held one game at a time, which wrote the copy's game in it (DeviceRecipe.recordedGame). The
     // copy becomes that game's (without a record, the first game's: the Wii Sports app's; a personal
     // APK's, its own game's). The build is redone anyway (an update changes kitId); the saves are the
     // game's own (files/qilin/<game>) and stay where they are.
+    // A disc copy the app was closed in the middle of (swiped away, the phone restarted): its partial
+    // copy, gigabytes, stayed until that game's next import. Cleared at the app's start, when no
+    // import holds the lock: incoming, each game's staging folders, and an earlier one-game version's
+    // (beside oldOriginal, which no import uses now: they stayed for good), with an alternate folder
+    // left empty.
+    static void clearInterruptedImports(Context context, File incoming, String stagingName, Destination destination,
+                                        File oldOriginal) {
+        try {
+            withBuildLock(root(context), () -> {
+                clearTree(incoming.toPath());
+                List<File> originals = new ArrayList<>();
+                originals.add(oldOriginal);
+                for (String game : DeviceRecipe.games(context)) originals.add(destination.of(game));
+                for (File original : originals) {
+                    Path alternate = imagePath(original, "1:");
+                    clearTree(original.toPath().resolveSibling(stagingName));
+                    clearTree(alternate.resolveSibling(stagingName));
+                    removeIfEmpty(alternate.getParent());
+                }
+            });
+        } catch (IOException | InterruptedException | RuntimeException e) {
+            Log.w("QilinImport", "An interrupted import's copy wasn't cleared now", e);
+        }
+    }
+
     static void adoptSingleGameInstall(Context context, File oldOriginal, Destination destination) {
         Path root = root(context);
         Path selection = root.resolve("image-selection");
@@ -314,8 +347,23 @@ final class DeviceBuild {
                 }
                 // The copy in use names the game; the other copy, if any, is a leftover of an
                 // import and goes with it.
-                String game = DeviceRecipe.recordedGame(imagePath(oldOriginal, selected).toFile());
-                if (game == null || !DeviceRecipe.games(context).contains(game)) game = DeviceRecipe.games(context).get(0);
+                File inUse = imagePath(oldOriginal, selected).toFile();
+                String game = DeviceRecipe.recordedGame(inUse);
+                if (game == null || !DeviceRecipe.games(context).contains(game)) {
+                    // No record (an earlier version's app didn't tell discs apart when they were copied in): the
+                    // disc check says which game it is, as for a disc added now, so a Wii Sports Resort disc
+                    // put in an earlier app is Resort's (README); the first game's if it can't tell.
+                    game = DeviceRecipe.games(context).get(0);
+                    if (installed(context)) {
+                        File data = new File(inUse, "DATA");
+                        File disc = new File(data, "sys/main.dol").isFile() ? data : inUse;
+                        try {
+                            if (new File(disc, "sys/main.dol").isFile()) game = DeviceRecipe.gameOf(context, root, disc);
+                        } catch (IOException e) {
+                            Log.w("QilinImport", "The earlier copy's game couldn't be told: taken as " + game, e);
+                        }
+                    }
+                }
                 Path work = work(context, game);
                 File newOriginal = destination.of(game);
                 Path[] moved = { newOriginal.toPath(), imagePath(newOriginal, "1:") };
@@ -385,6 +433,14 @@ final class DeviceBuild {
         withBuildLock(root(context), () -> {
             if (!ready(context, game)) buildLocked(context, game, progress);
         });
+    }
+
+    private static void removeIfEmpty(Path directory) throws IOException {
+        if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) return;
+        try (Stream<Path> entries = Files.list(directory)) {
+            if (entries.findAny().isPresent()) return;
+        }
+        Files.deleteIfExists(directory);
     }
 
     private static void clearTree(Path root) throws IOException {

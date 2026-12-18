@@ -50,6 +50,7 @@
 
 #include "priority.hpp"
 #include "qilin/host/image.hpp"
+#include "qilin/path.hpp"
 #include "qilin/rt/system.hpp"
 
 namespace rp::gx {
@@ -800,10 +801,7 @@ bool make_levels(Replacement& r) {
     return true;
 }
 
-std::string utf8(const std::filesystem::path& p) {
-    const std::u8string s = p.u8string();
-    return std::string(reinterpret_cast<const char*>(s.data()), s.size());
-}
+std::string utf8(const std::filesystem::path& p) { return qilin::utf8_path(p); }  // (never throws: odd Windows names)
 
 // The packs' thread. Never destroyed (a dump still queued at exit is lost; the game's thread may
 // be using it as static destructors run).
@@ -854,6 +852,11 @@ public:
         loads_.push_back({generation, id, file, width, height, levels});
         cv_.notify_all();
         return true;
+    }
+    // Whether the dump backlog is under half full: dropped dumps are tried again then.
+    bool dump_room() {
+        std::lock_guard l(lock_);
+        return dump_bytes_ < kDumpBacklog / 2;
     }
     bool can_request(uint64_t generation) {
         std::lock_guard l(lock_);
@@ -993,7 +996,7 @@ private:
             PackFile candidate{it->path(), stamp, size};
             const auto [at, added] = files->emplace(id, candidate);
             if (!added) {
-                if (candidate.path.lexically_relative(load).generic_u8string() < at->second.path.lexically_relative(load).generic_u8string())
+                if (utf8(candidate.path.lexically_relative(load)) < utf8(at->second.path.lexically_relative(load)))
                     std::swap(candidate, at->second);
                 rt::log("texture packs: using %s; ignoring duplicate %s", utf8(at->second.path).c_str(), utf8(candidate.path).c_str());
             }
@@ -1084,6 +1087,10 @@ struct Packs {
     std::filesystem::path load, dump;
     bool active = false;  // files to replace, or dumping: textures are hashed for their identity
     std::unordered_set<PackId, PackIdHash> dumped, requested;
+    // Dumps dropped while 64 MB waited to be written: "the next decode tries again", but a texture
+    // stays in the cache, so it was never decoded again and never dumped. Their cache entries are let
+    // go once the backlog has room (packs_end_frame), so the next draw decodes and dumps them.
+    std::unordered_set<PackId, PackIdHash> dropped;
     bool deferred_loads = false;
     // The replacements read, up to kReady bytes (the oldest let go first, read again if wanted again).
     static constexpr size_t kReady = size_t{256} << 20;
@@ -1121,6 +1128,7 @@ void dump_texture(const Texture& t, const PackId& id, unsigned format, uint32_t 
     std::vector<uint8_t> base(t.rgba.begin(), t.rgba.begin() + ptrdiff_t(size_t(t.width) * t.height * 4));
     if (!g_worker.load(std::memory_order_acquire)->dump(g_packs.dump_generation, id, g_packs.dump / pack_name(id, format, t.width, t.height), t.width, t.height, std::move(base))) {
         g_pack_dropped.fetch_add(1, std::memory_order_relaxed);  // (not marked dumped: the next decode tries again)
+        g_packs.dropped.insert(id);
         return;
     }
     g_packs.dumped.insert(id);
@@ -1333,6 +1341,7 @@ void packs_end_frame(Frame& frame) {
         g_packs.files = std::move(c.files), g_packs.load = std::move(c.load), g_packs.dump = std::move(c.dump);
         g_packs.active = (g_packs.files && !g_packs.files->empty()) || !g_packs.dump.empty();
         g_packs.dumped.clear(), g_packs.requested.clear(), g_packs.ready.clear(), g_packs.order.clear(), g_packs.places.clear();
+        g_packs.dropped.clear();
         g_packs.ready_bytes = 0;
         g_packs.deferred_loads = false;
         if (was || g_packs.active) {
@@ -1342,6 +1351,16 @@ void packs_end_frame(Frame& frame) {
     }
     packs_take_loaded(w, frame);
     packs_retry_deferred(w);
+    if (!g_packs.dropped.empty() && !g_packs.dump.empty() && w->dump_room()) {
+        for (auto it = g_cache.begin(); it != g_cache.end();)
+            if (g_packs.dropped.contains(it->second.pack) && !g_packs.dumped.contains(it->second.pack)) {
+                frame.released.push_back(it->second.id);
+                it = g_cache.erase(it);
+            } else {
+                ++it;
+            }
+        g_packs.dropped.clear();
+    }
 }
 
 // Replacements that have arrived put in the cache's way (packs_end_frame).
@@ -1475,7 +1494,9 @@ static int32_t texture_lookup(const uint32_t*, unsigned, Frame& frame, uint32_t&
     bool waiting = false;
     if (g_packs.active) [[unlikely]] waiting = pack_texture(t, pack, format, address, data, bytes, palette, palette_bytes, tf);
     if (it != g_cache.end()) frame.released.push_back(it->second.id);
-    g_cache[key] = {t.id, hash, g_frame, pack, waiting, total};
+    // (The bytes it holds now: a pack's replacement, perhaps many times the original's, counts
+    // against the cache's limit as what it is.)
+    g_cache[key] = {t.id, hash, g_frame, pack, waiting, std::max(total, t.rgba.size())};
     frame.textures.push_back(std::move(t));
     return g_cache[key].id;
 }

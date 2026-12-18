@@ -121,6 +121,8 @@ def run_scene(args, name: str, scene: dict, out: Path, keep_save: bool) -> tuple
 
 
 def cmd_run(args) -> int:
+    if args.times < 1:
+        sys.exit(f"--times {args.times}: at least 1 (2 or more compares the runs)")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     failed = False
@@ -153,7 +155,12 @@ def cmd_compare(args) -> int:
                 pairs.append((f.stem, f, b / f.name))
         if not pairs:
             sys.exit("no scene's hashes in both folders")
+    elif a.is_dir() or b.is_dir():
+        sys.exit(f"compare two hash files or two --out folders, not one of each ({a}, {b})")
     else:
+        for f in (a, b):
+            if not f.is_file():
+                sys.exit(f"no hashes at {f}")
         pairs.append((a.name, a, b))
     failed = False
     for name, x, y in pairs:

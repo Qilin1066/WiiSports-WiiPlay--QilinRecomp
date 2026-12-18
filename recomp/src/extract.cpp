@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <format>
 #include <functional>
 #include <mutex>
@@ -224,7 +225,10 @@ Extracted done(int code, std::string message) { return Extracted{code, std::move
 
 }  // namespace
 
-Extracted extract_image(const fs::path& image, const fs::path& out) {
+Extracted extract_image(const fs::path& image, const fs::path& given_out) {
+    // ("D:/x/WiiSports/", as a shell's completion gives it: the folder itself, not one inside it, which
+    // put the scratch folder in the target and failed its rename after all the work.)
+    const fs::path out = given_out.has_filename() || !given_out.has_relative_path() ? given_out : given_out.parent_path();
     const std::string name = shown(image.filename());
     std::error_code ec;
     if (!fs::is_regular_file(image, ec)) return done(2, "Can't find the disc image " + shown(image) + ".");
@@ -251,7 +255,13 @@ Extracted extract_image(const fs::path& image, const fs::path& out) {
         kind = std::string(compressed::name(*format));
         auto opened = compressed::Image::open([&file](uint64_t offset, std::span<uint8_t> bytes) { return file.read(offset, bytes); },
                                               file.size());
-        if (!opened) return done(2, "Can't read " + name + ", " + (kind == "RVZ" ? "an " : "a ") + kind + " image: " + opened.error() + ".");
+        if (!opened) {
+            // A WIA image compressed with bzip2 is one Dolphin's disc tool reads: 4, as for an encrypted
+            // image, so the launcher hands it over rather than call it damaged.
+            if (opened.error().find("bzip2") != std::string::npos)
+                return done(4, name + " is a " + kind + " image compressed with bzip2, which this doesn't read: Dolphin's disc tool unpacks it.");
+            return done(2, "Can't read " + name + ", " + (kind == "RVZ" ? "an " : "a ") + kind + " image: " + opened.error() + ".");
+        }
         compressed.emplace(std::move(*opened));
         const compressed::Image& c = *compressed;
         disc = [&c](uint64_t offset, std::span<uint8_t> bytes) { return c.read_disc(offset, bytes); };
@@ -354,10 +364,19 @@ Extracted extract_image(const fs::path& image, const fs::path& out) {
         if (!fs::is_empty(out, ec)) return done(2, "Can't extract into " + shown(out) + ": the folder isn't empty.");
     }
     const fs::path parent = out.has_parent_path() ? out.parent_path() : fs::path(".");
-    fs::create_directories(parent, ec);
-    Scratch scratch{parent / ("." + shown(out.filename()) + ".partial")};
+    if (std::error_code there; fs::create_directories(parent, ec), ec && !fs::is_directory(parent, there))
+        return done(2, "Can't create the folder " + shown(parent) + ": " + ec.message() + ".");
+    // (Built as paths, not through a UTF-8 std::string, which Windows reads in the ANSI code page.)
+    fs::path scratch_leaf = u8".";
+    scratch_leaf += out.filename();
+    scratch_leaf += u8".partial";
+    Scratch scratch{parent / scratch_leaf};
     fs::remove_all(scratch.path, ec);  // an earlier attempt's, interrupted
-    const auto made = [&](const fs::path& folder) -> bool { return fs::create_directories(folder, ec) || fs::is_directory(folder, ec); };
+    // (create_directories' own error is the one said: is_directory's, after it, was "Success".)
+    const auto made = [&](const fs::path& folder) -> bool {
+        std::error_code exists;
+        return fs::create_directories(folder, ec) || fs::is_directory(folder, exists);
+    };
     if (!made(scratch.path / "sys") || !made(scratch.path / "files"))
         return done(2, "Can't create a folder in " + shown(parent) + ": " + ec.message() + ".");
     const auto write_failed = [&](const std::string& why) { return done(2, "Can't extract " + name + ": " + why + "."); };
@@ -387,17 +406,24 @@ Extracted extract_image(const fs::path& image, const fs::path& out) {
     std::atomic<size_t> next{0};
     std::mutex error_mutex;
     std::string error;
+    // (An exception on a worker thread, out of memory say, would end the program with no word:
+    // it is said as the extraction's failure instead.)
     const auto worker = [&] {
-        for (size_t k = next++; k < files.size(); k = next++) {
-            {
-                const std::lock_guard lock(error_mutex);
-                if (!error.empty()) return;
+        try {
+            for (size_t k = next++; k < files.size(); k = next++) {
+                {
+                    const std::lock_guard lock(error_mutex);
+                    if (!error.empty()) return;
+                }
+                if (auto r = copy_out(volume, files[k]->offset, files[k]->size, scratch.path / "files" / files[k]->path); !r) {
+                    const std::lock_guard lock(error_mutex);
+                    if (error.empty()) error = "files/" + shown(files[k]->path.generic_u8string()) + ": " + r.error();
+                    return;
+                }
             }
-            if (auto r = copy_out(volume, files[k]->offset, files[k]->size, scratch.path / "files" / files[k]->path); !r) {
-                const std::lock_guard lock(error_mutex);
-                if (error.empty()) error = "files/" + shown(files[k]->path.generic_u8string()) + ": " + r.error();
-                return;
-            }
+        } catch (const std::exception& e) {
+            const std::lock_guard lock(error_mutex);
+            if (error.empty()) error = std::string("stopped: ") + e.what();
         }
     };
     const unsigned threads = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);

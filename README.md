@@ -78,7 +78,9 @@ In F1, tick **Original** to compare the original picture with your current displ
 
 ## Playing
 
-On a gamepad, the right stick turns the virtual Wii Remote and supplies its MotionPlus gyro. The left stick controls the Nunchuk. The Recentre binding resets the remote's direction and can be assigned to a controller button in F1. The Nunchuk checkbox plugs or unplugs the virtual attachment when the menu closes.
+On a gamepad, the right stick turns the virtual Wii Remote and supplies its MotionPlus gyro. The left stick controls the Nunchuk. The Recentre binding resets the remote's direction and can be assigned to a controller button in F1. The Nunchuk checkbox plugs or unplugs the virtual attachment when the menu closes. Wii Sports plugs it in for Boxing by itself; Wii Sports Resort starts without it, and Archery, Cycling and Power Cruising ask for it: tick the box there (and untick it, or **As the game has it**, afterwards).
+
+In Wii Sports Bowling, press the right stick in or tap **I** to bowl with automatic grip and release. Hold Wii Remote B before starting the swing if you want to release it yourself. In Golf, hold the right stick in or hold **I** to draw the club back, then let go to swing. The right stick click uses the rebindable **Thrust** control.
 
 In Wii Sports Bowling, press the right stick in or tap **I** to bowl with automatic grip and release. Hold Wii Remote B before starting the swing if you want to release it yourself. In Golf, hold the right stick in or hold **I** to draw the club back, then let go to swing. The right stick click uses the rebindable **Thrust** control.
 
@@ -113,7 +115,7 @@ The app holds all three games at once: for another game, tap **Add or change a g
 
 **The older way, with a PC:** an experimental Android download (as Mario Kart: Double Dash!! QilinRecomp's) builds a personal app for one game from your own extracted disc on a Windows PC: extract `...-android-setup-windows-x64.zip`, open **Set up Wii Sports and Wii Play for Android.exe**, choose the disc's folder (the one holding `sys` and `files`) and click **Create Android app**. The setup downloads Python, Java and the Android build tools it needs from their official sources. Save the app (`WiiSports-Android.apk`, `WiiPlay-Android.apk` or `WiiSportsResort-Android.apk`), copy it and the disc's folder to the phone, install it, choose that folder in the app and tap **Play**. Each game is its own app. `...-android-arm64.zip` builds the same on Windows, Linux or macOS by hand ([Android instructions](tools/player-kit/android/README.txt)). No game code or playable app is in the downloads.
 
-**Android disclaimer:** the phone needs a GPU driver with **Vulkan 1.3**. This ARM64 build is experimental and has not been tested on a physical Android device by the maintainer. The touch controls can be switched off in the app, for a controller. A touch on the picture points the Wii Remote there and presses A (the overlay's **Tap** switches to pointing only). The overlay has the remote's A, B, 1, 2, −, Home and +, a stick that is the Nunchuk's when one is plugged in (with C, Z and its thrust) and the cross pad otherwise, and the desktop's motion keys: **Swing** (drag the way to swing, let go to strike), **Tilt** (hold to twist or tilt), Thrust, Flick, Shake, Sideways and Recentre. **Settings** opens the settings menu, which takes touch. The game's reset and restoring a save close the app; open it again.
+**Android disclaimer:** the phone needs a GPU driver with **Vulkan 1.3**. This ARM64 build is experimental and has not been tested on a physical Android device by the maintainer. The touch controls can be switched off in the app, for a controller. A touch on the picture points the Wii Remote there and presses A (the overlay's **Tap** switches to pointing only). The overlay has the remote's A, B, 1, 2, −, Home and +, a stick that is the Nunchuk's when one is plugged in (with C, Z and its thrust) and the cross pad otherwise, and the desktop's motion keys: **Swing** (drag the way to swing, let go to strike), **Tilt** (hold to twist or tilt), Thrust, Flick, Shake, Sideways and Recentre. **Settings** opens the settings menu, which takes touch. The game's reset and restoring a save end the game and bring you back to the app's screen: tap **Play** again.
 
 ### Controls
 
@@ -142,7 +144,7 @@ The whole project (recompiler, runtime and generated code) is C++23. You need CM
 | GCC | 14 | Debian 13 / Raspberry Pi OS (Trixie) and Ubuntu 24.04 (`g++-14`) have it |
 | Clang | 19 | Older Clang can't use libstdc++'s `std::expected` |
 | Apple Clang | Xcode 16 | |
-| MSVC | Visual Studio 2022 17.10 | |
+| MSVC | Visual Studio 2022 17.10 | or Visual Studio 2026 |
 
 CMake stops with a message if the compiler is older or the target is 32-bit. It fetches the rest at pinned versions and builds it in: SDL3, the Vulkan headers, volk, Dear ImGui, and the few source files of SMAA and AMD FSR 1 that the picture's passes are built from (pinned in `host/shaders/post/third_party.txt`). Running needs a Vulkan 1.3 driver.
 
@@ -163,12 +165,14 @@ cmake --build build-game --parallel --target wiisports   # or wiiplay, wiisports
 build-game/wiisports "<Wii Sports disc>"
 ```
 
+With Visual Studio's generator (Windows) add `--config Release` to the build, and the programs are in `build-game\Release\`. Or let a script do all of it: on Windows double-click `Play Wii Sports.bat`, `Play Wii Play.bat` or `Play Wii Sports Resort.bat` (it asks for the extracted disc's folder the first time, builds, and starts the game; `Update.bat` gets the latest code and rebuilds the games built before), and on Linux or macOS run `./rp.sh sports|play|resort` (`./rp.sh --help` for its options). Each remembers its game's disc, and each takes another region's disc of the game that has a library plan of its own (the European Wii Sports).
+
 `-DQILIN_SANITIZE=address,undefined` builds with the sanitizers (GCC, Clang). CI builds and tests on every platform in the Status table (graphics tests under Xvfb and Mesa on Linux), runs the scheduler, save and audio tests under ASan/UBSan and the decoder sweep, and checks the committed SPIR-V shaders against their sources.
 
 **Raspberry Pi 4** (4 GB or more, 64-bit Raspberry Pi OS based on Debian 13 "Trixie"):
 
 ```sh
-sudo apt install git cmake g++-14 libx11-dev libxext-dev libwayland-dev libxkbcommon-dev libegl-dev \
+sudo apt install git cmake make g++-14 libx11-dev libxext-dev libwayland-dev libxkbcommon-dev libegl-dev \
                  libasound2-dev libpulse-dev libudev-dev libdbus-1-dev
 git clone https://github.com/Qilin1066/WiiSports-WiiPlay--QilinRecomp && cd WiiSports-WiiPlay--QilinRecomp
 ```

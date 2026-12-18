@@ -338,9 +338,16 @@ struct Display::Impl {
             return state.motion && last_motion_event && !motion_expired(*last_motion_event, now);
         }
 
+        // A Nunchuk not reporting its accelerometer (yet) reads at rest, 1 g up, as pad.hpp's default:
+        // zeros were a Nunchuk in free fall.
+        static void set_nunchuk_rest(float* a) { a[0] = 0, a[1] = 9.80665f, a[2] = 0; }
         WiiRemoteState remote_state(uint64_t now) const {
             WiiRemoteState result = wii;
-            if (motion_expired(nunchuk_event_ns, now)) std::fill_n(result.nunchuk_accel, 3, 0.0f);
+            if (motion_expired(nunchuk_event_ns, now)) set_nunchuk_rest(result.nunchuk_accel);
+            if (result.present && pad) {
+                int percent = -1;
+                if (SDL_GetGamepadPowerInfo(pad, &percent) != SDL_POWERSTATE_ERROR) result.battery = percent;
+            }
             return result;
         }
 
@@ -352,7 +359,7 @@ struct Display::Impl {
             accel_event_ns = gyro_event_ns = nunchuk_event_ns = 0;
             accel_ready = false;
             rest = nunchuk_rest = {};
-            std::fill_n(wii.nunchuk_accel, 3, 0.0f);
+            set_nunchuk_rest(wii.nunchuk_accel);
         }
         uint32_t consumed_buttons = 0, menu_tapped = 0;
     };

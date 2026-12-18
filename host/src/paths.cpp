@@ -65,7 +65,8 @@ std::filesystem::path user_data_base() {
 #elif defined(__APPLE__)
     if (const char* p = std::getenv("HOME"); p && *p) return std::filesystem::path(p) / "Library" / "Application Support";
 #else
-    if (const char* p = std::getenv("XDG_DATA_HOME"); p && *p) return p;
+    // (A relative one is ignored, as the XDG spec says: it put the saves under whichever folder the game was started from.)
+    if (const char* p = std::getenv("XDG_DATA_HOME"); p && *p && std::filesystem::path(p).is_absolute()) return p;
     if (const char* p = std::getenv("HOME"); p && *p) return std::filesystem::path(p) / ".local" / "share";
 #endif
     return {};
@@ -195,11 +196,14 @@ std::filesystem::path move_old_folder(const std::filesystem::path& before, const
     // start makes it again), and the old folder goes once every game has its copy.
     fs::create_directories(now.parent_path(), ec);
     const std::u8string staging_prefix = now.filename().u8string() + u8".copying-";
-    for (const auto& e : fs::directory_iterator(now.parent_path(), ec))  // a copy cut short before
-        if (e.path().filename().u8string().starts_with(staging_prefix)) {
-            std::error_code ignored;
-            fs::remove_all(e.path(), ignored);
-        }
+    // A copy cut short before. (Stepped with an error code: a range-for's step throws on an error.)
+    std::vector<fs::path> cut_short;
+    for (fs::directory_iterator it(now.parent_path(), ec), end; !ec && it != end; it.increment(ec))
+        if (it->path().filename().u8string().starts_with(staging_prefix)) cut_short.push_back(it->path());
+    for (const fs::path& path : cut_short) {
+        std::error_code ignored;
+        fs::remove_all(path, ignored);
+    }
     ec.clear();
     const std::string pid = std::to_string(process_id());
     const fs::path staging = now.parent_path() / (staging_prefix + std::u8string(pid.begin(), pid.end()));

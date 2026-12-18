@@ -235,7 +235,9 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         display->set_input_thresholds(s.stick_threshold, s.trigger_threshold, s.pointer_deadzone);
         display->set_rumble_strength(s.rumble_strength);
     }
-    if (mode == 0) place[0] = s.controller1.empty() ? -1 : 0;
+    // (One player whose chosen controller is unplugged: every controller plays, as with none chosen,
+    // rather than none at all until that one comes back.)
+    if (mode == 0) place[0] = !s.controller1.empty() && display && display->pad_connected(0) ? 0 : -1;
     else if (mode == 1) place[0] = 0, place[1] = 1, place[2] = 2, place[3] = 3;
     else place[1] = 0, place[2] = 1, place[3] = 2;
 
@@ -252,7 +254,12 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         for (Player& p : players_) p.sideways = charge;
     charge_ = charge;
 
-    const bool nunchuk = s.nunchuk == 1 || (s.nunchuk == 0 && (is(Family::wii_sports) ? sports_nunchuk() : !is(Family::wii_play)));
+    // As the game has it: Wii Sports plugs it in for Boxing; Wii Play never. Wii Sports Resort runs its MotionPlus
+    // as a pass-through for a Nunchuk the whole time (KPADEnableMpls mode 5, revision 1: 0x80284D2C) and asks for
+    // the Nunchuk only in Archery, Cycling and Power Cruising: everywhere else, from its first MotionPlus check
+    // after the save is made, it stops at "Disconnect the extension controller" until it is out. So it starts
+    // unplugged, and the settings menu's Nunchuk box plugs it in where it is asked for.
+    const bool nunchuk = s.nunchuk == 1 || (s.nunchuk == 0 && is(Family::wii_sports) && sports_nunchuk());
     const uint32_t all = display ? display->buttons() : 0;
     const uint32_t mouse = all & (host::kPadClick | host::kPadMouseRight | host::kPadMouseMiddle);
     float mx = 0, my = 0;
@@ -299,6 +306,7 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
             continue;
         }
         r.native = real.present;
+        r.battery = real.present ? real.battery : -1;
         r.native_idle = real.present && !wii.present;
         r.motion_plus = real.motion_plus;
         r.nunchuk = real.present ? real.nunchuk : nunchuk;
@@ -337,6 +345,16 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
             wii = {};
         }
         const uint32_t pressed = held & ~pl.held_before;  // (pressed since the last update)
+        // What is held by anything but LT and RT, whose own press bit comes once they pass the
+        // trigger threshold: a control bound to a trigger reads as far as it is pressed (the twist).
+        constexpr uint32_t kTriggers = host::kPadLT | host::kPadRT;
+        uint32_t held_not_triggers = held;
+        if (held && (pad & kTriggers)) {
+            held_not_triggers = controls_held(bindings_, pad & ~kTriggers, display, keyboard) | scripted;
+#if defined(QILIN_ANDROID)
+            held_not_triggers |= touch.controls;
+#endif
+        }
 
         // The buttons: the cross pad as the player sees it.
         const auto on = [&](Control c) { return (held & bit(c)) != 0; };
@@ -471,7 +489,13 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
                     return in.pad == host::kPadLT ? ps.left_trigger : ps.right_trigger;
             return value;
         };
-        const float left = on(kCtlTwistLeft) ? 1.0f : analog(kCtlTwistLeft, 0), right = on(kCtlTwistRight) ? 1.0f : analog(kCtlTwistRight, 0);
+        // As far as pressed: all the way when a key or a button holds it, else its trigger's travel (the
+        // trigger's own press bit, past the threshold, jumped it to all the way: a twist was 0 or 75 degrees).
+        const auto level = [&](Control c) {
+            if (held_not_triggers & bit(c)) return 1.0f;
+            return analog(c, on(c) ? 1.0f : 0.0f);
+        };
+        const float left = level(kCtlTwistLeft), right = level(kCtlTwistRight);
         twist += (right - left) * static_cast<float>(75 * kDeg);
         if (stick_holds) twist += ps.left_x * static_cast<float>(75 * kDeg);
         r.twist = pl.real ? pl.real_roll : twist;

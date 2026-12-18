@@ -76,6 +76,7 @@ struct WiiRemoteState {
     struct Dot { uint16_t x = 0, y = 0, size = 0; };
     std::array<Dot, 4> dots{};
     float nunchuk_accel[3] = {0, 9.80665f, 0};  // SDL's axes, m/s^2
+    int battery = -1;  // percent, as SDL's Wii driver reads it from the remote's status; -1: not told
 };
 
 }  // namespace qilin::host

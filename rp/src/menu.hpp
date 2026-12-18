@@ -46,6 +46,10 @@ public:
     // Open and showing: the main loop shows the paused picture under it
     // (present_again) and gives the game no input.
     bool is_open() const { return open_; }
+    // The window closed with the menu open: its changes kept, as closing the menu keeps them.
+    void save_if_open() {
+        if (open_) save();
+    }
     // Open, or opening once the game parks (Android: the overlay hides at once).
     bool is_active() const { return open_ || opening_; }
     // Opens or closes it as its keys do (Android: the app's Settings button).

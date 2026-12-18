@@ -206,6 +206,19 @@ int main(int argc, char** argv) {
         ++failures;
     }
 
+    // A file shorter than the disc says (an extraction cut short) stops at once, not after the
+    // 6.3 s of tries meant for a drive that stopped answering.
+    {
+        { std::ofstream file(folder/"files"/"b.dat", std::ios::binary | std::ios::trunc); file.write("BBB", 3); }
+        const auto start = std::chrono::steady_clock::now();
+        bool failed = false;
+        try { (void)rp::read_file(cpu, 0x12, buffer, 8, 0); } catch (const std::runtime_error&) { failed = true; }
+        if (!failed || std::chrono::steady_clock::now() - start > std::chrono::seconds(2)) {
+            std::fprintf(stderr, "FAIL a disc file cut short was not refused at once\n");
+            ++failures;
+        }
+        { std::ofstream file(folder/"files"/"b.dat", std::ios::binary | std::ios::trunc); file.write("BBBBBBBB", 8); }
+    }
     // A missing-file report can be temporarily unwritable. A later read
     // retries logging, and the first successful append marks it as reported.
     fs::remove(folder/"files"/"b.dat");
@@ -244,5 +257,23 @@ int main(int argc, char** argv) {
         }
     }
     folder = original_folder;
+    // A name with a letter outside ASCII (Windows-1252 on the disc): read from the file an extractor
+    // named in Unicode (Dolphin's "café€.dat"), not through the system's code page (Windows) or as
+    // bytes that are no UTF-8 (elsewhere), where it "wasn't there".
+    {
+        Bytes accented = Bytes(2*12 + 10); accented[0] = 1; put(accented,8,2);
+        put(accented,16,0x40); put(accented,20,4);
+        std::memcpy(accented.data()+24, "caf\xE9\x80.dat", 10);
+        check(accented,true,"a name outside ASCII");
+        { std::ofstream file(folder/"files"/qilin::native_path("caf\xC3\xA9\xE2\x82\xAC.dat"),std::ios::binary); file.write("CAFE",4); }
+        bool read_ok = false;
+        try { read_ok = rp::read_file(cpu, 0x40, buffer, 4, 0) == 4 && std::memcmp(qilin::rt::guest_ptr(buffer), "CAFE", 4) == 0; }
+        catch (const std::runtime_error&) {}
+        if (!read_ok) {
+            std::fprintf(stderr, "FAIL a disc file named outside ASCII isn't read from its Unicode name\n");
+            ++failures;
+        }
+        fs::remove(folder/"files"/qilin::native_path("caf\xC3\xA9\xE2\x82\xAC.dat"));
+    }
     return failures ? 1 : 0;
 }

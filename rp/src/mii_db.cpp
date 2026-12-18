@@ -10,6 +10,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <utility>
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -502,8 +503,18 @@ bool read_all(const fs::path& p, std::vector<uint8_t>& out) {
     if (!f) return false;
     std::vector<uint8_t> loaded;
     uint8_t buf[65536];
-    for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) loaded.insert(loaded.end(), buf, buf + n);
-    bool ok = !std::ferror(f);
+    // No Mii file is near 4 MB (kFileSize is 760 KB): a backup or video dropped by mistake under
+    // that name was read whole, and an out-of-memory then ended the game at every start.
+    constexpr size_t kMost = size_t{4} << 20;
+    bool too_big = false;
+    for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) {
+        if (loaded.size() + n > kMost) {
+            too_big = true;
+            break;
+        }
+        loaded.insert(loaded.end(), buf, buf + n);
+    }
+    bool ok = !too_big && !std::ferror(f);
     ok = std::fclose(f) == 0 && ok;
     if (ok) out.swap(loaded);
     return ok;
@@ -623,7 +634,8 @@ unsigned import_drops_locked(const fs::path& data_folder, const fs::path& shared
         std::vector<uint8_t> d;
         std::string why, error;
         if (!read_all(drop, d)) {
-            log("Miis: " + qilin::utf8_path(drop) + " can't be read: not imported");
+            log("Miis: " + qilin::utf8_path(drop) + " can't be read (it is open in another program, not readable, or over "
+                "4 MB, far larger than a Mii database): not imported");
         } else if (!valid_database(d, why)) {
             log("Miis: " + qilin::utf8_path(drop) + " isn't imported: " + why);
         } else if (!replace_shared(shared_dir, whole(d), error)) {
@@ -656,9 +668,19 @@ unsigned import_drops(const fs::path& data_folder, const fs::path& shared_dir, c
     return import_drops_locked(data_folder, shared_dir, log);
 }
 
+namespace {
+bool g_restored = false;  // restored_from_history, for the next prepare
+}  // namespace
+
+void restored_from_history() {
+    std::lock_guard hold(g_lock);
+    g_restored = true;
+}
+
 void prepare(const fs::path& nand, const fs::path& data_folder, const fs::path& shared_dir, const Log& log) {
     std::lock_guard hold(g_lock);
     g_nand = nand, g_shared_dir = shared_dir;
+    const bool restored = std::exchange(g_restored, false);
     const SharedWriteLock lock(shared_dir);
     if (!lock) {
         log("Miis: the shared database could not be locked; this game's copy is unchanged");
@@ -668,6 +690,20 @@ void prepare(const fs::path& nand, const fs::path& data_folder, const fs::path& 
     std::error_code ec;
     fs::create_directories(file.parent_path(), ec);
     fs::create_directories(target.parent_path(), ec);
+
+    // 0. The game's copy restored from its save history (the settings menu's Saves page): its Miis
+    // become the shared ones. Step 4 put the shared ones back over it (keeping the restored copy in
+    // the history again), so a restore of the Miis never took.
+    if (restored) {
+        std::vector<uint8_t> own;
+        std::string error;
+        if (!read_valid(target, own))
+            log("Miis: the restored database isn't whole: the shared Miis are kept");
+        else if (!replace_shared(shared_dir, whole(own), error))
+            log("Miis: the restored Miis couldn't be shared (" + error + ")");
+        else
+            log("Miis: the restored database's " + std::to_string(count_miis(own)) + " Miis are now shared by both games");
+    }
 
     // 1. A database the player dropped in.
     import_drops_locked(data_folder, shared_dir, log);

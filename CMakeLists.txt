@@ -400,6 +400,8 @@ if(QILIN_HOST)
     add_test(NAME rp_render_test COMMAND rp_render_test)
     add_test(NAME rp_render_test_scaled_copy COMMAND rp_render_test --scaled-copy-test)
     set_tests_properties(rp_render_test_scaled_copy PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500)
+    add_test(NAME rp_render_test_fsr3 COMMAND rp_render_test --fsr3-test)
+    set_tests_properties(rp_render_test_fsr3 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
     # (25 minutes each: under ASan with lavapipe, CI's sanitizer job, they take many times a plain run.)
     set_tests_properties(rp_render_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500)
     # The same checks on each pixel shader path: the ubershader alone, and
@@ -423,7 +425,7 @@ if(QILIN_HOST)
     set(QILIN_GRAPHICS_TEST_ENV "" CACHE STRING "Extra environment for the tests that draw (VAR=value;...)")
     if(QILIN_GRAPHICS_TEST_ENV)
         set_property(TEST qilin_vktest qilin_padtest rp_render_test rp_render_test_ubershader
-                     rp_render_test_specialized rp_render_test_full_vertices rp_render_test_msaa rp_render_test_scaled_copy APPEND PROPERTY ENVIRONMENT ${QILIN_GRAPHICS_TEST_ENV})
+                     rp_render_test_specialized rp_render_test_full_vertices rp_render_test_msaa rp_render_test_scaled_copy rp_render_test_fsr3 APPEND PROPERTY ENVIRONMENT ${QILIN_GRAPHICS_TEST_ENV})
     endif()
 
     # The downloads' launcher, `Play <game>` (Windows: .exe; macOS: the
@@ -981,8 +983,14 @@ endif()
 
 if(Python3_FOUND)
     add_test(NAME rp_timing_check_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/timing_check_test.py)
+    # tools/shader_build_common.py's generated files: a new one's mode (the umask's, not 0600), the script its messages name.
+    add_test(NAME rp_shader_build_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shader_build_test.py)
     # The Android setup's scripts (downloads, the SDK Manager's prompts, recovery), without downloading anything.
     add_test(NAME rp_android_builder_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_builder_test.py)
+    # The Android app's table of the games against games.sh's and package-android.py's (they're kept by hand).
+    add_test(NAME rp_android_games_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_games_test.py)
+    # The Android app's launcher and game processes: Tap the game's own, touch passed along, the game's process ended.
+    add_test(NAME rp_android_app_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_app_test.py)
     # The Android overlay's own pointer handling and layout, on a desktop Java where there is one.
     find_package(Java QUIET COMPONENTS Runtime Development)
     if(Java_FOUND)
@@ -997,6 +1005,13 @@ find_program(QILIN_POWERSHELL NAMES pwsh powershell)
 if(QILIN_POWERSHELL)
     add_test(NAME rp_powershell_syntax_test COMMAND ${QILIN_POWERSHELL} -NoProfile -ExecutionPolicy Bypass
              -File ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/powershell_syntax_test.ps1)
+endif()
+# rp.sh, the Linux and macOS players' build from source, read by sh (no CI job runs it otherwise):
+# every line parses, and --help answers.
+find_program(QILIN_SH NAMES sh)
+if(QILIN_SH)
+    add_test(NAME rp_shell_syntax_test COMMAND ${QILIN_SH} -c "sh -n \"$1\" && sh \"$1\" --help >/dev/null" sh
+             ${CMAKE_CURRENT_SOURCE_DIR}/rp.sh)
 endif()
 
 # Bounded DOL loading, including an allocation-limited oversized-file regression.

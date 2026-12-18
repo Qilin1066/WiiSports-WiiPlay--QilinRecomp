@@ -18,6 +18,13 @@ std::span<const qilin::rt::Provided> thread_replacements();
 void wait_on(qilin::rt::Cpu& c, uint32_t queue);
 void wake_all(qilin::rt::Cpu& c, uint32_t queue);
 
+// A synchronous call into IOS (a NAND write) that the runtime has already done: the running
+// thread sleeps `ticks` of the time base, as the console's thread waits that long for IOS's
+// reply, so the game's other threads run meanwhile. A write finished at once could leave a thread
+// that waits a retrace at a time to see another's "busy" flag set and then cleared waiting for
+// good (Wii Party's first save, from this runtime, hung that way every time under its replays).
+void io_wait(qilin::rt::Cpu& c, uint64_t ticks);
+
 // Run fn(arg) on a new host thread with a stack big enough for lifted code
 // (16 MB), detached.
 void run_on_host_thread(void (*fn)(void*), void* arg);

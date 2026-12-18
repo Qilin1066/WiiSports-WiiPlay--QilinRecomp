@@ -49,6 +49,7 @@ struct Entry {
     uint32_t start;   // files: offset on the disc / 4; dirs: unused
     uint32_t size;    // files: length; dirs: index after the last entry inside
     std::string path; // relative to files/, with '/'
+    std::filesystem::path host;  // path as an extractor names it, under game_folder()/files
 };
 
 std::vector<Entry> g_fst;
@@ -69,6 +70,26 @@ bool fst_host_name(std::string_view name) {
     for (char& c : stem) if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');
     if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" || stem == "CONIN$" || stem == "CONOUT$") return false;
     return !(stem.size() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem[3] >= '1' && stem[3] <= '9');
+}
+
+// An FST name as the file an extractor made: the disc's bytes are Windows-1252 (the American and
+// European discs this runs), and Dolphin writes them as Unicode names. The name was given to the
+// host as bytes: read in the ANSI code page on Windows (a Japanese or Russian system took "é" for
+// something else), and as UTF-8 elsewhere, where 0xE9 alone is no character, so a file Dolphin
+// named "café.bin" "wasn't there". ASCII names, as all of these games' are, are unchanged.
+std::filesystem::path host_name(const std::string& name) {
+    if (std::all_of(name.begin(), name.end(), [](char ch) { return static_cast<unsigned char>(ch) < 0x80; })) return name;
+    // Windows-1252's 0x80 to 0x9F (the five it leaves out kept as their Latin-1 controls), Latin-1 above.
+    static constexpr char16_t kHigh[32] = {u'\u20AC', 0x81, u'\u201A', u'\u0192', u'\u201E', u'\u2026', u'\u2020', u'\u2021',
+                                           u'\u02C6', u'\u2030', u'\u0160', u'\u2039', u'\u0152', 0x8D, u'\u017D', 0x8F,
+                                           0x90, u'\u2018', u'\u2019', u'\u201C', u'\u201D', u'\u2022', u'\u2013', u'\u2014',
+                                           u'\u02DC', u'\u2122', u'\u0161', u'\u203A', u'\u0153', 0x9D, u'\u017E', u'\u0178'};
+    std::u16string wide;
+    for (const char ch : name) {
+        const auto b = static_cast<unsigned char>(ch);
+        wide += b >= 0x80 && b < 0xA0 ? kHigh[b - 0x80] : static_cast<char16_t>(b);
+    }
+    return std::filesystem::path(wide);
 }
 
 constexpr uintmax_t kMaxFstSize = (24ull + 64ull) << 20;  // Wii MEM1 and MEM2 combined.
@@ -92,17 +113,17 @@ void load_fst() {
         }
         const bool complete = std::feof(f) != 0 && std::ferror(f) == 0;
         std::fclose(f);
-        if (!complete) rt::fatal(nullptr, "cannot finish reading the disc's file table %s", qilin::utf8_path(path).c_str());
+        if (!complete) rt::fatal(nullptr, "cannot finish reading the disc's file table %s: extract the disc again", qilin::utf8_path(path).c_str());
     }
-    if (d.size() < 12) rt::fatal(nullptr, "cannot read the disc's file table %s", qilin::utf8_path(path).c_str());
-    if (d[0] != 1 || be32(d, 4) != 0) rt::fatal(nullptr, "%s has an invalid root directory", qilin::utf8_path(path).c_str());
+    if (d.size() < 12) rt::fatal(nullptr, "cannot read the disc's file table %s (missing, or cut short): extract the disc again", qilin::utf8_path(path).c_str());
+    if (d[0] != 1 || be32(d, 4) != 0) rt::fatal(nullptr, "%s has an invalid root directory: the disc's copy is damaged, extract the disc again", qilin::utf8_path(path).c_str());
     const uint32_t count = be32(d, 8);
     const size_t strings = size_t{count} * 12;
-    if (count == 0 || strings > d.size()) rt::fatal(nullptr, "%s is malformed", qilin::utf8_path(path).c_str());
+    if (count == 0 || strings > d.size()) rt::fatal(nullptr, "%s is malformed: the disc's copy is damaged, extract the disc again", qilin::utf8_path(path).c_str());
     g_fst.resize(count);
     // Directories own the entries up to their end index; walk with a stack of them.
     std::vector<uint32_t> dirs{0};
-    g_fst[0] = {true, "", 0, 0, count, ""};
+    g_fst[0] = {true, "", 0, 0, count, "", {}};
     for (uint32_t i = 1; i < count; ++i) {
         while (dirs.size() > 1 && i >= g_fst[dirs.back()].size) dirs.pop_back();
         const size_t e = size_t{i} * 12;
@@ -121,6 +142,7 @@ void load_fst() {
         x.start = be32(d, e + 4);
         x.size = be32(d, e + 8);
         x.path = g_fst[x.parent].path.empty() ? name : g_fst[x.parent].path + "/" + name;
+        x.host = g_fst[x.parent].host / host_name(name);
         if (x.dir) {
             if (be32(d, e + 4) != x.parent || x.size <= i || x.size > g_fst[x.parent].size || dirs.size() >= 128)
                 rt::fatal(nullptr, "%s: entry %u has an invalid directory hierarchy", qilin::utf8_path(path).c_str(), i);
@@ -184,7 +206,7 @@ void read_following(uint64_t at, uint8_t* out, uint32_t count) {
         const Entry& f = g_fst[it->second];
         const uint64_t lo = std::max(at, uint64_t{f.start} << 2), hi = std::min(at + count, (uint64_t{f.start} << 2) + f.size);
         if (lo >= hi) continue;
-        if (FILE* h = rt::open_file(game_folder() / "files" / f.path, "rb")) {
+        if (FILE* h = rt::open_file(game_folder() / "files" / f.host, "rb")) {
             if (rt::seek_file(h, static_cast<int64_t>(lo - (uint64_t{f.start} << 2)), SEEK_SET))
                 if (rt::read_file_to_guest(h, out + (lo - at), static_cast<size_t>(hi - lo)) != hi - lo) std::memset(out + (lo - at), 0, static_cast<size_t>(hi - lo));
             std::fclose(h);
@@ -212,12 +234,13 @@ bool file_missing(const std::filesystem::path& path) {
 // Read from the file whose FST start is `start`: what the drive would return.
 int32_t read_file(Cpu& c, uint32_t start, uint32_t addr, uint32_t length, uint32_t offset) {
     const auto it = g_by_start.find(start);
-    if (it == g_by_start.end()) rt::fatal(&c, "DVD read from %08X, which starts no file", start << 2);
+    if (it == g_by_start.end()) rt::fatal(&c, "DVD read from %09llX, which starts no file",
+                                             static_cast<unsigned long long>(uint64_t{start} << 2));  // (past 4 GB on a Wii disc)
     const Entry& e = g_fst[it->second];
     if (uint64_t{offset} + length > ((uint64_t{e.size} + 31) & ~uint64_t{31}))
         rt::fatal(&c, "DVD read past the end of %s (%u bytes at %u)", e.path.c_str(), length, offset);
     if (length == 0) return 0;
-    const auto host = game_folder() / "files" / e.path;
+    const auto host = game_folder() / "files" / e.host;
     const uint32_t data_size = offset < e.size ? std::min(length, e.size - offset) : 0;
     const auto read_tail = [&] {
         if (data_size < length)
@@ -262,6 +285,15 @@ int32_t read_file(Cpu& c, uint32_t start, uint32_t addr, uint32_t length, uint32
         }
         rt::fatal(&c, "the game reads %s, which isn't there: extract the whole disc (files/ next to sys/)",
                   qilin::utf8_path(host).c_str());
+    }
+    // A file shorter than the disc says (an extraction or a copy cut short) is said at once: waiting
+    // for it, and calling it a drive that stopped answering, helped nobody.
+    if (!ok) {
+        std::error_code size_error;
+        const uint64_t on_disk = std::filesystem::file_size(host, size_error);
+        if (!size_error && on_disk < e.size)
+            rt::fatal(&c, "%s is %llu bytes, but the disc says %u: the disc's extraction or copy was cut short. Extract the disc again",
+                      qilin::utf8_path(host).c_str(), static_cast<unsigned long long>(on_disk), e.size);
     }
     // A read that fails from a file that is there is tried again for a few seconds: a folder on a
     // network or USB drive can stop answering for a moment (a drive spinning up, a network hiccup).

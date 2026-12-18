@@ -511,6 +511,9 @@ void OSCancelThread(Cpu& c) {
     // One that has ended: nothing, as the OS's switch on the state does (it would wake the
     // thread's join queue a second time).
     if (t->state == kMoribund || t->state == 0) return;
+    // (The main thread runs outside host_main, where ThreadExit is caught: said, as OSExitThread
+    // says it, rather than ending the program on an exception nothing catches.)
+    if (t == g_current && t->guest == default_thread()) rt::fatal(&c, "the main thread cancelled itself (OSCancelThread)");
     if (t == g_current) throw ThreadExit{rt::peek32(t->guest + kVal)};  // the OS's leaves the value alone
     if (t->state == kReady) unready(t);
     leave_queue(t);
@@ -900,6 +903,18 @@ void init_threads(Cpu& main_cpu) {
 
 void wake_all(Cpu& c, uint32_t queue) {
     if (wake_waiters(queue)) reschedule(c);
+}
+
+void io_wait(Cpu& c, uint64_t ticks) {
+    // Not from an interrupt's work, with interrupts off or the scheduler off (no switch is taken
+    // there), nor before the threads are set up: those run on, as the call has finished anyway.
+    if (ticks == 0 || !g_current || in_interrupt() || !interrupts_enabled() || g_scheduler_off > 0) return;
+    const uint32_t r3 = c.r[3], r4 = c.r[4];
+    c.r[3] = static_cast<uint32_t>(ticks >> 32);
+    c.r[4] = static_cast<uint32_t>(ticks);
+    OSSleepTicks(c);  // an OSResumeThread from elsewhere ends it early, as it would the console's wait
+    c.r[3] = r3;
+    c.r[4] = r4;
 }
 
 void wait_on(Cpu& c, uint32_t queue) { sleep_on(c, queue); }
