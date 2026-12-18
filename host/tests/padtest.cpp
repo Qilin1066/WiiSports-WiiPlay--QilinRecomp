@@ -16,6 +16,7 @@
 #include <cstring>
 #include <vector>
 
+#include "../src/gamepad_sensors.hpp"
 #include "qilin/host/display.hpp"
 #include "qilin/host/vulkan.hpp"
 
@@ -65,6 +66,52 @@ bool reaches(qilin::host::Display& d, uint32_t want) {
         SDL_Delay(5);
     }
     return false;
+}
+
+void sided_motion(SDL_SensorType accel, SDL_SensorType gyro, qilin::host::Display* display = nullptr) {
+    const SDL_VirtualJoystickSensorDesc sensors[] = {{accel, 250}, {gyro, 250}};
+    SDL_VirtualJoystickDesc desc;
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+    desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+    desc.name = "Gamepad with side-specific motion sensors";
+    desc.nsensors = 2;
+    desc.sensors = sensors;
+    desc.SetSensorsEnabled = [](void*, bool) { return true; };
+    const auto id = SDL_AttachVirtualJoystick(&desc);
+    SDL_Joystick* joystick = SDL_OpenJoystick(id);
+    check(id && joystick, "a gamepad with side-specific sensors attaches");
+    if (!joystick) return;
+    if (!display) {
+        SDL_Gamepad* pad = SDL_OpenGamepad(id);
+        check(pad != nullptr, "SDL opens the virtual gamepad");
+        if (pad) {
+            const auto selected = qilin::host::gamepad_sensors(pad, false);
+            check(selected.accel == accel && selected.gyro == gyro, "the game's motion sensors use the available side");
+            const auto wii = qilin::host::gamepad_sensors(pad, true);
+            check(wii.accel == SDL_SENSOR_ACCEL && wii.gyro == SDL_SENSOR_GYRO,
+                  "Wii Remote motion selection leaves the Nunchuk alone");
+            SDL_CloseGamepad(pad);
+        }
+        SDL_CloseJoystick(joystick);
+        SDL_DetachVirtualJoystick(id);
+        return;
+    }
+    display->poll();
+    const float acceleration[] = {0, SDL_STANDARD_GRAVITY, 0}, rotation[] = {0, 0, 2};
+    for (int i = 0; i < 5; ++i) {
+        SDL_SendJoystickVirtualSensorData(joystick, accel, SDL_GetTicksNS(), acceleration, 3);
+        SDL_SendJoystickVirtualSensorData(joystick, gyro, SDL_GetTicksNS(), rotation, 3);
+        display->poll();
+        SDL_Delay(5);
+    }
+    const auto readings = display->take_motion(-1);
+    check(!readings.empty() && readings.back().accel[1] == SDL_STANDARD_GRAVITY && readings.back().gyro[2] == 2,
+          "side-specific accelerometer and gyroscope reports reach the game together");
+    SDL_CloseJoystick(joystick);
+    SDL_DetachVirtualJoystick(id);
+    display->poll();
 }
 
 void wii_remote(qilin::host::Display& display, bool motion_plus) {
@@ -132,7 +179,17 @@ void wii_remote(qilin::host::Display& display, bool motion_plus) {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--motion-sensors") == 0) {
+        if (!SDL_Init(SDL_INIT_GAMEPAD)) {
+            std::printf("padtest: SDL gamepad initialization failed (%s)\n", SDL_GetError());
+            return 1;
+        }
+        sided_motion(SDL_SENSOR_ACCEL_L, SDL_SENSOR_GYRO_L);
+        sided_motion(SDL_SENSOR_ACCEL_R, SDL_SENSOR_GYRO_R);
+        SDL_Quit();
+        return g_failures != 0;
+    }
     // A real window only where that is asked for; otherwise the offscreen driver: nothing is shown
     // on somebody's desktop and no focus is taken from it.
     const bool headless = !std::getenv("QILIN_WINDOW_TESTS") && !std::getenv("QILIN_REQUIRE_GRAPHICS");
@@ -240,6 +297,8 @@ int main() {
     check(reaches(d, 0), "let go of the Switch pad");
     SDL_CloseJoystick(jn); SDL_DetachVirtualJoystick(nintendo);
     d.poll();
+    sided_motion(SDL_SENSOR_ACCEL_L, SDL_SENSOR_GYRO_L, &d);
+    sided_motion(SDL_SENSOR_ACCEL_R, SDL_SENSOR_GYRO_R, &d);
     wii_remote(d, false);
     wii_remote(d, true);
 
