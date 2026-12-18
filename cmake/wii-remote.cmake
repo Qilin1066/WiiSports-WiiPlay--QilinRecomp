@@ -3,7 +3,7 @@
 # carry the camera's dots to the host layer, without opening the HID device twice.
 set(wii_driver "${sdl3_SOURCE_DIR}/src/joystick/hidapi/SDL_hidapi_wii.c")
 file(READ "${wii_driver}" wii_source)
-if(wii_source MATCHES "Qilin Wii IR support")
+if(wii_source MATCHES "Qilin Wii base sensors with unknown extension")
     return()
 endif()
 
@@ -16,6 +16,7 @@ function(wii_replace before after)
     set(wii_source "${wii_source}" PARENT_SCOPE)
 endfunction()
 
+if(NOT wii_source MATCHES "Qilin Wii IR support")
 wii_replace("#include \"SDL_hidapi_nintendo.h\"" [=[
 #include "SDL_hidapi_nintendo.h"
 #include "qilin/host/wii_ir.h" // Qilin Wii IR support
@@ -66,4 +67,13 @@ wii_replace([=[        GetExtensionData(&data, ctx->m_rgucReadBuffer + 16, 6);]=
         GetAccelerometer(&data, ctx->m_rgucReadBuffer + 3);
         GetExtensionData(&data, ctx->m_rgucReadBuffer + 16, 6);
 ]=])
+endif()
+
+# The extension probe can time out on an otherwise live remote. The
+# accelerometer and IR camera are built into the remote itself.
+wii_replace([=[    if (ctx->m_eExtensionControllerType == k_eWiiExtensionControllerType_None ||
+        ctx->m_eExtensionControllerType == k_eWiiExtensionControllerType_Nunchuk) {]=] [=[
+    if (ctx->m_eExtensionControllerType == k_eWiiExtensionControllerType_None ||
+        ctx->m_eExtensionControllerType == k_eWiiExtensionControllerType_Nunchuk ||
+        ctx->m_eExtensionControllerType == k_eWiiExtensionControllerType_Unknown) { // Qilin Wii base sensors with unknown extension]=])
 file(WRITE "${wii_driver}" "${wii_source}")

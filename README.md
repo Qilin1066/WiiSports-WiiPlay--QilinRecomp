@@ -84,6 +84,8 @@ In Wii Sports Bowling, press the right stick in or tap **I** to bowl with automa
 
 For a real Wii Remote on desktop, connect it through the operating system's Bluetooth settings, then press a button to join. F1 shows the controller and whether MotionPlus is detected. Pointing uses a powered sensor bar. Wii Sports Resort requires MotionPlus or a Wii Remote Plus. The remote's own buttons, infrared dots, motion and physical Nunchuk feed the game directly, and rumble goes back to the remote.
 
+Use your computer's Bluetooth adapter for the full motion and pointer input described here. DolphinBar modes 1 and 2 act as a keyboard and mouse, and mode 3 acts as a regular gamepad. DolphinBar's emulator mode (LED 4) requires Dolphin's own Wii Remote driver. [Mayflash mode guide](https://www.mayflash.com/product/W010.html) · [SDL Wii Remote driver](https://wiki.libsdl.org/SDL3/SDL_HINT_JOYSTICK_HIDAPI_WII)
+
 ### The downloads
 
 Each release will have one download per system, all three games in it, `WiiSports-WiiPlay--QilinRecomp-<version>-<system>`, on the [releases page](https://github.com/Qilin1066/WiiSports-WiiPlay--QilinRecomp/releases):
