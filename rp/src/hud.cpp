@@ -108,6 +108,7 @@ struct Flat {
     float x0, x1, y0, y1;  // the draw's extent (inside its clip), EFB pixels
     float sign;            // the vertex shader's flip of x (the viewport's width negative)
     bool follows;
+    bool flipped_y;
     bool clip;             // its scissor clips a pane: squeezed with it
 };
 
@@ -133,8 +134,19 @@ void extent(const gx::Frame& f, const gx::Draw& d, const gx::State& s, const V* 
     };
     if (d.direct)
         for (uint32_t i = 0; i < d.index_count; ++i) one(v[d.first_index + i]);
-    else
-        for (uint32_t i = 0; i < d.index_count; ++i) one(v[f.indices[d.first_index + i]]);
+    else {
+        const auto* indices = f.indices.data() + d.first_index;
+        uint32_t i = 0;
+        // Quads are emitted as a pair of indexed triangles sharing their diagonal.
+        while (d.index_count - i >= 6 && indices[i] == indices[i + 3] && indices[i + 2] == indices[i + 4]) {
+            one(v[indices[i]]);
+            one(v[indices[i + 1]]);
+            one(v[indices[i + 2]]);
+            one(v[indices[i + 5]]);
+            i += 6;
+        }
+        for (; i < d.index_count; ++i) one(v[indices[i]]);
+    }
 }
 
 }  // namespace
@@ -264,7 +276,17 @@ void squeeze(gx::Frame& f, float w, Place p, float ix, float iy) {
     // The frame's views: what any draw's scissor bounds when it covers most of its viewport.
     thread_local std::vector<Box> ports;
     ports.clear();
-    for (const gx::Packet& pk : f.packets) {
+    // Only color copies to textures can exclude a later-tested HUD draw.
+    thread_local std::vector<uint32_t> copy_packets;
+    copy_packets.clear();
+    size_t next_copy = 0;
+    for (uint32_t pi = 0; pi < f.packets.size(); ++pi) {
+        const gx::Packet& pk = f.packets[pi];
+        if (pk.kind == gx::Packet::kCopy) {
+            const gx::Copy& c = f.copies[pk.index];
+            if (!c.to_xfb && !c.from_depth) copy_packets.push_back(pi);
+            continue;
+        }
         if (pk.kind != gx::Packet::kDraw) continue;
         const gx::Draw& d = f.draws[pk.index];
         if (!is_port(d)) continue;
@@ -294,7 +316,8 @@ void squeeze(gx::Frame& f, float w, Place p, float ix, float iy) {
         const float vx = d.viewport[0], vw = d.viewport[2];
         const float a = vx + (fl.sign * lo[0] + 1) * 0.5f * vw, b = vx + (fl.sign * hi[0] + 1) * 0.5f * vw;
         fl.x0 = std::min(a, b), fl.x1 = std::max(a, b);
-        const float flip = s.pixel_center[1] < 0 ? 1.0f : -1.0f;  // (the shader's, then Vulkan's y down)
+        fl.flipped_y = s.pixel_center[1] < 0;
+        const float flip = fl.flipped_y ? 1.0f : -1.0f;  // (the shader's, then Vulkan's y down)
         const float ya = d.viewport[1] + (1 - flip * lo[1]) * 0.5f * d.viewport[3], yb = d.viewport[1] + (1 - flip * hi[1]) * 0.5f * d.viewport[3];
         fl.y0 = std::min(ya, yb), fl.y1 = std::max(ya, yb);
         fl.clip = !is_port(d);
@@ -318,10 +341,10 @@ void squeeze(gx::Frame& f, float w, Place p, float ix, float iy) {
         if (std::min(fl.x1, fl.right) - std::max(fl.x0, fl.left) >= kFills * (fl.right - fl.left)) continue;
         // Read back by a texture copy later in the frame: something's work area.
         bool copied = false;
-        for (uint32_t pj = pi + 1; pj < f.packets.size() && !copied; ++pj) {
-            if (f.packets[pj].kind != gx::Packet::kCopy) continue;
-            const gx::Copy& c = f.copies[f.packets[pj].index];
-            copied = !c.to_xfb && !c.from_depth && float(c.src[0]) < fl.x1 && float(c.src[0] + c.src[2]) > fl.x0 &&
+        while (next_copy < copy_packets.size() && copy_packets[next_copy] <= pi) ++next_copy;
+        for (size_t i = next_copy; i < copy_packets.size() && !copied; ++i) {
+            const gx::Copy& c = f.copies[f.packets[copy_packets[i]].index];
+            copied = float(c.src[0]) < fl.x1 && float(c.src[0] + c.src[2]) > fl.x0 &&
                      float(c.src[1]) < fl.y1 && float(c.src[1] + c.src[3]) > fl.y0;
         }
         if (copied) continue;
@@ -381,8 +404,7 @@ void squeeze(gx::Frame& f, float w, Place p, float ix, float iy) {
         // In clip space, before the flips: the anchor, and the move (x as the shader places it:
         // vx + (sign c + 1) vw / 2; y: vy + (1 - flip c) vh / 2).
         const float anchor = squeezed ? fl.sign * ((at - d.viewport[0]) / d.viewport[2] * 2 - 1) : 0.0f;
-        const gx::State from = f.states[d.state];  // (a copy: the frame keeps its states as blocks)
-        const float flip = from.pixel_center[1] < 0 ? 1.0f : -1.0f;
+        const float flip = fl.flipped_y ? 1.0f : -1.0f;
         const float tx = fl.sign * 2 * dx / d.viewport[2], ty = -flip * 2 * dy / d.viewport[3];
         const auto same = std::find_if(made.begin(), made.end(),
                                        [&](const Made& m) { return m.from == d.state && m.anchor == anchor && m.tx == tx && m.ty == ty; });
@@ -390,7 +412,7 @@ void squeeze(gx::Frame& f, float w, Place p, float ix, float iy) {
             d.state = same->to;
             continue;
         }
-        gx::State placed = from;
+        gx::State placed = f.states[d.state];
         // x' = k x + (anchor (1 - k) + tx) w: row 0 times k plus row 3 (w) times that; y' = y + ty w.
         float* row = placed.projection[0];
         float* row1 = placed.projection[1];

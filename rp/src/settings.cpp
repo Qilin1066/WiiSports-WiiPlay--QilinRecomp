@@ -282,7 +282,7 @@ host::Picture picture_of(const Settings& s) {
     p.mask = float(s.mask) / 100.0f;
     p.vsync = s.vsync;
     p.low_latency = s.low_latency;
-    p.match_refresh = s.match_refresh;
+    p.match_refresh = false;  // the game's fullscreen setting uses the desktop mode
     p.variable_refresh = s.variable_refresh;
     return p;
 }
@@ -359,10 +359,15 @@ std::string as_utf8_lines(const std::string& text) {
 // Every line; a bad one stops it, or with keep_going is said and skipped (the rest still read).
 bool parse_lines(const std::string& text, Settings& out, std::vector<std::string>& errors, bool legacy, bool keep_going) {
     Settings s = default_settings();
-    std::istringstream in(as_utf8_lines(text));
+    const std::string lines = as_utf8_lines(text);
     std::string line, section;
     std::set<std::string> seen;
-    for (int n = 1; std::getline(in, line); ++n) {
+    int n = 0;
+    for (size_t start = 0; start < lines.size();) {
+        const size_t end = lines.find('\n', start);
+        line.assign(lines, start, end == std::string::npos ? end : end - start);
+        start = end == std::string::npos ? lines.size() : end + 1;
+        ++n;
         if (section == "?" && !trim(line).starts_with('[')) continue;
         auto new_key = seen.end();
       const auto one = [&]() -> bool {
@@ -544,7 +549,9 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             } else if (name == "performance_overlay") {
                 if (!boolean(s.performance_overlay)) return false;
             } else if (name == "match_refresh") {
-                if (!boolean(s.match_refresh)) return false;
+                // Accept this key in existing settings files.
+                bool legacy_mode;
+                if (!boolean(legacy_mode)) return false;
             } else if (name == "variable_refresh") {
                 if (!boolean(s.variable_refresh)) return false;
             } else if (name == "texture_dump") {
@@ -554,7 +561,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             } else {
                 return fail("[display] has no '" + name +
                             "' (fullscreen monitor aspect hud hud_placement hud_inset_x hud_inset_y scaling smooth smaa fsr sharpness look scanlines mask internal_scale anisotropy msaa fsr3 fsr3_frame_generation texture_lod_bias true_color vsync low_latency frame_rate gpu "
-                            "performance_overlay match_refresh variable_refresh texture_dump texture_load)");
+                            "performance_overlay variable_refresh texture_dump texture_load)");
             }
             return true;
         }
@@ -770,11 +777,8 @@ std::string settings_text(const Settings& s) {
         "gpu = " + q(s.gpu) + "\n"
         "# Frame rate, 1% and 0.1% lows and recent frame times in a corner (F3 switches it).\n"
         "performance_overlay = " + b(s.performance_overlay) + "\n"
-        "# Fullscreen on a display whose refresh isn't a multiple of 60 Hz (75, 144, 165 Hz): switch to the\n"
-        "# highest refresh at the same resolution that is (120 Hz on a 144 Hz monitor), so frames are even.\n"
-        "match_refresh = " + b(s.match_refresh) + "\n"
         "# A G-Sync, FreeSync or VRR display with it on in its driver: no switch and no locking to the\n"
-        "# refresh; the display follows the game's 60 frames a second.\n"
+        "# refresh; the display follows the game's cadence.\n"
         "variable_refresh = " + b(s.variable_refresh) + "\n"
         "# Texture packs. texture_dump: save each texture the game draws, once, as a PNG file in textures/dump\n"
         "# in this folder (named <hash>_<format>_<width>x<height>.png). texture_load: draw each PNG file so\n"

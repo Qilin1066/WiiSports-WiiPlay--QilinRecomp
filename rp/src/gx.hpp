@@ -10,6 +10,7 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -299,18 +300,21 @@ public:
         const bool first = n == 0;
         index_.resize(n + kBlocks);
         uint32_t* at = index_.data() + n;
-        const uint32_t* before = first ? nullptr : at - kBlocks;
-        for (size_t b = 0; b < kBlocks; ++b) {
-            const size_t bytes = b + 1 < kBlocks ? kBlock : sizeof(State) - b * kBlock;
-            if (!first) {
-                if (!((changed >> b) & 1) || std::memcmp(blocks_[before[b]].bytes, from + b * kBlock, bytes) == 0) {
-                    at[b] = before[b];
-                    continue;
-                }
-            }
+        const auto add = [&](size_t b) {
+            const size_t bytes = std::min(kBlock, sizeof(State) - b * kBlock);
             at[b] = uint32_t(blocks_.size());
-            Block& k = blocks_.emplace_back();
-            std::memcpy(k.bytes, from + b * kBlock, bytes);
+            std::memcpy(blocks_.emplace_back().bytes, from + b * kBlock, bytes);
+        };
+        if (first) {
+            for (size_t b = 0; b < kBlocks; ++b) add(b);
+            return;
+        }
+        const uint32_t* before = at - kBlocks;
+        std::memcpy(at, before, kBlocks * sizeof *at);
+        for (changed &= (1u << kBlocks) - 1; changed; changed &= changed - 1) {
+            const size_t b = std::countr_zero(changed);
+            const size_t bytes = std::min(kBlock, sizeof(State) - b * kBlock);
+            if (std::memcmp(blocks_[before[b]].bytes, from + b * kBlock, bytes) != 0) add(b);
         }
     }
     void push_back(const State& s) { push(s); }

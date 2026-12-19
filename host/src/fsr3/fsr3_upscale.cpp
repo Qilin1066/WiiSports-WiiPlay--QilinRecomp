@@ -15,6 +15,7 @@
 #include "fsr3_upscale.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -62,7 +63,7 @@ struct PassCode {
 #define FSR3_PASS(name) {fsr3::fsr3_##name, fsr3::fsr3_##name##_bindings, fsr3::fsr3_##name##_names}
 // [hdr][pass]: the SDK's permutations for display-range and HDR color (only
 // the accumulation differs).
-const PassCode kPasses[2][kPassCount] = {
+constexpr PassCode kPasses[2][kPassCount] = {
     {FSR3_PASS(prepare_inputs), FSR3_PASS(luma_pyramid), FSR3_PASS(shading_change_pyramid), FSR3_PASS(shading_change),
      FSR3_PASS(prepare_reactivity), FSR3_PASS(luma_instability), FSR3_PASS(accumulate_ldr), FSR3_PASS(accumulate_sharpen_ldr),
      FSR3_PASS(rcas)},
@@ -71,6 +72,13 @@ const PassCode kPasses[2][kPassCount] = {
      FSR3_PASS(rcas)},
 };
 #undef FSR3_PASS
+
+constexpr size_t kMaxBindings = [] {
+    size_t max_bindings = 0;
+    for (size_t hdr = 0; hdr < std::size(kPasses); ++hdr)
+        for (size_t pass = 0; pass < kPassCount; ++pass) max_bindings = std::max(max_bindings, kPasses[hdr][pass].bindings.size());
+    return max_bindings;
+}();
 
 VkDescriptorType descriptor_type(uint8_t kind) {
     switch (kind) {
@@ -887,10 +895,11 @@ bool fsr3_upscale_record(VkCommandBuffer cmd, const Fsr3UpscaleInput& in) {
         const Pipeline& pl = variant.passes[runs[i].pass];
         const PassCode& code = kPasses[in.hdr][runs[i].pass];
         const size_t n = code.bindings.size();
-        std::vector<VkWriteDescriptorSet> writes;
-        std::vector<VkDescriptorImageInfo> images(n);
-        std::vector<VkDescriptorBufferInfo> buffers(n);
-        writes.reserve(n);
+        // A pass's bindings are fixed by the shader; only written entries are used.
+        std::array<VkWriteDescriptorSet, kMaxBindings> writes;
+        std::array<VkDescriptorImageInfo, kMaxBindings> images;
+        std::array<VkDescriptorBufferInfo, kMaxBindings> buffers;
+        uint32_t write_count = 0;
         for (size_t b = 0; b < n; ++b) {
             const VkDescriptorType type = descriptor_type(code.bindings[b].kind);
             if (type == VK_DESCRIPTOR_TYPE_SAMPLER) continue;  // immutable
@@ -908,9 +917,9 @@ bool fsr3_upscale_record(VkCommandBuffer cmd, const Fsr3UpscaleInput& in) {
                 images[b] = {VK_NULL_HANDLE, view(f, s), VK_IMAGE_LAYOUT_GENERAL};
                 w.pImageInfo = &images[b];
             }
-            writes.push_back(w);
+            writes[write_count++] = w;
         }
-        vkUpdateDescriptorSets(g.dev.device, uint32_t(writes.size()), writes.data(), 0, nullptr);
+        vkUpdateDescriptorSets(g.dev.device, write_count, writes.data(), 0, nullptr);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl.pipeline);
         if (pl.set_count)
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl.layout, 0, pl.set_count, pl.sets[g.ring], 0, nullptr);

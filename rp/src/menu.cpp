@@ -20,6 +20,8 @@
 #include "game.hpp"
 #include "input.hpp"
 #include "interp.hpp"
+#include "qilin/host/pacing.hpp"
+#include "sc.hpp"
 #include "mii_editor.hpp"
 #include "os.hpp"
 #include "save_history.hpp"
@@ -479,7 +481,8 @@ void Menu::tick() {
         return;
     }
     if (hint_ && SDL_GetTicks() >= hint_until_) hint_ = false;
-    const bool banner = SDL_GetTicks() < banner_until_;
+    if (banner_until_ && SDL_GetTicks() >= banner_until_) banner_until_ = 0;
+    const bool banner = banner_until_ != 0;
 #if defined(QILIN_IOS)
     no_controls_ = display_.controllers().empty() && !SDL_HasKeyboard();
 #endif
@@ -586,15 +589,19 @@ void Menu::draw_frame_times() {
         ImGui::Text("%.1f fps  %.2f ms", s.fps, s.average_ms);
         ImGui::Text("1%% low %.1f  0.1%% low %.1f", s.low1_fps, s.low01_fps);
         ImGui::Text("worst %.1f ms", s.worst_ms);
-        // The game draws 60 frames a second, as on the Wii; a faster display
-        // shows each one more than once, with less wait before it's seen.
+        // At a fixed refresh, whole multiples of the guest clock have even cadence.
         const double hz = rp::g_display_hz.load(std::memory_order_relaxed);
         if (hz > 0) {
-            const double k = hz / 60.0;
-            if (std::fabs(k - std::round(k)) * 60.0 <= 0.3 && std::round(k) >= 2)
-                ImGui::Text("display %.0f Hz: each frame shown %d times", hz, int(std::round(k)));
-            else if (std::fabs(k - std::round(k)) * 60.0 > 0.3)
-                ImGui::Text("display %.1f Hz: not a multiple of 60 (uneven)", hz);
+            const unsigned guest_hz = rp::retrace_hz();
+            const double k = hz / guest_hz;
+            if (display_.picture().variable_refresh)
+                ImGui::Text("display %.0f Hz with variable refresh", hz);
+            else if (!display_.picture().vsync || interp::between_frames())
+                ImGui::Text("display %.0f Hz", hz);
+            else if (!qilin::host::even_refresh(hz, guest_hz))
+                ImGui::Text("display %.1f Hz: uneven cadence at %u Hz", hz, guest_hz);
+            else if (std::round(k) >= 2)
+                ImGui::Text("display %.0f Hz: %d refreshes per %u Hz game tick", hz, int(std::round(k)), guest_hz);
             else
                 ImGui::Text("display %.0f Hz", hz);
         }
@@ -712,17 +719,20 @@ void Menu::controls_page() {
     // controller out of the others' lists.
     const auto used = [&](int player) { return s_.second_player == 1 || (s_.second_player == 2 ? player > 0 : player == 0); };
     // Two controllers of one kind (two Xbox pads, the usual pair) are told apart by their order.
-    const auto shown_name = [&](size_t i) {
+    const auto shown_name = [&](size_t i, std::string& numbered) -> const char* {
         size_t same = 0, nth = 0;
         for (size_t k = 0; k < devices.size(); ++k)
             if (devices[k].name == devices[i].name) ++same, nth += k <= i ? 1 : 0;
-        return same > 1 ? devices[i].name + " (" + std::to_string(nth) + ")" : devices[i].name;
+        if (same <= 1) return devices[i].name.c_str();
+        numbered = devices[i].name + " (" + std::to_string(nth) + ")";
+        return numbered.c_str();
     };
     const auto select_pad = [&](const char* label, int player) {
         std::string& selected = *chosen[player];
-        std::string preview = selected.empty() ? "Automatic" : "Saved controller (disconnected)";
-        for (size_t i = 0; i < devices.size(); ++i) if (devices[i].key == selected) preview = shown_name(i);
-        if (ImGui::BeginCombo(label, preview.c_str())) {
+        std::string numbered;
+        const char* preview = selected.empty() ? "Automatic" : "Saved controller (disconnected)";
+        for (size_t i = 0; i < devices.size(); ++i) if (devices[i].key == selected) preview = shown_name(i, numbered);
+        if (ImGui::BeginCombo(label, preview)) {
             if (ImGui::Selectable("Automatic", selected.empty())) selected.clear();
             for (size_t i = 0; i < devices.size(); ++i) {
                 const auto& device = devices[i];
@@ -730,7 +740,7 @@ void Menu::controls_page() {
                 for (int other = 0; other < 4; ++other) taken = taken || (other != player && used(other) && *chosen[other] == device.key);
                 ImGui::PushID(int(device.id));
                 ImGui::BeginDisabled(taken);
-                if (ImGui::Selectable(shown_name(i).c_str(), selected == device.key)) selected = device.key;
+                if (ImGui::Selectable(shown_name(i, numbered), selected == device.key)) selected = device.key;
                 ImGui::EndDisabled(); ImGui::PopID();
             }
             ImGui::EndCombo();
@@ -1020,14 +1030,7 @@ void Menu::display_page() {
     ImGui::Checkbox("Frame times (F3)", &s_.performance_overlay);
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // iPadOS and Android: the display's own refresh, no modes to choose
     ImGui::SeparatorText("Refresh rate");
-    const bool was_match = s_.match_refresh, was_vrr = s_.variable_refresh;
-    ImGui::Checkbox("Fullscreen at a multiple of 60 Hz (120 Hz on a 144 Hz monitor)", &s_.match_refresh);
     ImGui::Checkbox("Variable refresh (G-Sync, FreeSync: on in the driver too)", &s_.variable_refresh);
-    if ((was_match != s_.match_refresh || was_vrr != s_.variable_refresh) && display_.fullscreen()) {
-        display_.set_picture(picture_of(s_));
-        display_.set_fullscreen(true);  // the mode for the new choice
-    }
-    if (!display_.mode_note().empty()) ImGui::TextWrapped("%s", display_.mode_note().c_str());
 #endif
     if (ImGui::Button("Look at the picture")) peek_ = true;
     ImGui::SameLine();

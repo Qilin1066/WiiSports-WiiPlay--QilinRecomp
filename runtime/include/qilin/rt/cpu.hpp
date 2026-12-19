@@ -379,6 +379,12 @@ QILIN_INLINE uint32_t add_carry(uint32_t a, uint32_t b, uint32_t cin, uint32_t& 
     return static_cast<uint32_t>(t);
 }
 
+// b - a, with carry set when the unsigned subtraction does not borrow.
+QILIN_INLINE uint32_t subtract_with_carry(uint32_t a, uint32_t b, uint32_t& ca) {
+    ca = b >= a;
+    return b - a;
+}
+
 QILIN_INLINE uint32_t sraw(uint32_t s, uint32_t n, uint32_t& ca) {
     n &= 63;
     const int32_t v = static_cast<int32_t>(s);
@@ -626,17 +632,18 @@ inline constexpr Estimate kRsqrtTable[32] = {
     {0x1d79000, -0x30a}, {0x1bf4000, -0x2e6},
 };
 inline double estimate_reciprocal(double v) {
-    const int64_t i = static_cast<int64_t>(bits(v));
-    const int64_t m = i & ((int64_t{1} << 52) - 1), s = static_cast<int64_t>(bits(v) & kSign);
-    int64_t e = i & static_cast<int64_t>(kExp);
-    if (m == 0 && e == 0) return std::copysign(std::numeric_limits<double>::infinity(), v);
-    if (e == static_cast<int64_t>(kExp)) return m == 0 ? std::copysign(0.0, v) : quiet(v);
-    if (e < (int64_t{895} << 52)) return std::copysign(static_cast<double>(std::numeric_limits<float>::max()), v);
-    if (e >= (int64_t{1149} << 52)) return std::copysign(0.0, v);
-    e = (int64_t{0x7FD} << 52) - e;
+    const uint64_t i = bits(v);
+    const uint64_t m = i & kFrac, s = i & kSign, exp = i & kExp;
+    if (exp - (uint64_t{895} << 52) >= (uint64_t{254} << 52)) [[unlikely]] {
+        if (m == 0 && exp == 0) return std::copysign(std::numeric_limits<double>::infinity(), v);
+        if (exp == kExp) return m == 0 ? std::copysign(0.0, v) : quiet(v);
+        if (exp < (uint64_t{895} << 52)) return std::copysign(static_cast<double>(std::numeric_limits<float>::max()), v);
+        return std::copysign(0.0, v);
+    }
+    const uint64_t e = (uint64_t{0x7FD} << 52) - exp;
     const int idx = static_cast<int>(m >> 37);
     const Estimate& t = kResTable[idx / 1024];
-    return from_bits(static_cast<uint64_t>(s | e | (static_cast<int64_t>(t.base - (t.dec * (idx % 1024) + 1) / 2) << 29)));
+    return from_bits(s | e | (static_cast<uint64_t>(t.base - (t.dec * (idx % 1024) + 1) / 2) << 29));
 }
 inline double estimate_rsqrt(double v) {
     const int64_t i = static_cast<int64_t>(bits(v));
@@ -650,12 +657,9 @@ inline double estimate_rsqrt(double v) {
     }
     if (s) return std::numeric_limits<double>::quiet_NaN();
     if (!e) {  // normalise a subnormal
-        do {
-            e -= int64_t{1} << 52;
-            m <<= 1;
-        } while (!(m & (int64_t{1} << 52)));
-        m &= (int64_t{1} << 52) - 1;
-        e += int64_t{1} << 52;
+        const unsigned shift = static_cast<unsigned>(std::countl_zero(static_cast<uint64_t>(m))) - 11;
+        m = (m << shift) & ((int64_t{1} << 52) - 1);
+        e = (int64_t{1} - shift) * (int64_t{1} << 52);
     }
     const int64_t lsb = e & (int64_t{1} << 52);
     e = ((int64_t{0x3FF} << 52) - ((e - (int64_t{0x3FE} << 52)) / 2)) & static_cast<int64_t>(kExp);
@@ -695,6 +699,25 @@ QILIN_INLINE uint32_t store_single_ftz(double d) {
     const uint32_t e = static_cast<uint32_t>((x >> 52) & 0x7FF);
     if (e > 896 || (x & ~kSign) == 0) return static_cast<uint32_t>(((x >> 32) & 0xC0000000u) | ((x >> 29) & 0x3FFFFFFFu));
     return static_cast<uint32_t>((x >> 32) & 0x80000000u);
+}
+
+// The ordinary write and stack write share the same packed guest value.
+QILIN_INLINE uint64_t store_pair_ftz(double ps0, double ps1) {
+#if QILIN_PS_IMPL == 1
+    const auto bits = _mm_castpd_si128(_mm_set_pd(ps0, ps1));
+    const auto upper = _mm_srli_epi64(bits, 32);
+    const auto exponent = _mm_and_si128(upper, _mm_set1_epi32(0x7FF00000));
+    const auto keep_payload = _mm_cmpgt_epi32(exponent, _mm_set1_epi32(0x38000000));  // exponent > 896
+    const auto payload = _mm_or_si128(_mm_and_si128(upper, _mm_set1_epi32(0x40000000)),
+                                     _mm_and_si128(_mm_srli_epi64(bits, 29), _mm_set1_epi32(0x3FFFFFFF)));
+    // Below the cutoff (including both zero encodings), only the original sign goes out.
+    const auto sign = _mm_and_si128(upper, _mm_set1_epi32(INT32_MIN));
+    const auto packed = _mm_or_si128(sign, _mm_and_si128(keep_payload, payload));
+    const auto pair = _mm_shuffle_epi32(packed, _MM_SHUFFLE(3, 1, 2, 0));
+    return static_cast<uint64_t>(_mm_cvtsi128_si64(pair));
+#else
+    return uint64_t{store_single_ftz(ps0)} << 32 | store_single_ftz(ps1);
+#endif
 }
 
 // One element to store: scaled in single precision, clamped, truncated toward
@@ -926,7 +949,7 @@ QILIN_INLINE void psq_load(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, d
 QILIN_INLINE void psq_store(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, double ps0, double ps1) {
     if ((g & 7) == 0) [[likely]] {
         if (w) return write32(m, ea, fp::store_single_ftz(ps0));
-        return write64(m, ea, uint64_t{fp::store_single_ftz(ps0)} << 32 | fp::store_single_ftz(ps1));
+        return write64(m, ea, fp::store_pair_ftz(ps0, ps1));
     }
     psq_store_quantized(m.c, ea, i, w, ps0, ps1);
 }
@@ -1104,7 +1127,7 @@ QILIN_INLINE void psq_load_stack(Mem m, uint32_t ea, unsigned i, uint32_t g, boo
     psq_load(m, ea, i, g, w, ps0, ps1);
 }
 QILIN_INLINE void psq_store_stack(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, double ps0, double ps1) {
-    if ((g & 7) == 0 && !w) [[likely]] return write64_stack(m, ea, uint64_t{fp::store_single_ftz(ps0)} << 32 | fp::store_single_ftz(ps1));
+    if ((g & 7) == 0 && !w) [[likely]] return write64_stack(m, ea, fp::store_pair_ftz(ps0, ps1));
     psq_store(m, ea, i, g, w, ps0, ps1);
 }
 QILIN_INLINE void psq_load_s_stack(Mem m, uint32_t ea, unsigned i, uint32_t g, bool w, float& ps0, float& ps1) {

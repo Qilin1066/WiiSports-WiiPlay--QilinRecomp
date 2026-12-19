@@ -87,6 +87,15 @@ int main() {
     check(t.summary().frames == FrameTimes::kWindow && near(t.summary().fps, 2000.0),
           "unlimited rendering still has a fixed sample cap");
 
+    t.clear();
+    for (size_t i = 0; i < FrameTimes::kWindow - 2; ++i) t.add(0.5);
+    for (double ms : {1.0, 2.0, 3.0, 4.0}) t.add(ms);
+    std::array<float, 4> wrapped_graph{};
+    const auto wrapped = t.recent(wrapped_graph);
+    check(wrapped.data() == wrapped_graph.data() && wrapped.size() == 4 &&
+              wrapped_graph == std::array<float, 4>{1.0f, 2.0f, 3.0f, 4.0f},
+          "recent copies both sides of the ring in chronological order");
+
     // One bad frame in a few: the 0.1% low takes at least one frame.
     t.clear();
     for (int i = 0; i < 9; ++i) t.add(10.0);
@@ -177,6 +186,14 @@ int main() {
     {
         using qilin::host::retrace_rate;
         const auto free_running = [](const qilin::host::RetraceRate& x) { return !x.locked && x.num == 60000 && x.den == 1001; };
+        using qilin::host::vblank_slack_target;
+        check(near(vblank_slack_target(0, 16'666'666), 3e6), "stable 60 Hz keeps a 3 ms vblank margin");
+        check(near(vblank_slack_target(1e12, 16'666'666), 5e6), "jitter increases the vblank margin");
+        for (uint64_t period : {5'555'556, 4'166'667, 2'777'778, 2'083'333}) {
+            const double half = double(period) / 2.0;
+            check(near(vblank_slack_target(0, period), half) && near(vblank_slack_target(1e12, period), half),
+                  "180 to 480 Hz keep the vblank margin within half a refresh");
+        }
         check(near(retrace_rate(0, 0, true, false).hz(), 59.94005994), "no display known: 59.94 Hz by the clock");
         check(free_running(retrace_rate(0, 0, true, false)), "and not locked");
         auto rr = retrace_rate(60000, 1001, true, false);
@@ -210,6 +227,9 @@ int main() {
         check(even_refresh(59.94) && even_refresh(60.0) && even_refresh(119.88) && even_refresh(120.0) && even_refresh(240.0) &&
                   !even_refresh(144.0) && !even_refresh(165.0) && !even_refresh(75.0) && !even_refresh(50.0) && !even_refresh(30.0),
               "the modes fullscreen counts as even");
+        check(even_refresh(50.0, 50) && even_refresh(99.6, 50) && even_refresh(100.0, 50) && even_refresh(200.0, 50) &&
+                  !even_refresh(30.0, 50) && !even_refresh(60.0, 50) && !even_refresh(120.0, 50) && !even_refresh(144.0, 50),
+              "PAL 50 Hz uses whole multiples of 50 Hz for fullscreen");
     }
 
     // When a picture drawn now is seen (pacing.hpp): the first vblank after it.

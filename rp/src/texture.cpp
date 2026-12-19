@@ -98,6 +98,16 @@ void decode_indexed(const uint8_t* src, uint32_t w, uint32_t h, const uint8_t* t
     uint8_t rgba[kEntries][4];
     for (unsigned i = 0; i < kEntries; ++i) palette(rgba[i], tlut, i, tf);
 
+    uint8_t pairs[FourBit ? 256 : 1][8];
+    const bool pair_table = FourBit && uint64_t(w) * h >= 1024;
+    if constexpr (FourBit) {
+        if (pair_table) {
+            for (unsigned i = 0; i < 256; ++i) {
+                std::memcpy(pairs[i], rgba[i >> 4], 4);
+                std::memcpy(pairs[i] + 4, rgba[i & 15], 4);
+            }
+        }
+    }
     const size_t pitch = size_t(w) * 4;
     for (uint32_t y0 = 0; y0 < h; y0 += kTileHeight) {
         const unsigned rows = std::min(h - y0, kTileHeight);
@@ -107,6 +117,13 @@ void decode_indexed(const uint8_t* src, uint32_t w, uint32_t h, const uint8_t* t
                 const uint8_t* row = src + y * kSourcePitch;
                 uint8_t* dst = out + (size_t(y0) + y) * pitch + size_t(x0) * 4;
                 if constexpr (FourBit) {
+                    if (pair_table && columns == 8) {
+                        std::memcpy(dst, pairs[row[0]], 8);
+                        std::memcpy(dst + 8, pairs[row[1]], 8);
+                        std::memcpy(dst + 16, pairs[row[2]], 8);
+                        std::memcpy(dst + 24, pairs[row[3]], 8);
+                        continue;
+                    }
                     unsigned x = 0;
                     for (; x + 1 < columns; x += 2) {
                         const uint8_t pair = row[x / 2];
@@ -115,7 +132,38 @@ void decode_indexed(const uint8_t* src, uint32_t w, uint32_t h, const uint8_t* t
                     }
                     if (x < columns) std::memcpy(dst + x * 4, rgba[row[x / 2] >> 4], 4);
                 } else {
-                    for (unsigned x = 0; x < columns; ++x) std::memcpy(dst + x * 4, rgba[row[x]], 4);
+                    if (columns == 8) {
+                        for (unsigned x = 0; x < 8; ++x) std::memcpy(dst + x * 4, rgba[row[x]], 4);
+                    } else {
+                        for (unsigned x = 0; x < columns; ++x) std::memcpy(dst + x * 4, rgba[row[x]], 4);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// C14X2 can address 16,384 entries, so convert only the colors actually read.
+template<unsigned Format>
+void decode_c14(const uint8_t* src, uint32_t w, uint32_t h, const uint8_t* tlut, uint8_t* out) {
+    const size_t pitch = size_t(w) * 4;
+    const auto write = [&](uint8_t* dst, const uint8_t* index) {
+        const uint8_t* e = tlut + 2 * (((index[0] & 63) << 8) | index[1]);
+        if constexpr (Format == 0) ia8(dst, e[0], e[1]);
+        else if constexpr (Format == 1) rgb565(dst, uint16_t((e[0] << 8) | e[1]));
+        else rgb5a3(dst, uint16_t((e[0] << 8) | e[1]));
+    };
+    for (uint32_t y0 = 0; y0 < h; y0 += 4) {
+        const unsigned rows = std::min(h - y0, 4u);
+        for (uint32_t x0 = 0; x0 < w; x0 += 4, src += 32) {
+            const unsigned columns = std::min(w - x0, 4u);
+            for (unsigned y = 0; y < rows; ++y) {
+                const uint8_t* row = src + y * 8;
+                uint8_t* dst = out + (size_t(y0) + y) * pitch + size_t(x0) * 4;
+                if (columns == 4) {
+                    for (unsigned x = 0; x < 4; ++x) write(dst + x * 4, row + x * 2);
+                } else {
+                    for (unsigned x = 0; x < columns; ++x) write(dst + x * 4, row + x * 2);
                 }
             }
         }
@@ -126,9 +174,18 @@ void decode_cmpr(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* out) {
     static_assert(std::endian::native == std::endian::little);
     constexpr uint32_t kAlpha = 0xFF000000u;
     const size_t pitch = size_t(w) * 4;
-    const auto expand = [](unsigned v) {
-        return uint32_t(c5(v >> 11)) | (uint32_t(c6((v >> 5) & 63)) << 8) | (uint32_t(c5(v & 31)) << 16);
-    };
+    // Each encoded byte contributes disjoint bits, including in the green channel.
+    static constexpr auto expansion = [] {
+        std::array<std::array<uint32_t, 256>, 2> table{};
+        const auto expand = [](unsigned v) {
+            return uint32_t(c5(v >> 11)) | (uint32_t(c6((v >> 5) & 63)) << 8) | (uint32_t(c5(v & 31)) << 16);
+        };
+        for (unsigned i = 0; i < 256; ++i) {
+            table[0][i] = expand(i);
+            table[1][i] = expand(i << 8);
+        }
+        return table;
+    }();
     // Red and blue have room for their weighted sums in independent lanes.
     const auto mix = [](uint32_t a, uint32_t b, unsigned wa, unsigned wb, unsigned shift) {
         constexpr uint32_t kRB = 0x00FF00FFu, kG = 0x0000FF00u;
@@ -136,35 +193,46 @@ void decode_cmpr(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* out) {
         const uint32_t g = ((a & kG) * wa + (b & kG) * wb) >> shift;
         return (rb & kRB) | (g & kG);
     };
+    const auto decode_block = [&]<bool Full>(const uint8_t* block, uint8_t* dst, unsigned rows, unsigned columns) {
+        const unsigned v0 = (block[0] << 8) | block[1], v1 = (block[2] << 8) | block[3];
+        const uint32_t a = expansion[1][block[0]] | expansion[0][block[1]],
+                       c = expansion[1][block[2]] | expansion[0][block[3]];
+        uint32_t colors[4] = {a | kAlpha, c | kAlpha, 0, 0};
+        if (v0 > v1) {
+            colors[2] = mix(a, c, 5, 3, 3) | kAlpha;
+            colors[3] = mix(a, c, 3, 5, 3) | kAlpha;
+        } else {
+            colors[3] = mix(a, c, 1, 1, 1);  // transparent, with the same RGB as index 2
+            colors[2] = colors[3] | kAlpha;
+        }
+        if constexpr (Full) rows = columns = 4;
+        for (unsigned y = 0; y < rows; ++y) {
+            uint8_t* row_dst = dst + y * pitch;
+            const unsigned indices = block[4 + y];
+            if (columns == 4) {
+                const uint32_t row[] = {colors[indices >> 6], colors[(indices >> 4) & 3],
+                                        colors[(indices >> 2) & 3], colors[indices & 3]};
+                std::memcpy(row_dst, row, sizeof row);
+            } else {
+                for (unsigned x = 0; x < columns; ++x)
+                    std::memcpy(row_dst + x * 4, &colors[(indices >> (6 - 2 * x)) & 3], 4);
+            }
+        }
+    };
     for (uint32_t ty = 0; ty < h; ty += 8) {
         for (uint32_t tx = 0; tx < w; tx += 8, src += 32) {
-            for (unsigned b = 0; b < 4; ++b) {
-                const uint32_t bx = tx + (b & 1) * 4, by = ty + (b >> 1) * 4;
-                if (bx >= w || by >= h) continue;
-                const uint8_t* block = src + b * 8;
-                const unsigned v0 = (block[0] << 8) | block[1], v1 = (block[2] << 8) | block[3];
-                const uint32_t a = expand(v0), c = expand(v1);
-                uint32_t colors[4] = {a | kAlpha, c | kAlpha, 0, 0};
-                if (v0 > v1) {
-                    colors[2] = mix(a, c, 5, 3, 3) | kAlpha;
-                    colors[3] = mix(a, c, 3, 5, 3) | kAlpha;
-                } else {
-                    colors[3] = mix(a, c, 1, 1, 1);  // transparent, with the same RGB as index 2
-                    colors[2] = colors[3] | kAlpha;
-                }
-
-                const unsigned rows = std::min(h - by, 4u), columns = std::min(w - bx, 4u);
-                for (unsigned y = 0; y < rows; ++y) {
-                    uint8_t* dst = out + (size_t(by) + y) * pitch + size_t(bx) * 4;
-                    const unsigned indices = block[4 + y];
-                    if (columns == 4) {
-                        const uint32_t row[] = {colors[indices >> 6], colors[(indices >> 4) & 3],
-                                                colors[(indices >> 2) & 3], colors[indices & 3]};
-                        std::memcpy(dst, row, sizeof row);
-                    } else {
-                        for (unsigned x = 0; x < columns; ++x)
-                            std::memcpy(dst + x * 4, &colors[(indices >> (6 - 2 * x)) & 3], 4);
-                    }
+            uint8_t* dst = out + size_t(ty) * pitch + size_t(tx) * 4;
+            if (w - tx >= 8 && h - ty >= 8) {
+                decode_block.operator()<true>(src, dst, 4, 4);
+                decode_block.operator()<true>(src + 8, dst + 16, 4, 4);
+                decode_block.operator()<true>(src + 16, dst + 4 * pitch, 4, 4);
+                decode_block.operator()<true>(src + 24, dst + 4 * pitch + 16, 4, 4);
+            } else {
+                for (unsigned b = 0; b < 4; ++b) {
+                    const uint32_t bx = tx + (b & 1) * 4, by = ty + (b >> 1) * 4;
+                    if (bx >= w || by >= h) continue;
+                    decode_block.operator()<false>(src + b * 8, out + size_t(by) * pitch + size_t(bx) * 4,
+                                                   std::min(h - by, 4u), std::min(w - bx, 4u));
                 }
             }
         }
@@ -201,6 +269,49 @@ void decode_rgba8_tile(const uint8_t* src, uint8_t* dst, size_t pitch) {
 }
 
 #if defined(__x86_64__) || defined(_M_X64)
+// Decode full I4, I8, IA4 and IA8 tiles into RGBA8.
+template<unsigned Format>
+void decode_intensity_tile(const uint8_t* src, uint8_t* dst, size_t pitch) {
+    const __m128i nibble = _mm_set1_epi8(15);
+    const auto expand = [](__m128i x) { return _mm_or_si128(x, _mm_slli_epi16(x, 4)); };
+    if constexpr (Format == 3) {
+        // IA8 has alpha followed by intensity. Both output pairs are formed
+        // directly from the words, with the second pair swapping the bytes.
+        for (unsigned y = 0; y < 4; ++y) {
+            const __m128i packed = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + y * 8));
+            const __m128i i = _mm_srli_epi16(packed, 8);
+            const __m128i ii = _mm_or_si128(i, _mm_slli_epi16(i, 8));
+            const __m128i ia = _mm_or_si128(i, _mm_slli_epi16(packed, 8));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + y * pitch), _mm_unpacklo_epi16(ii, ia));
+        }
+    } else {
+        constexpr unsigned rows = Format == 0 ? 8 : 4;
+        for (unsigned y = 0; y < rows; ++y) {
+            __m128i i, a;
+            if constexpr (Format == 0) {
+                int32_t bytes;
+                std::memcpy(&bytes, src + y * 4, sizeof bytes);
+                const __m128i nibbles = _mm_cvtsi32_si128(bytes);
+                const __m128i hi = _mm_and_si128(_mm_srli_epi16(nibbles, 4), nibble);
+                const __m128i lo = _mm_and_si128(nibbles, nibble);
+                i = a = expand(_mm_unpacklo_epi8(hi, lo));
+            } else {
+                const __m128i bytes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + y * 8));
+                if constexpr (Format == 2) {
+                    i = expand(_mm_and_si128(bytes, nibble));
+                    a = expand(_mm_and_si128(_mm_srli_epi16(bytes, 4), nibble));
+                } else {
+                    i = a = bytes;
+                }
+            }
+            const __m128i rg = _mm_unpacklo_epi8(i, i);
+            const __m128i ba = _mm_unpacklo_epi8(i, a);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + y * pitch), _mm_unpacklo_epi16(rg, ba));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + y * pitch + 16), _mm_unpackhi_epi16(rg, ba));
+        }
+    }
+}
+
 // Decode eight big-endian RGB565 or RGB5A3 texels into two RGBA8 rows.
 template<bool HasAlpha>
 void decode_rgb16_tile(const uint8_t* src, uint8_t* dst, size_t pitch) {
@@ -224,8 +335,13 @@ void decode_rgb16_tile(const uint8_t* src, uint8_t* dst, size_t pitch) {
             const __m128i rgb555 = _mm_srai_epi16(v, 15);
             const __m128i a3 = _mm_and_si128(_mm_srli_epi16(v, 12), _mm_set1_epi16(7));
             const __m128i alpha = _mm_or_si128(_mm_mullo_epi16(a3, _mm_set1_epi16(36)), _mm_srli_epi16(a3, 1));
-            rg = select(rgb555, pair(expand5(_mm_srli_epi16(v, 10)), expand5(_mm_srli_epi16(v, 5))),
-                        pair(expand4(_mm_srli_epi16(v, 8)), expand4(_mm_srli_epi16(v, 4))));
+            const __m128i rg5 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(v, 10), _mm_set1_epi16(31)),
+                                             _mm_and_si128(_mm_slli_epi16(v, 3), _mm_set1_epi16(0x1F00)));
+            const __m128i rg4 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(v, 8), _mm_set1_epi16(15)),
+                                             _mm_and_si128(_mm_slli_epi16(v, 4), _mm_set1_epi16(0x0F00)));
+            rg = select(rgb555, _mm_or_si128(_mm_slli_epi16(rg5, 3),
+                                            _mm_and_si128(_mm_srli_epi16(rg5, 2), _mm_set1_epi16(0x0707))),
+                        _mm_mullo_epi16(rg4, _mm_set1_epi16(17)));
             ba = select(rgb555, pair(expand5(v), opaque), pair(expand4(v), alpha));
         } else {
             const __m128i g6 = _mm_and_si128(_mm_srli_epi16(v, 5), _mm_set1_epi16(63));
@@ -238,6 +354,100 @@ void decode_rgb16_tile(const uint8_t* src, uint8_t* dst, size_t pitch) {
     }
 }
 #endif
+
+template<unsigned Format>
+void decode_rgb_tiles(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* out) {
+    if (w == 0 || h == 0) return;
+    constexpr unsigned tile_bytes = Format == 6 ? 64 : 32;
+    const size_t pitch = size_t(w) * 4;
+    const unsigned full_columns = w / 4;
+    const unsigned tail = w % 4;
+    const auto clipped = [&](uint8_t* dst, unsigned cols, unsigned rows) {
+        for (unsigned y = 0; y < rows; ++y) {
+            for (unsigned x = 0; x < cols; ++x) {
+                const unsigned i = y * 8 + x * 2;
+                uint8_t* pixel = dst + y * pitch + x * 4;
+                if constexpr (Format == 6) put(pixel, src[i + 1], src[32 + i], src[33 + i], src[i]);
+                else if constexpr (Format == 4) rgb565(pixel, uint16_t((src[i] << 8) | src[i + 1]));
+                else rgb5a3(pixel, uint16_t((src[i] << 8) | src[i + 1]));
+            }
+        }
+        src += tile_bytes;
+    };
+    while (h >= 4) {
+        uint8_t* dst = out;
+        for (unsigned x = 0; x < full_columns; ++x, dst += 16) {
+            if constexpr (Format == 6) {
+                decode_rgba8_tile(src, dst, pitch);
+                src += tile_bytes;
+            }
+#if defined(__x86_64__) || defined(_M_X64)
+            else {
+                decode_rgb16_tile<Format == 5>(src, dst, pitch);
+                src += tile_bytes;
+            }
+#else
+            else clipped(dst, 4, 4);
+#endif
+        }
+        if (tail) clipped(dst, tail, 4);
+        out += pitch * 4;
+        h -= 4;
+    }
+    if (h) {
+        for (unsigned x = 0; x < full_columns; ++x, out += 16) clipped(out, 4, h);
+        if (tail) clipped(out, tail, h);
+    }
+}
+
+template<unsigned Format>
+void decode_intensity_tiles(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* out) {
+    if (!w || !h) return;
+    constexpr unsigned columns = Format == 3 ? 4 : 8;
+    constexpr unsigned rows = Format == 0 ? 8 : 4;
+    const size_t pitch = size_t(w) * 4;
+    const unsigned full_columns = w / columns, tail = w % columns;
+    const auto clipped = [&](uint8_t* dst, unsigned nx, unsigned ny) {
+        for (unsigned y = 0; y < ny; ++y) {
+            for (unsigned x = 0; x < nx; ++x) {
+                const unsigned i = y * columns + x;
+                uint8_t* pixel = dst + y * pitch + x * 4;
+                if constexpr (Format == 0) {
+                    const unsigned shift = (1 - (x & 1)) * 4;
+                    const uint8_t v = c4((src[i / 2] >> shift) & 15);
+                    put(pixel, v, v, v, v);
+                } else if constexpr (Format == 1) {
+                    const uint8_t v = src[i];
+                    put(pixel, v, v, v, v);
+                } else if constexpr (Format == 2) {
+                    const uint8_t v = c4(src[i] & 15);
+                    put(pixel, v, v, v, c4(src[i] >> 4));
+                } else {
+                    ia8(pixel, src[2 * i], src[2 * i + 1]);
+                }
+            }
+        }
+        src += 32;
+    };
+    while (h >= rows) {
+        uint8_t* dst = out;
+        for (unsigned x = 0; x < full_columns; ++x, dst += columns * 4) {
+#if defined(__x86_64__) || defined(_M_X64)
+            decode_intensity_tile<Format>(src, dst, pitch);
+            src += 32;
+#else
+            clipped(dst, columns, rows);
+#endif
+        }
+        if (tail) clipped(dst, tail, rows);
+        out += pitch * rows;
+        h -= rows;
+    }
+    if (h) {
+        for (unsigned x = 0; x < full_columns; ++x, out += columns * 4) clipped(out, columns, h);
+        if (tail) clipped(out, tail, h);
+    }
+}
 
 struct Layout {
     unsigned bw, bh, block;  // tile size in pixels, bytes per tile
@@ -255,16 +465,33 @@ Layout layout(unsigned format) {
 
 uint32_t texture_bytes(unsigned format, uint32_t w, uint32_t h) {
     const Layout l = layout(format);
-    return ((w + l.bw - 1) / l.bw) * ((h + l.bh - 1) / l.bh) * l.block;
+    // GX tiles are 4 or 8 texels across each axis, with 32 or 64 bytes per tile.
+    const uint32_t tiles_x = (w + l.bw - 1) >> (2u + (l.bw == 8));
+    const uint32_t tiles_y = (h + l.bh - 1) >> (2u + (l.bh == 8));
+    return (tiles_x * tiles_y) << (5u + (l.block == 64));
 }
 
 void decode_texture(unsigned format, const uint8_t* src, uint32_t w, uint32_t h, const uint8_t* tlut, unsigned tf,
                     uint8_t* out) {
     if (format == 14) return decode_cmpr(src, w, h, out);
+    if (format == 4) return decode_rgb_tiles<4>(src, w, h, out);
+    if (format == 5) return decode_rgb_tiles<5>(src, w, h, out);
+    if (format == 6) return decode_rgb_tiles<6>(src, w, h, out);
+    if (format == 0) return decode_intensity_tiles<0>(src, w, h, out);
+    if (format == 1) return decode_intensity_tiles<1>(src, w, h, out);
+    if (format == 2) return decode_intensity_tiles<2>(src, w, h, out);
+    if (format == 3) return decode_intensity_tiles<3>(src, w, h, out);
     // Small mips can decode directly without paying to expand a whole palette.
     const uint64_t pixels = uint64_t(w) * h;
     if (format == 8 && pixels >= 64) return decode_indexed<true>(src, w, h, tlut, tf, out);
     if (format == 9 && pixels >= 1024) return decode_indexed<false>(src, w, h, tlut, tf, out);
+    if (format == 10) {
+        switch (tf) {
+            case 0: return decode_c14<0>(src, w, h, tlut, out);
+            case 1: return decode_c14<1>(src, w, h, tlut, out);
+            default: return decode_c14<2>(src, w, h, tlut, out);
+        }
+    }
     const Layout l = layout(format);
     const uint32_t tiles_x = (w + l.bw - 1) / l.bw, tiles_y = (h + l.bh - 1) / l.bh;
     const auto px = [&](uint32_t x, uint32_t y) -> uint8_t* {
@@ -275,58 +502,11 @@ void decode_texture(unsigned format, const uint8_t* src, uint32_t w, uint32_t h,
         for (uint32_t tx = 0; tx < tiles_x; ++tx, src += l.block) {
             const uint32_t x0 = tx * l.bw, y0 = ty * l.bh;
             switch (format) {
-                case 0:  // I4
-                    for (unsigned i = 0; i < 64; ++i) {
-                        const unsigned v = (src[i / 2] >> ((i & 1) ? 0 : 4)) & 15;
-                        put(px(x0 + i % 8, y0 + i / 8), c4(v), c4(v), c4(v), c4(v));
-                    }
-                    break;
-                case 1:  // I8
-                    for (unsigned i = 0; i < 32; ++i) put(px(x0 + i % 8, y0 + i / 8), src[i], src[i], src[i], src[i]);
-                    break;
-                case 2:  // IA4: alpha in the high nibble
-                    for (unsigned i = 0; i < 32; ++i) {
-                        const uint8_t a = c4(src[i] >> 4), v = c4(src[i] & 15);
-                        put(px(x0 + i % 8, y0 + i / 8), v, v, v, a);
-                    }
-                    break;
-                case 3:  // IA8: alpha, then intensity
-                    for (unsigned i = 0; i < 16; ++i) ia8(px(x0 + i % 4, y0 + i / 4), src[2 * i], src[2 * i + 1]);
-                    break;
-                case 4:  // RGB565
-#if defined(__x86_64__) || defined(_M_X64)
-                    if (w - x0 >= 4 && h - y0 >= 4) {
-                        decode_rgb16_tile<false>(src, px(x0, y0), size_t(w) * 4);
-                        break;
-                    }
-#endif
-                    for (unsigned i = 0; i < 16; ++i) rgb565(px(x0 + i % 4, y0 + i / 4), uint16_t((src[2 * i] << 8) | src[2 * i + 1]));
-                    break;
-                case 5:  // RGB5A3
-#if defined(__x86_64__) || defined(_M_X64)
-                    if (w - x0 >= 4 && h - y0 >= 4) {
-                        decode_rgb16_tile<true>(src, px(x0, y0), size_t(w) * 4);
-                        break;
-                    }
-#endif
-                    for (unsigned i = 0; i < 16; ++i) rgb5a3(px(x0 + i % 4, y0 + i / 4), uint16_t((src[2 * i] << 8) | src[2 * i + 1]));
-                    break;
-                case 6:  // RGBA8: AR pairs, then GB pairs
-                    if (w - x0 >= 4 && h - y0 >= 4) {
-                        decode_rgba8_tile(src, px(x0, y0), size_t(w) * 4);
-                        break;
-                    }
-                    for (unsigned i = 0; i < 16; ++i)
-                        put(px(x0 + i % 4, y0 + i / 4), src[2 * i + 1], src[32 + 2 * i], src[32 + 2 * i + 1], src[2 * i]);
-                    break;
                 case 8:  // C4
                     for (unsigned i = 0; i < 64; ++i) palette(px(x0 + i % 8, y0 + i / 8), tlut, (src[i / 2] >> ((i & 1) ? 0 : 4)) & 15, tf);
                     break;
                 case 9:  // C8
                     for (unsigned i = 0; i < 32; ++i) palette(px(x0 + i % 8, y0 + i / 8), tlut, src[i], tf);
-                    break;
-                case 10:  // C14X2
-                    for (unsigned i = 0; i < 16; ++i) palette(px(x0 + i % 4, y0 + i / 4), tlut, ((src[2 * i] << 8) | src[2 * i + 1]) & 0x3FFF, tf);
                     break;
                 default: rt::fatal(nullptr, "texture format %u: not a GX texture format", format);
             }
@@ -593,6 +773,28 @@ uint64_t hash_bytes(const uint8_t* p, size_t n) {
     return h;
 }
 
+struct PaletteHash {
+    uint32_t bytes = 0, offset = 0;
+    uint64_t hash = 0;
+};
+
+// TMEM is written only by load_tlut. Reuse the raw hash across textures and
+// sampler modes, and apply each texture's palette format at lookup time.
+std::array<PaletteHash, 8> g_palette_hashes;
+uint32_t g_palette_hash_valid = 0;
+
+uint64_t palette_hash_for(const uint8_t* palette, uint32_t offset, uint32_t bytes) {
+    const auto index = (offset >> 9) & (g_palette_hashes.size() - 1);
+    const uint32_t bit = 1u << index;
+    auto& recent = g_palette_hashes[index];
+    if (!(g_palette_hash_valid & bit) || recent.offset != offset || recent.bytes != bytes) {
+        recent = {bytes, offset, hash_bytes(palette, bytes)};
+        g_palette_hash_valid |= bit;
+    }
+    return recent.hash;
+}
+
+
 // Texture data hashed, by address and length. Watching (PageWatch), a hash
 // holds until a page under the data is written. Else it holds until the GPU's
 // texture cache is invalidated (BP 0x66) or the frame ends: on the Wii the GPU
@@ -637,6 +839,19 @@ struct Entry {
     size_t bytes = 0;      // decoded (RGBA8, every level)
 };
 std::map<Key, Entry> g_cache;
+size_t g_cache_bytes = 0;  // decoded bytes, including replacements
+
+std::map<Key, Entry>::iterator release_cached_texture(Frame& frame, std::map<Key, Entry>::iterator it) {
+    frame.released.push_back(it->second.id);
+    g_cache_bytes -= it->second.bytes;
+    return g_cache.erase(it);
+}
+
+void release_cached_textures(Frame& frame) {
+    for (const auto& [key, e] : g_cache) frame.released.push_back(e.id);
+    g_cache.clear();
+    g_cache_bytes = 0;
+}
 struct CopyEntry {
     int32_t id;
     uint32_t width, height;
@@ -783,6 +998,21 @@ bool make_levels(Replacement& r) {
         uint8_t* dst = r.rgba.data() + from + size_t(w) * h * 4;
         if ((w > 1 && w % 2) || (h > 1 && h % 2)) {
             downsample_odd_level(src, dst, w, h, nw, nh);
+        } else if (w > 1 && h > 1) {
+            const size_t row_stride = size_t(w) * 4;
+            for (uint32_t y = 0; y < nh; ++y) {
+                const uint8_t* top = src + size_t(y) * 2 * row_stride;
+                const uint8_t* bottom = top + row_stride;
+                uint8_t* output = dst + size_t(y) * nw * 4;
+                for (uint32_t x = 0; x < nw; ++x, output += 4) {
+                    const uint8_t* a = top + size_t(x) * 8;
+                    const uint8_t* b = bottom + size_t(x) * 8;
+                    for (unsigned k = 0; k < 4; ++k) {
+                        const unsigned sum = a[k] + a[4 + k] + b[k] + b[4 + k];
+                        output[k] = uint8_t((sum + 2) / 4);
+                    }
+                }
+            }
         } else {
             for (uint32_t y = 0; y < nh; ++y)
                 for (uint32_t x = 0; x < nw; ++x) {
@@ -835,10 +1065,12 @@ public:
         wanted_load_ = load, wanted_dump_ = dump, ++wanted_;
         loads_.clear();
         loaded_.clear();
+        loaded_pending_.store(false, std::memory_order_release);
         cv_.notify_all();
     }
     // The configuration, if it is newer than `have`.
     bool take_config(uint64_t have, Config& out) {
+        if (published_generation_.load(std::memory_order_acquire) == have) return false;
         std::lock_guard l(lock_);
         if (config_.generation == have) return false;
         out = config_;
@@ -863,9 +1095,11 @@ public:
         return can_request_locked(generation);
     }
     std::vector<Loaded> take_loaded() {
+        if (!loaded_pending_.load(std::memory_order_acquire)) return {};
         std::lock_guard l(lock_);
         std::vector<Loaded> out;
         out.swap(loaded_);
+        loaded_pending_.store(false, std::memory_order_release);
         return out;
     }
     // A texture to write (its first level). False if 64 MB are already waiting to be written.
@@ -924,6 +1158,7 @@ private:
                 if (generation == wanted_) {
                     g_pack_files.store(c.files ? c.files->size() : 0, std::memory_order_relaxed);
                     config_ = std::move(c);
+                    published_generation_.store(generation, std::memory_order_release);
                 }
             } else if (!loads_.empty() && (dumps_.empty() || loads_before_dump < kLoadsBeforeDump)) {
                 if (!dumps_.empty()) ++loads_before_dump;
@@ -934,7 +1169,10 @@ private:
                 Loaded done{job.generation, job.id, prepare(job)};
                 l.lock();
                 loading_ = false;
-                if (job.generation == wanted_) loaded_.push_back(std::move(done));
+                if (job.generation == wanted_) {
+                    loaded_.push_back(std::move(done));
+                    loaded_pending_.store(true, std::memory_order_release);
+                }
             } else {
                 loads_before_dump = 0;
                 Dump job = std::move(dumps_.front());
@@ -994,7 +1232,7 @@ private:
             const auto size = it->file_size(entry_error);
             if (entry_error) continue;
             PackFile candidate{it->path(), stamp, size};
-            const auto [at, added] = files->emplace(id, candidate);
+            const auto [at, added] = files->try_emplace(id, std::move(candidate));
             if (!added) {
                 if (utf8(candidate.path.lexically_relative(load)) < utf8(at->second.path.lexically_relative(load)))
                     std::swap(candidate, at->second);
@@ -1068,6 +1306,10 @@ private:
     uint64_t dump_generation_ = 0;
     std::filesystem::path wanted_load_, wanted_dump_;
     Config config_;
+    // Publication hints let the frame thread skip the lock when its mailboxes are empty.
+    // All changes to the stored configuration and replacement list still take lock_.
+    std::atomic<uint64_t> published_generation_{0};
+    std::atomic<bool> loaded_pending_{false};
     std::deque<Load> loads_;
     std::deque<Dump> dumps_;
     std::vector<PackId> failed_dumps_;
@@ -1194,10 +1436,12 @@ bool parse_pack_name(std::string_view name, PackId& id) {
     for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
     if (!s.ends_with(".png")) return false;
     s.resize(s.size() - 4);
-    std::vector<std::string_view> parts;
+    std::array<std::string_view, 4> parts;
+    size_t part_count = 0;
     for (size_t at = 0;;) {
+        if (part_count == parts.size()) return false;
         const size_t end = s.find('_', at);
-        parts.emplace_back(std::string_view(s).substr(at, end == std::string::npos ? std::string::npos : end - at));
+        parts[part_count++] = std::string_view(s).substr(at, end == std::string::npos ? std::string::npos : end - at);
         if (end == std::string::npos) break;
         at = end + 1;
     }
@@ -1211,13 +1455,13 @@ bool parse_pack_name(std::string_view name, PackId& id) {
         }
         return true;
     };
-    if (parts.size() != 3 && parts.size() != 4) return false;
+    if (part_count != 3 && part_count != 4) return false;
     unsigned format = 16;
     for (unsigned f = 0; f < 16; ++f)
-        if (kFormatNames[f] && texture_format_name(f).size() == parts[1].size() &&
+        if (kFormatNames[f] && std::string_view(kFormatNames[f]).size() == parts[1].size() &&
             std::equal(parts[1].begin(), parts[1].end(), kFormatNames[f], [](char a, char b) { return a == std::tolower(static_cast<unsigned char>(b)); }))
             format = f;
-    if (format == 16 || (parts.size() == 4) != has_palette(format)) return false;
+    if (format == 16 || (part_count == 4) != has_palette(format)) return false;
     const auto dimension = [](std::string_view text) {
         const char* end = text.data() + text.size();
         unsigned value = 0;
@@ -1228,7 +1472,7 @@ bool parse_pack_name(std::string_view name, PackId& id) {
     const auto x = size.find('x');
     if (x == size.npos || !dimension(size.substr(0, x)) || !dimension(size.substr(x + 1))) return false;
     PackId parsed;
-    if (!hex(parts[0], parsed.texture) || (parts.size() == 4 && !hex(parts[3], parsed.palette))) return false;
+    if (!hex(parts[0], parsed.texture) || (part_count == 4 && !hex(parts[3], parsed.palette))) return false;
     id = parsed;
     return true;
 }
@@ -1308,8 +1552,7 @@ void packs_reread(const PackFiles& now, const std::vector<PackId>& failed_dumps,
     }
     for (auto it = g_cache.begin(); it != g_cache.end();)
         if (changed.contains(it->second.pack)) {
-            frame.released.push_back(it->second.id);
-            it = g_cache.erase(it);
+            it = release_cached_texture(frame, it);
         } else {
             ++it;
         }
@@ -1330,8 +1573,7 @@ void packs_end_frame(Frame& frame) {
             g_packs.generation = c.generation, g_packs.files = std::move(c.files);
             g_packs.active = !g_packs.files->empty() || !g_packs.dump.empty();
             if (!g_packs.active) {  // (nothing left to replace: textures are no longer hashed)
-                for (const auto& [key, e] : g_cache) frame.released.push_back(e.id);
-                g_cache.clear();
+                release_cached_textures(frame);
             }
             packs_take_loaded(w, frame);
             packs_retry_deferred(w);
@@ -1345,8 +1587,7 @@ void packs_end_frame(Frame& frame) {
         g_packs.ready_bytes = 0;
         g_packs.deferred_loads = false;
         if (was || g_packs.active) {
-            for (const auto& [key, e] : g_cache) frame.released.push_back(e.id);
-            g_cache.clear();
+            release_cached_textures(frame);
         }
     }
     packs_take_loaded(w, frame);
@@ -1354,8 +1595,7 @@ void packs_end_frame(Frame& frame) {
     if (!g_packs.dropped.empty() && !g_packs.dump.empty() && w->dump_room()) {
         for (auto it = g_cache.begin(); it != g_cache.end();)
             if (g_packs.dropped.contains(it->second.pack) && !g_packs.dumped.contains(it->second.pack)) {
-                frame.released.push_back(it->second.id);
-                it = g_cache.erase(it);
+                it = release_cached_texture(frame, it);
             } else {
                 ++it;
             }
@@ -1379,8 +1619,7 @@ void packs_take_loaded(PackWorker* w, Frame& frame) {
     if (!completed.empty()) {
         for (auto it = g_cache.begin(); it != g_cache.end();)
             if (it->second.waiting && completed.contains(it->second.pack)) {
-                frame.released.push_back(it->second.id);
-                it = g_cache.erase(it);
+                it = release_cached_texture(frame, it);
             } else {
                 ++it;
             }
@@ -1403,6 +1642,7 @@ static int32_t texture_lookup(const uint32_t* bp, unsigned map, Frame& frame, ui
 void load_tlut(uint32_t source, uint32_t tmem_address, uint32_t bytes) {
     if (tmem_address + bytes > sizeof g_tmem) rt::fatal(nullptr, "a palette load runs past TMEM (%u bytes at %X)", bytes, tmem_address);
     std::memcpy(g_tmem + tmem_address, guest(source, bytes), bytes);
+    g_palette_hash_valid = 0;
     forget_memo();
     if (g_dff_use) [[unlikely]] dff_use_memory(source, bytes);
 }
@@ -1444,9 +1684,12 @@ static int32_t texture_lookup(const uint32_t*, unsigned, Frame& frame, uint32_t&
         const uint32_t max_lod = (mode1 >> 8) & 0xFF;
         levels = std::min<uint32_t>((max_lod + 15) / 16 + 1, std::bit_width(std::max(w, h)));  // (3.5: blends levels 3 and 4)
     }
-    uint32_t bytes = 0;
-    for (uint32_t l = 0, lw = w, lh = h; l < levels; ++l, lw = std::max(1u, lw / 2), lh = std::max(1u, lh / 2))
+    uint32_t bytes = texture_bytes(format, w, h);
+    for (uint32_t l = 1, lw = w, lh = h; l < levels; ++l) {
+        lw = std::max(1u, lw / 2);
+        lh = std::max(1u, lh / 2);
         bytes += texture_bytes(format, lw, lh);
+    }
     const uint8_t* src = guest(address, bytes);
     if (g_dff_use) [[unlikely]] dff_use_memory(address, bytes);
     const uint8_t* palette = nullptr;
@@ -1454,11 +1697,12 @@ static int32_t texture_lookup(const uint32_t*, unsigned, Frame& frame, uint32_t&
     uint64_t palette_hash = 0;
     const unsigned tf = (tlut >> 10) & 3;
     if (format >= 8 && format <= 10) {
-        palette = g_tmem + ((tlut & 0x3FF) << 9);
+        const uint32_t offset = (tlut & 0x3FF) << 9;
         const uint32_t entries = format == 8 ? 16 : format == 9 ? 256 : 16384;
-        if ((tlut & 0x3FF) * 512u + entries * 2 > sizeof g_tmem) rt::fatal(nullptr, "a palette runs past TMEM");
         palette_bytes = entries * 2;
-        palette_hash = hash_bytes(palette, palette_bytes) ^ tf;
+        if (offset + palette_bytes > sizeof g_tmem) rt::fatal(nullptr, "a palette runs past TMEM");
+        palette = g_tmem + offset;
+        palette_hash = (format == 8 ? hash_bytes(palette, palette_bytes) : palette_hash_for(palette, offset, palette_bytes)) ^ tf;
     }
     RecorderStats& st = recorder_stats();
     st.texture_lookups.fetch_add(1, std::memory_order_relaxed);
@@ -1466,8 +1710,10 @@ static int32_t texture_lookup(const uint32_t*, unsigned, Frame& frame, uint32_t&
     const uint64_t hash = hash_texture(address, src, bytes);
     st.hash_ns.fetch_add(now_ns() - h0, std::memory_order_relaxed);
     const Key key{address, format, w, h, levels, palette_hash};
-    auto it = g_cache.find(key);
-    if (it != g_cache.end() && it->second.hash == hash) {
+    // Keep the insertion point if this texture is missing.
+    auto it = g_cache.lower_bound(key);
+    const bool found = it != g_cache.end() && !(key < it->first);
+    if (found && it->second.hash == hash) {
         it->second.used = g_frame;
         return it->second.id;
     }
@@ -1476,15 +1722,23 @@ static int32_t texture_lookup(const uint32_t*, unsigned, Frame& frame, uint32_t&
     t.width = w;
     t.height = h;
     t.levels = levels;
-    size_t total = 0;
-    for (uint32_t l = 0, lw = w, lh = h; l < levels; ++l, lw = std::max(1u, lw / 2), lh = std::max(1u, lh / 2)) total += size_t(lw) * lh * 4;
+    const size_t base_rgba_bytes = size_t(w) * h * 4;
+    size_t total = base_rgba_bytes;
+    for (uint32_t l = 1, lw = w, lh = h; l < levels; ++l) {
+        lw = std::max(1u, lw / 2);
+        lh = std::max(1u, lh / 2);
+        total += size_t(lw) * lh * 4;
+    }
     t.rgba.resize(total);
     const uint8_t* const data = src;
     const uint64_t d0 = now_ns();
-    size_t at = 0;
-    for (uint32_t l = 0, lw = w, lh = h; l < levels; ++l, lw = std::max(1u, lw / 2), lh = std::max(1u, lh / 2)) {
-        decode_texture(format, src, lw, lh, palette, tf, t.rgba.data() + at);
+    decode_texture(format, src, w, h, palette, tf, t.rgba.data());
+    size_t at = base_rgba_bytes;
+    for (uint32_t l = 1, lw = w, lh = h; l < levels; ++l) {
         src += texture_bytes(format, lw, lh);
+        lw = std::max(1u, lw / 2);
+        lh = std::max(1u, lh / 2);
+        decode_texture(format, src, lw, lh, palette, tf, t.rgba.data() + at);
         at += size_t(lw) * lh * 4;
     }
     st.decode_ns.fetch_add(now_ns() - d0, std::memory_order_relaxed);
@@ -1493,12 +1747,19 @@ static int32_t texture_lookup(const uint32_t*, unsigned, Frame& frame, uint32_t&
     PackId pack;
     bool waiting = false;
     if (g_packs.active) [[unlikely]] waiting = pack_texture(t, pack, format, address, data, bytes, palette, palette_bytes, tf);
-    if (it != g_cache.end()) frame.released.push_back(it->second.id);
-    // (The bytes it holds now: a pack's replacement, perhaps many times the original's, counts
-    // against the cache's limit as what it is.)
-    g_cache[key] = {t.id, hash, g_frame, pack, waiting, std::max(total, t.rgba.size())};
+    // Count the bytes actually held, including a texture pack's replacement.
+    const int32_t id = t.id;
+    const Entry entry{id, hash, g_frame, pack, waiting, std::max(total, t.rgba.size())};
+    if (found) {
+        frame.released.push_back(it->second.id);
+        g_cache_bytes -= it->second.bytes;
+        it->second = entry;
+    } else {
+        g_cache.emplace_hint(it, key, entry);
+    }
+    g_cache_bytes += entry.bytes;
     frame.textures.push_back(std::move(t));
-    return g_cache[key].id;
+    return id;
 }
 
 int32_t texture_from_copy(uint32_t address, uint32_t w, uint32_t h, uint32_t format, Frame& frame) {
@@ -1519,26 +1780,39 @@ void textures_invalidated() {
 // (a scene that draws more than that keeps them all, as before).
 void bound_cache(Frame& frame) {
     if (g_cache.size() <= 64) return;  // (64 of GX's largest are under kCacheBytes)
-    size_t bytes = 0;
-    for (const auto& [key, e] : g_cache) bytes += e.bytes;
-    if (g_cache.size() <= kCacheEntries && bytes <= kCacheBytes) return;
+    if (g_cache.size() <= kCacheEntries && g_cache_bytes <= kCacheBytes) return;
     std::vector<std::map<Key, Entry>::iterator> old;
     for (auto it = g_cache.begin(); it != g_cache.end(); ++it)
         if (it->second.used + 1 < g_frame) old.push_back(it);
     std::sort(old.begin(), old.end(), [](const auto& a, const auto& b) { return a->second.used < b->second.used; });
     for (const auto& it : old) {
-        if (g_cache.size() <= kCacheEntries / 4 * 3 && bytes <= kCacheBytes / 4 * 3) break;
-        bytes -= it->second.bytes;
-        frame.released.push_back(it->second.id);
-        g_cache.erase(it);
+        if (g_cache.size() <= kCacheEntries / 4 * 3 && g_cache_bytes <= kCacheBytes / 4 * 3) break;
+        release_cached_texture(frame, it);
     }
 }
 
 void textures_end_frame(Frame& frame) {
     packs_end_frame(frame);
     ++g_frame;
-    if (!watching()) g_hashed.clear();
-    else std::erase_if(g_hashed, [](const auto& e) { return g_hash_frame - e.second.frame > 600; });
+    if (!watching()) {
+        g_hashed.clear();
+    } else {
+        // Hits only postpone expiry. Skip scanning until an existing hash could expire.
+        constexpr unsigned kHashKeep = 600;
+        static unsigned until_hash_sweep = kHashKeep + 1;
+        if (--until_hash_sweep == 0) {
+            until_hash_sweep = kHashKeep + 1;
+            for (auto it = g_hashed.begin(); it != g_hashed.end();) {
+                const uint64_t age = g_hash_frame - it->second.frame;
+                if (age > kHashKeep) {
+                    it = g_hashed.erase(it);
+                } else {
+                    until_hash_sweep = std::min(until_hash_sweep, static_cast<unsigned>(kHashKeep + 1 - age));
+                    ++it;
+                }
+            }
+        }
+    }
     ++g_hash_frame;
     forget_memo();
     bound_cache(frame);
@@ -1549,19 +1823,15 @@ void textures_end_frame(Frame& frame) {
     // The next possible expiry is set by the oldest surviving entry. A new
     // entry or a cache hit can only move its own deadline later.
     until_sweep = kKeep + 1;
-    const auto expire_unused = [&](auto& entries) {
-        for (auto it = entries.begin(); it != entries.end();) {
-            const uint64_t age = g_frame - it->second.used;
-            if (age > kKeep) {
-                frame.released.push_back(it->second.id);
-                it = entries.erase(it);
-            } else {
-                until_sweep = std::min(until_sweep, kKeep + 1 - age);
-                ++it;
-            }
+    for (auto it = g_cache.begin(); it != g_cache.end();) {
+        const uint64_t age = g_frame - it->second.used;
+        if (age > kKeep) {
+            it = release_cached_texture(frame, it);
+        } else {
+            until_sweep = std::min(until_sweep, kKeep + 1 - age);
+            ++it;
         }
-    };
-    expire_unused(g_cache);
+    }
     // An EFB copy is only on the GPU: its memory never got what the console's copy writes, so once
     // dropped it can't be decoded again (a blank texture, or whatever the memory held before). So,
     // as Dolphin's texture cache, a copy unused that long goes only when its memory no longer holds

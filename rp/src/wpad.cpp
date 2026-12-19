@@ -60,12 +60,46 @@ constexpr RealSample kStillRemote{{0, 0, 1}, {}};
 // keeps, negated, after the zero it keeps for x), else the console's usual 0.2.
 double sensor_height(uint32_t ch) {
     // (KPAD's channels: where the build's description says, game.hpp's KpadLayout.)
-    if (const KpadLayout& k = game().main_program().kpad; rt::guest_base() && k.base) {
-        const float h = std::bit_cast<float>(rt::peek32(k.base + ch * k.stride + k.height));
+    const KpadLayout& k = game().main_program().kpad;
+    if (const auto* memory = k.base ? rt::guest_base() : nullptr) {
+        uint32_t value;
+        std::memcpy(&value, memory + (k.base + ch * k.stride + k.height), sizeof value);
+        const float h = std::bit_cast<float>(std::byteswap(value));
         if (std::isfinite(h) && std::fabs(h) < 0.7f) return h;
     }
     return console_settings().sensor_bar_top ? -0.2 : 0.2;
 }
+
+// Reuse the target poses for repeated reports. Only the target is cached:
+// the accumulated rotation and both bodies still advance for every sample.
+struct PoseTargets {
+    std::array<uint64_t, 6> remote_key{};
+    std::array<uint32_t, 2> nunchuk_key{};
+    m::Pose remote_pose, nunchuk_pose;
+    bool remote_valid = false, nunchuk_valid = false;
+
+    m::Pose remote(const RemoteInput& in, double height) {
+        // Bit keys preserve signed zero in the angles and coordinates.
+        const std::array<uint64_t, 6> key{std::bit_cast<uint32_t>(in.point_x), std::bit_cast<uint32_t>(in.point_y),
+            std::bit_cast<uint32_t>(in.twist), std::bit_cast<uint32_t>(in.tilt), std::bit_cast<uint64_t>(height), in.sideways};
+        if (!remote_valid || key != remote_key) {
+            remote_pose = m::hold(in.point_x, -in.point_y, in.twist, in.tilt, height, in.sideways);
+            remote_key = key;
+            remote_valid = true;
+        }
+        return remote_pose;
+    }
+
+    const m::Pose& nunchuk(const RemoteInput& in) {
+        const std::array key{std::bit_cast<uint32_t>(in.nunchuk_twist), std::bit_cast<uint32_t>(in.nunchuk_tilt)};
+        if (!nunchuk_valid || key != nunchuk_key) {
+            nunchuk_pose = m::nunchuk_hold(in.nunchuk_twist, in.nunchuk_tilt);
+            nunchuk_key = key;
+            nunchuk_valid = true;
+        }
+        return nunchuk_pose;
+    }
+};
 
 struct Channel {
     uint32_t connect_cb = 0, extension_cb = 0, sampling_cb = 0;
@@ -84,6 +118,7 @@ struct Channel {
     uint64_t next_sample = 0;
     uint64_t pending_samples = 0, sample_epoch = 0;
     m::Body remote, nunchuk_body;
+    PoseTargets targets;
     m::Quat rotation;
     uint32_t recentre_seq = 0;
     uint32_t seen_strike[2] = {0, 0};
@@ -244,7 +279,7 @@ void make_sample(Cpu& c, uint32_t ch) {
     if (in.real || in.recentre_seq != p.recentre_seq) p.rotation = {};
     p.recentre_seq = in.recentre_seq;
     p.rotation = (p.rotation * m::Quat::exp(in.turn * (1 / m::kSampleHz))).normalized();
-    m::Pose target = m::hold(in.point_x, -in.point_y, in.twist, in.tilt, sensor_height(ch), in.sideways);
+    m::Pose target = p.targets.remote(in, sensor_height(ch));
     target.q = (target.q * p.rotation).normalized();
     m::Body::Real real;
     if (in.real) real = {true, p.last_real.force_g, p.last_real.rate};
@@ -254,11 +289,15 @@ void make_sample(Cpu& c, uint32_t ch) {
     s.dots = in.native && !in.native_idle ? in.dots : in.pointer_on ? m::camera(pose) : std::array<m::Dot, 4>{};
     m::gyroscope(p.remote.rate(), s.gyro, s.gyro_slow);
     // The Nunchuk: in the other hand, pointing ahead (level unless the player tilts or twists it).
-    p.nunchuk_body.step(m::nunchuk_hold(in.nunchuk_twist, in.nunchuk_tilt), {});
-    m::accelerometer_body(p.nunchuk_body.force_g(), m::kNunchukOneG, s.nunchuk_acc);
-    if (in.native && !in.native_idle) m::accelerometer_body(in.nunchuk_force, m::kNunchukOneG, s.nunchuk_acc);
-    s.stick[0] = static_cast<int8_t>(std::lround(std::clamp(in.stick_x, -1.0f, 1.0f) * 82));
-    s.stick[1] = static_cast<int8_t>(std::lround(std::clamp(in.stick_y, -1.0f, 1.0f) * 82));
+    p.nunchuk_body.step(p.targets.nunchuk(in), {});
+    const auto nunchuk_force = in.native && !in.native_idle ? in.nunchuk_force : p.nunchuk_body.force_g();
+    m::accelerometer_body(nunchuk_force, m::kNunchukOneG, s.nunchuk_acc);
+    if (in.stick_x == 0.0f && in.stick_y == 0.0f) {
+        s.stick[0] = s.stick[1] = 0;
+    } else {
+        s.stick[0] = static_cast<int8_t>(std::lround(std::clamp(in.stick_x, -1.0f, 1.0f) * 82));
+        s.stick[1] = static_cast<int8_t>(std::lround(std::clamp(in.stick_y, -1.0f, 1.0f) * 82));
+    }
     p.buttons = static_cast<uint16_t>(in.buttons | (in.c ? kButtonC : 0) | (in.z ? kButtonZ : 0));
     // The extension callback can read this report before the sampling callback runs.
     if (device_for(p) != p.dev) announce_extension(c, ch);
@@ -421,16 +460,16 @@ void WPADGetAccGravityUnit(Cpu& c) {  // (chan, type, WPADAccGravityUnit*): 1 g 
 // ---- reading: WPADStatus and the larger ones after it, as motion::pack_status lays them out.
 void WPADRead(Cpu& c) {
     const uint32_t ch = c.r[3], s = c.r[4];
-    m::StatusInfo info;
     if (here(ch)) {
         const Channel& p = g_ch[ch];
-        info = {p.format, p.dev, p.buttons, p.dpd != 0, p.nunchuk, p.mpls == kMplsNunchuk, g_resort};
+        const m::StatusInfo info{p.format, p.dev, p.buttons, p.dpd != 0, p.nunchuk, p.mpls == kMplsNunchuk, g_resort};
+        m::pack_status(info, p.sample, rt::guest_ptr(s));
     } else {
+        m::StatusInfo info;
         info.dev = kDevNotFound, info.present = false;
+        static constexpr m::Sample disconnected{};
+        m::pack_status(info, disconnected, rt::guest_ptr(s));
     }
-    uint8_t out[m::kStatusMax];
-    const size_t n = m::pack_status(info, here(ch) ? g_ch[ch].sample : m::Sample{}, out);
-    std::memcpy(rt::guest_ptr(s), out, n);
 }
 
 // ---- rumble

@@ -53,6 +53,7 @@ struct Entry {
 };
 
 std::vector<Entry> g_fst;
+std::filesystem::path g_fst_folder, g_files_folder;
 std::map<uint32_t, uint32_t> g_by_start;  // a file's start -> its entry
 uint32_t g_current_dir = 0;
 bool g_auto_invalidation = true;
@@ -153,11 +154,20 @@ void load_fst() {
             if (!added && g_fst[entry->second].size <= x.size) entry->second = i;
         }
     }
+    g_fst_folder = game_folder();
+    g_files_folder = g_fst_folder / "files";
+}
+
+std::filesystem::path disc_file(const std::filesystem::path& child) {
+    const auto& folder = game_folder();
+    if (folder.native() == g_fst_folder.native()) return g_files_folder / child;
+    return folder / "files" / child;
 }
 
 bool same_name(const std::string& a, std::string_view b) {
     return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
-               return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+               return x == y ||
+                      std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
            });
 }
 
@@ -206,7 +216,7 @@ void read_following(uint64_t at, uint8_t* out, uint32_t count) {
         const Entry& f = g_fst[it->second];
         const uint64_t lo = std::max(at, uint64_t{f.start} << 2), hi = std::min(at + count, (uint64_t{f.start} << 2) + f.size);
         if (lo >= hi) continue;
-        if (FILE* h = rt::open_file(game_folder() / "files" / f.host, "rb")) {
+        if (FILE* h = rt::open_file(disc_file(f.host), "rb")) {
             if (rt::seek_file(h, static_cast<int64_t>(lo - (uint64_t{f.start} << 2)), SEEK_SET))
                 if (rt::read_file_to_guest(h, out + (lo - at), static_cast<size_t>(hi - lo)) != hi - lo) std::memset(out + (lo - at), 0, static_cast<size_t>(hi - lo));
             std::fclose(h);
@@ -240,7 +250,7 @@ int32_t read_file(Cpu& c, uint32_t start, uint32_t addr, uint32_t length, uint32
     if (uint64_t{offset} + length > ((uint64_t{e.size} + 31) & ~uint64_t{31}))
         rt::fatal(&c, "DVD read past the end of %s (%u bytes at %u)", e.path.c_str(), length, offset);
     if (length == 0) return 0;
-    const auto host = game_folder() / "files" / e.host;
+    const auto host = disc_file(e.host);
     const uint32_t data_size = offset < e.size ? std::min(length, e.size - offset) : 0;
     const auto read_tail = [&] {
         if (data_size < length)
@@ -319,9 +329,10 @@ struct PendingRead {
 std::map<uint32_t, PendingRead> g_pending_reads;  // DVDFileInfo address -> completion still due
 uint64_t g_next_read_id = 0;
 
-void finish(uint32_t block, int32_t result) {
-    rt::poke32(block + 0x20, result < 0 ? 0 : static_cast<uint32_t>(result));
-    rt::poke32(block + 0x0C, result < 0 ? 0xFFFFFFFFu : 0);  // DVD_STATE_END, or FATAL_ERROR
+void finish(Cpu& c, uint32_t block, int32_t result) {
+    const rt::Mem memory{rt::guest_base(), c};
+    rt::put32(memory, block + 0x20, result < 0 ? 0 : static_cast<uint32_t>(result));
+    rt::put32(memory, block + 0x0C, result < 0 ? 0xFFFFFFFFu : 0);  // DVD_STATE_END, or FATAL_ERROR
 }
 
 // ---- the API
@@ -340,11 +351,12 @@ void DVDFastOpen(Cpu& c) {  // (entrynum, fileInfo) -> TRUE, or FALSE for a dire
         return;
     }
     g_pending_reads.erase(fi);
-    rt::poke32(fi + 0x20, 0);
-    rt::poke32(fi + 0x30, g_fst[n].start);
-    rt::poke32(fi + 0x34, g_fst[n].size);
-    rt::poke32(fi + 0x38, 0);
-    rt::poke32(fi + 0x0C, 0);  // DVD_STATE_END
+    const rt::Mem memory{rt::guest_base(), c};
+    rt::put32(memory, fi + 0x20, 0);
+    rt::put32(memory, fi + 0x30, g_fst[n].start);
+    rt::put32(memory, fi + 0x34, g_fst[n].size);
+    rt::put32(memory, fi + 0x38, 0);
+    rt::put32(memory, fi + 0x0C, 0);  // DVD_STATE_END
     c.r[3] = 1;
 }
 
@@ -359,16 +371,17 @@ void DVDReadPrio(Cpu& c) {  // (fileInfo, addr, length, offset, prio) -> bytes r
     const uint32_t fi = c.r[3];
     g_pending_reads.erase(fi);
     const int32_t n = read_file(c, rt::peek32(fi + 0x30), c.r[4], c.r[5], c.r[6]);
-    finish(fi, n);
+    finish(c, fi, n);
     c.r[3] = static_cast<uint32_t>(n);
 }
 
 void DVDReadAsyncPrio(Cpu& c) {  // (fileInfo, addr, length, offset, callback, prio) -> TRUE
     const uint32_t fi = c.r[3], callback = c.r[7];
     const int32_t n = read_file(c, rt::peek32(fi + 0x30), c.r[4], c.r[5], c.r[6]);
-    rt::poke32(fi + 0x20, 0);
-    rt::poke32(fi + 0x38, callback);
-    rt::poke32(fi + 0x0C, 1);  // busy until the "interrupt" says it's done
+    const rt::Mem memory{rt::guest_base(), c};
+    rt::put32(memory, fi + 0x20, 0);
+    rt::put32(memory, fi + 0x38, callback);
+    rt::put32(memory, fi + 0x0C, 1);  // busy until the "interrupt" says it's done
     const uint64_t id = ++g_next_read_id;
     g_pending_reads[fi] = {id, callback};
     post_interrupt([fi, n, id](Cpu& cc) {
@@ -377,7 +390,7 @@ void DVDReadAsyncPrio(Cpu& c) {  // (fileInfo, addr, length, offset, callback, p
         if (it == g_pending_reads.end() || it->second.id != id) return;
         const uint32_t completed = it->second.callback;
         g_pending_reads.erase(it);
-        finish(fi, n);
+        finish(cc, fi, n);
         if (completed) guest_callback(cc, completed, static_cast<uint32_t>(n), fi);
     });
     c.r[3] = 1;

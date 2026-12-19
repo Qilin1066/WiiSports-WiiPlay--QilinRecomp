@@ -372,8 +372,14 @@ void sampler(std::filesystem::path out, double from, bool wall) {
         for (Sampled& t : live) {
             ULONG64 c = t.cycles;
             if (!QueryThreadCycleTime(t.handle, &c)) continue;
-            t.credit += c - t.cycles;
+            const ULONG64 elapsed = c - t.cycles;
             t.cycles = c;
+            // Keep the cycle baseline current without suspending threads for excluded samples.
+            if (!counting) {
+                t.credit = 0;
+                continue;
+            }
+            t.credit += elapsed;
             ULONG64 n = wall ? 1 : t.credit / per_ms;
             if (n == 0) continue;
             // Nothing between the suspend and the resume may take a lock the thread could hold
@@ -390,7 +396,7 @@ void sampler(std::filesystem::path out, double from, bool wall) {
             if (!wall && in_system_call(ctx.Rip) && n < kHold) continue;
             t.credit = wall ? 0 : t.credit - n * per_ms;
             n = std::min<ULONG64>(n, kHold);
-            if (counting) counts[(ctx.Rip & 0x00FFFFFFFFFFFFFFull) | uintptr_t{t.slot} << 56] += n;
+            counts[(ctx.Rip & 0x00FFFFFFFFFFFFFFull) | uintptr_t{t.slot} << 56] += n;
         }
         if (now >= next_write) {
             write();

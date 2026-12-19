@@ -20,7 +20,7 @@
 #include <optional>
 #include <vector>
 
-#include "motion.hpp"
+#include "input.hpp"
 #include "settings.hpp"
 
 namespace qilin::host {
@@ -43,10 +43,9 @@ public:
     void release_all(qilin::host::Display* display);
 
 private:
-    struct Input {
-        Binding::Kind kind;
-        uint32_t pad;
+    struct KeyInput {
         int key;
+        uint32_t controls;
     };
     struct Press {
         double at, length;
@@ -81,7 +80,11 @@ private:
         float real_roll = 0;
         bool real = false;
     };
-    std::vector<Input> bindings_[kControlCount];
+    // Each physical pad or mouse bit can activate several logical controls.
+    std::array<uint32_t, 32> pad_controls_{}, mouse_controls_{};
+    std::array<uint32_t, kControlCount> analog_triggers_{};
+    std::vector<KeyInput> key_controls_;
+    std::array<std::vector<RealSample>, kRemotes> real_out_;
     std::vector<Press> presses_[2];
     std::vector<Point> points_[2];
     bool scripted_second_ = false;
@@ -94,7 +97,7 @@ private:
     int scene_ = -1;       // the game's scene at the last update (logged as it changes)
     std::array<Player, 4> players_;
 
-    uint32_t controls_held(const std::vector<Input>* b, uint32_t pad_buttons, const qilin::host::Display* display, bool keys) const;
+    uint32_t controls_held(uint32_t pad_buttons, const qilin::host::Display* display, bool keys) const;
 };
 
 }  // namespace rp

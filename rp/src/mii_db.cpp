@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <system_error>
@@ -16,9 +17,11 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <io.h>
 #else
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -31,12 +34,19 @@ namespace rp::mii {
 namespace fs = std::filesystem;
 
 uint16_t crc16(std::span<const uint8_t> data) {
-    uint16_t crc = 0;
-    for (uint8_t byte : data)
-        for (int bit = 0; bit < 8; ++bit, byte = static_cast<uint8_t>(byte << 1)) {
-            crc = static_cast<uint16_t>((crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1);
-            if (byte & 0x80) crc ^= 1;
+    // RFL shifts the incoming bits in after each polynomial step.
+    static constexpr auto table = [] {
+        std::array<uint16_t, 256> values{};
+        for (unsigned i = 0; i < values.size(); ++i) {
+            uint16_t crc = static_cast<uint16_t>(i << 8);
+            for (unsigned bit = 0; bit < 8; ++bit)
+                crc = static_cast<uint16_t>((crc << 1) ^ ((crc & 0x8000) ? 0x1021 : 0));
+            values[i] = crc;
         }
+        return values;
+    }();
+    uint16_t crc = 0;
+    for (const uint8_t byte : data) crc = static_cast<uint16_t>((crc << 8) ^ table[crc >> 8] ^ byte);
     return crc;
 }
 
@@ -86,17 +96,21 @@ bool valid_database(std::span<const uint8_t> d, std::string& why) {
     return true;
 }
 
+namespace {
+bool used_slot(std::span<const uint8_t> db, unsigned i) {
+    uint64_t id;
+    std::memcpy(&id, db.data() + slot_at(i) + 0x18, sizeof id);
+    return id != 0;
+}
+}  // namespace
+
 bool slot_used(std::span<const uint8_t> db, unsigned i) {
-    if (!has_slot(db, i)) return false;
-    const size_t id = slot_at(i) + 0x18;
-    for (size_t k = 0; k < 8; ++k)
-        if (db[id + k]) return true;
-    return false;
+    return has_slot(db, i) && used_slot(db, i);
 }
 
 unsigned count_miis(std::span<const uint8_t> d) {
     unsigned n = 0;
-    for (unsigned i = 0; has_slot(d, i); ++i) n += slot_used(d, i);
+    for (unsigned i = 0; has_slot(d, i); ++i) n += used_slot(d, i);
     return n;
 }
 
@@ -304,7 +318,7 @@ void clear_slot(std::span<uint8_t> db, unsigned i) {
 }
 int first_free_slot(std::span<const uint8_t> db) {
     for (unsigned i = 0; has_slot(db, i); ++i)
-        if (!slot_used(db, i)) return int(i);
+        if (!used_slot(db, i)) return int(i);
     return -1;
 }
 
@@ -506,6 +520,17 @@ bool read_all(const fs::path& p, std::vector<uint8_t>& out) {
     // No Mii file is near 4 MB (kFileSize is 760 KB): a backup or video dropped by mistake under
     // that name was read whole, and an out-of-memory then ended the game at every start.
     constexpr size_t kMost = size_t{4} << 20;
+    // Use the open file's size as a capacity hint. The read still enforces the limit.
+    int64_t expected = 0;
+#if defined(_WIN32)
+    LARGE_INTEGER size;
+    if (GetFileSizeEx(reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(f))), &size)) expected = size.QuadPart;
+#else
+    struct stat info;
+    if (fstat(fileno(f), &info) == 0) expected = info.st_size;
+#endif
+    if (expected > static_cast<int64_t>(sizeof buf) && expected <= static_cast<int64_t>(kMost))
+        loaded.reserve(static_cast<size_t>(expected));
     bool too_big = false;
     for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) {
         if (loaded.size() + n > kMost) {
@@ -743,7 +768,7 @@ void prepare(const fs::path& nand, const fs::path& data_folder, const fs::path& 
 
     // 3. None left: the starters come back.
     if (count_miis(shared) == 0) {
-        shared = whole(shared);
+        shared = whole(std::move(shared));
         const unsigned n = add_starters(shared);
         seal(shared);
         std::string error;
@@ -786,9 +811,9 @@ void game_wrote(const Log& log) {
     // The games write only the hidden part (RFLiWriteCtrlToHiddenDB; the Miis they
     // write back are the ones they read at start). The shared Miis stay as they
     // are now, changed meanwhile or not (the settings menu, another game).
-    std::vector<uint8_t> out = whole(game);
+    std::vector<uint8_t> out = whole(std::move(game));
     if (read_valid(shared_file(g_shared_dir), shared)) {
-        shared = whole(shared);
+        shared = whole(std::move(shared));
         std::copy(shared.begin(), shared.begin() + kHiddenAt, out.begin());
         seal(out);
     }
@@ -800,7 +825,7 @@ void game_wrote(const Log& log) {
 std::vector<uint8_t> load_shared(const fs::path& shared_dir) {
     std::lock_guard hold(g_lock);
     std::vector<uint8_t> d;
-    return read_valid(shared_file(shared_dir), d) ? whole(d) : starter_database();
+    return read_valid(shared_file(shared_dir), d) ? whole(std::move(d)) : starter_database();
 }
 
 bool save_shared(const fs::path& shared_dir, std::span<const uint8_t> db, std::string& error) {
@@ -816,7 +841,7 @@ bool save_shared(const fs::path& shared_dir, std::span<const uint8_t> db, std::s
     }
     std::vector<uint8_t> out;
     if (!read_valid(shared_file(shared_dir), out)) out = empty_database();
-    out = whole(out);
+    out = whole(std::move(out));
     std::copy(db.begin(), db.begin() + kHiddenAt, out.begin());
     seal(out);
     std::vector<uint8_t> now;
@@ -868,7 +893,7 @@ bool export_shared(const fs::path& shared_dir, fs::path& written, std::string& e
     written = shared_dir / "export" / kDropName;
     std::error_code ec;
     fs::create_directories(written.parent_path(), ec);
-    if (!write_all(written, whole(d))) {
+    if (!write_all(written, whole(std::move(d)))) {
         error = qilin::utf8_path(written) + " couldn't be written";
         return false;
     }

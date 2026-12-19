@@ -149,8 +149,8 @@ int main() {
     {
         rp::Settings s;
         std::string e;
-        check(rp::parse_settings("[display]\ninternal_scale = auto\nmatch_refresh = false\nvariable_refresh = true\n", s, e) &&
-                  s.scale == 0 && !s.match_refresh && s.variable_refresh,
+        check(rp::parse_settings("[display]\ninternal_scale = auto\nmatch_refresh = true\nvariable_refresh = true\n", s, e) &&
+                  s.scale == 0 && !rp::picture_of(s).match_refresh && s.variable_refresh,
               "auto scale and the refresh switches");
     }
     check(error_of("[video]\nscale = 2\n").rfind("line 1: there's no section [video]", 0) == 0, "v0.17.0's [video] only in the old file");
@@ -242,7 +242,7 @@ int main() {
         s.sound_device = "Speakers (High Definition Audio Device)", s.sound_latency_ms = 15;
         s.hud_placement = rp::HudPlacement::custom, s.hud_inset_x = 5, s.hud_inset_y = 25;
         s.aspect_w = 64, s.aspect_h = 27, s.hud = rp::Hud::middle, s.frame_rate = rp::FrameRate::unlimited;
-        s.low_latency = false, s.match_refresh = false, s.variable_refresh = true, s.performance_overlay = true;
+        s.low_latency = false, s.variable_refresh = true, s.performance_overlay = true;
         s.texture_dump = true, s.texture_load = false, s.lod_bias = -3, s.true_color = false;
         s.controller3 = "guid:n:70616433:0", s.controller4 = "guid:n:70616434:0", s.nunchuk = 2, s.motion_controls = false;
         for (unsigned c = 0; c < rp::kControlCount; ++c) s.controls[c] = {{Binding::kKey, 0, "Keypad " + std::to_string(c)}};

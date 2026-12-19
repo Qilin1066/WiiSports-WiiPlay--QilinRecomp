@@ -24,6 +24,8 @@ public:
     // the device idle (make_images, recorded into cmd).
     bool needs_images(uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h) const;
     bool make_images(VkCommandBuffer cmd, uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h);
+    // The caller waits for the slot before recording and keeps the depth view alive until
+    // this Inputs is destroyed (or the motion/output images are recreated).
     // The motion vectors, into the motion image (left in GENERAL, the
     // writes made visible to compute): `depth` the depth aspect's view, in
     // DEPTH_STENCIL_READ_ONLY_OPTIMAL or GENERAL as `depth_layout` says;
@@ -54,6 +56,12 @@ private:
     VkPipeline pipeline_ = VK_NULL_HANDLE;
     VkDescriptorPool pool_ = VK_NULL_HANDLE;
     std::vector<VkDescriptorSet> sets_;  // one for each submission slot
+    struct MotionBinding {
+        VkImageView depth = VK_NULL_HANDLE;
+        VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        bool valid = false;
+    };
+    std::vector<MotionBinding> motion_bindings_;  // indexed by submission slot, like sets_
     Image motion_, output_;
 };
 

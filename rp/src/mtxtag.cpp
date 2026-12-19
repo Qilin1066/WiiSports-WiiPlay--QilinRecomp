@@ -48,7 +48,11 @@ void view_of_3x4(uint32_t at, float out[12]) {
     for (unsigned i = 0; i < 12; ++i) out[i] = std::bit_cast<float>(rt::peek32(at + 4 * i));
 }
 
-void GXLoadPosMtxImm(Cpu& c) {
+void load_untagged(Cpu& c) {
+    load_position_matrix(c, c.r[3], c.r[4] << 2, 0, nullptr);
+}
+
+void load_tagged(Cpu& c) {
     const uint32_t matrix = c.r[3], xf_address = c.r[4] << 2;
     for (const MatrixSite& s : game().main_program().matrix_sites) {
         if (s.lr != c.lr) continue;
@@ -73,8 +77,9 @@ std::span<const rt::Provided> replacements() {
     if (!p.gx_load_pos_mtx_imm) return {};
     // The plan replaces the loader in every game: without tagged sites it
     // loads every matrix untagged, and pictures between frames aren't offered.
-    loader[0] = {p.gx_load_pos_mtx_imm, "GXLoadPosMtxImm", GXLoadPosMtxImm};
-    g_installed.store(!p.matrix_sites.empty(), std::memory_order_relaxed);
+    const bool tagged = !p.matrix_sites.empty();
+    loader[0] = {p.gx_load_pos_mtx_imm, "GXLoadPosMtxImm", tagged ? load_tagged : load_untagged};
+    g_installed.store(tagged, std::memory_order_relaxed);
     return loader;
 }
 bool installed() { return g_installed.load(std::memory_order_relaxed); }

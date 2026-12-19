@@ -27,9 +27,14 @@
 // like); the code is this project's own.
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstring>
 #include <fstream>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 #include "audio.hpp"
 #include "qilin/host/paths.hpp"
@@ -122,45 +127,46 @@ std::array<Run, 3> runs(Layout l, size_t& count) {
     }
     return {};
 }
-// Each halfword's two bytes swapped (big-endian memory to the host's words, and back), four at a
-// time: a byte at a time, the blocks' reading and writing were half of the mixer's time.
-void swap_halves(u16* w, size_t n) {
+void copy_swapped_halves(uint8_t* dst, const uint8_t* src, size_t words) {
     size_t k = 0;
-    for (; k + 4 <= n; k += 4) {
+    for (; k + 4 <= words; k += 4) {
         uint64_t x;
-        std::memcpy(&x, w + k, sizeof x);
+        std::memcpy(&x, src + k * 2, sizeof x);
         x = ((x & 0x00FF00FF00FF00FFull) << 8) | ((x >> 8) & 0x00FF00FF00FF00FFull);
-        std::memcpy(w + k, &x, sizeof x);
+        std::memcpy(dst + k * 2, &x, sizeof x);
     }
-    for (; k < n; ++k) w[k] = u16((w[k] >> 8) | (w[k] << 8));
+    for (; k < words; ++k) {
+        uint16_t x;
+        std::memcpy(&x, src + k * 2, sizeof x);
+        x = std::byteswap(x);
+        std::memcpy(dst + k * 2, &x, sizeof x);
+    }
 }
 void read_pb(Cpu& c, uint32_t a, PB& pb) {
-    u16 w[kPbWords] = {};
     size_t n = 0;
     const auto r = runs(g_version->layout, n);
     size_t guest = 0;
     for (size_t i = 0; i < n; ++i) guest += r[i].end - r[i].begin;
     const uint8_t* p = dsp::physical(&c, a, uint32_t(guest * 2));
+    auto* dst = reinterpret_cast<uint8_t*>(&pb);
     for (size_t i = 0; i < n; ++i) {
         const size_t words = r[i].end - r[i].begin;
-        std::memcpy(&w[r[i].begin], p, words * 2);
-        swap_halves(&w[r[i].begin], words);
+        copy_swapped_halves(dst + r[i].begin * 2, p, words);
         p += words * 2;
     }
-    std::memcpy(&pb, w, sizeof pb);
+    for (size_t i = 1; i < n; ++i)
+        std::memset(dst + r[i - 1].end * 2, 0, (r[i].begin - r[i - 1].end) * 2);
 }
 void write_pb(Cpu& c, uint32_t a, const PB& pb) {
-    u16 w[kPbWords];
-    std::memcpy(w, &pb, sizeof pb);
-    swap_halves(w, kPbWords);
     size_t n = 0;
     const auto r = runs(g_version->layout, n);
     size_t guest = 0;
     for (size_t i = 0; i < n; ++i) guest += r[i].end - r[i].begin;
     uint8_t* p = dsp::physical(&c, a, uint32_t(guest * 2));
+    const auto* src = reinterpret_cast<const uint8_t*>(&pb);
     for (size_t i = 0; i < n; ++i) {
         const size_t words = r[i].end - r[i].begin;
-        std::memcpy(p, &w[r[i].begin], words * 2);
+        copy_swapped_halves(p, src + r[i].begin * 2, words);
         p += words * 2;
     }
 }
@@ -276,6 +282,15 @@ bool g_have_coefs = false;
 
 template <class Input>
 uint32_t resample(Input&& input, s16* out, unsigned count, s16* last, uint32_t pos, uint32_t ratio, u16 type, const s16* coefs) {
+    if ((type == 1 || (type == 0 && !coefs)) && pos == 0 && ratio == 0x10000 && count >= 4) {
+        // At unity pitch the linear converter emits the oldest sample after
+        // each input, retaining three samples of delay and four of history.
+        std::memcpy(out, last + 1, 3 * sizeof(s16));
+        for (unsigned i = 0; i < count - 3; ++i) out[i + 3] = input(i);
+        last[0] = out[count - 1];
+        for (unsigned i = count - 3; i < count; ++i) last[i - (count - 4)] = input(i);
+        return 0;
+    }
     if (type == 0 && coefs) {  // polyphase, 4 taps
         s16 t[4];
         unsigned i4 = 0, read = 0;
@@ -324,23 +339,21 @@ enum : uint32_t {
     AuxBL = 1u << 12, AuxBLRamp = 1u << 13, AuxBR = 1u << 14, AuxBRRamp = 1u << 15, AuxBS = 1u << 16, AuxBSRamp = 1u << 17,
     AuxCL = 1u << 18, AuxCLRamp = 1u << 19, AuxCR = 1u << 20, AuxCRRamp = 1u << 21, AuxCS = 1u << 22, AuxCSRamp = 1u << 23,
 };
-uint32_t mixer_control(uint32_t m) {  // the PB's bits to which buses get the voice, and which ramp
-    uint32_t r = 0;
-    struct Bus { uint32_t l, r, both, s, s_ramp, out_l, out_r, ramp_l, ramp_r, out_s, ramp_s; };
-    static constexpr Bus kBuses[] = {
-        {1u << 0, 1u << 1, 1u << 2, 1u << 3, 1u << 4, MainL, MainR, MainLRamp, MainRRamp, MainS, MainSRamp},
-        {1u << 16, 1u << 17, 1u << 18, 1u << 19, 1u << 20, AuxAL, AuxAR, AuxALRamp, AuxARRamp, AuxAS, AuxASRamp},
-        {1u << 21, 1u << 22, 1u << 23, 1u << 24, 1u << 25, AuxBL, AuxBR, AuxBLRamp, AuxBRRamp, AuxBS, AuxBSRamp},
-        {1u << 26, 1u << 27, 1u << 28, 1u << 29, 1u << 30, AuxCL, AuxCR, AuxCLRamp, AuxCRRamp, AuxCS, AuxCSRamp},
-    };
-    for (const Bus& b : kBuses) {
-        if (m & b.l) r |= b.out_l;
-        if (m & b.r) r |= b.out_r;
-        if (m & b.both) r |= b.out_l | b.out_r | b.ramp_l | b.ramp_r;
-        if (m & b.s) r |= b.out_s;
-        if (m & b.s_ramp) r |= b.out_s | b.ramp_s;
-    }
-    return r;
+uint32_t mixer_control(uint32_t m) {  // each group of five guest bits encodes one bus
+    static constexpr auto kRoutes = [] {
+        std::array<uint8_t, 32> table{};
+        for (unsigned bits = 0; bits < table.size(); ++bits) {
+            const unsigned left = (bits & 1) ? 1 : 0;
+            const unsigned right = (bits & 2) ? 4 : 0;
+            const unsigned stereo_ramp = (bits & 4) ? 15 : 0;
+            const unsigned surround = (bits & 8) ? 16 : 0;
+            const unsigned surround_ramp = (bits & 16) ? 48 : 0;
+            table[bits] = static_cast<uint8_t>(left | right | stereo_ramp | surround | surround_ramp);
+        }
+        return table;
+    }();
+    return uint32_t(kRoutes[m & 31]) | (uint32_t(kRoutes[(m >> 16) & 31]) << 6) |
+           (uint32_t(kRoutes[(m >> 21) & 31]) << 12) | (uint32_t(kRoutes[(m >> 26) & 31]) << 18);
 }
 
 struct Buses {
@@ -365,14 +378,52 @@ BusPtrs bus_ptrs() {
             {b.wm[0], b.wm[1], b.wm[2], b.wm[3], b.wm[4], b.wm[5], b.wm[6], b.wm[7]}};
 }
 
+s16 scale_sample(s16 sample, u16 volume) {
+    // The full signed-sample and unsigned-volume product fits in int32_t.
+    return static_cast<s16>(std::clamp((int32_t(sample) * volume) >> 15, -0x8000, 0x7FFF));
+}
 void mix_add(int* out, const s16* in, unsigned count, Volume& v, s16& dpop, bool ramp) {
-    const u16 delta = ramp ? v.delta : 0;
-    for (unsigned i = 0; i < count; ++i) {
-        const s16 s = clamp16((int64_t(in[i]) * v.volume) >> 15);
-        out[i] += s;
-        v.volume = u16(v.volume + delta);
-        dpop = s;
+    if (!count) return;
+    if (!ramp || !v.delta) {
+        if (!v.volume) {
+            dpop = 0;
+        } else if (v.volume == 0x8000) {
+            for (unsigned i = 0; i < count; ++i) out[i] += in[i];
+            dpop = in[count - 1];
+        } else {
+            const u16 volume = v.volume;
+            unsigned i = 0;
+#if defined(__x86_64__) || defined(_M_X64)
+            if (count >= 8) {
+                // Correct the signed high product for the unsigned Q15 gain.
+                const __m128i gain = _mm_set1_epi16(static_cast<s16>(volume));
+                const __m128i unsigned_gain = _mm_srai_epi16(gain, 15);
+                for (; count - i >= 8; i += 8) {
+                    const __m128i samples = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i));
+                    const __m128i low = _mm_mullo_epi16(samples, gain);
+                    const __m128i high = _mm_add_epi16(_mm_mulhi_epi16(samples, gain), _mm_and_si128(unsigned_gain, samples));
+                    const __m128i scaled = _mm_packs_epi32(_mm_srai_epi32(_mm_unpacklo_epi16(low, high), 15),
+                                                          _mm_srai_epi32(_mm_unpackhi_epi16(low, high), 15));
+                    const __m128i sign = _mm_srai_epi16(scaled, 15);
+                    auto* lo = reinterpret_cast<__m128i*>(out + i);
+                    auto* hi = reinterpret_cast<__m128i*>(out + i + 4);
+                    _mm_storeu_si128(lo, _mm_add_epi32(_mm_loadu_si128(lo), _mm_unpacklo_epi16(scaled, sign)));
+                    _mm_storeu_si128(hi, _mm_add_epi32(_mm_loadu_si128(hi), _mm_unpackhi_epi16(scaled, sign)));
+                }
+            }
+#endif
+            for (; i < count; ++i) out[i] += scale_sample(in[i], volume);
+            dpop = scale_sample(in[count - 1], volume);
+        }
+        return;
     }
+    u16 volume = v.volume;
+    for (unsigned i = 0; i < count; ++i) {
+        dpop = scale_sample(in[i], volume);
+        out[i] += dpop;
+        volume = u16(volume + v.delta);
+    }
+    v.volume = volume;
 }
 void low_pass(s16* s, unsigned count, LowPass& f) {
     for (unsigned i = 0; i < count; ++i) f.yn1 = s[i] = clamp16((f.a0 * int32_t(s[i]) + f.b0 * int32_t(f.yn1)) >> 15);
@@ -412,9 +463,16 @@ void process_voice(Cpu& c, PB& pb, const BusPtrs& out, unsigned count) {
     pb.adpcm.yn2 = acc.yn2;
     pb.adpcm.pred_scale = acc.pred_scale;
 
-    for (unsigned i = 0; i < count; ++i) {
-        s[i] = clamp16((int32_t(s[i]) * int32_t(u16(pb.env.volume))) >> 15);
-        pb.env.volume = s16(pb.env.volume + pb.env.delta);
+    if (!pb.env.delta) {
+        const u16 volume = static_cast<u16>(pb.env.volume);
+        if (!volume) std::fill_n(s, count, s16{0});
+        else if (volume != 0x8000)
+            for (unsigned i = 0; i < count; ++i) s[i] = scale_sample(s[i], volume);
+    } else {
+        for (unsigned i = 0; i < count; ++i) {
+            s[i] = clamp16((int32_t(s[i]) * int32_t(u16(pb.env.volume))) >> 15);
+            pb.env.volume = s16(pb.env.volume + pb.env.delta);
+        }
     }
     if (pb.lpf.on) low_pass(s, count, pb.lpf);
     if (g_version->biquad && pb.biquad.on) biquad(s, count, pb.biquad);
@@ -490,10 +548,8 @@ void process_list(Cpu& c, uint32_t a) {
                     for (unsigned i = first; i < first + n; ++i) {
                         const u16 off = upd[2 * i], value = upd[2 * i + 1];
                         if (off < kPbWords) {
-                            u16 w[kPbWords];
-                            std::memcpy(w, &pb, sizeof pb);
-                            w[off] = value;
-                            std::memcpy(&pb, w, sizeof pb);
+                            // Apply a native-endian word to the PB image without staging the whole block.
+                            std::memcpy(reinterpret_cast<unsigned char*>(&pb) + size_t(off) * sizeof(value), &value, sizeof(value));
                         }
                     }
                 first += n;
@@ -513,22 +569,29 @@ void process_list(Cpu& c, uint32_t a) {
 
 void read_ints(Cpu& c, int* dst, uint32_t a, unsigned n) {
     const uint8_t* p = dsp::physical(&c, a, n * 4);
-    for (unsigned i = 0; i < n; ++i) dst[i] = int32_t((uint32_t(p[4 * i]) << 24) | (uint32_t(p[4 * i + 1]) << 16) | (uint32_t(p[4 * i + 2]) << 8) | p[4 * i + 3]);
+    for (unsigned i = 0; i < n; ++i) {
+        uint32_t word;
+        std::memcpy(&word, p + 4 * i, sizeof word);
+        dst[i] = static_cast<int32_t>(std::byteswap(word));
+    }
 }
 void write_ints(Cpu& c, uint32_t a, const int* src, unsigned n) {
     uint8_t* p = dsp::physical(&c, a, n * 4);
     for (unsigned i = 0; i < n; ++i) {
-        const uint32_t v = uint32_t(src[i]);
-        p[4 * i] = uint8_t(v >> 24);
-        p[4 * i + 1] = uint8_t(v >> 16);
-        p[4 * i + 2] = uint8_t(v >> 8);
-        p[4 * i + 3] = uint8_t(v);
+        const uint32_t word = std::byteswap(static_cast<uint32_t>(src[i]));
+        std::memcpy(p + 4 * i, &word, sizeof word);
     }
 }
 void volume_ramp(u16* out, u16 from, u16 to, unsigned n) {
+    if (!n) return;
+    if (from == to) {
+        std::fill_n(out, n, from);
+        return;
+    }
+    const float delta = float(int(to) - int(from)) / float(n);
     float v = from;
     for (unsigned i = 0; i < n; ++i) {
-        v += float(int(to) - int(from)) / float(n);
+        v += delta;
         out[i] = u16(v);
     }
 }
@@ -546,7 +609,9 @@ void setup(Cpu& c, uint32_t a) {  // each bus starts as value + i * delta
         const s16 delta = s16(w(2));
         int* buf = i < 12 ? regular[i] : remote[i - 12];
         const unsigned n = i < 12 ? kSamples : kRemoteSamples;
-        for (unsigned k = 0; k < n; ++k) buf[k] = value == 0 ? 0 : value + int(k) * delta;
+        if (!value || !delta) std::fill_n(buf, n, value);
+        else
+            for (unsigned k = 0; k < n; ++k) buf[k] = value + int(k) * delta;
     }
 }
 void add_to_lr(Cpu& c, uint32_t a, int l_sign, int r_sign, bool two) {
@@ -616,21 +681,52 @@ void compressor(Cpu& c, u16 threshold, u16 release_frames, uint32_t table) {
     }
 }
 void output(Cpu& c, uint32_t lr, uint32_t surround, u16 volume, bool with_auxc) {
-    u16 ramp[kSamples];
-    volume_ramp(ramp, g_last_main_volume, volume, kSamples);
+    const u16 previous = g_last_main_volume;
     g_last_main_volume = volume;
     write_ints(c, surround, g_bus.main_s, kSamples);
     if (with_auxc) write_ints(c, surround + kSamples * 4, g_bus.auxc_l, kSamples);
     uint8_t* p = dsp::physical(&c, lr, kSamples * 4);
-    for (unsigned i = 0; i < kSamples; ++i) {
-        const s16 l = clamp16((int64_t(g_bus.main_l[i]) * ramp[i]) >> 15);
-        const s16 r = clamp16((int64_t(g_bus.main_r[i]) * ramp[i]) >> 15);
+    const auto write = [&](unsigned i, s16 l, s16 r) {
         g_bus.main_l[i] = l;
         g_bus.main_r[i] = r;
-        p[4 * i] = uint8_t(u16(r) >> 8);  // right, then left
-        p[4 * i + 1] = uint8_t(r);
-        p[4 * i + 2] = uint8_t(u16(l) >> 8);
-        p[4 * i + 3] = uint8_t(l);
+        // The DMA buffer stores the right sample first, both in big-endian order.
+        const uint32_t packed = std::byteswap((uint32_t(u16(r)) << 16) | u16(l));
+        std::memcpy(p + i * 4, &packed, sizeof packed);
+    };
+    if (previous == 0x8000 && volume == 0x8000) {
+#if defined(__x86_64__) || defined(_M_X64)
+        static_assert(kSamples % 8 == 0);
+        for (unsigned i = 0; i < kSamples; i += 8) {
+            const auto saturate = [i](int* bus) {
+                auto* lo = reinterpret_cast<__m128i*>(bus + i);
+                auto* hi = reinterpret_cast<__m128i*>(bus + i + 4);
+                const auto samples = _mm_packs_epi32(_mm_loadu_si128(lo), _mm_loadu_si128(hi));
+                const auto sign = _mm_srai_epi16(samples, 15);
+                _mm_storeu_si128(lo, _mm_unpacklo_epi16(samples, sign));
+                _mm_storeu_si128(hi, _mm_unpackhi_epi16(samples, sign));
+                return _mm_or_si128(_mm_slli_epi16(samples, 8), _mm_srli_epi16(samples, 8));
+            };
+            const auto l = saturate(g_bus.main_l);
+            const auto r = saturate(g_bus.main_r);
+            // Each packed pair contains the right sample before the left.
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(p + i * 4), _mm_unpacklo_epi16(r, l));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(p + i * 4 + 16), _mm_unpackhi_epi16(r, l));
+        }
+#else
+        for (unsigned i = 0; i < kSamples; ++i) {
+            const auto l = static_cast<s16>(std::clamp(g_bus.main_l[i], -0x8000, 0x7FFF));
+            const auto r = static_cast<s16>(std::clamp(g_bus.main_r[i], -0x8000, 0x7FFF));
+            write(i, l, r);
+        }
+#endif
+    } else {
+        u16 ramp[kSamples];
+        volume_ramp(ramp, previous, volume, kSamples);
+        for (unsigned i = 0; i < kSamples; ++i) {
+            const s16 l = clamp16((int64_t(g_bus.main_l[i]) * ramp[i]) >> 15);
+            const s16 r = clamp16((int64_t(g_bus.main_r[i]) * ramp[i]) >> 15);
+            write(i, l, r);
+        }
     }
     dsp::push_mail(0xDCD10004, true);  // DSP_SYNC
 }

@@ -23,6 +23,7 @@
 // left by such a stop are deleted at the next start.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -90,6 +91,7 @@ constexpr const char* kSafeSuffix = ".safe";
 // (take_save_warning) with what to do about it, as few players read the log.
 std::mutex g_warning_lock;
 std::string g_warning;
+std::atomic<bool> g_warning_pending{false};  // written under g_warning_lock
 void save_failed(const fs::path& file, const std::string& why) {
     rt::log("saves: %s couldn't be written (%s)", qilin::utf8_path(file).c_str(), why.c_str());
     const std::lock_guard lock(g_warning_lock);
@@ -98,6 +100,7 @@ void save_failed(const fs::path& file, const std::string& why) {
                 "Free some disk space, or check that the data folder can be written (not read-only,\n"
                 "nor held by a sync or backup program): " + qilin::utf8_path(g_root.parent_path()) + "\n"
                 "The copies kept from before each save are on the settings menu's Game page.";
+    g_warning_pending.store(true, std::memory_order_release);
 }
 // What the last failed write's errno says (a full disk, a folder made read-only).
 std::string errno_text(int error) { return error ? std::strerror(error) : "the system gave no reason"; }
@@ -106,26 +109,28 @@ std::string guest_string(uint32_t a) { return reinterpret_cast<const char*>(rt::
 
 // A guest path, absolute or relative to the current directory, normalised:
 // "." and ".." resolved, at most up to the root. Empty if it's malformed.
-std::string absolute(const std::string& path) {
-    std::vector<std::string> parts;
-    auto push = [&](const std::string& p) {
-        size_t i = 0;
-        while (i <= p.size()) {
-            const size_t j = std::min(p.find('/', i), p.size());
-            const std::string part = p.substr(i, j - i);
+std::string absolute(std::string_view path) {
+    const bool relative = path.empty() || path.front() != '/';
+    std::string out;
+    out.reserve(path.size() + (relative ? g_current.size() + 1 : 0));
+    auto push = [&](std::string_view source) {
+        while (!source.empty()) {
+            const size_t end = source.find('/');
+            const std::string_view part = source.substr(0, end);
             if (part == "..") {
-                if (!parts.empty()) parts.pop_back();
+                if (!out.empty()) out.resize(out.rfind('/'));
             } else if (!part.empty() && part != ".") {
-                parts.push_back(part);
+                out.push_back('/');
+                out.append(part);
             }
-            i = j + 1;
+            if (end == std::string_view::npos) break;
+            source.remove_prefix(end + 1);
         }
     };
-    if (path.empty() || path[0] != '/') push(g_current);
+    if (relative) push(g_current);
     push(path);
-    std::string out;
-    for (const auto& p : parts) out += "/" + p;
-    return out.empty() ? "/" : out;
+    if (out.empty()) out.push_back('/');
+    return out;
 }
 // An absolute guest path with any region's title folder of this game made the supported build's
 // (above): /title/00010000/52535050/... (RSPP) is /title/00010000/52535045/... (RSPE).
@@ -169,7 +174,11 @@ bool odd_path(const std::string& guest) {
         at = end + 1;
         if (part.empty() || part == "." || part == "..") continue;
         if (part.back() == '.' || part.back() == ' ') return true;
-        std::string stem(part.substr(0, part.find('.')));
+        // Device stems have exactly three or four characters.
+        const auto prefix = part.substr(0, 5);
+        const auto raw_stem = prefix.substr(0, prefix.find('.'));
+        if (raw_stem.size() != 3 && raw_stem.size() != 4) continue;
+        std::string stem(raw_stem);
         for (char& ch : stem) ch = ch >= 'a' && ch <= 'z' ? char(ch - 'a' + 'A') : ch;
         if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL") return true;
         if (stem.size() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem[3] >= '1' && stem[3] <= '9') return true;
@@ -193,11 +202,6 @@ fs::path safe_copy(const fs::path& target, size_t fd) {
 // INVALID for a longer one, and Dolphin refuses it too). A host takes longer, so a game could make
 // a file here a console couldn't, and its save would not copy back to one.
 constexpr size_t kNameMax = 12;
-std::string last_name(const std::string& guest) {
-    const std::string a = absolute(guest);
-    return a.substr(a.rfind('/') + 1);
-}
-
 // A save file opened for the game. On Windows shared for deletion and renaming too (CRT fopen shares
 // only reading and writing): as on the console, a file the game holds open, say a save it reads,
 // can then still be replaced by a safe close or a move, or deleted (swap_in). Elsewhere fopen.
@@ -291,16 +295,18 @@ void reply_async(Cpu& c, int32_t result, uint32_t cb, uint32_t block) {
     c.r[3] = static_cast<uint32_t>(kOk);
 }
 
-FILE* file_of(uint32_t info) {
+FILE* file_of(uint32_t info, uint32_t& fd) {
     if (!info) return nullptr;
-    const uint32_t fd = rt::peek32(info);
+    fd = rt::peek32(info);
     return fd < g_files.size() ? g_files[fd] : nullptr;
 }
 
 // ---- the operations, each giving a NAND result
 int32_t do_create(const std::string& path) {
-    if (odd_path(path) || last_name(path).size() > kNameMax) return kInvalid;
-    const fs::path p = host_path(path);
+    if (odd_path(path)) return kInvalid;
+    std::string guest = absolute(path);
+    if (guest.size() - guest.rfind('/') - 1 > kNameMax) return kInvalid;
+    const fs::path p = g_root / one_home(std::move(guest)).substr(1);
     std::error_code ec;
     if (fs::exists(p, ec)) return kExists;
     if (!fs::is_directory(p.parent_path(), ec)) return kNoExists;
@@ -425,9 +431,9 @@ int32_t do_open(const std::string& path, uint32_t info, uint32_t mode, bool safe
     return kOk;
 }
 int32_t do_close(uint32_t info) {
-    FILE* f = file_of(info);
+    uint32_t fd;
+    FILE* f = file_of(info, fd);
     if (!f) return kInvalid;
-    const uint32_t fd = rt::peek32(info);
     const fs::path target = std::move(g_safe_targets[fd]);
     g_safe_targets[fd].clear();
     g_files[fd] = nullptr;
@@ -482,18 +488,19 @@ int32_t do_close(uint32_t info) {
 // SDK's NAND maps its EACCES, -102, to NAND_RESULT_ACCESS): the file isn't touched, no history
 // copy is made, and its close is still OK.
 int32_t do_read(uint32_t info, uint32_t buf, uint32_t len) {
-    FILE* f = file_of(info);
+    uint32_t fd;
+    FILE* f = file_of(info, fd);
     if (!f) return kInvalid;
-    if (!(g_modes[rt::peek32(info)] & 1)) return kAccess;
+    if (!(g_modes[fd] & 1)) return kAccess;
     if (!len) return 0;
     std::clearerr(f);  // (one failed read, a network drive's say, failed every later read on this descriptor)
     const size_t n = rt::read_file_to_guest(f, rt::guest_ptr(buf), len);  // (through a host buffer: see file.hpp)
     return std::ferror(f) ? kAccess : static_cast<int32_t>(n);
 }
 int32_t do_write(uint32_t info, uint32_t buf, uint32_t len) {
-    FILE* f = file_of(info);
+    uint32_t fd;
+    FILE* f = file_of(info, fd);
     if (!f) return kInvalid;
-    const uint32_t fd = rt::peek32(info);
     if (!(g_modes[fd] & 2)) return kAccess;
     if (!len) return 0;
     if (!g_dirty[fd] && g_safe_targets[fd].empty() && !in_tmp(g_paths[fd])) {
@@ -526,7 +533,8 @@ int32_t do_write(uint32_t info, uint32_t buf, uint32_t len) {
     return flushed && n == len ? static_cast<int32_t>(n) : kAccess;
 }
 int32_t do_seek(uint32_t info, int32_t offset, uint32_t whence) {  // 0 start, 1 current, 2 end
-    FILE* f = file_of(info);
+    uint32_t fd;
+    FILE* f = file_of(info, fd);
     if (!f) return kInvalid;
     if (whence > 2) return kInvalid;
     // The console's file system takes no position outside the file: one past its end, which a host
@@ -547,7 +555,8 @@ int32_t do_seek(uint32_t info, int32_t offset, uint32_t whence) {  // 0 start, 1
     return kInvalid;
 }
 int32_t do_length(uint32_t info, uint32_t out) {
-    FILE* f = file_of(info);
+    uint32_t fd;
+    FILE* f = file_of(info, fd);
     if (!f) return kInvalid;
     const int64_t at = rt::tell_file(f);
     if (at < 0 || !rt::seek_file(f, 0, SEEK_END)) return kAccess;
@@ -558,9 +567,10 @@ int32_t do_length(uint32_t info, uint32_t out) {
 }
 int32_t do_move(const std::string& path, const std::string& dir) {
     if (odd_path(path) || odd_path(dir)) return kInvalid;
-    const fs::path from = host_path(path), to = host_path(dir) / from.filename();
+    const fs::path from = host_path(path), destination = host_path(dir);
+    const fs::path to = destination / from.filename();
     std::error_code ec;
-    if (!fs::exists(from, ec) || !fs::is_directory(host_path(dir), ec)) return kNoExists;
+    if (!fs::exists(from, ec) || !fs::is_directory(destination, ec)) return kNoExists;
     // Onto a name that is taken: the console's rename replaces what is there when it's of the same
     // kind, a file over a file, a folder over a folder (IOS's FS; Dolphin's HostFileSystem::Rename,
     // "if there is already something of the same type at the new path, delete it"), and refuses a
@@ -748,7 +758,9 @@ const Hle kReplacements[] = {
 void nand_init() { init_root(); }
 
 std::string take_save_warning() {
+    if (!g_warning_pending.load(std::memory_order_acquire)) return {};
     const std::lock_guard lock(g_warning_lock);
+    g_warning_pending.store(false, std::memory_order_release);
     return std::exchange(g_warning, {});
 }
 

@@ -438,20 +438,28 @@ void Blender::pair_textures(const gx::Frame& prev, const gx::Frame& cur) {
     // If material order changes, equal counts alone aren't enough. The image
     // and palette bindings must still identify the same material.
     const auto same_images = [&](uint32_t j, uint32_t i) {
-        thread_local gx::State a, b;  // (the frame keeps its states as blocks)
-        prev.states.resolve(j, a);
-        cur.states.resolve(i, b);
-        const uint32_t* abp = &a.bp[0][0];
-        const uint32_t* bbp = &b.bp[0][0];
-        for (unsigned bank : {0x80u, 0xA0u})
-            for (unsigned reg : {bank + 8, bank + 20, bank + 24})
-                if (std::memcmp(abp + reg, bbp + reg, 4 * sizeof(uint32_t)) != 0) return false;
+        const auto same_range = [&](size_t offset, auto& a, auto& b) {
+            prev.states.read(j, offset, &a, sizeof a);
+            cur.states.read(i, offset, &b, sizeof b);
+            return std::memcmp(&a, &b, sizeof a) == 0;
+        };
+        for (unsigned bank : {0x80u, 0xA0u}) {
+            uint32_t a_image[4], b_image[4];
+            uint32_t a_palette[8], b_palette[8];
+            const size_t offset = offsetof(gx::State, bp) + bank * sizeof(uint32_t);
+            if (!same_range(offset + 8 * sizeof(uint32_t), a_image, b_image) ||
+                !same_range(offset + 20 * sizeof(uint32_t), a_palette, b_palette)) return false;
+        }
         // Identical images do not identify the same coordinate system when
         // texgen sources, post-transform selection or coordinate scales change.
-        if (a.xf[1][1] != b.xf[1][1] || a.xf[1][2] != b.xf[1][2] || std::memcmp(a.xf + 2, b.xf + 2, 4 * sizeof a.xf[0]) != 0) return false;
-        if (std::memcmp(a.postmtx, b.postmtx, sizeof a.postmtx) != 0) return false;
-        if (std::memcmp(a.texdims, b.texdims, sizeof a.texdims) != 0) return false;
-        return true;
+        uint32_t a_sources[2], b_sources[2];
+        uint32_t a_texgen[4][4], b_texgen[4][4];
+        decltype(gx::State::postmtx) a_post, b_post;
+        decltype(gx::State::texdims) a_dims, b_dims;
+        return same_range(offsetof(gx::State, xf) + 5 * sizeof(uint32_t), a_sources, b_sources) &&
+               same_range(offsetof(gx::State, xf) + 8 * sizeof(uint32_t), a_texgen, b_texgen) &&
+               same_range(offsetof(gx::State, postmtx), a_post, b_post) &&
+               same_range(offsetof(gx::State, texdims), a_dims, b_dims);
     };
     size_t p = 0;
     float to[30][4];
@@ -529,37 +537,42 @@ void Blender::states(const gx::Frame& cur, float phase, gx::State* out) {
         multiply(view, model, blended_.data() + 12 * i);
     }
     for (size_t i = 0; i < n; ++i) {
-        // (Read from the frame's own states: `out` is the GPU's memory, slow to read back.)
-        thread_local gx::State was;  // (the frame keeps its states as blocks)
-        cur.states.resolve(i, was);
-        gx::State& s = out[i];
         const gx::StateInfo& info = cur.state_info[i];
-        if (!scene_projection(was.projection, cur, info.view)) continue;  // flat drawing and separate perspective UI keep their own transforms
+        if (info.view == gx::kNoView) continue;
+        // Read from the frame's own states: `out` is GPU memory, slow to read back.
+        float projection[4][4];
+        cur.states.read(i, offsetof(gx::State, projection), projection, sizeof projection);
+        if (!scene_projection(projection, cur, info.view)) continue;  // flat drawing and separate perspective UI keep their own transforms
+        gx::State& s = out[i];
         for (unsigned slot = 0; slot < gx::kMatrixSlots; ++slot) {
             const uint32_t l = info.load[slot];
             if (l == gx::kNoLoad || prepared_[l].how == 0) continue;
             const float* m = blended_.data() + 12 * size_t(l);
-            const float (*rows)[4] = was.posmtx + 3 * slot;
             // The normal matrix follows: the inverse transpose of what was done to the position matrix.
             float inv[9];
             if (invert3(m, inv)) {
+                float rows[3][4], nr[3][4];
+                const size_t offset = slot * sizeof rows;
+                cur.states.read(i, offsetof(gx::State, posmtx) + offset, rows, sizeof rows);
+                cur.states.read(i, offsetof(gx::State, nrmmtx) + offset, nr, sizeof nr);
                 float e[9];  // the old 3x3 times the new one's inverse
                 for (int a = 0; a < 3; ++a)
                     for (int b = 0; b < 3; ++b) e[3 * a + b] = rows[a][0] * inv[b] + rows[a][1] * inv[3 + b] + rows[a][2] * inv[6 + b];
-                const float (*nr)[4] = was.nrmmtx + 3 * slot;
                 float (*to)[4] = s.nrmmtx + 3 * slot;
                 for (int a = 0; a < 3; ++a)
                     for (int b = 0; b < 3; ++b) to[a][b] = e[a] * nr[0][b] + e[3 + a] * nr[1][b] + e[6 + a] * nr[2][b];
             }
             std::memcpy(s.posmtx + 3 * slot, m, 48);
         }
-        if (info.view == gx::kNoView || !views_[info.view].blend) continue;
+        if (!views_[info.view].blend) continue;
         const ViewPair& vp = views_[info.view];
         // Lights are in view space: they move with the camera.
         const float* move = view_at + 24 * info.view + 12;
+        decltype(gx::State::lights) lights;
+        cur.states.read(i, offsetof(gx::State, lights), lights, sizeof lights);
         for (size_t k = 0; k < 8; ++k) {
             auto& light = s.lights[k];
-            const auto& old = was.lights[k];
+            const auto& old = lights[k];
             const float p[3] = {old.pos[0], old.pos[1], old.pos[2]}, d[3] = {old.dir[0], old.dir[1], old.dir[2]};
             for (int a = 0; a < 3; ++a) {
                 light.pos[a] = move[4 * a] * p[0] + move[4 * a + 1] * p[1] + move[4 * a + 2] * p[2] + move[4 * a + 3];
@@ -568,7 +581,7 @@ void Blender::states(const gx::Frame& cur, float phase, gx::State* out) {
         }
         // The projection (a boost widens the field of view), where it is the view's own.
         if (vp.has_projection) {
-            const float now[6] = {was.projection[0][0], was.projection[0][2], was.projection[1][1], was.projection[1][2], was.projection[2][2], was.projection[2][3]};
+            const float now[6] = {projection[0][0], projection[0][2], projection[1][1], projection[1][2], projection[2][2], projection[2][3]};
             if (std::memcmp(now, vp.projection[1], sizeof now) == 0 && std::memcmp(vp.projection[0], vp.projection[1], sizeof now) != 0) {
                 float p[6];
                 for (int k = 0; k < 6; ++k) p[k] = vp.projection[0][k] + (vp.projection[1][k] - vp.projection[0][k]) * t;

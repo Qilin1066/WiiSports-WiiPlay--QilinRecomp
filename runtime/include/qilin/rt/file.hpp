@@ -65,7 +65,8 @@ inline int64_t tell_file(FILE* file) {
 inline size_t read_file_to_guest(FILE* file, void* out, size_t bytes) {
     constexpr size_t kChunk = size_t(1) << 20;
     thread_local std::unique_ptr<unsigned char[]> buffer;
-    if (!buffer) buffer = std::make_unique<unsigned char[]>(kChunk);
+    // fread initializes the bytes copied out of this buffer.
+    if (!buffer) buffer.reset(new unsigned char[kChunk]);
     size_t done = 0;
     while (done < bytes) {
         const size_t want = (std::min)(kChunk, bytes - done);  // (parenthesised: windows.h's min macro)

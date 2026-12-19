@@ -3,6 +3,11 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 #include "qilin/rt/cpu.hpp"
 
@@ -33,6 +38,26 @@ inline uint32_t cached_remaining(uint32_t address) {
 // guest sees the two bytes and cursor positions its own loop leaves behind.
 inline uint32_t first_difference(const uint8_t* a, const uint8_t* b, uint32_t size) {
     if (*a != *b) return 0;
+#if defined(__x86_64__) || defined(_M_X64)
+    if (size <= 128) {
+        uint32_t offset = 0;
+        for (; size - offset >= 16; offset += 16) {
+            const __m128i av = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + offset));
+            const __m128i bv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + offset));
+            const unsigned difference = static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(av, bv))) ^ 0xffffu;
+            if (difference) return offset + static_cast<uint32_t>(std::countr_zero(difference));
+        }
+        if (size - offset >= 8) {
+            uint64_t aw, bw;
+            std::memcpy(&aw, a + offset, sizeof aw);
+            std::memcpy(&bw, b + offset, sizeof bw);
+            if (aw != bw) return offset + static_cast<uint32_t>(std::countr_zero(aw ^ bw) / 8);
+            offset += 8;
+        }
+        while (offset < size && a[offset] == b[offset]) ++offset;
+        return offset;
+    }
+#endif
     if (std::memcmp(a, b, size) == 0) return size;
     uint32_t lo = 1, hi = size;
     while (hi - lo > 16) {
@@ -41,6 +66,31 @@ inline uint32_t first_difference(const uint8_t* a, const uint8_t* b, uint32_t si
         else hi = mid;
     }
     return static_cast<uint32_t>(std::mismatch(a + lo, a + hi, b + lo).first - a);
+}
+
+// Locate the first differing or terminating byte within the guest range.
+inline uint32_t string_mismatch(const uint8_t* a, const uint8_t* b, uint32_t size) {
+    if (*a == 0 || *a != *b) return 0;
+    uint32_t offset = 0;
+#if defined(__x86_64__) || defined(_M_X64)
+    for (; size - offset >= 16; offset += 16) {
+        const __m128i aw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + offset));
+        const __m128i bw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + offset));
+        const unsigned same = static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(aw, bw)));
+        const unsigned ends = static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(aw, _mm_setzero_si128())));
+        const unsigned stop = (same ^ 0xffffu) | ends;
+        if (stop) return offset + static_cast<uint32_t>(std::countr_zero(stop));
+    }
+#endif
+    constexpr uint64_t low_bits = 0x0101010101010101ull, high_bits = 0x8080808080808080ull;
+    for (; size - offset >= 8; offset += 8) {
+        uint64_t aw, bw;
+        std::memcpy(&aw, a + offset, sizeof aw);
+        std::memcpy(&bw, b + offset, sizeof bw);
+        if (aw != bw || ((aw - low_bits) & ~aw & high_bits)) break;
+    }
+    while (offset < size && a[offset] != 0 && a[offset] == b[offset]) ++offset;
+    return offset;
 }
 
 }  // namespace native_memory_detail
@@ -178,18 +228,7 @@ inline bool try_native_strncmp(Cpu& c) {
 
     const uint8_t* const a = c.mem + lhs;
     const uint8_t* const b = c.mem + rhs;
-    uint32_t offset = 0;
-    // Skip whole words only when they match and contain no terminator.
-    constexpr uint64_t low_bits = 0x0101010101010101ull, high_bits = 0x8080808080808080ull;
-    if (*a != 0 && *a == *b) {
-        for (; size - offset >= 8; offset += 8) {
-            uint64_t aw, bw;
-            std::memcpy(&aw, a + offset, sizeof aw);
-            std::memcpy(&bw, b + offset, sizeof bw);
-            if (aw != bw || ((aw - low_bits) & ~aw & high_bits)) break;
-        }
-        while (offset < size && a[offset] != 0 && a[offset] == b[offset]) ++offset;
-    }
+    const uint32_t offset = native_memory_detail::string_mismatch(a, b, size);
     const uint32_t last = offset == size ? size - 1 : offset;
     c.r[0] = a[last];
     c.r[3] = uint32_t{a[last]} - b[last];

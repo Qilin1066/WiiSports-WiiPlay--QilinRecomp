@@ -224,37 +224,8 @@ struct Target {
         return x ? read(x) : std::vector<uint8_t>{};
     }
     std::vector<uint8_t> read(const host::Image* x) {
-        vkDeviceWaitIdle(gpu.device);
         if (!x) rt::fatal(nullptr, "render_test: no XFB image");
-        const VkImage image = x->image;
-        const uint32_t w = x->width, h = x->height;
-        host::Buffer buf = host::Buffer::host_visible(gpu, VkDeviceSize(w) * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-        VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-        pci.queueFamilyIndex = gpu.family;
-        VkCommandPool pool;
-        vkCreateCommandPool(gpu.device, &pci, nullptr, &pool);
-        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        cai.commandPool = pool;
-        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        cai.commandBufferCount = 1;
-        VkCommandBuffer cmdbuf;
-        vkAllocateCommandBuffers(gpu.device, &cai, &cmdbuf);
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        vkBeginCommandBuffer(cmdbuf, &bi);
-        VkBufferImageCopy r{};
-        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        r.imageExtent = {w, h, 1};
-        vkCmdCopyImageToBuffer(cmdbuf, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf.buffer, 1, &r);
-        vkEndCommandBuffer(cmdbuf);
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &cmdbuf;
-        vkQueueSubmit(gpu.queue, 1, &si, VK_NULL_HANDLE);
-        vkQueueWaitIdle(gpu.queue);
-        std::vector<uint8_t> px(static_cast<const uint8_t*>(buf.mapped), static_cast<const uint8_t*>(buf.mapped) + size_t(w) * h * 4);
-        vkDestroyCommandPool(gpu.device, pool, nullptr);
-        buf.destroy(gpu);
-        return px;
+        return host::read_image(gpu, *x, rp::kXfbLayout);
     }
 };
 

@@ -59,8 +59,10 @@ private:
     Image fsr_images_[2];
     // The next record().
     bool smaa_ = false, fsr_ = false;
-    uint32_t w_ = 0, h_ = 0;
-    float sharpness_ = 0.8f;
+    float smaa_metrics_[4] = {};
+    uint32_t fsr_source_w_ = 0, fsr_source_h_ = 0;
+    float fsr_sharpness_ = 0.0f;
+    uint32_t fsr_push_[2][20] = {};
 };
 
 }  // namespace qilin::host
