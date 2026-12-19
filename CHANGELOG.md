@@ -11,6 +11,13 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-19
+
+- Fix a Vulkan descriptor initialization error that could crash the game the first time MSAA was used.
+- Reduce CPU work in graphics command recording, texture management and rendering.
+- Improve presentation timing and reduce work in the audio path.
+- Use the desktop display mode for borderless fullscreen and remove the Match game refresh option.
+
 ## [0.3.3] - 2026-12-18
 
 - Fix compiler compatibility for the Windows UTF-16 path fallback.
