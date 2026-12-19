@@ -112,12 +112,11 @@ public:
     // multiples and the CRT's raster go by it). Black around it.
     // False when the frame could not be presented or drawn headless.
     bool present(uint32_t width, uint32_t height, const uint8_t* rgba, float aspect, uint32_t lines);
-    // Show an image drawn on this display's GPU (in TRANSFER_SRC_OPTIMAL
-    // layout, with sampled usage and a colour view, its work submitted to the
-    // same queue before this call), the same way. It's left as it was given.
-    // The display keeps the handles for present_again: the image must stay
-    // alive, in that layout, until the next present or present_image.
-    bool present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines);
+    // Present a sampled color image with its rendering already submitted to
+    // the same queue. A shader-readable source stays in place without a layout
+    // transition. Keep the image, pixels and layout unchanged through present_again.
+    bool present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines,
+                       VkImageLayout source_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     // Show the last picture again (for a menu over a paused game). Not
     // counted in frame_times().
     void present_again();

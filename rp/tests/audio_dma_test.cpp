@@ -3,6 +3,7 @@
 // a stall discards the stale buffer and asks for fresh sound at once, and a
 // stream-rate change keeps the sample counter's place.
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <functional>
 #include <utility>
@@ -11,6 +12,7 @@
 #include "audio.hpp"
 #include "hw.hpp"
 #include "os.hpp"
+#include "speaker.hpp"
 
 namespace rt = qilin::rt;
 namespace {
@@ -79,9 +81,34 @@ void mail(rt::Cpu&, uint32_t) {}
 }  // namespace rp
 
 int main() {
+    // Muting only changes the contribution to the output. After a partial
+    // resample step or a drained queue, unmuting must resume at the same point.
+    std::array<uint8_t, 40> block;
+    for (unsigned i = 0; i < block.size(); ++i) block[i] = static_cast<uint8_t>(17 * i + 5);
+    bool same_playback = true;
+    for (unsigned rate : {3000u, 6000u, 32000u, 48000u}) {
+        for (unsigned gap : {1u, 17u, 80u, 160u, 319u, 640u, 1280u}) {
+            rp::Speaker audible;
+            audible.send(block.data(), block.size());
+            auto silent = audible;
+            std::array<int32_t, 1280> discarded{};
+            audible.mix(discarded.data(), gap, rate, true);
+            silent.mix(nullptr, gap, rate, false);
+            audible.send(block.data(), block.size());
+            silent.send(block.data(), block.size());
+            same_playback &= audible.queued() == silent.queued();
+            std::array<int32_t, 256> expected{}, actual{};
+            audible.mix(expected.data(), expected.size(), rate, true);
+            silent.mix(actual.data(), actual.size(), rate, true);
+            same_playback &= expected == actual && audible.queued() == silent.queued();
+        }
+    }
+    check(same_playback, "muted remote playback advances to the same sample as audible playback");
+
     rt::init({{}, {}});
     auto c = rt::new_cpu();
     rp::init_audio();
+    rp::g_speakers_on.store(false);
     rp::set_audio_sink([](const int16_t* lr, size_t frames, unsigned rate, void*) {
         check(rate == 32000 && frames == 160, "DMA delivers a 5 ms stereo buffer at 32 kHz");
         played.insert(played.end(), lr, lr + 2 * frames);

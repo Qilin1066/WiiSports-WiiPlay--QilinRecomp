@@ -7,18 +7,18 @@ namespace qilin::host {
 struct GamepadSensors {
     SDL_SensorType accel = SDL_SENSOR_ACCEL;
     SDL_SensorType gyro = SDL_SENSOR_GYRO;
+    bool confirmed_pair = false;
 };
 
 inline GamepadSensors gamepad_sensors(SDL_Gamepad* pad, bool native_wii) {
-    const auto has_pair = [pad](GamepadSensors sensors) {
-        return SDL_GamepadHasSensor(pad, sensors.accel) && SDL_GamepadHasSensor(pad, sensors.gyro);
-    };
     // A Wii Remote reserves the left accelerometer for its Nunchuk.
-    if (native_wii || has_pair({})) return {};
-    constexpr GamepadSensors sides[] = {{SDL_SENSOR_ACCEL_R, SDL_SENSOR_GYRO_R},
-                                        {SDL_SENSOR_ACCEL_L, SDL_SENSOR_GYRO_L}};
-    for (GamepadSensors side : sides) {
-        if (has_pair(side)) return side;
+    if (native_wii) return {};
+    constexpr GamepadSensors choices[] = {{SDL_SENSOR_ACCEL, SDL_SENSOR_GYRO, true},
+                                           {SDL_SENSOR_ACCEL_R, SDL_SENSOR_GYRO_R, true},
+                                           {SDL_SENSOR_ACCEL_L, SDL_SENSOR_GYRO_L, true}};
+    for (GamepadSensors sensors : choices) {
+        if (SDL_GamepadHasSensor(pad, sensors.accel) && SDL_GamepadHasSensor(pad, sensors.gyro))
+            return sensors;
     }
     return {};
 }

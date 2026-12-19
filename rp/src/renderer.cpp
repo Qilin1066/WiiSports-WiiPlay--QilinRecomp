@@ -31,10 +31,13 @@
 #include "priority.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -44,8 +47,15 @@
 #include <mutex>
 #include <set>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
+#include <version>
+
+#if defined(__cpp_lib_memory_resource)
+#include <memory_resource>
+#endif
 
 #include "qilin/host/paths.hpp"
 #include "qilin/path.hpp"
@@ -150,10 +160,17 @@ unsigned slot_count() {
     return n;
 }
 
+struct CopyDescriptor {
+    VkDescriptorImageInfo image;
+    VkDescriptorSet set;
+};
+
 struct Slot {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
+    VkCommandBufferSubmitInfo command_submit{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+    VkSubmitInfo2 submission{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
     Buffer vertices, indices, states, staging;
     Buffer motion_states;  // FSR 3's motion: the frame's states with the frame before's matrices (draw_motion)
     VkDescriptorPool descriptors = VK_NULL_HANDLE;
@@ -161,6 +178,12 @@ struct Slot {
     // first needed, kept for the frames after); `more_used`: those this frame has drawn from.
     std::vector<VkDescriptorPool> more_descriptors;
     size_t more_used = 0;
+    // Reuse the allocation request for this slot until the next pool reset.
+    VkDescriptorSetLayout allocation_layout = VK_NULL_HANDLE;
+    VkDescriptorSetAllocateInfo allocation{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    std::vector<CopyDescriptor> copy_descriptors;  // only a few EFB, depth and effect views per slot
+    std::vector<VkImageMemoryBarrier2> upload_barriers;  // reusable host scratch for this slot's uploads
+    std::vector<VkBufferImageCopy> upload_regions;  // initialized mip templates reused by this slot
     std::vector<Spare> garbage;  // images this frame stopped using: spare once its fence has passed
     uint32_t staging_quiet = 0;  // frames in a row whose uploads needed under a quarter of a large staging
 };
@@ -180,18 +203,56 @@ struct TextureSetKey {
 };
 struct TextureSetHash {
     size_t operator()(const TextureSetKey& k) const {
-        uint64_t h = 1469598103934665603ull;  // FNV-1a over the words
-        for (uint64_t w : k.v) h = (h ^ w) * 1099511628211ull;
+        constexpr uint64_t seed = 1469598103934665603ull, prime = 1099511628211ull;
+        // Hash the fixed-size key in independent FNV-1a chains.
+        uint64_t a = seed, b = seed, c = seed, d = seed;
+        for (size_t i = 0; i < k.v.size(); i += 4) {
+            a = (a ^ k.v[i]) * prime;
+            b = (b ^ k.v[i + 1]) * prime;
+            c = (c ^ k.v[i + 2]) * prime;
+            d = (d ^ k.v[i + 3]) * prime;
+        }
+        const uint64_t h = a ^ std::rotl(b, 13) ^ std::rotl(c, 29) ^ std::rotl(d, 47);
         return size_t(h ^ (h >> 32));
     }
 };
+// Topology, vertex layout and depth output don't change the dynamic color state.
+bool same_blend_state(const gx::PipelineKey& a, const gx::PipelineKey& b) {
+    constexpr size_t begin = offsetof(gx::PipelineKey, blend);
+    constexpr size_t count = offsetof(gx::PipelineKey, depth_out) - begin;
+    return std::memcmp(reinterpret_cast<const char*>(&a) + begin, reinterpret_cast<const char*>(&b) + begin, count) == 0;
+}
+
+// Keep the bytewise key ordering, comparing two words rather than calling memcmp.
+int compare_pipeline_keys(const gx::PipelineKey& lhs, const gx::PipelineKey& rhs) {
+    static_assert(sizeof(gx::PipelineKey) == 12 && std::has_unique_object_representations_v<gx::PipelineKey>);
+    uint64_t front_a, front_b;
+    std::memcpy(&front_a, &lhs, sizeof front_a);
+    std::memcpy(&front_b, &rhs, sizeof front_b);
+    if constexpr (std::endian::native == std::endian::little) {
+        front_a = std::byteswap(front_a);
+        front_b = std::byteswap(front_b);
+    } else if constexpr (std::endian::native != std::endian::big) {
+        return std::memcmp(&lhs, &rhs, sizeof lhs);
+    }
+    if (front_a != front_b) return front_a < front_b ? -1 : 1;
+    uint32_t back_a, back_b;
+    std::memcpy(&back_a, reinterpret_cast<const uint8_t*>(&lhs) + 8, sizeof back_a);
+    std::memcpy(&back_b, reinterpret_cast<const uint8_t*>(&rhs) + 8, sizeof back_b);
+    if constexpr (std::endian::native == std::endian::little) {
+        back_a = std::byteswap(back_a);
+        back_b = std::byteswap(back_b);
+    }
+    return back_a < back_b ? -1 : back_a > back_b ? 1 : 0;
+}
+
 // A pipeline's key: the game's (pipelines.keys keeps these) and the samples a pixel it draws with
 // (Renderer::set_msaa; the device's choice, not the game's, so not in the file).
 struct PipelineKey {
     gx::PipelineKey k;
     uint32_t samples = 1;
     bool operator<(const PipelineKey& o) const {
-        const int c = std::memcmp(&k, &o.k, sizeof k);
+        const int c = compare_pipeline_keys(k, o.k);
         return c != 0 ? c < 0 : samples < o.samples;
     }
 };
@@ -233,6 +294,23 @@ VkShaderModule module(VkDevice dev, const uint32_t* code, size_t bytes) {
     return m;
 }
 
+// Reserve for ordinary caches so the read doesn't repeatedly copy data as it grows.
+template<class Byte>
+std::vector<Byte> read_pipeline_file(const std::filesystem::path& path) {
+    std::vector<Byte> data;
+    if (FILE* stream = rt::open_file(path, "rb")) {
+        std::error_code error;
+        const auto size = std::filesystem::file_size(path, error);
+        constexpr uintmax_t max_reserve = 64u * 1024u * 1024u;
+        if (!error && size <= max_reserve) data.reserve(static_cast<size_t>(size));
+        Byte buffer[65536];
+        for (size_t n; (n = std::fread(buffer, 1, sizeof buffer, stream)) > 0;)
+            data.insert(data.end(), buffer, buffer + n);
+        std::fclose(stream);
+    }
+    return data;
+}
+
 // What interrupted cache writes left beside the cache (host/src/cache_file.cpp's temporary,
 // ".qilin.tmp.cache.<pid>.<n>", and "pipelines.bin.tmp.<pid>.<n>" of earlier builds): a whole copy
 // of the pipelines each, tens of MB, that nothing removed (a data folder was found holding twenty,
@@ -244,9 +322,12 @@ void remove_stale_cache_temporaries(const std::filesystem::path& folder) {
     const auto now = fs::file_time_type::clock::now();
     unsigned removed = 0;
     uintmax_t bytes = 0;
+    const fs::path temporary_prefix(".qilin.tmp.cache.");
+    const fs::path legacy_prefix("pipelines.bin.tmp.");
     for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
-        const std::string name = qilin::utf8_path(it->path().filename());
-        if (!name.starts_with(".qilin.tmp.cache.") && !name.starts_with("pipelines.bin.tmp.")) continue;
+        const auto filename = it->path().filename();
+        const auto& name = filename.native();
+        if (!name.starts_with(temporary_prefix.native()) && !name.starts_with(legacy_prefix.native())) continue;
         std::error_code e;
         if (!it->is_regular_file(e) || e) continue;
         const auto written = it->last_write_time(e);
@@ -286,6 +367,7 @@ struct Renderer::Impl {
     Image efb_ms, efb_depth_ms, efb_ms_between, efb_depth_ms_between;
     unsigned efb_resolve = 0;
     std::vector<uint8_t> resolve_need;  // render(): what each pass resolves (its own comment there)
+    std::vector<uint8_t> held_resolve_need;  // recorded once for repeated interpolated pictures
     static constexpr VkImageUsageFlags kSampledColor =
         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     static constexpr VkImageUsageFlags kSampledDepth =
@@ -432,28 +514,37 @@ struct Renderer::Impl {
         uint32_t shape;
         uint32_t samples;  // (PipelineKey's)
         bool operator<(const SpecKey& o) const {
-            const int c = std::memcmp(&k, &o.k, sizeof k);
+            const int c = compare_pipeline_keys(k, o.k);
             return c != 0 ? c < 0 : shape != o.shape ? shape < o.shape : samples < o.samples;
         }
     };
     std::map<SpecKey, VkPipeline> specialized;  // ready (main thread)
-    std::set<SpecKey> requested;                 // asked of the worker (main thread)
+    struct RequestState {
+        bool promoted = false;  // main thread
+        bool started = false;   // under spec_lock
+    };
+    // Only the main thread changes the map. Queued nodes stay in place until the workers stop.
+    std::map<SpecKey, RequestState> requested;
+    using Request = decltype(requested)::value_type;
     std::mutex spec_lock;
     std::condition_variable spec_wake;
     struct Job {
         bool uber;  // the ubershader's pipeline for key.k, or key specialised
         SpecKey key;
+        Request* request = nullptr;  // specialised job's stable requested node
     };
     std::deque<Job> spec_queue;                                     // to compile
     // Shapes a draw is waiting for (drawn by the ubershader meanwhile): the
     // workers take these before the rest of the queue, so what's on screen now
     // (a new effect, the first time) is specialised first, not after the
     // remembered ones queued at start. A job taken from either is done once.
-    std::deque<SpecKey> spec_urgent;
-    std::set<SpecKey> spec_started;                                 // taken by a worker (under spec_lock)
-    std::set<SpecKey> promoted;                                     // already sent to spec_urgent (main thread)
+    std::deque<Request*> spec_urgent;
     std::vector<std::pair<SpecKey, VkPipeline>> spec_done;          // compiled, not yet taken
     std::vector<std::pair<PipelineKey, VkPipeline>> uber_done;      // the same, the ubershader's
+    // Alternate buffers with the worker queues so map updates stay outside spec_lock.
+    std::vector<std::pair<SpecKey, VkPipeline>> spec_taken;
+    std::vector<std::pair<PipelineKey, VkPipeline>> uber_taken;
+    std::atomic<bool> pipelines_ready{false};                 // both result queues are protected by spec_lock
     std::set<PipelineKey> uber_requested;                           // queued or built (main thread)
     bool spec_quit = false;
     std::vector<std::thread> spec_workers;
@@ -477,16 +568,25 @@ struct Renderer::Impl {
     size_t cache_saved_at = 0;  // pipelines (both kinds) when the cache was last written
     uint64_t draws_specialized = 0, draws_total = 0;
     VkDeviceSize small_at = 0, zeros_at = 0;  // this frame's compact vertices and zeros, in the vertex buffer
-    double spec_ms = 0;      // time the worker spent compiling (under spec_lock)
+    double spec_pending_ms = 0;  // compilation time of spec_done (under spec_lock)
+    double spec_ms = 0;          // compilation time of collected pipelines (main thread)
     uint64_t spec_count = 0;
     std::map<unsigned, VkPipeline> clear_pipelines;  // colour mask | depth write << 4 | samples << 8
-    std::map<uint32_t, VkPipeline> copy_pipelines;   // by samples (more than one: drawing into efb_ms)
+    std::array<VkPipeline, VK_SAMPLE_COUNT_8_BIT + 1> copy_pipelines{};  // by samples (1, 2, 4 or 8)
     std::map<SamplerKey, VkSampler> samplers;
+    struct RecentSampler {
+        gx::Sampler key{};
+        VkSampler value = VK_NULL_HANDLE;
+    };
+    std::array<RecentSampler, 32> recent_samplers{};
     VkSampler unused_sampler = VK_NULL_HANDLE;  // for texture slots a draw doesn't use (one of samplers)
     VkSampler efb_sampler = VK_NULL_HANDLE, efb_depth_sampler = VK_NULL_HANDLE;  // linear for colour, nearest for depth
 
     std::unordered_map<int32_t, Spare> textures;  // by id, with the usage they were made for
     std::vector<Spare> spares;
+    uint64_t spare_age_checked = 0;
+    uint64_t spare_age_wait = kSpareFrames + 1;
+    VkImage overdue_shown_spare = VK_NULL_HANDLE;
     std::map<uint32_t, Image> xfbs;  // by guest address
     // The picture the display shows (Renderer::set_shown): never handed out again or destroyed
     // as a spare, since the display draws it again under the menu.
@@ -540,9 +640,14 @@ struct Renderer::Impl {
 
     // An image of this size and use: a spare one if there is one.
     Image obtain(uint32_t w, uint32_t h, uint32_t levels, VkImageUsageFlags usage) {
+        // Compare the adjacent dimensions together without an alignment requirement.
+        static_assert(offsetof(Image, height) == offsetof(Image, width) + sizeof(uint32_t));
+        const uint64_t wanted_size = std::bit_cast<uint64_t>(std::array{w, h});
         for (size_t i = 0; i < spares.size(); ++i) {
             const Image& im = spares[i].image;
-            if (spares[i].usage == usage && im.width == w && im.height == h && im.levels == levels && im.image != shown) {
+            uint64_t size;
+            std::memcpy(&size, reinterpret_cast<const char*>(&im) + offsetof(Image, width), sizeof size);
+            if (spares[i].usage == usage && size == wanted_size && im.levels == levels && im.image != shown) {
                 Image found = im;
                 spares[i] = spares.back();
                 spares.pop_back();
@@ -563,17 +668,36 @@ struct Renderer::Impl {
             spares.push_back(g);
         }
         s.garbage.clear();
-        std::erase_if(spares, [this](Spare& sp) {
-            if (frames - sp.since <= kSpareFrames || sp.image.image == shown) return false;
-            sp.image.destroy(gpu);
-            return true;
-        });
-        while (spares.size() > cap) {  // the oldest first
-            const auto age = [this](const Spare& sp) { return sp.image.image == shown ? UINT64_MAX : sp.since; };  // (the shown one stays)
-            auto oldest = std::min_element(spares.begin(), spares.end(), [&](const Spare& a, const Spare& b) { return age(a) < age(b); });
-            oldest->image.destroy(gpu);
-            *oldest = spares.back();
-            spares.pop_back();
+        // New spares cannot expire sooner than the ones already waiting.
+        if (frames - spare_age_checked >= spare_age_wait ||
+            (overdue_shown_spare && overdue_shown_spare != shown)) {
+            spare_age_checked = frames;
+            spare_age_wait = kSpareFrames + 1;
+            overdue_shown_spare = VK_NULL_HANDLE;
+            std::erase_if(spares, [this](Spare& sp) {
+                const uint64_t age = frames - sp.since;
+                if (age <= kSpareFrames) {
+                    spare_age_wait = std::min(spare_age_wait, kSpareFrames + 1 - age);
+                    return false;
+                }
+                if (sp.image.image == shown) {
+                    // The displayed image can change without advancing the frame counter.
+                    overdue_shown_spare = shown;
+                    return false;
+                }
+                sp.image.destroy(gpu);
+                return true;
+            });
+        }
+        if (spares.size() > cap) {
+            // A scene change can retire many images at once. Partition once
+            // to keep the newest spares, including the picture still shown.
+            const auto keep_age = [this](const Spare& sp) { return sp.image.image == shown ? UINT64_MAX : sp.since; };
+            const auto first_old = spares.begin() + cap;
+            std::nth_element(spares.begin(), first_old, spares.end(),
+                             [&](const Spare& a, const Spare& b) { return keep_age(a) > keep_age(b); });
+            for (auto it = first_old; it != spares.end(); ++it) it->image.destroy(gpu);
+            spares.resize(cap);
         }
     }
 
@@ -586,6 +710,7 @@ struct Renderer::Impl {
         vkDeviceWaitIdle(gpu.device);  // the samplers may be in use
         for (auto& [k, v] : samplers) vkDestroySampler(gpu.device, v, nullptr);
         samplers.clear();
+        recent_samplers = {};
         anisotropy = a;
     }
     void set_lod_bias(float bias) {
@@ -595,6 +720,7 @@ struct Renderer::Impl {
         vkDeviceWaitIdle(gpu.device);  // the samplers may be in use
         for (auto& [k, v] : samplers) vkDestroySampler(gpu.device, v, nullptr);
         samplers.clear();
+        recent_samplers = {};
         lod_bias = b;
     }
 
@@ -657,10 +783,18 @@ struct Renderer::Impl {
             cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
             cai.commandBufferCount = 1;
             check(vkAllocateCommandBuffers(gpu.device, &cai, &s.cmd), "vkAllocateCommandBuffers");
+            // Every submission for this slot uses its original command buffer, including one-time work.
+            s.command_submit.commandBuffer = s.cmd;
+            s.submission.commandBufferInfoCount = 1;
+            s.submission.pCommandBufferInfos = &s.command_submit;
             VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
             fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
             check(vkCreateFence(gpu.device, &fi, nullptr, &s.fence), "vkCreateFence");
             s.descriptors = descriptor_pool();
+            // An MSAA change can allocate for a one-time copy before the first frame resets this slot.
+            s.allocation.descriptorPool = s.descriptors;
+            s.allocation.descriptorSetCount = 1;
+            s.allocation.pSetLayouts = &s.allocation_layout;
         }
         gx_vert = module(gpu.device, kGxVert, sizeof kGxVert);
         gx_frag = module(gpu.device, kGxFrag, sizeof kGxFrag);
@@ -752,13 +886,8 @@ struct Renderer::Impl {
         submit(s);
     }
 
-    void submit(Slot& s) {
-        VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
-        cbi.commandBuffer = s.cmd;
-        VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-        si.commandBufferInfoCount = 1;
-        si.pCommandBufferInfos = &cbi;
-        check(vkQueueSubmit2(gpu.queue, 1, &si, s.fence), "vkQueueSubmit2");
+    void submit(const Slot& s) {
+        check(vkQueueSubmit2(gpu.queue, 1, &s.submission, s.fence), "vkQueueSubmit2");
     }
 
     VkPipeline make_pipeline(VkShaderModule vs, VkShaderModule fs, VkPipelineLayout layout, bool vertices, VkPrimitiveTopology topology,
@@ -1006,7 +1135,10 @@ struct Renderer::Impl {
                 gx::ShapeWords w;
                 std::memcpy(w.data(), p + one, sizeof w);
                 const SpecKey key{k, gx::intern_shape(w), samples};
-                if (!k.depth_out && requested.insert(key).second) spec.push_back({false, key});
+                if (!k.depth_out) {
+                    const auto [it, inserted] = requested.try_emplace(key);
+                    if (inserted) spec.push_back({false, key, &*it});
+                }
                 p += one + sizeof w, n -= one + sizeof w;
             } else {
                 return;  // damaged: keep what was read
@@ -1029,12 +1161,7 @@ struct Renderer::Impl {
         std::deque<Job> uber, spec;
         if (keys_header_ok(kPipelineSeed, sizeof kPipelineSeed))
             queue_remembered(kPipelineSeed + kKeysHeader, sizeof kPipelineSeed - kKeysHeader, uber, spec);
-        std::vector<uint8_t> file;
-        if (FILE* f = rt::open_file(keys_path, "rb")) {
-            uint8_t buf[65536];
-            for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) file.insert(file.end(), buf, buf + n);
-            std::fclose(f);
-        }
+        const auto file = read_pipeline_file<uint8_t>(keys_path);
         if (keys_header_ok(file.data(), file.size())) {
             queue_remembered(file.data() + kKeysHeader, file.size() - kKeysHeader, uber, spec);
         } else {  // none yet, or from another build: start it again
@@ -1082,32 +1209,40 @@ struct Renderer::Impl {
 
     // The pipeline for a draw: specialised if ready, else the ubershader's
     // while a worker compiles it.
-    // The last draw's answer, reused while nothing new was made: most draws
-    // share their neighbour's pipeline, and the maps compare whole keys.
-    struct LastPipeline {
+    // Keep the last draw's answer and a small cache for materials that
+    // alternate. Compiled pipelines or an MSAA change invalidate cached lookups.
+    struct CachedPipeline {
         gx::PipelineKey raw{};
         uint32_t shape = ~0u;
         uint64_t version = ~0ull;
         VkPipeline p = VK_NULL_HANDLE;
         bool specialized = false;
-    } last_pipeline;
+        bool specialize_on = true;
+    };
+    std::array<CachedPipeline, 32> recent_pipelines;
+    CachedPipeline* last_pipeline = &recent_pipelines[0];
     uint64_t pipelines_version = 0;  // bumped whenever a pipeline is added to either map
 
     VkPipeline gx_pipeline(const gx::PipelineKey& raw, uint32_t shape) {
-        LastPipeline& lp = last_pipeline;
-        if (lp.version == pipelines_version && lp.shape == shape && std::memcmp(&lp.raw, &raw, sizeof raw) == 0 &&
-            specialize_on == lp_specialize_on) {
-            ++draws_total;
-            if (lp.specialized) ++draws_specialized;
-            return lp.p;
+        const auto matches = [&](const CachedPipeline& entry) {
+            return entry.version == pipelines_version && entry.shape == shape &&
+                   entry.specialize_on == specialize_on && std::memcmp(&entry.raw, &raw, sizeof raw) == 0;
+        };
+        if (!matches(*last_pipeline)) {
+            auto& entry = recent_pipelines[shape % recent_pipelines.size()];
+            if (&entry == last_pipeline || !matches(entry)) {
+                const uint64_t specialized_before = draws_specialized;
+                VkPipeline p = gx_pipeline_lookup(raw, shape);
+                entry = {raw, shape, pipelines_version, p, draws_specialized != specialized_before, specialize_on};
+                last_pipeline = &entry;
+                return p;
+            }
+            last_pipeline = &entry;
         }
-        const uint64_t specialized_before = draws_specialized;
-        VkPipeline p = gx_pipeline_lookup(raw, shape);
-        lp = {raw, shape, pipelines_version, p, draws_specialized != specialized_before};
-        lp_specialize_on = specialize_on;
-        return p;
+        ++draws_total;
+        if (last_pipeline->specialized) ++draws_specialized;
+        return last_pipeline->p;
     }
-    bool lp_specialize_on = true;
 
     VkPipeline gx_pipeline_lookup(const gx::PipelineKey& raw, uint32_t shape) {
         ++draws_total;
@@ -1121,19 +1256,16 @@ struct Renderer::Impl {
             if (specialize == Specialize::kSync) {
                 const gx::ShapeWords w = gx::shape_words(shape);
                 ++draws_specialized;
-                if (requested.insert(key).second) remember(false, raw, shape);
+                if (requested.try_emplace(key).second) remember(false, raw, shape);
                 ++pipelines_version;
                 return specialized[key] = build_gx(k, &w, samples);
             }
-            if (requested.insert(key).second) {
-                remember(false, raw, shape);
+            const auto [request, inserted] = requested.try_emplace(key);
+            if (inserted) remember(false, raw, shape);
+            if (!request->second.promoted) {  // new or remembered, and on screen now
+                request->second.promoted = true;
                 std::lock_guard lock(spec_lock);
-                spec_urgent.push_back(key);  // new and on screen now: ahead of the queue
-                promoted.insert(key);
-                spec_wake.notify_one();
-            } else if (promoted.insert(key).second) {  // queued (remembered), not ready yet: needed now
-                std::lock_guard lock(spec_lock);
-                spec_urgent.push_back(key);
+                spec_urgent.push_back(&*request);
                 spec_wake.notify_one();
             }
         }
@@ -1166,13 +1298,15 @@ struct Renderer::Impl {
                     spec_wake.wait(lock, [&] { return spec_quit || !spec_queue.empty() || !spec_urgent.empty(); });
                     if (spec_quit) return;
                     if (!spec_urgent.empty()) {
-                        job = {false, spec_urgent.front()};
+                        Request* request = spec_urgent.front();
+                        job = {false, request->first, request};
                         spec_urgent.pop_front();
                     } else {
                         job = spec_queue.front();
                         spec_queue.pop_front();
                     }
-                    found = job.uber || spec_started.insert(job.key).second;  // the other copy of a promoted one: skip
+                    // An urgent promotion and its original queue entry share this flag.
+                    found = job.uber || !std::exchange(job.request->second.started, true);
                 }
             }
             const auto t0 = std::chrono::steady_clock::now();
@@ -1189,24 +1323,34 @@ struct Renderer::Impl {
                 uber_done.push_back({{job.key.k, job.key.samples}, p});
             } else {
                 spec_done.push_back({job.key, p});
-                spec_ms += ms;
-                ++spec_count;
+                spec_pending_ms += ms;
             }
+            pipelines_ready.store(true, std::memory_order_release);
         }
     }
 
     // Main thread: take what the workers finished.
     void take_done() {
-        std::lock_guard lock(spec_lock);
-        if (!spec_done.empty() || !uber_done.empty()) ++pipelines_version;
-        for (auto& [k, p] : spec_done) specialized[k] = p;
-        spec_done.clear();
-        for (auto& [k, p] : uber_done) {
+        if (!pipelines_ready.load(std::memory_order_acquire)) return;
+        double completed_ms;
+        {
+            std::lock_guard lock(spec_lock);
+            spec_taken.swap(spec_done);
+            uber_taken.swap(uber_done);
+            completed_ms = std::exchange(spec_pending_ms, 0.0);
+            pipelines_ready.store(false, std::memory_order_relaxed);
+        }
+        if (!spec_taken.empty() || !uber_taken.empty()) ++pipelines_version;
+        spec_ms += completed_ms;
+        spec_count += spec_taken.size();
+        for (auto& [k, p] : spec_taken) specialized[k] = p;
+        spec_taken.clear();
+        for (auto& [k, p] : uber_taken) {
             VkPipeline& mine = pipelines[k];
             if (mine) vkDestroyPipeline(gpu.device, p, nullptr);  // the drawing thread got there first
             else mine = p;
         }
-        uber_done.clear();
+        uber_taken.clear();
     }
 
     // Main thread, each frame: take what the workers finished; now and then
@@ -1215,15 +1359,18 @@ struct Renderer::Impl {
     void collect_specialized() {
         take_done();
         const size_t have = specialized.size() + pipelines.size();
-        const auto now = std::chrono::steady_clock::now();
-        if (!cache_path.empty() && !saves_off.load(std::memory_order_relaxed) && (have > cache_saved_at || !keys_new.empty() || save_retry.load(std::memory_order_relaxed)) && now - last_save > std::chrono::seconds(20)) {
-            last_save = now;
-            cache_saved_at = have;
-            std::lock_guard lock(spec_lock);
-            keys_to_write.insert(keys_to_write.end(), keys_new.begin(), keys_new.end());
-            keys_new.clear();
-            save_wanted = true;
-            save_wake.notify_all();
+        if (!cache_path.empty() && !saves_off.load(std::memory_order_relaxed) &&
+            (have > cache_saved_at || !keys_new.empty() || save_retry.load(std::memory_order_relaxed))) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_save > std::chrono::seconds(20)) {
+                last_save = now;
+                cache_saved_at = have;
+                std::lock_guard lock(spec_lock);
+                keys_to_write.insert(keys_to_write.end(), keys_new.begin(), keys_new.end());
+                keys_new.clear();
+                save_wanted = true;
+                save_wake.notify_all();
+            }
         }
         if (frames % 600 == 0 && draws_total)
             rt::log("pipelines: %llu specialised (%.0f ms each to compile), %llu compiling; %.0f%% of draws specialised (last 600 frames); "
@@ -1289,11 +1436,7 @@ struct Renderer::Impl {
         if (specialize != Specialize::kOff) {
             cache_path = host::user_folder() / "pipelines.bin";
             remove_stale_cache_temporaries(host::user_folder());
-            if (FILE* f = rt::open_file(cache_path, "rb")) {
-                char buf[65536];
-                for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) data.insert(data.end(), buf, buf + n);
-                std::fclose(f);
-            }
+            data = read_pipeline_file<char>(cache_path);
         }
         if (!data.empty() && !gpu.pipeline_cache_fits(data.data(), data.size())) {
             rt::log("render: the saved pipelines are another GPU's or driver's, or damaged: starting without them");
@@ -1346,8 +1489,19 @@ struct Renderer::Impl {
     }
 
     VkSampler sampler(const gx::Sampler& s) {
+        // The same few samplers tend to recur across different textures.
+        static_assert(sizeof(gx::Sampler) == 9 && offsetof(gx::Sampler, max_aniso) == 8);
+        uint64_t word;
+        std::memcpy(&word, &s, sizeof word);
+        const size_t bucket = ((word ^ (uint64_t(s.max_aniso) << 48)) * 0x9e3779b97f4a7c15ULL) >> 59;
+        auto& recent = recent_samplers[bucket];
+        if (recent.value && recent.key == s) return recent.value;
+
         auto& v = samplers[{s}];
-        if (v) return v;
+        if (v) {
+            recent = {s, v};
+            return v;
+        }
         static constexpr VkSamplerAddressMode kWrap[3] = {VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_REPEAT,
                                                           VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT};
         VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -1377,6 +1531,7 @@ struct Renderer::Impl {
             if (s.mip) sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
         }
         check(vkCreateSampler(gpu.device, &sci, nullptr, &v), "vkCreateSampler");
+        recent = {s, v};
         return v;
     }
 
@@ -1418,15 +1573,19 @@ struct Renderer::Impl {
     }
 
     static void barrier(VkCommandBuffer cmd) {  // everything before, before everything after
-        VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-        mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
-        mb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-        VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-        d.memoryBarrierCount = 1;
-        d.pMemoryBarriers = &mb;
-        vkCmdPipelineBarrier2(cmd, &d);
+        static constexpr VkMemoryBarrier2 memory{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+        };
+        static constexpr VkDependencyInfo dependency{
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &memory,
+        };
+        vkCmdPipelineBarrier2(cmd, &dependency);
     }
 
     void upload(VkCommandBuffer cmd, Slot& s, std::vector<gx::Texture>& list) {
@@ -1447,28 +1606,63 @@ struct Renderer::Impl {
         }
         if (!total) return;
         ensure(s.staging, total, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-        VkDeviceSize at = 0;
-        for (auto& t : list) {
-            std::memcpy(static_cast<uint8_t*>(s.staging.mapped) + at, t.rgba.data(), t.rgba.size());
+
+        auto& barriers = s.upload_barriers;
+        barriers.clear();
+        barriers.reserve(list.size());
+        for (const auto& t : list) {
             Image im = obtain(t.width, t.height, t.levels, kUploaded);
-            host::transition(cmd, im.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-            std::vector<VkBufferImageCopy> regions;
+            VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+            b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+            b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+            b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = im.image;
+            b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, 1};
+            barriers.push_back(b);
+            auto [entry, inserted] = textures.try_emplace(t.id);
+            if (!inserted) s.garbage.push_back(entry->second);
+            entry->second = {im, kUploaded, 0, t.lod_shift};
+        }
+
+        // The uploads target distinct images and read disjoint staging ranges.
+        // Transition them as a batch so only these two points order the copies.
+        VkDependencyInfo batch{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        batch.imageMemoryBarrierCount = static_cast<uint32_t>(barriers.size());
+        batch.pImageMemoryBarriers = barriers.data();
+        vkCmdPipelineBarrier2(cmd, &batch);
+        VkDeviceSize at = 0;
+        auto& regions = s.upload_regions;
+        for (size_t i = 0; i < list.size(); ++i) {
+            const auto& t = list[i];
+            std::memcpy(static_cast<uint8_t*>(s.staging.mapped) + at, t.rgba.data(), t.rgba.size());
+            if (const size_t previous = regions.size(); previous < t.levels) {
+                regions.resize(t.levels);
+                for (size_t l = previous; l < regions.size(); ++l) {
+                    regions[l].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, static_cast<uint32_t>(l), 0, 1};
+                    regions[l].imageExtent.depth = 1;
+                }
+            }
             VkDeviceSize off = at;
             for (uint32_t l = 0, w = t.width, h = t.height; l < t.levels; ++l, w = std::max(1u, w / 2), h = std::max(1u, h / 2)) {
-                VkBufferImageCopy r{};
+                auto& r = regions[l];
                 r.bufferOffset = off;
-                r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1};
-                r.imageExtent = {w, h, 1};
-                regions.push_back(r);
+                r.imageExtent.width = w;
+                r.imageExtent.height = h;
                 off += VkDeviceSize(w) * h * 4;
             }
-            vkCmdCopyBufferToImage(cmd, s.staging.buffer, im.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(regions.size()), regions.data());
-            host::transition(cmd, im.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            VkImageMemoryBarrier2& b = barriers[i];
+            vkCmdCopyBufferToImage(cmd, s.staging.buffer, b.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                   t.levels, regions.data());
+            b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             at += t.rgba.size();
-            auto old = textures.find(t.id);
-            if (old != textures.end()) s.garbage.push_back(old->second);
-            textures[t.id] = {im, kUploaded, 0, t.lod_shift};
         }
+        vkCmdPipelineBarrier2(cmd, &batch);
     }
 
     VkDescriptorPool descriptor_pool() const {
@@ -1483,16 +1677,16 @@ struct Renderer::Impl {
         return pool;
     }
     void reset_descriptors(Slot& s) {
+        s.copy_descriptors.clear();
         check(vkResetDescriptorPool(gpu.device, s.descriptors, 0), "vkResetDescriptorPool");
         for (size_t i = 0; i < s.more_used; ++i) check(vkResetDescriptorPool(gpu.device, s.more_descriptors[i], 0), "vkResetDescriptorPool");
         s.more_used = 0;
+        s.allocation.descriptorPool = s.descriptors;
     }
 
     VkDescriptorSet allocate(Slot& s, VkDescriptorSetLayout layout) {
-        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        ai.descriptorPool = s.more_used ? s.more_descriptors[s.more_used - 1] : s.descriptors;
-        ai.descriptorSetCount = 1;
-        ai.pSetLayouts = &layout;
+        s.allocation_layout = layout;
+        auto& ai = s.allocation;
         VkDescriptorSet set;
         // A pool used up (a frame with more than 4096 textures and samplers): the next one.
         while (vkAllocateDescriptorSets(gpu.device, &ai, &set) != VK_SUCCESS) {
@@ -1555,13 +1749,26 @@ struct Renderer::Impl {
                                           nullptr, false, false, n);
         }
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, copy_pipeline);
-        VkDescriptorSet set = allocate(s, copy_set_layout);
-        VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        wr.dstSet = set;
-        wr.descriptorCount = 1;
-        wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        wr.pImageInfo = &ii;
-        vkUpdateDescriptorSets(gpu.device, 1, &wr, 0, nullptr);
+        // Successive copies usually read the same EFB view. The set can be
+        // bound again because its descriptors stay immutable until the slot's
+        // fence has passed and reset_descriptors() resets the pool.
+        const auto found = std::find_if(s.copy_descriptors.begin(), s.copy_descriptors.end(), [&](const CopyDescriptor& cached) {
+            return cached.image.sampler == ii.sampler && cached.image.imageView == ii.imageView &&
+                   cached.image.imageLayout == ii.imageLayout;
+        });
+        VkDescriptorSet set;
+        if (found != s.copy_descriptors.end()) {
+            set = found->set;
+        } else {
+            set = allocate(s, copy_set_layout);
+            VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            wr.dstSet = set;
+            wr.descriptorCount = 1;
+            wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            wr.pImageInfo = &ii;
+            vkUpdateDescriptorSets(gpu.device, 1, &wr, 0, nullptr);
+            s.copy_descriptors.push_back({ii, set});
+        }
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, copy_layout, 0, 1, &set, 0, nullptr);
     }
 
@@ -1583,10 +1790,10 @@ struct Renderer::Impl {
             }
             target = &x;
         } else {
-            auto old = textures.find(c.texture);
-            if (old != textures.end()) s.garbage.push_back(old->second);
-            textures[c.texture] = {obtain(w, h, 1, kCopied), kCopied, 0};
-            target = &textures[c.texture].image;
+            auto [entry, inserted] = textures.try_emplace(c.texture);
+            if (!inserted) s.garbage.push_back(entry->second);
+            entry->second = {obtain(w, h, 1, kCopied), kCopied, 0};
+            target = &entry->second.image;
         }
         host::transition(cmd, target->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -1628,8 +1835,9 @@ struct Renderer::Impl {
         vkCmdPushConstants(cmd, copy_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);
+        // Both later GX draws and presentation sample the copy.
         host::transition(cmd, target->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                         c.to_xfb ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                         c.to_xfb ? kXfbLayout : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         if (copy_dumps && !c.to_xfb) {  // RP_PROBE: this copy's texture, as the draws after it sample it
             CopyDump dmp{Buffer::host_visible(gpu, VkDeviceSize(w) * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT), w, h, c.format};
             host::transition(cmd, target->image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -1817,9 +2025,9 @@ struct Renderer::Impl {
         std::vector<gx::PipelineKey> uber;
         for (const PipelineKey& k : uber_requested)
             if (k.samples != samples) uber.push_back(k.k);
-        std::vector<SpecKey> spec;
-        for (const SpecKey& k : requested)
-            if (k.samples != samples) spec.push_back({k.k, k.shape, samples});
+        std::vector<Job> spec;
+        for (const auto& [k, state] : requested)
+            if (k.samples != samples) spec.push_back({false, {k.k, k.shape, samples}});
         const auto t0 = std::chrono::steady_clock::now();
         unsigned built = 0;
         for (const gx::PipelineKey& k : uber)
@@ -1827,12 +2035,17 @@ struct Renderer::Impl {
                 VkPipeline& p = pipelines[{k, samples}];
                 if (!p) p = build_gx(k, nullptr, samples), ++built;
             }
-        std::erase_if(spec, [this](const SpecKey& k) { return !requested.insert(k).second; });
+        size_t queued = 0;
+        for (const Job& job : spec) {
+            const auto [it, inserted] = requested.try_emplace(job.key);
+            if (inserted) spec[queued++] = {false, job.key, &*it};
+        }
+        spec.resize(queued);
         rt::log("pipelines: %u of the ubershader's built again for %ux multisampling in %.0f ms, %zu specialised queued", built, samples,
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), spec.size());
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), queued);
         {
             std::lock_guard lock(spec_lock);
-            for (const SpecKey& k : spec) spec_queue.push_back({false, k});
+            spec_queue.insert(spec_queue.end(), spec.begin(), spec.end());
         }
         spec_wake.notify_all();
     }
@@ -1869,7 +2082,7 @@ struct Renderer::Impl {
             check(vkWaitForFences(gpu.device, 2, fences, VK_TRUE, UINT64_MAX), "vkWaitForFences");
         }
         if (keep_replay) replay.assign(f.draws.size(), Replay{});
-        slot = (slot + 1) % slot_count();
+        if (++slot == slot_count()) slot = 0;
         Slot& s = slots[slot];
         const uint64_t w0 = gx::now_ns();  // the GPU finishing the frame slot_count() frames back
         check(vkWaitForFences(gpu.device, 1, &s.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
@@ -1951,12 +2164,21 @@ struct Renderer::Impl {
         gx::PipelineKey blend_key{};  // the blend state last set (dynamic blend)
         bool blend_set = false;
         unused_sampler = sampler(gx::Sampler{});  // (samplers are remade when the anisotropy changes)
+#if defined(__cpp_lib_memory_resource)
+        // Allocations for lookup entries and buckets only live while recording
+        // this frame. Most frames fit in the local buffer.
+        alignas(std::max_align_t) std::byte texture_set_storage[16 * 1024];
+        std::pmr::monotonic_buffer_resource texture_set_pool(texture_set_storage, sizeof texture_set_storage);
+        std::pmr::unordered_map<TextureSetKey, VkDescriptorSet, TextureSetHash> texture_sets(&texture_set_pool);
+#else
         std::unordered_map<TextureSetKey, VkDescriptorSet, TextureSetHash> texture_sets;
+#endif
         VkDescriptorSet bound_textures = VK_NULL_HANDLE;
         // What the last draw set, so a draw that changes nothing records
         // nothing (most draws share their neighbours' textures and state).
         // Copies bind pipelines of their own: everything is set again after one.
         bool same_valid = false;
+        const gx::Draw* last_normal_rect = nullptr;
         int32_t last_textures[8];
         gx::Sampler last_samplers[8];
         VkViewport last_viewport{};
@@ -2032,22 +2254,28 @@ struct Renderer::Impl {
             const gx::Draw& d = f.draws[pk.index];
             // The scene's draws: at the render size and jittered (FSR 3).
             const bool in_scene = scene.on && pi >= scene.begin && pi < scene.end;
-            VkViewport vp;
-            VkRect2D r;
-            if (d.scissor[2] <= 0 || d.scissor[3] <= 0) continue;
-            if (in_scene) {
-                if (!scene_viewport(d, vp, r)) continue;
-            } else {
-                if (!draw_viewport(d, float(scale), float(scale), vp)) continue;
-                r = {{d.scissor[0] * int(scale), d.scissor[1] * int(scale)}, {uint32_t(d.scissor[2]) * scale, uint32_t(d.scissor[3]) * scale}};
-                clamp_rect(r);
+            // Identical GX rectangles already have the right Vulkan state outside the jittered scene.
+            const bool same_rect = same_valid && !in_scene && last_normal_rect &&
+                std::memcmp(d.viewport, last_normal_rect->viewport, sizeof d.viewport) == 0 &&
+                std::memcmp(d.scissor, last_normal_rect->scissor, sizeof d.scissor) == 0;
+            VkViewport vp{};
+            VkRect2D r{};
+            if (!same_rect) {
+                if (d.scissor[2] <= 0 || d.scissor[3] <= 0) continue;
+                if (in_scene) {
+                    if (!scene_viewport(d, vp, r)) continue;
+                } else {
+                    if (!draw_viewport(d, float(scale), float(scale), vp)) continue;
+                    r = {{d.scissor[0] * int(scale), d.scissor[1] * int(scale)}, {uint32_t(d.scissor[2]) * scale, uint32_t(d.scissor[3]) * scale}};
+                    clamp_rect(r);
+                }
             }
             VkPipeline p = gx_pipeline(d.pipeline, d.shape);
             if (p != bound) {
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
                 bound = p;
             }
-            if (gpu.dynamic_blend && (!blend_set || std::memcmp(&d.pipeline, &blend_key, sizeof blend_key) != 0)) {
+            if (gpu.dynamic_blend && (!blend_set || !same_blend_state(d.pipeline, blend_key))) {
                 set_dynamic_blend(cmd, d.pipeline);  // kept across GX pipelines; copies and clears reset it below
                 blend_key = d.pipeline, blend_set = true;
             }
@@ -2068,7 +2296,6 @@ struct Renderer::Impl {
             if (!same_valid || std::memcmp(d.textures, last_textures, sizeof last_textures) != 0 ||
                 std::memcmp(d.samplers, last_samplers, sizeof last_samplers) != 0) {
                 TextureSetKey key;
-                VkDescriptorImageInfo infos[8];
                 for (int m = 0; m < 8; ++m) {
                     VkImageView view = white.view;
                     VkSampler smp = unused_sampler;
@@ -2080,12 +2307,15 @@ struct Renderer::Impl {
                             sm.min_lod = uint8_t(std::clamp(sm.min_lod + 16 * shift, 0, 255)), sm.max_lod = uint8_t(std::clamp(sm.max_lod + 16 * shift, 0, 255));
                         smp = sampler(sm);
                     }
-                    infos[m] = {smp, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                     key.v[2 * m] = reinterpret_cast<uint64_t>(view);
                     key.v[2 * m + 1] = reinterpret_cast<uint64_t>(smp);
                 }
                 VkDescriptorSet& ts = texture_sets[key];
                 if (!ts) {
+                    VkDescriptorImageInfo infos[8];
+                    for (int m = 0; m < 8; ++m)
+                        infos[m] = {reinterpret_cast<VkSampler>(key.v[2 * m + 1]), reinterpret_cast<VkImageView>(key.v[2 * m]),
+                                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                     ts = allocate(s, textures_layout);
                     VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
                     w.dstSet = ts;
@@ -2103,9 +2333,11 @@ struct Renderer::Impl {
             }
             if (keep_replay) replay[pk.index] = {p, bound_textures};
             const float sc = in_scene ? scene.sx : float(scale);
-            if (r.extent.width == 0 || r.extent.height == 0) continue;
-            if (!same_valid || std::memcmp(&vp, &last_viewport, sizeof vp) != 0) vkCmdSetViewport(cmd, 0, 1, &vp), last_viewport = vp;
-            if (!same_valid || std::memcmp(&r, &last_scissor, sizeof r) != 0) vkCmdSetScissor(cmd, 0, 1, &r), last_scissor = r;
+            if (!same_rect) {
+                if (r.extent.width == 0 || r.extent.height == 0) continue;
+                if (!same_valid || std::memcmp(&vp, &last_viewport, sizeof vp) != 0) vkCmdSetViewport(cmd, 0, 1, &vp), last_viewport = vp;
+                if (!same_valid || std::memcmp(&r, &last_scissor, sizeof r) != 0) vkCmdSetScissor(cmd, 0, 1, &r), last_scissor = r;
+            }
             if (!same_valid || d.cull != last_cull) vkCmdSetCullMode(cmd, VkCullModeFlags(d.cull)), last_cull = d.cull;
             if (!same_valid || d.depth_test != last_depth_test) vkCmdSetDepthTestEnable(cmd, d.depth_test), last_depth_test = d.depth_test;
             if (!same_valid || d.depth_write != last_depth_write) vkCmdSetDepthWriteEnable(cmd, d.depth_write), last_depth_write = d.depth_write;
@@ -2150,6 +2382,7 @@ struct Renderer::Impl {
                 if (!topology_valid || t != last_topology) vkCmdSetPrimitiveTopology(cmd, t), last_topology = t, topology_valid = true;
                 vkCmdDrawIndexed(cmd, d.index_count, 1, d.first_index, 0, 0);
             }
+            last_normal_rect = in_scene ? nullptr : &d;
             same_valid = true;
         }
         if (scene.on && scene.end == f.packets.size()) finish_scene(cmd, s, f, states_set);
@@ -2728,6 +2961,7 @@ struct Renderer::Impl {
         if (held_prev) gx::recycle_frame(std::move(held_prev));
         held_prev = std::move(held);
         held = std::move(f);
+        held_resolve_need.clear();
         can_blend = false;
         // Why a frame has no pictures between, said when the reason changes.
         const auto because = [this](int why, const char* text) {
@@ -2740,10 +2974,12 @@ struct Renderer::Impl {
         // it; otherwise it was kept as the frame started (keep_start).
         const gx::Copy& last = held_prev->copies.back();
         if (!last.to_xfb || !held->copies.back().to_xfb || (!start_kept && !clears(*held_prev))) {
+            const int reason = 1 + last.to_xfb + 2 * last.clear + 4 * last.clear_color + 8 * last.clear_depth;
+            if (reason == why_not) return;
             char text[160];
             std::snprintf(text, sizeof text, "none, the frame before didn't end by clearing the EFB (to the frame buffer %d, clear %d, colour %d, depth %d)",
                           last.to_xfb, last.clear, last.clear_color, last.clear_depth);
-            return because(1 + last.to_xfb + 2 * last.clear + 4 * last.clear_color + 8 * last.clear_depth, text);
+            return because(reason, text);
         }
         between_clear = last;
         can_blend = blender.pair(*held_prev, *held);
@@ -2818,7 +3054,8 @@ struct Renderer::Impl {
         swap_between();  // (copies and clears go by these)
         barrier(cmd);
         // With multisampling, what each pass resolves: only copies to the frame buffer and conversions read the EFB.
-        if (samples > 1) plan_resolves(f, true, resolve_need), efb_resolve = resolve_need[0];
+        if (samples > 1 && held_resolve_need.empty()) plan_resolves(f, true, held_resolve_need);
+        if (samples > 1) efb_resolve = held_resolve_need[0];
         if (start_kept) {  // the EFB as the frame started, kept as it was drawn
             if (samples > 1) copy_whole(cmd, start_color, start_depth, efb_ms, efb_depth_ms);
             else copy_whole(cmd, start_color, start_depth, efb, efb_depth);
@@ -2840,7 +3077,7 @@ struct Renderer::Impl {
         const auto reads_src_alpha = [](uint8_t factor) { return factor == VK_BLEND_FACTOR_SRC_ALPHA || factor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA; };
         for (size_t pi = 0; pi < f.packets.size(); ++pi) {
             const gx::Packet& pk = f.packets[pi];
-            if (pk.kind != gx::Packet::kDraw && samples > 1) efb_resolve = resolve_need[pi + 1];  // (for the pass it begins, if it ends one)
+            if (pk.kind != gx::Packet::kDraw && samples > 1) efb_resolve = held_resolve_need[pi + 1];  // (for the pass it begins, if it ends one)
             if (pk.kind == gx::Packet::kCopy) {
                 copy(cmd, s, f.copies[pk.index], &picture);
                 bound = VK_NULL_HANDLE, bound_textures = VK_NULL_HANDLE, fresh = true;
@@ -2860,7 +3097,7 @@ struct Renderer::Impl {
             clamp_rect(r);
             if (r.extent.width == 0 || r.extent.height == 0) continue;
             if (rp.pipeline != bound) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, rp.pipeline), bound = rp.pipeline;
-            if (gpu.dynamic_blend && (fresh || std::memcmp(&d.pipeline, &blend_key, sizeof blend_key) != 0))
+            if (gpu.dynamic_blend && (fresh || !same_blend_state(d.pipeline, blend_key)))
                 set_dynamic_blend(cmd, d.pipeline), blend_key = d.pipeline;
             if (fresh || d.pipeline.small_vertices != bound_small) {
                 const VkBuffer buffers[2] = {drawn.vertices.buffer, drawn.vertices.buffer};
@@ -2954,7 +3191,8 @@ struct Renderer::Impl {
         stop_specialization();
         for (auto& [k, p] : pipelines) vkDestroyPipeline(gpu.device, p, nullptr);
         for (auto& [k, p] : clear_pipelines) vkDestroyPipeline(gpu.device, p, nullptr);
-        for (auto& [k, p] : copy_pipelines) vkDestroyPipeline(gpu.device, p, nullptr);
+        for (VkPipeline p : copy_pipelines)
+            if (p) vkDestroyPipeline(gpu.device, p, nullptr);
         for (auto& [k, v] : samplers) vkDestroySampler(gpu.device, v, nullptr);
         vkDestroySampler(gpu.device, efb_sampler, nullptr);
         for (VkPipelineLayout l : {gx_layout, clear_layout, copy_layout}) vkDestroyPipelineLayout(gpu.device, l, nullptr);

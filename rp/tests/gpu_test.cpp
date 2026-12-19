@@ -383,7 +383,7 @@ int render_dff(const char* path, const char* out, unsigned loops) {
         for (const auto& copy : f.copies)
             if (const qilin::host::Image* x = copy.to_xfb ? renderer.xfb(copy.dest) : nullptr) {
                 shown_w = x->width / scale, shown_h = x->height / scale;
-                display.present_image(x->image, x->view, x->width, x->height, float(shown_w) / float(shown_h), shown_h);
+                display.present_image(x->image, x->view, x->width, x->height, float(shown_w) / float(shown_h), shown_h, rp::kXfbLayout);
             }
     });
     if (!shown_w || shown_w > 1280 || shown_h > 720) {

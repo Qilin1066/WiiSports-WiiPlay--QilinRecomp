@@ -99,11 +99,13 @@ std::filesystem::path disc_folder(const std::filesystem::path& given) {
                            "connected. Connect the drive, or choose the disc's folder again (the launcher's Choose your disc).",
                   g.title, qilin::utf8_path(given).c_str());
     fs::path folder = given;
-    if (!file(folder / "sys" / "main.dol") && file(folder / "DATA" / "sys" / "main.dol")) folder /= "DATA";
-    if (!file(folder / "sys" / "main.dol"))
-        rt::fatal(nullptr, "%s isn't an extracted disc: it has no sys/main.dol. Choose the folder Dolphin's Extract Entire Disc "
-                           "made from your %s disc (%s), the one holding sys and files.",
-                  qilin::utf8_path(given).c_str(), g.title, g.id);
+    if (!file(folder / "sys" / "main.dol")) {
+        folder /= "DATA";
+        if (!file(folder / "sys" / "main.dol"))
+            rt::fatal(nullptr, "%s isn't an extracted disc: it has no sys/main.dol. Choose the folder Dolphin's Extract Entire Disc "
+                               "made from your %s disc (%s), the one holding sys and files.",
+                      qilin::utf8_path(given).c_str(), g.title, g.id);
+    }
     std::string missing;
     const auto lacks = [&](const char* part) {
         if (!missing.empty()) missing += ", ";
@@ -172,12 +174,17 @@ void load_game(const std::filesystem::path& given) {
     rt::poke32(c.r[1] + 4, 0xFFFFFFFFu);
     // __init_data: copy each ROM section to its address (none moves in a DOL),
     // zero each BSS range.
-    for (uint32_t e = b.rom_copy_info; rt::peek32(e + 8) != 0; e += 12) {
-        const uint32_t rom = rt::peek32(e), to = rt::peek32(e + 4), size = rt::peek32(e + 8);
+    for (uint32_t e = b.rom_copy_info;; e += 12) {
+        const uint32_t size = rt::peek32(e + 8);
+        if (size == 0) break;
+        const uint32_t rom = rt::peek32(e), to = rt::peek32(e + 4);
         if (rom != to) std::memmove(rt::guest_ptr(to), rt::guest_ptr(rom), size);
     }
-    for (uint32_t e = b.bss_init_info; rt::peek32(e + 4) != 0; e += 8)
-        std::memset(rt::guest_ptr(rt::peek32(e)), 0, rt::peek32(e + 4));
+    for (uint32_t e = b.bss_init_info;; e += 8) {
+        const uint32_t size = rt::peek32(e + 4);
+        if (size == 0) break;
+        std::memset(rt::guest_ptr(rt::peek32(e)), 0, size);
+    }
     rt::poke32(0x80000044u, 0);  // the debugger's exception mask
     // DBInit, OSInit: native (os.cpp). No debugger, so no MetroTRK.
     rt::call(c, b.db_init);

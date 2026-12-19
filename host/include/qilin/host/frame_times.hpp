@@ -38,7 +38,7 @@ public:
         if (sample == 0) return;  // a positive double can still underflow the stored float
         if (count_ == kWindow) discard_oldest();
         ring_[next_] = sample;
-        next_ = (next_ + 1) % kWindow;
+        if (++next_ == kWindow) next_ = 0;
         ++count_;
         elapsed_ms_ += contribution(sample);
         // Keep an interval that ends inside the window, including a long
@@ -58,11 +58,12 @@ public:
     // Fill caller-owned storage with the most recent frame times, oldest first.
     std::span<const float> recent(std::span<float> out) const {
         const size_t n = std::min(out.size(), count_);
-        size_t first = (next_ + kWindow - n) % kWindow;
-        for (size_t i = 0; i < n; ++i) {
-            out[i] = ring_[first];
-            first = (first + 1) % kWindow;
-        }
+        if (n == 0) return out.first(0);
+        const size_t first = index_before(n);
+        const size_t contiguous = std::min(n, kWindow - first);
+        std::copy_n(ring_.data() + first, contiguous, out.data());
+        if (contiguous != n)
+            std::copy_n(ring_.data(), n - contiguous, out.data() + contiguous);
         return out.first(n);
     }
 
@@ -85,7 +86,10 @@ public:
         s.average_ms = sum / double(count_);
         s.fps = s.average_ms > 0 ? 1000.0 / s.average_ms : 0;
         const size_t slowest = std::max<size_t>(1, count_ / 100);
-        std::partial_sort(t.begin(), t.begin() + slowest, end, std::greater<float>());
+        if (slowest == 1)
+            t[0] = *std::max_element(t.begin(), end);
+        else
+            std::partial_sort(t.begin(), t.begin() + slowest, end, std::greater<float>());
         s.worst_ms = t[0];
         const auto low = [&](size_t per_thousand) {
             const size_t n = std::max<size_t>(1, count_ * per_thousand / 1000);
@@ -106,7 +110,9 @@ private:
     // Bounding the bookkeeping also avoids losing short intervals in sums
     // that contain an extremely large recorded stall.
     static double contribution(float sample) { return std::min(double(sample), kHistoryMs); }
-    size_t oldest() const { return (next_ + kWindow - count_) % kWindow; }
+    // The preceding samples can wrap into the end of the buffer.
+    size_t index_before(size_t n) const { return next_ >= n ? next_ - n : kWindow - (n - next_); }
+    size_t oldest() const { return index_before(count_); }
     void discard_oldest() {
         elapsed_ms_ -= contribution(ring_[oldest()]);
         --count_;

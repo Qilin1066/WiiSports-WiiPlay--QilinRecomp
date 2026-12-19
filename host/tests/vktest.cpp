@@ -411,6 +411,29 @@ int main() {
         d.set_picture(pic);
         d.present(16, 9, halves.data(), 16.0f / 9.0f, 9);
         const std::vector<uint8_t> both = d.read_back();
+        d.present_again();
+        if (d.read_back() != both) {
+            std::puts("vktest: redrawing the last frame changes its post-processing");
+            ++failures;
+        }
+        pic.sharpness = 0.15f;
+        d.set_picture(pic);
+        d.present_again();
+        const auto adjusted = d.read_back();
+        d.present(16, 9, halves.data(), 16.0f / 9.0f, 9);
+        if (d.read_back() != adjusted || adjusted == both) {
+            std::puts("vktest: changing post-processing while redrawing does not match a new frame");
+            ++failures;
+        }
+        auto flipped = halves;
+        for (size_t i = 0; i < flipped.size(); ++i)
+            if (i % 4 != 3) flipped[i] ^= 255;
+        d.present(16, 9, flipped.data(), 16.0f / 9.0f, 9);
+        const auto changed = d.read_back();
+        if (changed[(18 * 64 + 4) * 4] != 255 || changed[(18 * 64 + 60) * 4] != 0) {
+            std::puts("vktest: reusing the same upload image shows old pixels");
+            ++failures;
+        }
         if (both[(18 * 64 + 4) * 4] != 0 || both[(18 * 64 + 60) * 4] != 255) {
             std::puts("vktest: SMAA and FSR together: the flat areas changed");
             ++failures;

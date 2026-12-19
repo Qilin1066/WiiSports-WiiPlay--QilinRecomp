@@ -481,7 +481,7 @@ Regs assigned(const std::string& line) {
         else if (id[0] == 'f' && number(1, n) && n < 32) d.f |= uint64_t{1} << n;
         else if (id[0] == 'p' && number(1, n) && n < 32) d.f |= uint64_t{1} << (32 + n);
     }
-    if (line.contains("add_carry(") || line.contains("sraw(")) d.g |= uint64_t{1} << 44;  // (CA, an out-parameter)
+    if (line.contains("add_carry(") || line.contains("subtract_with_carry(") || line.contains("sraw(")) d.g |= uint64_t{1} << 44;  // (CA, an out-parameter)
     return d;
 }
 
@@ -1361,9 +1361,9 @@ private:
         case Op::adde: arith(d, std::format("add_carry({}, {}, {}, {})", R(a), R(b), CA(), CA())); return true;
         case Op::addme: arith(d, std::format("add_carry({}, 0xFFFFFFFFu, {}, {})", R(a), CA(), CA())); return true;
         case Op::addze: arith(d, std::format("add_carry({}, 0u, {}, {})", R(a), CA(), CA())); return true;
-        case Op::subfc: arith(d, std::format("add_carry(~{}, {}, 1u, {})", R(a), R(b), CA())); return true;
+        case Op::subfc: arith(d, std::format("subtract_with_carry({}, {}, {})", R(a), R(b), CA())); return true;
         case Op::subfe: arith(d, std::format("add_carry(~{}, {}, {}, {})", R(a), R(b), CA(), CA())); return true;
-        case Op::subfic: arith(d, std::format("add_carry(~{}, {}u, 1u, {})", R(a), static_cast<uint32_t>(in.simm()), CA())); return true;
+        case Op::subfic: arith(d, std::format("subtract_with_carry({}, {}u, {})", R(a), static_cast<uint32_t>(in.simm()), CA())); return true;
         case Op::subfme: arith(d, std::format("add_carry(~{}, 0xFFFFFFFFu, {}, {})", R(a), CA(), CA())); return true;
         case Op::subfze: arith(d, std::format("add_carry(~{}, 0u, {}, {})", R(a), CA(), CA())); return true;
         case Op::mulli: arith(d, std::format("{} * {}u", R(a), static_cast<uint32_t>(in.simm()))); return true;

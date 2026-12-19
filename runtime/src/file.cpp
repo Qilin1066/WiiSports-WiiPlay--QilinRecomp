@@ -1,6 +1,8 @@
 #include "qilin/rt/file.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -155,9 +157,20 @@ bool write_file_atomically(const std::filesystem::path& path, std::string_view b
     std::filesystem::path tmp;
     std::FILE* out = nullptr;
     for (int attempt = 0; attempt < 32 && !out; ++attempt) {
-        tmp = destination.parent_path() /
-              (".qilin.tmp.write." + std::to_string(pid) + "." +
-               std::to_string(serial.fetch_add(1, std::memory_order_relaxed)));
+        const unsigned next = serial.fetch_add(1, std::memory_order_relaxed);
+#if defined(_WIN32)
+        // The prefix and both decimal numbers are ASCII and fit in this buffer.
+        char name[48] = ".qilin.tmp.write.";
+        char* end = std::to_chars(name + sizeof(".qilin.tmp.write.") - 1, name + sizeof name, pid).ptr;
+        *end++ = '.';
+        end = std::to_chars(end, name + sizeof name, next).ptr;
+        const size_t length = end - name;
+        wchar_t native_name[sizeof name];
+        std::copy_n(name, length, native_name);
+        tmp = destination.parent_path() / std::wstring_view(native_name, length);
+#else
+        tmp = destination.parent_path() / (".qilin.tmp.write." + std::to_string(pid) + "." + std::to_string(next));
+#endif
         out = open_file(tmp, "wbx");
         if (!out && errno != EEXIST) break;
     }

@@ -184,7 +184,7 @@
           }
         },
         {
-          "label": "Fullscreen",
+          "label": "Borderless fullscreen",
           "set": {
             "display/fullscreen": "true"
           }
@@ -219,7 +219,7 @@
           }
         },
         {
-          "label": "Fullscreen",
+          "label": "Borderless fullscreen",
           "set": {
             "display/fullscreen": "true"
           }
@@ -254,7 +254,7 @@
           }
         },
         {
-          "label": "Fullscreen",
+          "label": "Borderless fullscreen",
           "set": {
             "display/fullscreen": "true"
           }

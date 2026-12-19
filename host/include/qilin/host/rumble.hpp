@@ -8,6 +8,8 @@ namespace qilin::host {
 // the hardware state uncertain, so a later request must still reach it.
 class RumbleOutput {
 public:
+    bool is_stopped() const { return !uncertain_ && low_ == 0 && high_ == 0; }
+
     template <class Send>
     void update(uint64_t now, uint16_t low, uint16_t high, Send send) {
         const bool active = low || high;

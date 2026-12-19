@@ -143,7 +143,7 @@ void AudioOut::adopt_shared_stream(SDL_AudioStream* stream) {
     queue_.set_limits(frames_of(target_ms_, rate_), frames_of(cap_ms_, rate_));
     transitions_.set_rate(rate_);
     gain_ramp_.set_rate(rate_);
-    gain_ramp_.jump(gain_);  // (no callback yet: nothing sounding)
+    gain_ramp_.jump(gain_.load(std::memory_order_relaxed));  // (no callback yet: nothing sounding)
     discontinuity_ = false;
     failed_.store(false, std::memory_order_release);
     fed_at_ = pushed_at_ = opened_at_ = std::chrono::steady_clock::now();
@@ -152,8 +152,10 @@ void AudioOut::adopt_shared_stream(SDL_AudioStream* stream) {
     callback_stream_.store(stream_, std::memory_order_release);
 }
 
-bool AudioOut::try_preferred_device(uint64_t now) {
-    if (!stream_ || paused_ || device_.empty() || using_named_device_ || now < preferred_probe_ns_) return false;
+bool AudioOut::try_preferred_device() {
+    if (!stream_ || paused_ || device_.empty() || using_named_device_) return false;
+    const uint64_t now = SDL_GetTicksNS();
+    if (now < preferred_probe_ns_) return false;
     preferred_probe_ns_ = now + 1'000'000'000;
     const auto candidates = playback_candidates(device_);
     for (const auto id : candidates) {
@@ -230,8 +232,18 @@ void AudioOut::feed(SDL_AudioStream* stream, int bytes) {
     feeds_.fetch_add(1, std::memory_order_relaxed);  // (alive: push's look)
     if (bytes <= 0) return;
     const size_t frames = (static_cast<size_t>(bytes) + 3) / 4;
-    feeding_.resize(frames * 2);
     callbacks_.fetch_add(1, std::memory_order_relaxed);
+    // SDL copies the span before returning and the stream lock keeps it valid.
+    if (!discontinuity_ && transitions_.steady_sound() && gain_ramp_.unity()) {
+        if (const int16_t* samples = queue_.try_take_contiguous(frames)) {
+            transitions_.remember_last_pair(samples + 2 * frames - 2);
+            if (!SDL_PutAudioStreamData(stream, samples, static_cast<int>(frames * 4))) mark_failed("cannot queue samples");
+            return;
+        }
+    }
+    // Pull and the transition fill initialise every requested sample. Keep
+    // the largest buffer so small changes in callback size don't zero it again.
+    if (feeding_.size() < frames * 2) feeding_.resize(frames * 2);
     bool ran_dry;
     const size_t n = queue_.pull(feeding_.data(), frames, ran_dry);
     if (ran_dry) empty_.fetch_add(1, std::memory_order_relaxed);
@@ -269,7 +281,8 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
         fed_at_ = now;
     }
     pushed_at_ = now;
-    if (failed_.exchange(false, std::memory_order_acq_rel)) {
+    // Producers hold device_mutex_, so only this producer can clear the flag.
+    if (failed_.load(std::memory_order_acquire) && failed_.exchange(false, std::memory_order_acq_rel)) {
         prefer_default_ = stream_ && using_named_device_;
         // A named device that opened but failed or went quiet waits longer before it is taken back
         // (a listed device that never asks for sound would otherwise swap with the default every ~2 s).
@@ -284,7 +297,7 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
             return;
         }
     }
-    if (try_preferred_device(SDL_GetTicksNS()))
+    if (try_preferred_device())
         std::fprintf(stderr, "%s: returned to the preferred output %s\n", app_title(), device_.c_str());
     // SDL moves a stream on the system's default device to the new default when the system's
     // changes, and that device takes its sound in pieces of its own size: the period asked for at
@@ -353,17 +366,20 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
 }
 
 void AudioOut::set_volume(unsigned percent, bool muted) {
-    const std::lock_guard device_lock(device_mutex_);
     const float gain = muted ? 0.0f : float(std::min(percent, 100u)) / 100.0f;
-    if (gain == gain_) return;
-    gain_ = gain;  // retained while unavailable, and taken at open
-    if (!stream_) return;
-    const StreamLock stream_lock(stream_);
-    if (!stream_lock) {
+    if (gain == gain_.load(std::memory_order_relaxed)) return;
+    const std::lock_guard device_lock(device_mutex_);
+    if (gain == gain_.load(std::memory_order_relaxed)) return;
+    if (stream_) {
+        const StreamLock stream_lock(stream_);
+        if (stream_lock) {
+            gain_ramp_.set(gain);  // (on the samples, over 10 ms: feed)
+            gain_.store(gain, std::memory_order_relaxed);
+            return;
+        }
         mark_failed("cannot lock the audio stream");
-        return;
     }
-    gain_ramp_.set(gain);  // (on the samples, over 10 ms: feed)
+    gain_.store(gain, std::memory_order_relaxed);  // retained while unavailable, and taken at open
 }
 
 void AudioOut::set_paused(bool paused) {
@@ -400,7 +416,7 @@ void AudioOut::set_paused(bool paused) {
     ratio_ = 1.0;
     ratio_ppm_.store(1000000, std::memory_order_relaxed);
     transitions_.set_rate(rate_);
-    gain_ramp_.jump(gain_);
+    gain_ramp_.jump(gain_.load(std::memory_order_relaxed));
     discontinuity_ = false;
     if (!SDL_ClearAudioStream(stream_)) mark_failed("cannot clear audio on pause");
     if (!SDL_SetAudioStreamFrequencyRatio(stream_, 1.0f)) mark_failed("cannot reset playback speed on pause");

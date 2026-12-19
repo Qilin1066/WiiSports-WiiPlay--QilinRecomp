@@ -32,6 +32,10 @@
 #include <utility>
 #include <vector>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
 #include "audio.hpp"
 #include "speaker.hpp"
 #include "hw.hpp"
@@ -76,6 +80,7 @@ uint16_t g_dma_control = 0;  // bit 15 enable, bits 0-14 blocks
 uint32_t g_dma_current = 0, g_dma_blocks = 0;
 uint64_t g_dma_t0 = 0;       // time base at the last rate change or buffer start
 uint64_t g_dma_progress = 0; // progress at g_dma_t0 in units of kTimerHz per frame
+uint64_t g_dma_deadline = 0;
 uint32_t g_dma_emitted = 0;  // frames already sent to the host from this buffer
 uint32_t g_dma_rate = 32000, g_dma_active_rate = 32000;
 
@@ -86,22 +91,23 @@ uint64_t g_ai_counter_t0 = 0;
 constexpr uint64_t kDmaStall = kTimerHz / 10;
 
 uint64_t dma_length() { return uint64_t(g_dma_blocks) * 8 * kTimerHz; }
-uint64_t dma_end() {
-    const uint64_t remaining = dma_length() - g_dma_progress;
-    return g_dma_t0 + (remaining + g_dma_active_rate - 1) / g_dma_active_rate;
+void retime_dma_clock(uint64_t now, uint64_t progress, unsigned rate) {
+    g_dma_t0 = now;
+    g_dma_progress = progress;
+    g_dma_active_rate = rate;
+    const uint64_t remaining = dma_length() - progress;
+    g_dma_deadline = now + (remaining + rate - 1) / rate;
 }
 
 uint64_t dma_progress_at(uint64_t now) {
     if (now <= g_dma_t0) return g_dma_progress;
-    if (now >= dma_end()) return dma_length();
+    if (now >= g_dma_deadline) return dma_length();
     return g_dma_progress + (now - g_dma_t0) * g_dma_active_rate;
 }
 
 void start_dma_clock(uint64_t now, uint64_t progress = 0) {
-    g_dma_t0 = now;
-    g_dma_progress = progress;
+    retime_dma_clock(now, progress, g_dma_rate);
     g_dma_emitted = 0;
-    g_dma_active_rate = g_dma_rate;
 }
 unsigned ai_stream_rate() { return (g_ai_control & 2) ? 48000 : 32000; }
 
@@ -235,6 +241,38 @@ void discard_speaker_audio() {
     for (Speaker& speaker : g_speakers) speaker.discard_playback();
 }
 
+template<bool MixSpeakers>
+void convert_dma_samples(const uint8_t* input, int16_t* output, const int32_t* mono, uint32_t frames) {
+    uint32_t i = 0;
+#if defined(__x86_64__) || defined(_M_X64)
+    // Each big-endian right/left pair becomes one host-endian left/right pair.
+    for (; frames - i >= 4; i += 4) {
+        const __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(input + 4 * i));
+        __m128i stereo = _mm_or_si128(_mm_slli_epi16(packed, 8), _mm_srli_epi16(packed, 8));
+        stereo = _mm_shufflelo_epi16(stereo, _MM_SHUFFLE(2, 3, 0, 1));
+        stereo = _mm_shufflehi_epi16(stereo, _MM_SHUFFLE(2, 3, 0, 1));
+        if constexpr (MixSpeakers) {
+            const __m128i speaker = _mm_loadu_si128(reinterpret_cast<const __m128i*>(mono + i));
+            const __m128i sign = _mm_srai_epi16(stereo, 15);
+            const __m128i low = _mm_add_epi32(_mm_unpacklo_epi16(stereo, sign), _mm_unpacklo_epi32(speaker, speaker));
+            const __m128i high = _mm_add_epi32(_mm_unpackhi_epi16(stereo, sign), _mm_unpackhi_epi32(speaker, speaker));
+            stereo = _mm_packs_epi32(low, high);
+        }
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(output + 2 * i), stereo);
+    }
+#endif
+    for (; i < frames; ++i) {
+        const auto sample = [&](uint32_t k) { return static_cast<int16_t>((input[k] << 8) | input[k + 1]); };
+        if constexpr (MixSpeakers) {
+            output[2 * i] = static_cast<int16_t>(std::clamp(int32_t{sample(4 * i + 2)} + mono[i], -32768, 32767));
+            output[2 * i + 1] = static_cast<int16_t>(std::clamp(int32_t{sample(4 * i)} + mono[i], -32768, 32767));
+        } else {
+            output[2 * i] = sample(4 * i + 2);
+            output[2 * i + 1] = sample(4 * i);
+        }
+    }
+}
+
 void play_dma_to(uint32_t played) {
     const uint32_t frames = played - g_dma_emitted;
     if (frames == 0) return;
@@ -248,18 +286,19 @@ void play_dma_to(uint32_t played) {
     const uint8_t* p = dsp::physical(nullptr, g_dma_current, g_dma_blocks * 32) + first * 4;
     static thread_local std::vector<int32_t> mono;
     static thread_local std::vector<int16_t> out;
-    mono.assign(frames, 0);
     out.resize(size_t(frames) * 2);
 
-    const bool speakers = g_speakers_on.load(std::memory_order_relaxed);
-    for (Speaker& speaker : g_speakers) speaker.mix(mono.data(), frames, g_dma_active_rate, speakers);
-    for (uint32_t i = 0; i < frames; ++i) {  // right, left in the buffer
-        const auto sample = [&](uint32_t k) {
-            const auto dma = static_cast<int16_t>((p[k] << 8) | p[k + 1]);
-            return static_cast<int16_t>(std::clamp(int32_t{dma} + mono[i], -32768, 32767));
-        };
-        out[2 * i] = sample(4 * i + 2);
-        out[2 * i + 1] = sample(4 * i);
+    if (!g_speakers_on.load(std::memory_order_relaxed)) {
+        // Keep the remotes in time while they are inaudible.
+        for (Speaker& speaker : g_speakers) speaker.mix(nullptr, frames, g_dma_active_rate, false);
+        convert_dma_samples<false>(p, out.data(), nullptr, frames);
+    } else if (std::none_of(std::begin(g_speakers), std::end(g_speakers),
+                           [](const Speaker& speaker) { return speaker.queued() != 0; })) {
+        convert_dma_samples<false>(p, out.data(), nullptr, frames);
+    } else {
+        mono.assign(frames, 0);
+        for (Speaker& speaker : g_speakers) speaker.mix(mono.data(), frames, g_dma_active_rate, true);
+        convert_dma_samples<true>(p, out.data(), mono.data(), frames);
     }
     g_sink(out.data(), frames, g_dma_active_rate, g_sink_user);
 }
@@ -268,7 +307,7 @@ bool dma_on() { return (g_dma_control & 0x8000) != 0; }
 
 void stop_dma() {
     if (!dma_on()) return;
-    const uint64_t now = time_base(), end = dma_end();
+    const uint64_t now = time_base(), end = g_dma_deadline;
     if (now < end || now - end < kDmaStall)
         play_dma_to(static_cast<uint32_t>(dma_progress_at(now) / kTimerHz));
     else
@@ -279,12 +318,10 @@ void change_dma_rate(unsigned rate) {
     if (dma_on()) {
         const uint64_t now = time_base();
         // Leave an overdue buffer on its old clock until the completion poll.
-        if (now < dma_end()) {
+        if (now < g_dma_deadline) {
             const uint64_t progress = dma_progress_at(now);
             play_dma_to(static_cast<uint32_t>(progress / kTimerHz));
-            g_dma_t0 = now;
-            g_dma_progress = progress;
-            g_dma_active_rate = rate;
+            retime_dma_clock(now, progress, rate);
         }
     }
     g_dma_rate = rate;
@@ -301,7 +338,7 @@ void poll() {
     }
     if (!dma_on()) return;
     const uint64_t now = time_base();
-    const uint64_t end = dma_end();
+    const uint64_t end = g_dma_deadline;
     if (now < end) return;
     // 100 ms or more behind (a stall): the old buffer is discarded, but the DMA still reloads and
     // asks AX for a fresh one now. (Leaving without either played the stale buffer a period late
@@ -326,7 +363,7 @@ void poll() {
 }
 uint64_t deadline() {
     uint64_t t = UINT64_MAX;
-    if (dma_on()) t = dma_end();
+    if (dma_on()) t = g_dma_deadline;
     return t;
 }
 

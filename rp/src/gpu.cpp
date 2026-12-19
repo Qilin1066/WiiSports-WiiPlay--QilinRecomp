@@ -39,6 +39,10 @@
 #include <thread>
 #include <vector>
 
+#if defined(_M_X64) || defined(__x86_64__)
+#include <emmintrin.h>
+#endif
+
 #include "os.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
@@ -159,21 +163,27 @@ unsigned vertex_size_of(unsigned vat) {
     for (unsigned i = 0; i < 8; ++i) size += part((hi >> (2 * i)) & 3, (tc_count[i] ? 2 : 1) * component_size(tc_fmt[i]));
     return size;
 }
-// vertex_size_of, kept for each format while its registers stay as they were: every primitive
-// asks (a frame of Wii Sports' Bowling has thousands), and the answer only changes with them.
+// Only a changed CP vertex descriptor or attribute table can invalidate a stride.
+std::array<unsigned, 8> vertex_sizes;
+uint32_t valid_vertex_sizes = 0;
+
+void write_cp_register(uint8_t reg, uint32_t value) {
+    if (g_cpmem[reg] == value) return;
+    g_cpmem[reg] = value;
+    if (reg == 0x50 || reg == 0x60) {
+        valid_vertex_sizes = 0;
+    } else if (reg >= 0x70 && reg <= 0x97 && (reg & 8u) == 0) {
+        valid_vertex_sizes &= ~(1u << (reg & 7u));
+    }
+}
+
 unsigned vertex_size(unsigned vat) {
-    struct Known {
-        uint32_t lo, hi, a, b, c;
-        unsigned size;
-        bool valid;
-    };
-    static Known known[8];  // (the decoder's thread, as g_cpmem)
-    Known& k = known[vat];
-    const uint32_t lo = g_cpmem[0x50], hi = g_cpmem[0x60];
-    const uint32_t a = g_cpmem[0x70 + vat], b = g_cpmem[0x80 + vat], c = g_cpmem[0x90 + vat];
-    if (k.valid && k.lo == lo && k.hi == hi && k.a == a && k.b == b && k.c == c) [[likely]] return k.size;
-    k = {lo, hi, a, b, c, vertex_size_of(vat), true};
-    return k.size;
+    const uint32_t bit = 1u << vat;
+    if (!(valid_vertex_sizes & bit)) {
+        vertex_sizes[vat] = vertex_size_of(vat);
+        valid_vertex_sizes |= bit;
+    }
+    return vertex_sizes[vat];
 }
 
 const bool g_trace = [] {
@@ -295,15 +305,15 @@ void call_display_list(Cpu& c, uint32_t address, uint32_t size) {
     // Physical addresses: MEM1 from 0, MEM2 from 0x10000000; both cached at
     // +0x80000000. The GPU ignores the top three bits, so a virtual address
     // (GXCallDisplayList passes the caller's pointer) reaches the same memory.
-    const uint32_t va = (address & 0x1FFFFFE0u) + 0x80000000u;
+    const uint32_t physical = address & 0x1FFFFFE0u;
     size &= ~31u;
-    const uint64_t end = uint64_t{va} + size;  // (in 32 bits, a size of 1.75 GB or more wrapped and passed)
-    if (!((va >= 0x80000000u && end <= 0x81800000u) || (va >= 0x90000000u && end <= 0x94000000u)))
+    const uint32_t limit = physical < 0x10000000u ? 0x01800000u : 0x14000000u;
+    if (uint64_t{physical} + size > limit)
         rt::fatal(reported(c), "GX display list at %08X (%u bytes) is outside MEM1 and MEM2", address, size);
     ++g_stats.display_lists;
     size_t used = 0;
-    g_dl_address = va & 0x1FFFFFFFu, g_dl_size = size;
-    decode(c, rt::guest_ptr(va), size, used, true);
+    g_dl_address = physical, g_dl_size = size;
+    decode(c, rt::guest_ptr(physical | 0x80000000u), size, used, true);
     g_dl_address = 0;
 }
 
@@ -333,7 +343,8 @@ size_t walk_display_list(const uint8_t* d, size_t size, size_t stop) {
         if (op == 0x00 || op == 0x44 || op == 0x48) {
             at += 1;
         } else if (op == 0x08) {
-            if (at + 6 <= size) g_cpmem[d[at + 1]] = uint32_t{d[at + 2]} << 24 | uint32_t{d[at + 3]} << 16 | uint32_t{d[at + 4]} << 8 | d[at + 5];
+            if (at + 6 <= size)
+                write_cp_register(d[at + 1], uint32_t{d[at + 2]} << 24 | uint32_t{d[at + 3]} << 16 | uint32_t{d[at + 4]} << 8 | d[at + 5]);
             at += 6;
         } else if (op == 0x10) {
             at += at + 3 <= size ? 5 + 4 * ((d[at + 2] & 0xFu) + 1) : 5;
@@ -346,6 +357,7 @@ size_t walk_display_list(const uint8_t* d, size_t size, size_t stop) {
         }
     }
     g_cpmem = cpmem;
+    valid_vertex_sizes = 0;
     return at;
 }
 
@@ -374,7 +386,30 @@ size_t walk_display_list(const uint8_t* d, size_t size, size_t stop) {
               l.vat[0], l.vat[1], l.vat[2], cp);
 }
 
-uint32_t be32(const uint8_t* p) { return uint32_t{p[0]} << 24 | uint32_t{p[1]} << 16 | uint32_t{p[2]} << 8 | p[3]; }
+
+#if defined(_M_X64) || defined(__x86_64__)
+// Decode complete groups of four big-endian XF words without touching the tail.
+bool write_wide_xf(uint32_t* dest, const uint8_t* data, uint32_t count) {
+    __m128i delta = _mm_setzero_si128();
+    for (uint32_t i = 0; i < count; i += 4) {
+        const auto wire = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i * 4));
+        const auto pairs = _mm_or_si128(_mm_slli_epi16(wire, 8), _mm_srli_epi16(wire, 8));
+        const auto words = _mm_or_si128(_mm_slli_epi32(pairs, 16), _mm_srli_epi32(pairs, 16));
+        auto* to = reinterpret_cast<__m128i*>(dest + i);
+        delta = _mm_or_si128(delta, _mm_xor_si128(words, _mm_loadu_si128(to)));
+        _mm_storeu_si128(to, words);
+    }
+    return _mm_movemask_epi8(_mm_cmpeq_epi8(delta, _mm_setzero_si128())) != 0xFFFF;
+}
+#endif
+
+uint32_t be32(const uint8_t* p) {
+    uint32_t value;
+    std::memcpy(&value, p, sizeof value);
+    if constexpr (std::endian::native == std::endian::little) return std::byteswap(value);
+    if constexpr (std::endian::native == std::endian::big) return value;
+    return uint32_t{p[0]} << 24 | uint32_t{p[1]} << 16 | uint32_t{p[2]} << 8 | p[3];
+}
 
 // Decode whole commands from data[used..size); stop at one that isn't complete.
 // ---- RP_DFF=<file>@<seconds>: the first whole frame after that much
@@ -443,6 +478,7 @@ struct LoadedDff {
     uint32_t u32(uint64_t at) const { uint32_t v = 0; if (at <= file.size() && file.size() - at >= 4) std::memcpy(&v, file.data() + at, 4); return v; }
     void registers() const {
         for (int b = 0; b < 256; ++b) g_bp[size_t(b)] = u32(bp_at + 4ull * b), g_cpmem[size_t(b)] = u32(cp_at + 4ull * b);
+        valid_vertex_sizes = 0;
     }
 };
 LoadedDff load_dff(const char* dff_path) {
@@ -476,7 +512,7 @@ LoadedDff load_dff(const char* dff_path) {
         const bool mem2 = address >= 0x10000000u && end <= 0x14000000u;
         if (mem1 || mem2) std::memcpy(rt::guest_ptr(0x80000000u | address), file.data() + data, size);
     }
-    for (int i = 0; i < 256; ++i) g_bp[size_t(i)] = u32(bp_at + 4ull * i), g_cpmem[size_t(i)] = u32(cp_at + 4ull * i);
+    out.registers();
     for (int i = 0; i < 4096; ++i) g_xf[size_t(i)] = u32(xfm_at + 4ull * i);
     for (int i = 0; i < 88; ++i) g_xf[0x1000 + size_t(i)] = u32(xfr_at + 4ull * i);
     out.commands.assign(file.begin() + std::ptrdiff_t(fifo_at), file.begin() + std::ptrdiff_t(fifo_at + fifo_size));  // (not long: 32 bits on Windows)
@@ -534,15 +570,13 @@ void replay_dff(const char* dff_path, unsigned loops, const std::function<void(g
 int bench_recording(const char* dff_path, unsigned times) {
     const LoadedDff dff = load_dff(dff_path);
     const std::vector<uint8_t>& commands = dff.commands;
-    const auto u32 = [&](uint64_t at) { return dff.u32(at); };
-    const uint64_t bp_at = dff.bp_at, cp_at = dff.cp_at;
     Cpu c = rt::new_cpu();
     gx::set_rendering(true);  // frames are queued (and taken back below), as when drawing
     std::vector<double> ms;
     uint64_t draws = 0, vertices = 0, states = 0, state_bytes = 0, hashed_before = 0;
     for (unsigned i = 0; i < times + 5; ++i) {
         if (i == 5) hashed_before = gx::recorder_stats().hashed_bytes.load();  // five to warm the caches up, not counted
-        for (int b = 0; b < 256; ++b) g_bp[size_t(b)] = u32(bp_at + 4ull * b), g_cpmem[size_t(b)] = u32(cp_at + 4ull * b);
+        dff.registers();
         gx::state_changed();
         const uint64_t t0 = gx::now_ns();
         size_t used = 0;
@@ -676,11 +710,24 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
         const uint8_t op = p[0];
         size_t n;
         if (op == 0x00) {
-            n = 1;
+            // Display lists and FIFO flushes contain zero-filled padding.
+            // Consume the run at once, including its bytes in a FIFO capture.
+            n = 0;
+            while (left - n >= sizeof(uint64_t)) {
+                uint64_t word;
+                std::memcpy(&word, p + n, sizeof word);
+                if (word != 0) {
+                    if constexpr (std::endian::native == std::endian::little) n += std::countr_zero(word) / 8;
+                    if constexpr (std::endian::native == std::endian::big) n += std::countl_zero(word) / 8;
+                    break;
+                }
+                n += sizeof word;
+            }
+            while (n < left && p[n] == 0) ++n;
         } else if (op == 0x08) {  // LOAD_CP_REG: register, value
             if (left < 6) return;
             const uint32_t v = be32(p + 2);
-            g_cpmem[p[1]] = v;  // vertex formats and arrays: read by each primitive, not part of a draw's state
+            write_cp_register(p[1], v);  // vertex formats and arrays are read by each primitive
             g_cp_writes[g_cp_write_count++ % 8] = {p[1], v, in_display_list};
             n = 6;
         } else if (op == 0x10) {  // LOAD_XF_REG: (count - 1) << 16 | address, then the values
@@ -688,17 +735,24 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
             const uint32_t h = be32(p + 1), count = ((h >> 16) & 0xF) + 1, addr = h & 0xFFFF;
             if (left < 5 + 4 * count) return;
             bool changed = false;
-            for (uint32_t i = 0; i < count; ++i)
-                if (addr + i < g_xf.size()) {
-                    const uint32_t v = be32(p + 5 + 4 * i);
-                    changed |= g_xf[addr + i] != v;
-                    g_xf[addr + i] = v;
-                }
+#if defined(_M_X64) || defined(__x86_64__)
+            if (count >= 8 && (count & 3) == 0 && addr + count <= g_xf.size()) {
+                changed = write_wide_xf(&g_xf[addr], p + 5, count);
+            } else
+#endif
+            {
+                for (uint32_t i = 0; i < count; ++i)
+                    if (addr + i < g_xf.size()) {
+                        const uint32_t v = be32(p + 5 + 4 * i);
+                        changed |= g_xf[addr + i] != v;
+                        g_xf[addr + i] = v;
+                    }
+            }
             // The matrix indices, XF's 0x1018 and 0x1019, are the CP's 0x30 and 0x40 as well: a vertex
             // without indices of its own takes the last written of either (as Dolphin's XF state has
             // it). Wii Sports' golf writes only XF's for the ground's shadow texgens, from the view matrix.
-            for (uint32_t i = 0; i < count; ++i)
-                if (addr + i == 0x1018 || addr + i == 0x1019) g_cpmem[addr + i == 0x1018 ? 0x30 : 0x40] = g_xf[addr + i];
+            if (addr <= 0x1018u && addr + count > 0x1018u) g_cpmem[0x30] = g_xf[0x1018];
+            if (addr <= 0x1019u && addr + count > 0x1019u) g_cpmem[0x40] = g_xf[0x1019];
             // (The same values again change nothing, except a position matrix's: a load replaces
             // what drew with the old one, for pictures between frames.)
             if (changed || addr < 120) gx::xf_changed(addr, count);
@@ -720,12 +774,19 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
             if (g_dff_recording) gx::dff_use_memory(src, 4 * words);
             const uint8_t* m = rt::guest_ptr(0x80000000u | src);
             bool changed = false;
-            for (uint32_t i = 0; i < words; ++i)
-                if (addr + i < g_xf.size()) {
-                    const uint32_t word = be32(m + 4 * i);
-                    changed |= g_xf[addr + i] != word;
-                    g_xf[addr + i] = word;
-                }
+#if defined(_M_X64) || defined(__x86_64__)
+            if (words >= 8 && (words & 3) == 0 && addr + words <= g_xf.size()) {
+                changed = write_wide_xf(&g_xf[addr], m, words);
+            } else
+#endif
+            {
+                for (uint32_t i = 0; i < words; ++i)
+                    if (addr + i < g_xf.size()) {
+                        const uint32_t word = be32(m + 4 * i);
+                        changed |= g_xf[addr + i] != word;
+                        g_xf[addr + i] = word;
+                    }
+            }
             if (changed || addr < 120) gx::xf_changed(addr, words);
             if (addr < 120 && words == 12) gx::matrix_loaded(addr, &g_xf[addr], src | 1u, nullptr);  // tagged by where it comes from
             n = 5;
@@ -751,13 +812,14 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
         } else if (op >= 0x80 && op <= 0xBF) {  // a primitive: count, then the vertices
             if (left < 3) return;
             const uint32_t count = uint32_t{p[1]} << 8 | p[2];
-            const size_t bytes = size_t{count} * vertex_size(op & 7);
+            const unsigned stride = vertex_size(op & 7);
+            const size_t bytes = size_t{count} * stride;
             if (g_trace && !in_display_list && used == 0)
                 rt::log("GPU: primitive %02X, %u vertices of %u bytes (VCD %08X %08X, VAT %08X %08X %08X)", op, count,
-                        vertex_size(op & 7), g_cpmem[0x50], g_cpmem[0x60], g_cpmem[0x70 + (op & 7)], g_cpmem[0x80 + (op & 7)],
+                        stride, g_cpmem[0x50], g_cpmem[0x60], g_cpmem[0x70 + (op & 7)], g_cpmem[0x80 + (op & 7)],
                         g_cpmem[0x90 + (op & 7)]);
             if (left < 3 + bytes) return;
-            g_last_primitive = {op, count, vertex_size(op & 7), g_cpmem[0x50], g_cpmem[0x60],
+            g_last_primitive = {op, count, stride, g_cpmem[0x50], g_cpmem[0x60],
                                 {g_cpmem[0x70 + (op & 7)], g_cpmem[0x80 + (op & 7)], g_cpmem[0x90 + (op & 7)]}};
             ++g_primitive_serial;
             if (g_dff_recording) {
@@ -823,9 +885,19 @@ constexpr size_t kMaxIncoming = 16u << 10;
 // when static destructors run at exit, and glibc's pthread_cond_destroy blocks
 // while a thread waits (Mario Kart's CI runs on Linux hung there; Windows doesn't block).
 std::mutex& g_gpu_lock = *new std::mutex;
-std::condition_variable& g_gpu_cv = *new std::condition_variable;
+std::condition_variable& g_gpu_work = *new std::condition_variable;
+std::condition_variable& g_gpu_room = *new std::condition_variable;
+std::condition_variable& g_gpu_caught_up = *new std::condition_variable;
+bool g_guest_waiting_for_gpu = false;  // under g_gpu_lock
 std::atomic<uint64_t> g_fifo_wait_ns{0};
-std::vector<uint8_t> g_incoming;  // bursts not yet decoded
+// A handoff can cross the threshold by up to one outgoing batch.
+constexpr size_t kIncomingCapacity = kMaxIncoming + sizeof g_outgoing;
+uint8_t g_incoming_storage[2][kIncomingCapacity];
+struct IncomingBatch {
+    uint8_t* bytes;
+    size_t size = 0;
+};
+IncomingBatch g_incoming{g_incoming_storage[0]};  // bursts not yet decoded
 std::atomic<uint64_t> g_catch_up_ns{0};  // the guest's time waiting in catch_up_gpu, in all
 // The guest's CPU the bursts come from, which the GPU thread passes on without reading it (reported).
 std::atomic<Cpu*> g_guest_cpu{nullptr};
@@ -904,17 +976,19 @@ void hand_over() {
     if (g_outgoing_size == 0) return;
     std::unique_lock l(g_gpu_lock);
     // A bounded queue, as the hardware's FIFO is: the CPU waits when it's full.
-    if (g_incoming.size() >= kMaxIncoming) {  // (timed for the report: the guest held up by the GPU thread)
+    if (g_incoming.size >= kMaxIncoming) {  // (timed for the report: the guest held up by the GPU thread)
         const auto t0 = std::chrono::steady_clock::now();
-        g_gpu_cv.wait(l, [] { return g_incoming.size() < kMaxIncoming; });
+        g_gpu_room.wait(l, [] { return g_incoming.size < kMaxIncoming; });
         g_fifo_wait_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
                                  std::memory_order_relaxed);
     }
-    const bool was_empty = g_incoming.empty();
-    g_incoming.insert(g_incoming.end(), g_outgoing, g_outgoing + g_outgoing_size);
+    const bool was_empty = g_incoming.size == 0;
+    std::memcpy(g_incoming.bytes + g_incoming.size, g_outgoing, g_outgoing_size);
+    g_incoming.size += g_outgoing_size;
     g_handed_over.store(g_handed_over.load(std::memory_order_relaxed) + g_outgoing_size, std::memory_order_relaxed);
     g_outgoing_size = 0;
-    if (was_empty) g_gpu_cv.notify_all();
+    l.unlock();
+    if (was_empty) g_gpu_work.notify_one();
 }
 
 // The GPU's side of the FIFO: decode what has arrived (the GPU thread, or the
@@ -945,23 +1019,26 @@ void gpu_thread() {
     set_this_thread_priority(Priority::high);  // a frame's draws wait on it
     rt::set_thread_role("the GPU thread (decoding the game's commands)");
     tl_gpu_thread = true;
-    std::vector<uint8_t> batch;
+    IncomingBatch batch{g_incoming_storage[1]};
     for (;;) {
         Cpu* c;
         {
             std::unique_lock l(g_gpu_lock);
-            g_gpu_cv.wait(l, [] { return !g_incoming.empty(); });
-            batch.swap(g_incoming);
+            g_gpu_work.wait(l, [] { return g_incoming.size != 0; });
+            std::swap(batch, g_incoming);
             c = g_guest_cpu.load(std::memory_order_relaxed);
         }
-        g_gpu_cv.notify_all();  // room again
-        consume(*c, batch.data(), batch.size());
+        if (batch.size >= kMaxIncoming) g_gpu_room.notify_one();
+        consume(*c, batch.bytes, batch.size);
+        bool wake_guest;
         {
             std::lock_guard l(g_gpu_lock);
-            g_decoded.store(g_decoded.load(std::memory_order_relaxed) + batch.size(), std::memory_order_release);
+            const uint64_t decoded = g_decoded.load(std::memory_order_relaxed) + batch.size;
+            g_decoded.store(decoded, std::memory_order_release);
+            wake_guest = g_guest_waiting_for_gpu && decoded == g_handed_over.load(std::memory_order_relaxed);
         }
-        g_gpu_cv.notify_all();  // for catch_up_gpu
-        batch.clear();
+        if (wake_guest) g_gpu_caught_up.notify_one();
+        batch.size = 0;
     }
 }
 
@@ -981,7 +1058,11 @@ void catch_up_gpu_now() {
     const auto t0 = std::chrono::steady_clock::now();
     {
         std::unique_lock l(g_gpu_lock);
-        g_gpu_cv.wait(l, [] { return g_decoded.load(std::memory_order_relaxed) == g_handed_over.load(std::memory_order_relaxed); });
+        g_guest_waiting_for_gpu = true;
+        g_gpu_caught_up.wait(l, [] {
+            return g_decoded.load(std::memory_order_relaxed) == g_handed_over.load(std::memory_order_relaxed);
+        });
+        g_guest_waiting_for_gpu = false;
     }
     g_catch_up_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
                             std::memory_order_relaxed);

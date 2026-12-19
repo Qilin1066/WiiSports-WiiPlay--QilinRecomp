@@ -1,6 +1,7 @@
 // FSR 3's inputs (fsr3_inputs.hpp).
 #include "fsr3_inputs.hpp"
 
+#include <algorithm>
 #include <cstring>
 
 // Vulkan structures are zero-initialised by naming only their sType, which
@@ -67,6 +68,7 @@ bool Inputs::init(VkPhysicalDevice gpu, VkDevice device, VkPipelineCache cache, 
     dp.maxSets = slots, dp.poolSizeCount = 2, dp.pPoolSizes = sizes;
     if (vkCreateDescriptorPool(device, &dp, nullptr, &pool_) != VK_SUCCESS) return *why = "vkCreateDescriptorPool failed", false;
     sets_.resize(slots);
+    motion_bindings_.assign(slots, {});
     const std::vector<VkDescriptorSetLayout> layouts(slots, set_layout_);
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     ai.descriptorPool = pool_, ai.descriptorSetCount = slots, ai.pSetLayouts = layouts.data();
@@ -84,6 +86,7 @@ void Inputs::destroy() {
     if (sampler_) vkDestroySampler(device_, sampler_, nullptr);
     pool_ = VK_NULL_HANDLE, pipeline_ = VK_NULL_HANDLE, layout_ = VK_NULL_HANDLE, set_layout_ = VK_NULL_HANDLE, sampler_ = VK_NULL_HANDLE;
     sets_.clear();
+    motion_bindings_.clear();
     device_ = VK_NULL_HANDLE;
 }
 
@@ -122,6 +125,8 @@ bool Inputs::needs_images(uint32_t render_w, uint32_t render_h, uint32_t out_w, 
 }
 
 bool Inputs::make_images(VkCommandBuffer cmd, uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h) {
+    // Both views may be recycled by the driver. Invalidate the sets before dropping the images.
+    std::fill(motion_bindings_.begin(), motion_bindings_.end(), MotionBinding{});
     drop(motion_), drop(output_);
     if (!make(motion_, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, render_w,
               render_h) ||
@@ -149,15 +154,19 @@ bool Inputs::make_images(VkCommandBuffer cmd, uint32_t render_w, uint32_t render
 
 void Inputs::motion(VkCommandBuffer cmd, uint32_t slot, VkImageView depth, VkImageLayout depth_layout, const float* rows, float jitter_x,
                     float jitter_y) {
-    const VkDescriptorImageInfo images[2] = {{VK_NULL_HANDLE, depth, depth_layout}, {VK_NULL_HANDLE, motion_.view, VK_IMAGE_LAYOUT_GENERAL}};
-    VkWriteDescriptorSet w[2]{};
-    for (uint32_t i = 0; i < 2; ++i) {
-        w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        w[i].dstSet = sets_[slot], w[i].dstBinding = i, w[i].descriptorCount = 1;
-        w[i].descriptorType = i ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        w[i].pImageInfo = &images[i];
+    auto& binding = motion_bindings_[slot];
+    if (!binding.valid || binding.depth != depth || binding.layout != depth_layout) {
+        const VkDescriptorImageInfo images[2] = {{VK_NULL_HANDLE, depth, depth_layout}, {VK_NULL_HANDLE, motion_.view, VK_IMAGE_LAYOUT_GENERAL}};
+        VkWriteDescriptorSet w[2]{};
+        for (uint32_t i = 0; i < 2; ++i) {
+            w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w[i].dstSet = sets_[slot], w[i].dstBinding = i, w[i].descriptorCount = 1;
+            w[i].descriptorType = i ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            w[i].pImageInfo = &images[i];
+        }
+        vkUpdateDescriptorSets(device_, 2, w, 0, nullptr);
+        binding = {depth, depth_layout, true};
     }
-    vkUpdateDescriptorSets(device_, 2, w, 0, nullptr);
     Push p{};
     if (rows) std::memcpy(p.rows, rows, sizeof p.rows);
     p.jitter[0] = jitter_x, p.jitter[1] = jitter_y;

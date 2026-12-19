@@ -48,6 +48,16 @@ int main() {
         }
         check(pair[0] == 10000 && pair[1] == -10000, "a ramp finishes across short callbacks");
 
+        // A short refill interrupted by another gap can cross two transitions
+        // within one callback. The split must sound exactly like separate callbacks.
+        AudioTransitions split = t;
+        std::fill(data.begin(), data.end(), int16_t(-15000));
+        auto separate = data;
+        t.process(data.data(), 3, ramp + 1, true);
+        split.process(separate.data(), 3, 3, true);
+        split.process(separate.data() + 6, 0, ramp - 2);
+        check(data == separate, "a mixed callback bridges the same samples as two callbacks");
+
     }
     // The volume: a change (the mute when another window takes the focus) reaches the samples over
     // 10 ms, not in one step; full volume leaves them bit for bit.

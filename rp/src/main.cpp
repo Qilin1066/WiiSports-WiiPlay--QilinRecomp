@@ -19,6 +19,7 @@
 // RP_POINTER="x,y" holds the pointer there (-1 to 1, y up);
 // "x,y;x,y@40;x,y@52" moves it there at those many seconds.
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -28,6 +29,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <mutex>
 #include <span>
 #include <thread>
@@ -134,7 +136,7 @@ bool g_display_locked = false;  // the retraces run at the display's refresh (or
 // display allows, without the slow drift between the two clocks bringing
 // spells where a frame waits most of a refresh. A PI loop on the time from
 // the present to the next vblank (the slack), against a target of 1 ms plus
-// four standard deviations of its spread, at least 3 ms.
+// four standard deviations of its spread, with a 3 ms floor capped at half a refresh.
 struct VblankSteer {
     double mean = 0, var = 0, integral = 0, delta = 0;
     uint64_t last = 0, frames = 0, late = 0, slack_count = 0;
@@ -142,7 +144,7 @@ struct VblankSteer {
 } g_vbl;
 void steer_to_vblank() {
     uint64_t vblank = 0, period = 0;
-    if (!g_display_locked || !rp::display_vblank(vblank, period)) return;
+    if (!g_display_locked || !rp::display_vblank(vblank, period) || !period) return;
     const auto now = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     const double dt = g_vbl.last ? double(now - g_vbl.last) : 0;
@@ -152,10 +154,18 @@ void steer_to_vblank() {
         return;
     }
     const double p = double(period);
-    double since = std::fmod(double(int64_t(now - vblank)), p);
+    const int64_t elapsed = int64_t(now - vblank);
+    // Use exact integer nanoseconds while both arguments fit a double's precision.
+    constexpr int64_t exact_limit = 1ll << 53;
+    double since;
+    if (period <= uint64_t(exact_limit) && elapsed >= -exact_limit && elapsed <= exact_limit) {
+        since = elapsed >= 0 && uint64_t(elapsed) < period ? double(elapsed) : double(elapsed % int64_t(period));
+    } else {
+        since = std::fmod(double(elapsed), p);
+    }
     if (since < 0) since += p;
     const double slack = p - since;  // to the next vblank
-    g_vbl.target = std::clamp(1e6 + 4.0 * std::sqrt(g_vbl.var), 3.0e6, p / 2);
+    g_vbl.target = qilin::host::vblank_slack_target(g_vbl.var, period);
     double e = slack - g_vbl.target;
     if (e > p / 2) e -= p;
     if (e < -p / 2) e += p;
@@ -188,13 +198,16 @@ void match_retrace_to_display(qilin::host::Display& display) {
     uint32_t num = hz, den = 1;
     double display_hz = 0;
     bool matched = false;
-    if (display.picture().vsync && !display.picture().variable_refresh) {  // variable refresh follows the game's own 60 Hz
-        auto* window = static_cast<SDL_Window*>(display.sdl_window());
-        const SDL_DisplayMode* m = window ? SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)) : nullptr;
-        if (m) {
-            const auto refresh = qilin::host::display_refresh(m->refresh_rate_numerator, m->refresh_rate_denominator, m->refresh_rate);
-            uint32_t n = refresh.num, d = refresh.den;
-            display_hz = d ? double(n) / double(d) : 0;
+    // The game's retraces and the display's refresh are separate clocks.
+    // Interpolation still needs the display rate with VRR or with vsync off.
+    const bool fixed_sync = display.picture().vsync && !display.picture().variable_refresh;
+    auto* window = static_cast<SDL_Window*>(display.sdl_window());
+    const SDL_DisplayMode* mode = window ? SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)) : nullptr;
+    if (mode) {
+        const auto refresh = qilin::host::display_refresh(mode->refresh_rate_numerator, mode->refresh_rate_denominator, mode->refresh_rate);
+        const uint32_t n = refresh.num, d = refresh.den;
+        display_hz = d ? double(n) / double(d) : 0;
+        if (fixed_sync) {
             // (Fullscreen may pick a 300, 360 or 480 Hz mode as even: locking only to
             // multiples up to 4 left such a mode free-running, with uneven frames.)
             if (hz == 60) {
@@ -208,14 +221,18 @@ void match_retrace_to_display(qilin::host::Display& display) {
             }
         }
     }
-    g_display_locked = matched;
-    rp::g_display_hz.store(display_hz > 0 ? display_hz : 0, std::memory_order_relaxed);
     const uint64_t key = uint64_t(num) << 32 | den;
+    const double previous_hz = rp::g_display_hz.exchange(display_hz, std::memory_order_relaxed);
+    if (g_display_locked != matched || previous_hz != display_hz || key != chosen) {
+        rp::set_retrace_speed(1.0);
+        g_vbl = {};
+    }
+    g_display_locked = matched;
     if (key == chosen) return;
     chosen = key;
     rp::set_retrace_rate(num, den);
     if (num == hz && den == 1)
-        rt::log("retraces at %u Hz%s", hz, display_hz > 0 ? (hz == 60 ? " (the display's refresh isn't near a multiple of 60 Hz)"
+        rt::log("retraces at %u Hz%s", hz, fixed_sync && !matched && display_hz > 0 ? (hz == 60 ? " (the display's refresh isn't near a multiple of 60 Hz)"
                                                                      : " (the display's refresh isn't near a multiple of 50 Hz)")
                                                            : "");
     else
@@ -313,12 +330,11 @@ private:
 
 
 // The F3 readout's details (each second) and the timing log (each 5 s).
-static void report_timing(qilin::host::Display* display, rp::Menu* menu, qilin::host::AudioOut* audio) {
+static void report_timing(qilin::host::Display* display, rp::Menu* menu, qilin::host::AudioOut* audio,
+                          std::chrono::steady_clock::time_point t) {
     namespace rt = qilin::rt;
-    using clock = std::chrono::steady_clock;
-    static auto next = clock::now() + std::chrono::seconds(1);
+    static auto next = t + std::chrono::seconds(1);
     static unsigned seconds = 0;
-    const auto t = clock::now();
     if (t < next) return;
     next = t + std::chrono::seconds(1);
     // Per frame over the last second: the game's recording, the main thread's
@@ -657,7 +673,7 @@ int main(int argc, char** argv) {
                 if (const qilin::host::Image* x = c.to_xfb ? renderer.xfb(c.dest) : nullptr) {
                     shown_w = x->width / scale, shown_h = x->height / scale;
                     if (wide_shape > 0) shown_w = uint32_t(std::lround(float(shown_h) * 16.0f / 9.0f * f.widening));
-                    display.present_image(x->image, x->view, x->width, x->height, float(shown_w) / float(shown_h), shown_h);
+                    display.present_image(x->image, x->view, x->width, x->height, float(shown_w) / float(shown_h), shown_h, rp::kXfbLayout);
                 }
         });
         if (!shown_w) rt::fatal(nullptr, "--render-dff: %s has no copy to the screen", render_dff);
@@ -702,9 +718,28 @@ int main(int argc, char** argv) {
     rp::enhance::set_aspect(rp::aspect_ratio(settings, console_shape), console_shape, settings.hud);
     rp::enhance::set_hud_insets(settings);
     std::unordered_map<uint32_t, float> xfb_widening;
+    // The VI usually rotates through only a few external framebuffers.
+    // References survive rehashing, and no entry is erased during the run.
+    struct RecentXfb { uint32_t address = ~0u; float* widening = nullptr; };
+    std::array<RecentXfb, 16> recent_xfb{};
+    const auto xfb_slot = [&](uint32_t address) -> RecentXfb& {
+        return recent_xfb[((address >> 5) ^ (address >> 13)) & (recent_xfb.size() - 1)];
+    };
+    const auto remember_widening = [&](uint32_t xfb, float widening) {
+        const uint32_t address = xfb & 0x1FFFFFFFu;
+        auto& slot = xfb_slot(address);
+        if (slot.address != address) slot = {address, &xfb_widening[address]};
+        *slot.widening = widening;
+    };
     const auto aspect_for = [&](uint32_t xfb) {
-        const auto it = xfb_widening.find(xfb & 0x1FFFFFFFu);
-        return console_shape * (it == xfb_widening.end() ? 1.0f : it->second);
+        const uint32_t address = xfb & 0x1FFFFFFFu;
+        auto& slot = xfb_slot(address);
+        if (slot.address != address) {
+            const auto it = xfb_widening.find(address);
+            if (it == xfb_widening.end()) return console_shape * 1.0f;
+            slot = {address, &it->second};
+        }
+        return console_shape * *slot.widening;
     };
     std::unique_ptr<qilin::host::Display> display;
     std::unique_ptr<rp::Renderer> renderer;
@@ -729,7 +764,6 @@ int main(int argc, char** argv) {
         o.monitor = settings.monitor;
         o.picture = rp::picture_of(settings);
         display = std::make_unique<qilin::host::Display>(o);
-        if (!display->mode_note().empty()) rt::log("%s", display->mode_note().c_str());
         if (auto* w = static_cast<SDL_Window*>(display->sdl_window()))
             if (const SDL_DisplayMode* m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(w)))
                 rt::log("display: %dx%d at %.2f Hz%s", m->w, m->h, double(m->refresh_rate), settings.variable_refresh ? " (variable refresh)" : "");
@@ -861,6 +895,7 @@ int main(int argc, char** argv) {
     };
     uint64_t arrived_ns = 0, next_present_ns = 0;
     uint32_t vi_xfb = 0, vi_h = 0;
+    std::optional<uint32_t> held_last_xfb;
     bool was_between = false, was_unlimited = false;
     double shown_phase = 1.0;
     std::unique_ptr<rp::gx::Frame> waiting_frame;  // taken while waiting to present, drawn next pass
@@ -872,7 +907,7 @@ int main(int argc, char** argv) {
     if (menu)
         menu->set_frame_source([&](std::vector<uint8_t>& out, uint32_t& width, uint32_t& height) {
             if (shown_image) {
-                out = qilin::host::read_image(display->gpu(), *shown_image);
+                out = qilin::host::read_image(display->gpu(), *shown_image, rp::kXfbLayout);
                 width = shown_image->width, height = shown_image->height;
             } else {
                 out = rgba, width = shown_w, height = shown_h;
@@ -883,8 +918,31 @@ int main(int argc, char** argv) {
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
     bool parked_for_background = false;  // the app in the background: the game parked, its sound paused
 #endif
+    struct RendererSettings {
+        unsigned anisotropy;
+        int lod_bias;
+        bool true_color;
+        unsigned msaa;
+        rp::Fsr3 fsr3;
+        bool frame_generation;
+        unsigned sharpness;
+        bool operator==(const RendererSettings&) const = default;
+    };
+    // The renderer lives for the run, including across swapchain rebuilds.
+    std::optional<RendererSettings> applied_renderer_settings;
+    struct HudSettings {
+        float shape;
+        rp::Hud place;
+        rp::HudPlacement placement;
+        unsigned inset_x, inset_y;
+        bool operator==(const HudSettings&) const = default;
+    };
+    std::optional<HudSettings> applied_hud_settings;
+    // The matrix loader was installed at startup and its tagging support is fixed for this run.
+    const bool can_interpolate = rp::interp::supported();
+    uint64_t main_passes = 0;
     for (;;) {
-        g_main_passes.fetch_add(1, std::memory_order_relaxed);
+        g_main_passes.store(++main_passes, std::memory_order_relaxed);  // this thread is the only writer
         if (audio) audio->set_volume(settings.volume, settings.mute_unfocused && display && display->sdl_window() && !display->focused());
         if (display && !display->poll()) {
             rt::log("window closed");
@@ -950,23 +1008,39 @@ int main(int argc, char** argv) {
                 continue;
             }
         }
-        if (renderer) renderer->set_anisotropy(settings.anisotropy);  // the menu's, once it's closed (unchanged: nothing to do)
-        if (renderer) renderer->set_lod_bias(float(settings.lod_bias) / 4.0f);
-        if (renderer) renderer->set_true_color(settings.true_color);
-        if (renderer) renderer->set_msaa(settings.msaa);  // (applied at the next frame's start, when changed)
-        if (renderer) renderer->set_fsr3(settings.fsr3, settings.fsr3_frame_generation, float(settings.sharpness) / 100.0f);
+        if (renderer) {
+            const RendererSettings current{settings.anisotropy, settings.lod_bias, settings.true_color, settings.msaa,
+                                           settings.fsr3, settings.fsr3_frame_generation, settings.sharpness};
+            if (applied_renderer_settings != current) {
+                renderer->set_anisotropy(current.anisotropy);
+                renderer->set_lod_bias(float(current.lod_bias) / 4.0f);
+                renderer->set_true_color(current.true_color);
+                renderer->set_msaa(current.msaa);
+                renderer->set_fsr3(current.fsr3, current.frame_generation, float(current.sharpness) / 100.0f);
+                applied_renderer_settings = current;
+            }
+        }
         apply_texture_packs();
         if (display) {  // the picture's shape and the HUD's place, as they are now (auto: the window's own)
-            int ww = 0, wh = 0;
-            if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) SDL_GetWindowSizeInPixels(w, &ww, &wh);
-            rp::enhance::set_aspect(rp::aspect_ratio(settings, wh > 0 ? float(ww) / float(wh) : console_shape, console_shape), console_shape, settings.hud);
-            rp::enhance::set_hud_insets(settings);
+            float screen_shape = console_shape;
+            if (settings.aspect_auto) {
+                int ww = 0, wh = 0;
+                if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) SDL_GetWindowSizeInPixels(w, &ww, &wh);
+                if (wh > 0) screen_shape = float(ww) / float(wh);
+            }
+            const HudSettings current{rp::aspect_ratio(settings, screen_shape, console_shape), settings.hud,
+                                      settings.hud_placement, settings.hud_inset_x, settings.hud_inset_y};
+            if (applied_hud_settings != current) {
+                rp::enhance::set_aspect(current.shape, console_shape, current.place);
+                rp::enhance::set_hud_insets(settings);
+                applied_hud_settings = current;
+            }
         }
         rp::g_speakers_on = settings.speaker;  // (read by the guest's sound thread: a bool, set from here alone)
         // The players' Wii Remotes (without a display, --headless: the scripted presses and pointer alone).
         if (!rp::replay()) controls.update(settings, display.get(), rp::frame_count() / double(rp::retrace_hz()));  // (game time: see the top)
         if (!renderer) {  // headless: nothing shows the frames, so they're only waited for, not converted
-            if (audio) report_timing(nullptr, nullptr, audio.get());  // (RP_AUDIO: the sound queue's numbers)
+            if (audio) report_timing(nullptr, nullptr, audio.get(), std::chrono::steady_clock::now());  // (RP_AUDIO: the sound queue's numbers)
             uint32_t xfb, w, h;
             rp::take_xfb(&sequence, 10, xfb, w, h);
             continue;
@@ -980,24 +1054,28 @@ int main(int argc, char** argv) {
         // The frame rate (interp.hpp): the game's own, or pictures between its frames at the
         // display's rate (or as fast as they draw, without vsync). The display's refresh as last
         // looked at (below), or RP_PRESENT_HZ's stand-in.
-        const double present_hz = present_hz_override > 0 ? present_hz_override : rp::g_display_hz.load(std::memory_order_relaxed);
-        if (rp::interp::supported()) rp::interp::set_frame_rate(settings.frame_rate, present_hz);
-        // (At the display's rate on a display no faster than the game there is nothing to put
-        // between: the frames as they come, with no tick of latency added.)
-        const bool between = !rp::replay() && rp::interp::between_frames() && (rp::interp::unlimited() || present_hz > double(rp::retrace_hz()) + 0.5);
+        double present_hz = 0;
+        bool unlimited = false, between = false;
+        if (can_interpolate) {
+            present_hz = present_hz_override > 0 ? present_hz_override : rp::g_display_hz.load(std::memory_order_relaxed);
+            rp::interp::set_frame_rate(settings.frame_rate, present_hz);
+            unlimited = settings.frame_rate == rp::FrameRate::unlimited;
+            // At the display's rate on a display no faster than the game, there is no picture to insert.
+            between = !rp::replay() && (unlimited || (settings.frame_rate == rp::FrameRate::display && present_hz > double(rp::retrace_hz()) + 0.5));
+        }
         if (between != was_between) {
             renderer->discard_held();
             arrived_ns = next_present_ns = 0;
             rt::log(between ? "frame rate: pictures between the game's frames (%s)" : "frame rate: the game's own%s",
-                    !between ? "" : rp::interp::unlimited() ? "unlimited, no vsync" : "the display's refresh rate");
+                    !between ? "" : unlimited ? "unlimited, no vsync" : "the display's refresh rate");
             was_between = between;
         }
-        if (display->sdl_window() && rp::interp::unlimited() && display->picture().vsync) {  // unlimited presents without waiting for the retrace
+        if (unlimited && display->sdl_window() && display->picture().vsync) {  // unlimited presents without waiting for the retrace
             qilin::host::Picture p = display->picture();
             p.vsync = false;
             display->set_picture(p);
             was_unlimited = true;
-        } else if (!rp::interp::unlimited() && was_unlimited) {  // and back to the settings' own
+        } else if (!unlimited && was_unlimited) {  // and back to the settings' own
             display->set_picture(rp::picture_of(settings));
             was_unlimited = false;
         }
@@ -1006,9 +1084,11 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 2; ++i)  // what's queued (two at most), then on to showing
             if (auto f = waiting_frame ? std::move(waiting_frame) : rp::gx::next_frame(between ? 0 : i == 0 ? 4 : 0, vi_ahead)) {
                 for (const auto& c : f->copies)
-                    if (c.to_xfb) xfb_widening[c.dest & 0x1FFFFFFFu] = f->widening;
+                    if (c.to_xfb) remember_widening(c.dest, f->widening);
                 if (between) {  // drawn as ever, and kept: the pictures until the next one are blended towards it
                     if (f->captured) rt::log("RP_DFF: no picture of the captured frame while pictures between frames are on (frame_rate)");
+                    const auto last = std::find_if(f->copies.rbegin(), f->copies.rend(), [](const auto& c) { return c.to_xfb; });
+                    held_last_xfb = last == f->copies.rend() ? std::nullopt : std::optional{last->dest};
                     renderer->render_held(std::move(f));
                     arrived_ns = clock_ns(), frame_came = true;
                     continue;
@@ -1020,7 +1100,7 @@ int main(int argc, char** argv) {
                         if (c.to_xfb) last = &c;
                     if (const qilin::host::Image* x = last ? renderer->xfb(last->dest) : nullptr) {
                         renderer->set_shown(x);
-                        display->present_image(x->image, x->view, x->width, x->height, aspect_for(last->dest), x->height / renderer_scale);
+                        display->present_image(x->image, x->view, x->width, x->height, aspect_for(last->dest), x->height / renderer_scale, rp::kXfbLayout);
                         hashes->picture(f->retrace, f->serial, display->read_back());
                     }
                 }
@@ -1028,7 +1108,7 @@ int main(int argc, char** argv) {
                     for (const auto& c : f->copies)
                         if (const qilin::host::Image* x = c.to_xfb ? renderer->xfb(c.dest) : nullptr) {
                             renderer->set_shown(x);
-                            display->present_image(x->image, x->view, x->width, x->height, aspect_for(c.dest), x->height / renderer_scale);
+                            display->present_image(x->image, x->view, x->width, x->height, aspect_for(c.dest), x->height / renderer_scale, rp::kXfbLayout);
                             const std::vector<uint8_t> px = display->read_back();
                             std::string name = qilin::utf8_path(rt::environment_path("RP_DFF"));
                             name = name.substr(0, name.rfind('@')) + ".ppm";
@@ -1052,14 +1132,15 @@ int main(int argc, char** argv) {
         // Every second: the retrace rate follows the display (it may have moved, or changed mode).
         if (display) {
             static auto next_match = std::chrono::steady_clock::time_point{};
-            if (const auto t = std::chrono::steady_clock::now(); t >= next_match) {
+            auto t = std::chrono::steady_clock::now();
+            if (t >= next_match) {
                 next_match = t + std::chrono::seconds(1);
                 match_retrace_to_display(*display);
+                t = std::chrono::steady_clock::now();
             }
+            // Every second: frame timing for F3, also logged every five seconds.
+            report_timing(display.get(), menu.get(), audio.get(), t);
         }
-        // Every second: where a frame's time goes, for the F3 readout; every
-        // 5 s, the log has it with how evenly frames reached the screen.
-        if (display) report_timing(display.get(), menu.get(), audio.get());
         uint32_t xfb, w, h;
         const bool vi_new = rp::take_xfb(&sequence, 0, xfb, w, h);
         if (vi_new) vi_xfb = xfb, vi_h = h;
@@ -1070,9 +1151,9 @@ int main(int argc, char** argv) {
         const rp::gx::Frame* newest = between ? renderer->held() : nullptr;
         bool presented = false;
         if (newest && vi_xfb) {
-            const bool vsynced = display->sdl_window() && display->picture().vsync;
+            const bool vsynced = display->sdl_window() && display->picture().vsync && !display->picture().variable_refresh;
             uint64_t now = clock_ns(), seen = now;
-            if (rp::interp::unlimited()) {
+            if (unlimited) {
                 // as fast as they draw
             } else if (vsynced) {
                 // The present itself waits for the display; the picture is seen at the next vblank.
@@ -1097,10 +1178,7 @@ int main(int argc, char** argv) {
             const qilin::host::Image* x = phase < 1.0 ? renderer->render_between(float(phase)) : nullptr;
             float picture_aspect = console_shape * newest->widening;
             if (!x) {  // the newest frame itself (its phase has come, or it can't be blended): its own picture
-                uint32_t at = vi_xfb;
-                for (const auto& c : newest->copies)
-                    if (c.to_xfb) at = c.dest;
-                x = renderer->xfb(at);
+                x = renderer->xfb(held_last_xfb.value_or(vi_xfb));
                 if (!x) x = renderer->xfb(vi_xfb), picture_aspect = aspect_for(vi_xfb);
                 shown_phase = 1.0;
             } else {
@@ -1108,7 +1186,7 @@ int main(int argc, char** argv) {
             }
             if (!x) continue;  // (no picture of it yet)
             renderer->set_shown(x);  // (kept for the menu: renderer.hpp)
-            presented = display->present_image(x->image, x->view, x->width, x->height, picture_aspect, vi_h ? vi_h : x->height / renderer_scale);
+            presented = display->present_image(x->image, x->view, x->width, x->height, picture_aspect, vi_h ? vi_h : x->height / renderer_scale, rp::kXfbLayout);
             shown_image = x;
             if (menu && presented) menu->frame_shown();  // (F9: a capture takes it)
             if (presented && frame_came) steer_to_vblank();
@@ -1120,7 +1198,7 @@ int main(int argc, char** argv) {
             shown_phase = 1.0;
             if (const qilin::host::Image* x = xfb ? renderer->xfb(xfb) : nullptr) {
                 renderer->set_shown(x);  // (kept for the menu: renderer.hpp)
-                presented = display->present_image(x->image, x->view, x->width, x->height, aspect_for(xfb), h);
+                presented = display->present_image(x->image, x->view, x->width, x->height, aspect_for(xfb), h, rp::kXfbLayout);
                 shown_image = x;
                 if (menu && presented) menu->frame_shown();  // (F9: a capture takes it)
                 if (presented) steer_to_vblank();
@@ -1156,15 +1234,12 @@ int main(int argc, char** argv) {
                     const qilin::host::Image* x = k < dump_burst ? renderer->render_between(float(phase)) : nullptr;
                     const bool blended = x != nullptr;
                     if (!x) {
-                        uint32_t at = vi_xfb;
-                        for (const auto& c : kept->copies)
-                            if (c.to_xfb) at = c.dest;
-                        x = renderer->xfb(at);
+                        x = renderer->xfb(held_last_xfb.value_or(vi_xfb));
                     }
                     if (!x) break;
                     renderer->set_shown(x);
                     if (!display->present_image(x->image, x->view, x->width, x->height, console_shape * kept->widening,
-                                                vi_h ? vi_h : x->height / renderer_scale)) continue;
+                                                vi_h ? vi_h : x->height / renderer_scale, rp::kXfbLayout)) continue;
                     std::snprintf(name, sizeof name, "frame%05llu_%uof%u%s.ppm", static_cast<unsigned long long>(shown / every), k,
                                   dump_burst, blended || k == dump_burst ? "" : "_unblended");
                     write(name, display->read_back(), phase);

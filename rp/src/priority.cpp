@@ -84,17 +84,28 @@ void tune_process() {
 bool display_vblank(uint64_t& vblank_ns, uint64_t& period_ns) {
 #if defined(_WIN32)
     using Get = HRESULT(WINAPI*)(HWND, DWM_TIMING_INFO*);
-    static const Get get = from_dll<Get>(L"dwmapi.dll", "DwmGetCompositionTimingInfo");
-    if (!get) return false;
-    DWM_TIMING_INFO ti{};
+    // The counter frequency is fixed at boot.
+    struct Timing {
+        Get get;
+        double ns_per_tick;
+    };
+    static const Timing timing = [] {
+        const auto get = from_dll<Get>(L"dwmapi.dll", "DwmGetCompositionTimingInfo");
+        if (!get) return Timing{};
+        LARGE_INTEGER freq;
+        QueryPerformanceFrequency(&freq);
+        return Timing{get, 1e9 / double(freq.QuadPart)};
+    }();
+    if (!timing.get) return false;
+    DWM_TIMING_INFO ti;
     ti.cbSize = sizeof ti;
-    if (FAILED(get(nullptr, &ti)) || ti.qpcRefreshPeriod == 0) return false;
-    LARGE_INTEGER freq, now;
-    QueryPerformanceFrequency(&freq);
+    ti.qpcVBlank = ti.qpcRefreshPeriod = 0;  // the two fields we read
+    if (FAILED(timing.get(nullptr, &ti)) || ti.qpcRefreshPeriod == 0) return false;
+    LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     const auto steady = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-    const double ns_per_tick = 1e9 / double(freq.QuadPart);
+    const double ns_per_tick = timing.ns_per_tick;
     const double ago = double(int64_t(now.QuadPart) - int64_t(ti.qpcVBlank)) * ns_per_tick;  // negative: a vblank ahead
     vblank_ns = uint64_t(int64_t(steady) - int64_t(ago));
     period_ns = uint64_t(double(ti.qpcRefreshPeriod) * ns_per_tick);

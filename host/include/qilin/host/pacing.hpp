@@ -12,6 +12,7 @@
 // at the console's own rate.
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -45,10 +46,21 @@ inline RetraceRate retrace_rate(uint32_t refresh_num, uint32_t refresh_den, bool
 
 // Whether a mode's refresh shows the console's frames evenly (fullscreen
 // picks such a mode where the desktop's isn't one).
-inline bool even_refresh(double hz) {
-    for (int k = 1; k <= 8; ++k)
-        if (hz / k >= 59.94 - 0.3 && hz / k <= 60.0 + 0.3) return true;
+inline bool even_refresh(double hz, uint32_t guest_refresh_hz = 60) {
+    const double nominal = double(guest_refresh_hz);
+    const double tolerance = nominal * 0.005;
+    const double minimum = (guest_refresh_hz == 60 ? 59.94 : nominal) - tolerance;
+    for (int k = 1; k <= 8; ++k) {
+        const double divided = hz / k;
+        if (divided >= minimum && divided <= nominal + tolerance) return true;
+    }
     return false;
+}
+
+// Aim ahead of vblank by 1 ms plus four standard deviations of jitter, with
+// a 3 ms floor when it fits. At high refresh rates half a period wins.
+inline double vblank_slack_target(double variance_ns2, uint64_t period_ns) {
+    return std::min(std::max(1e6 + 4.0 * std::sqrt(variance_ns2), 3e6), double(period_ns) / 2.0);
 }
 
 // When a picture drawn at `now_ns` reaches the screen with vsync: the first

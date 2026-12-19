@@ -8,7 +8,6 @@
 #include <mutex>
 #include <atomic>
 #include <array>
-#include <charconv>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -45,29 +44,35 @@ bool digits(std::string_view text) {
 // Existing histories use a timestamp and sequence. Merged card histories may
 // also have numbered collision suffixes.
 bool backup_name(const fs::path& path, int64_t* saved_at = nullptr) {
-    if (path.extension() != ".bak") return false;
-    const std::string name = qilin::utf8_path(path.stem());
-    if (name.size() < 27 || name[20] != '-') return false;
-    const auto first = std::string_view(name).substr(0, 20);
-    if (!digits(first) || !digits(std::string_view(name).substr(21, 6))) return false;
+    const auto filename = path.filename();
+    const auto& native = filename.native();
+    if (native.size() < 31 || native[20] != '-' ||
+        native[native.size() - 4] != '.' || native[native.size() - 3] != 'b' ||
+        native[native.size() - 2] != 'a' || native.back() != 'k') return false;
     int64_t ticks = 0;
-    const auto result = std::from_chars(first.data(), first.data() + first.size(), ticks);
-    if (result.ec != std::errc{}) return false;
-    std::string_view suffix(name.data() + 27, name.size() - 27);
-    while (suffix.starts_with('-')) {
-        suffix.remove_prefix(1);
-        const auto next = std::min(suffix.find('-'), suffix.size());
-        if (!digits(suffix.substr(0, next))) return false;
-        suffix.remove_prefix(next);
+    constexpr int64_t max_ticks = std::numeric_limits<int64_t>::max();
+    for (size_t i = 0; i < 20; ++i) {
+        const auto c = native[i];
+        if (c < '0' || c > '9') return false;
+        const int value = c - '0';
+        if (ticks > max_ticks / 10 || (ticks == max_ticks / 10 && value > max_ticks % 10)) return false;
+        ticks = ticks * 10 + value;
     }
-    if (!suffix.empty()) return false;
+    const auto numeric = [](auto c) { return c >= '0' && c <= '9'; };
+    for (size_t i = 21; i < 27; ++i)
+        if (!numeric(native[i])) return false;
+    const size_t end = native.size() - 4;
+    for (size_t i = 27; i < end;) {
+        if (native[i++] != '-' || i == end || !numeric(native[i])) return false;
+        do { ++i; } while (i < end && numeric(native[i]));
+    }
     if (saved_at) *saved_at = ticks;
     return true;
 }
 
-bool is_backup_entry(const fs::directory_entry& entry) {
+bool is_backup_entry(const fs::directory_entry& entry, int64_t* saved_at = nullptr) {
     std::error_code ec;
-    return backup_name(entry.path()) && fs::is_regular_file(entry.symlink_status(ec));
+    return backup_name(entry.path(), saved_at) && fs::is_regular_file(entry.symlink_status(ec));
 }
 
 constexpr size_t kKeep = 5;
@@ -195,7 +200,10 @@ bool prune(const fs::path& folder, const fs::path& dir, std::string& error) {
     std::vector<fs::path> backups;
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
         if (is_backup_entry(*it)) backups.push_back(it->path());
-    std::sort(backups.begin(), backups.end());
+    // The directory prefix is shared and validated backup names are ASCII.
+    std::sort(backups.begin(), backups.end(), [](const fs::path& a, const fs::path& b) {
+        return a.native() < b.native();
+    });
     if (backups.size() > kKeep) {
         // A save can rotate history between selection and the next startup.
         // Keep both requests while they wait to be consumed.
@@ -334,10 +342,11 @@ bool make_snapshot(const fs::path& nand, const fs::path& file, Snapshot& snapsho
         0, std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
     fs::path latest;
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
-        if (!is_backup_entry(*it)) continue;
-        if (latest.empty() || it->path().filename() > latest.filename()) latest = it->path();
         int64_t stamp = 0;
-        if (backup_name(it->path(), &stamp) && stamp < std::numeric_limits<int64_t>::max())
+        if (!is_backup_entry(*it, &stamp)) continue;
+        // Both entries have the same directory prefix, so compare without allocating filenames.
+        if (latest.empty() || it->path().native() > latest.native()) latest = it->path();
+        if (stamp < std::numeric_limits<int64_t>::max())
             ticks = std::max(ticks, static_cast<long long>(stamp + 1));
     }
     if (ec) return fail(error, "cannot list the save's backups", ec);
@@ -391,18 +400,15 @@ std::vector<SaveBackup> save_backups(const fs::path& folder) {
             it.disable_recursion_pending();
             continue;
         }
-        if (!is_backup_entry(*it)) continue;
+        int64_t ticks = 0;
+        if (!is_backup_entry(*it, &ticks)) continue;
         fs::path relative, target;
         std::string error;
         if (backup_paths(folder, it->path(), relative, target, error))
         {
-            const std::string stamp = qilin::utf8_path(it->path().stem()).substr(0, 20);
-            int64_t ticks = 0;
-            const char* stamp_end = stamp.data() + stamp.size();
-            const auto parsed = std::from_chars(stamp.data(), stamp_end, ticks);
             const char* label = "Unknown date";
             char formatted[64]{};
-            if (parsed.ec == std::errc{} && parsed.ptr == stamp_end && ticks >= 0 && std::in_range<std::time_t>(ticks / 1000000)) {
+            if (std::in_range<std::time_t>(ticks / 1000000)) {
                 const auto seconds = static_cast<std::time_t>(ticks / 1000000);
                 std::tm calendar{};
 #if defined(_WIN32)

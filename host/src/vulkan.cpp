@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +23,7 @@ PFN_vkGetInstanceProcAddr moltenvk_loader();  // moltenvk.cpp
 
 namespace {
 std::atomic<void (*)(const char*)> g_fatal{nullptr};
+constexpr VkMemoryPropertyFlags kCoherentHostMemory = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 }  // namespace
 
 void set_fatal_handler(void (*handler)(const char* message)) { g_fatal.store(handler, std::memory_order_release); }
@@ -182,6 +184,8 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     std::vector<VkExtensionProperties> selected_extensions;
     std::string rejected;
     int best_score = -1;
+    VkPhysicalDeviceFeatures have{};
+    VkBool32 shader_demote = VK_FALSE;
     for (VkPhysicalDevice pd : devices) {
         VkPhysicalDeviceProperties p;
         vkGetPhysicalDeviceProperties(pd, &p);
@@ -234,6 +238,8 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
             g.physical = pd;
             g.family = static_cast<uint32_t>(family);
             g.properties = p;
+            have = f2.features;
+            shader_demote = f13.shaderDemoteToHelperInvocation;
             selected_extensions.swap(candidate_extensions);
         }
     }
@@ -245,6 +251,11 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     if (!g_preferred.empty() && g.name != g_preferred)
         std::fprintf(stderr, "the settings' graphics device \"%s\" isn't here: using %s\n", g_preferred.c_str(), g.name.c_str());
     vkGetPhysicalDeviceMemoryProperties(g.physical, &g.memory);
+    for (uint32_t i = 0; i < g.memory.memoryTypeCount; ++i) {
+        const auto flags = g.memory.memoryTypes[i].propertyFlags;
+        if ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) g.device_local_types_ |= 1u << i;
+        if ((flags & kCoherentHostMemory) == kCoherentHostMemory) g.coherent_host_types_ |= 1u << i;
+    }
 
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -255,15 +266,8 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     for (const auto& r : kRequired13) f13.*r.f13 = VK_TRUE;
     // The shaders' discard is SPIR-V's demote to a helper invocation (glslang's for Vulkan 1.3): a
     // feature every 1.3 device has, but one to enable (VUID-VkShaderModuleCreateInfo-pCode-08740).
-    {
-        VkPhysicalDeviceVulkan13Features has13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &has13};
-        vkGetPhysicalDeviceFeatures2(g.physical, &q);
-        f13.shaderDemoteToHelperInvocation = has13.shaderDemoteToHelperInvocation;
-    }
-    // Optional features: on where the device has them.
-    VkPhysicalDeviceFeatures have{};
-    vkGetPhysicalDeviceFeatures(g.physical, &have);
+    f13.shaderDemoteToHelperInvocation = shader_demote;
+    // Optional features: on where the selected device has them.
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f13};
     f2.features.logicOp = have.logicOp;
     f2.features.wideLines = have.wideLines;
@@ -370,6 +374,10 @@ void Gpu::destroy() {
 }
 
 uint32_t Gpu::memory_type(uint32_t bits, VkMemoryPropertyFlags want) const {
+    const auto mask = want == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? device_local_types_
+                      : want == kCoherentHostMemory ? coherent_host_types_ : 0;
+    // Pick the same first memory type as the general property scan.
+    if (const auto available = bits & mask) return std::countr_zero(available);
     for (uint32_t i = 0; i < memory.memoryTypeCount; ++i)
         if ((bits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & want) == want) return i;
     die("Vulkan: no memory type with properties %#x", static_cast<unsigned>(want));
@@ -400,7 +408,7 @@ Buffer Buffer::host_visible(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlag
     vkGetBufferMemoryRequirements(gpu.device, b.buffer, &req);
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     mai.allocationSize = req.size;
-    mai.memoryTypeIndex = gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    mai.memoryTypeIndex = gpu.memory_type(req.memoryTypeBits, kCoherentHostMemory);
     check(vkAllocateMemory(gpu.device, &mai, nullptr, &b.memory), "vkAllocateMemory");
     check(vkBindBufferMemory(gpu.device, b.buffer, b.memory, 0), "vkBindBufferMemory");
     check(vkMapMemory(gpu.device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped), "vkMapMemory");
@@ -477,7 +485,7 @@ void transition(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageL
     vkCmdPipelineBarrier2(cmd, &d);
 }
 
-std::vector<uint8_t> read_image(const Gpu& gpu, const Image& image) {
+std::vector<uint8_t> read_image(const Gpu& gpu, const Image& image, VkImageLayout source_layout) {
     if (!image.image || image.width == 0 || image.height == 0) return {};
     Buffer out = Buffer::host_visible(gpu, VkDeviceSize{image.width} * image.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -494,12 +502,13 @@ std::vector<uint8_t> read_image(const Gpu& gpu, const Image& image) {
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(cmd, &bi), "vkBeginCommandBuffer");
-    // (The same layout on both sides: only the wait for the work that drew it.)
-    transition(cmd, image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    transition(cmd, image.image, source_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkBufferImageCopy region{};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {image.width, image.height, 1};
     vkCmdCopyImageToBuffer(cmd, image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out.buffer, 1, &region);
+    if (source_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+        transition(cmd, image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, source_layout);
     check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkFence fence = VK_NULL_HANDLE;
