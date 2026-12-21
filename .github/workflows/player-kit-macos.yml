@@ -42,10 +42,11 @@ env:
   CEREAL_REV: a56bad8bbb770ee266e930c95d37fff2a5be7fea
   CEREAL_LICENSE_SHA256: 58604a126af6a671ea390ee3d5b3e42228aa59b2858fb7af1d5b20b31739ccbb
 
-# A newer push to a branch replaces the run before it; a tag's run (a release) is never cancelled.
+# A newer run replaces older work for the same branch or pull request.
+# Release tags and manually dispatched runs each keep their own group.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && github.run_id || 'latest' }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
 
 jobs:
   # The iOS kit (iPadOS and iOS): built for a device, which the download
@@ -53,7 +54,7 @@ jobs:
   # kit's Xcode project (unsigned), and the Simulator's run there in its self test.
   ios-kit:
     name: ios-kit
-    runs-on: macos-15   # Apple silicon, Xcode 16 with the iOS SDK and Simulator
+    runs-on: ${{ startsWith(github.ref, 'refs/tags/') && 'macos-26' || 'macos-15' }} # Apple silicon
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
@@ -92,7 +93,7 @@ jobs:
   package:
     needs: ios-kit
     name: macos
-    runs-on: macos-15   # Apple silicon, Xcode 16
+    runs-on: ${{ startsWith(github.ref, 'refs/tags/') && 'macos-26' || 'macos-15' }} # Apple silicon
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
@@ -135,7 +136,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.PACKAGE }}-${{ env.VERSION }}-macos
-          path: ${{ env.PACKAGE }}-${{ env.VERSION }}-macos.dmg
+          path: |
+            ${{ env.PACKAGE }}-${{ env.VERSION }}-macos.dmg
+            ${{ env.PACKAGE }}-${{ env.VERSION }}-macos-universal.zip
           retention-days: 14
 
   # The same download on an Intel Mac: the x86_64 half, and Apple clang's
@@ -187,13 +190,15 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           dmg="$PACKAGE-$VERSION-macos.dmg"
+          zip="$PACKAGE-$VERSION-macos-universal.zip"
+          test -f "$zip" || exit 1
           attach() {
             # The Windows and Linux workflows attach theirs to the same release,
             # with the same notes: whichever comes first creates it.
             if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-              gh release upload "$GITHUB_REF_NAME" "$dmg" --clobber
+              gh release upload "$GITHUB_REF_NAME" "$dmg" "$zip" --clobber
             else
-              gh release create "$GITHUB_REF_NAME" "$dmg" --title "Wii Sports, Wii Play and Wii Sports Resort QilinRecomp $VERSION" \
+              gh release create "$GITHUB_REF_NAME" "$dmg" "$zip" --title "Wii Sports, Wii Play and Wii Sports Resort QilinRecomp $VERSION" \
                 --notes "$(tools/player-kit/release-notes.sh "$VERSION")"
             fi
           }

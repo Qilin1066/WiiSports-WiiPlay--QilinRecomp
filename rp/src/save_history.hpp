@@ -10,6 +10,12 @@ bool backup_save(const std::filesystem::path& nand, const std::filesystem::path&
 std::vector<SaveBackup> save_backups(const std::filesystem::path& folder);
 // A restore is applied on the next start, before any guest file is opened; apply_save_restore also
 // removes backup copies a crash cut short (<name>.bak.tmp untouched for ten minutes).
+// Cancel any unfinished restore before choosing another backup.
 bool request_save_restore(const std::filesystem::path& folder, const std::filesystem::path& backup, std::string& error);
-bool apply_save_restore(const std::filesystem::path& folder, std::string& error);
+// restored_file, if given: the file a restore replaced (empty when none was).
+bool apply_save_restore(const std::filesystem::path& folder, std::string& error, std::filesystem::path* restored_file = nullptr);
+// Pending selections live beside the save history. A restore already claimed
+// by startup is kept separately and is never removed by cancellation.
+bool save_restore_pending(const std::filesystem::path& folder);
+bool cancel_save_restore(const std::filesystem::path& folder, std::string& error);
 }  // namespace rp

@@ -20,6 +20,10 @@ constexpr KnownBuild kKnownBuilds[] = {
     {"dd68fe55d6c3d558ecb5a648457ca050dda9c1f6e403c02626017c729a575354", "RSPE01", 1, "Wii Sports (USA)"},
     {"ef8a9e3069168ac2f6f664ab5258a320dd4b748ff46d0f6142435801c1d49447", "RHAE01", 1, "Wii Play (USA)"},
     {"95d273a31ebe1ef50fd1a1b847f75082525db970195126305dc967c119d8890e", "RZTE01", 1, "Wii Sports Resort (USA)"},
+    // Europe/Australia, Wii Sports revision 1 (Redump: "Wii Sports (Europe, Australia)
+    // (En,Fr,De,Es,It) (Rev 1)"): its own plan (data/RSPP01) and description (rp/games/RSPP01.cpp).
+    // A download for Wii Sports takes it too: identify accepts a supported build of the same game.
+    {"8c07719eda7765dafbd04c0a289b46e01eb89ca1abf0b7b88ee611ebfc9fc15b", "RSPP01", 1, "Wii Sports (Europe, Australia)"},
 };
 
 constexpr size_t kHeaderSize = 0x100;
@@ -101,6 +105,9 @@ std::expected<Dol, std::string> Dol::parse(std::span<const uint8_t> file) {
                          uint64_t(dol.bss_address) + dol.bss_size > uint64_t(kMem1Base) + kMem1Size))
         return fail("BSS (" + hex32(dol.bss_address) + ", " + std::to_string(dol.bss_size) + " bytes) lies outside MEM1");
 
+    const DolSection* entry = dol.text_section_at(dol.entry);
+    if (!entry || dol.entry % 4) return fail("the entry point " + hex32(dol.entry) + " is not an instruction in a text section");
+
     uint32_t lo = dol.sections.front().address, hi = 0;
     for (const DolSection& s : dol.sections) hi = std::max(hi, s.end());
     if (dol.bss_size) {
@@ -111,9 +118,6 @@ std::expected<Dol, std::string> Dol::parse(std::span<const uint8_t> file) {
     dol.image_.assign(hi - lo, 0);
     for (const DolSection& s : dol.sections)
         std::copy_n(file.begin() + s.offset, s.size, dol.image_.begin() + (s.address - lo));
-
-    const DolSection* entry = dol.text_section_at(dol.entry);
-    if (!entry || dol.entry % 4) return fail("the entry point " + hex32(dol.entry) + " is not an instruction in a text section");
 
     dol.sha256 = sha256_hex(file);
     return dol;

@@ -17,6 +17,7 @@ set -eu
 tarball=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 floor=${2:-2.35}
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/smoke-flags.sh"
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 fail() { echo "smoke test: $*" >&2; exit 1; }
@@ -27,9 +28,13 @@ set -- "$scratch"/unpacked/*
 [ $# -eq 1 ] && [ -d "$1" ] || fail "the download should hold one folder"
 top=$1
 kit="$top/kit"
-title=$(sed -n 's/^title=//p' "$kit/game.txt")
-games=$(sed -n 's/^games=//p' "$kit/game.txt" | tr ';' ' ')
+title=$(smoke_flag_value title "$kit/game.txt" || true)
+games=$(smoke_flag_value games "$kit/game.txt" | tr ';,' '  ')
 [ -n "$title" ] && [ -n "$games" ] || fail "kit/game.txt has no title or games"
+# The launcher's file is named by games.sh's TITLE; game.txt's title is the one shown (DISPLAY_TITLE).
+. "$here/games.sh"
+[ "$title" = "$DISPLAY_TITLE" ] || fail "kit/game.txt's title is \"$title\", not \"$DISPLAY_TITLE\""
+title=$TITLE
 grep -qx 'compiler=toolchain/zig/zig' "$kit/game.txt" && grep -qx 'compiler_args=c++' "$kit/game.txt" || fail "game.txt doesn't name zig as the compiler"
 grep -qx 'input=folder' "$kit/game.txt" || fail "game.txt's input isn't a folder"
 for f in "Play $title" README.txt kit/qilin kit/lib/libwii_kit.a kit/build-flags.txt kit/files.txt kit/VERSION kit/icon.png \
@@ -41,11 +46,13 @@ for f in "Play $title" kit/qilin kit/toolchain/zig/zig; do [ -x "$top/$f" ] || f
 for game in $games; do
     def="$kit/games/$game.txt"
     [ -f "$def" ] || fail "no kit/games/$game.txt"
-    exe=$(sed -n 's/^exe=//p' "$def")
+    exe=$(smoke_flag_value exe "$def" || true)
     [ "$exe" = "$game" ] || fail "games/$game.txt's exe is $exe, not $game (no .exe on Linux)"
     [ -f "$kit/lib/lib$game.a" ] || fail "no kit/lib/lib$game.a"
-    plan=$(sed -n 's|^step\.1=.*--plan {kit}/\([^ ]*\).*|\1|p' "$def")
-    [ -n "$plan" ] && [ -f "$kit/$plan" ] || fail "games/$game.txt's plan ($plan) isn't in the kit"
+    # step.1 takes main.dol's own build's plan from kit/plans (--plans): the supported disc's, by its ID.
+    grep -q '^step\.1=.*--plans {kit}/plans ' "$def" || fail "games/$game.txt's step.1 doesn't take its plan from kit/plans (--plans)"
+    product=$(smoke_flag_value product "$def" || true)
+    [ -n "$product" ] && [ -f "$kit/plans/$product.tsv" ] || fail "kit/plans/$product.tsv, $game's plan, isn't in the kit"
     grep -q '^title=.' "$def" && grep -q '^build=.' "$def" || fail "games/$game.txt has no title or build"
 done
 [ -n "$(ls "$top/LICENSES")" ] || fail "LICENSES is empty"
@@ -66,7 +73,20 @@ zig="$kit/toolchain/zig/zig"
 
 # build-flags.txt as the launcher reads it (build.cpp): `name = value`, $kit
 # the kit ($game, each game's name, below).
-flag() { sed -n "s/^$1[[:space:]]*=[[:space:]]*//p" "$kit/build-flags.txt" | sed "s|\\\$kit|$kit|g"; }
+flags_file="$kit/build-flags.txt"
+flag() { smoke_flag_value "$1" "$flags_file" || true; }
+default_game=$(smoke_flag_value game "$kit/game.txt" || true)
+compile_cc() (
+    compile_flags=$1
+    shift
+    smoke_build "$kit" "$default_game" "$compile_flags" '' "$zig" c++ "$@"
+)
+link_cc() (
+    link_game=$1
+    shift
+    smoke_build "$kit" "${link_game:-$default_game}" "$ldflags" "$libs" "$zig" c++ "$@"
+)
+
 cxxflags=$(flag cxxflags)
 native=$(flag native)
 ldflags=$(flag ldflags)
@@ -98,9 +118,9 @@ int main() {
 EOF
 cd "$scratch"
 # shellcheck disable=SC2086
-"$zig" c++ $cxxflags $native -c hello.cpp -o hello.o
+compile_cc "$cxxflags $native" -c hello.cpp -o hello.o
 # shellcheck disable=SC2086
-"$zig" c++ $ldflags -o hello hello.o $(printf '%s' "$libs" | sed 's|\$game|wiisports|g')
+link_cc "wiisports" -o hello hello.o
 [ "$(./hello)" = "hello 48 odd" ] || fail "the compiled program said: $(./hello)"
 echo "compile, link and run: ok"
 
@@ -108,10 +128,10 @@ echo "compile, link and run: ok"
 # each game. Started with no folder, the stand-in game stops at once with
 # its usage (exit 2, rp/src/main.cpp), having loaded everything it links.
 # shellcheck disable=SC2086
-"$zig" c++ $cxxflags $native -c "$here/link_check.cpp" -o link_check.o
+compile_cc "$cxxflags $native" -c "$here/link_check.cpp" -o link_check.o
 for game in $games; do
     # shellcheck disable=SC2086
-    "$zig" c++ $ldflags -o "$game" link_check.o $(printf '%s' "$libs" | sed "s|\\\$game|$game|g")
+    link_cc "$game" -o "$game" link_check.o
     set +e
     "./$game" > run.txt 2>&1
     code=$?
@@ -136,10 +156,14 @@ done
 echo "recompiler: ok"
 
 # Nothing newer than the oldest glibc, and only the system's own libraries.
-for f in "$top/Play $title" "$kit/qilin" $(for game in $games; do echo "$scratch/$game"; done); do
-    newest=$(objdump -T "$f" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
+set -- "$top/Play $title" "$kit/qilin"
+for game in $games; do set -- "$@" "$scratch/$game"; done
+for f do
+    symbols=$(objdump -T "$f") || fail "can't read dynamic symbols from $f"
+    newest=$(printf '%s\n' "$symbols" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
     [ "$(printf '%s\n%s\n' "$newest" "$floor" | sort -V | tail -1)" = "$floor" ] || fail "$(basename "$f") needs glibc $newest (newer than $floor)"
-    needed=$(readelf -d "$f" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | tr '\n' ' ')
+    dynamic=$(readelf -d "$f") || fail "can't read dynamic section from $f"
+    needed=$(printf '%s\n' "$dynamic" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | tr '\n' ' ')
     for n in $needed; do
         case $n in
         libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|librt.so.*|ld-linux*.so.*) ;;

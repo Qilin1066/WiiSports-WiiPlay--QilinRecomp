@@ -12,6 +12,7 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -34,6 +35,7 @@ public:
         bool fullscreen = false;              // borderless, at the desktop's mode
         std::string monitor;                  // the display's name; empty or missing: the main one
         Picture picture;
+        std::filesystem::path controller_history;
     };
     explicit Display(const Options& options);
     ~Display();
@@ -47,6 +49,8 @@ public:
     // The buttons held on all of them together and the mouse's left button
     // (PadButton bits), as of the last poll.
     uint32_t buttons() const;
+    // Physical mouse input also remains available to the settings controls.
+    uint32_t buttons_for_menu() const;
     // For more than one player: the controllers in the order each first had a
     // button pressed (a controller nobody touches never joins; one unplugged
     // leaves its slot reserved, so the other player does not change places). How many have joined, and one's
@@ -59,6 +63,7 @@ public:
     void set_player_controllers(const std::array<std::string, 4>& keys);
     void reset_player_order();
     bool pad_connected(int place) const;
+    uint32_t player_controller_instance(int place) const;
     std::string player_controller_name(int place) const;
     bool focused() const;
     // iPadOS and iOS: the app isn't in front (the system's "will enter the
@@ -80,7 +85,8 @@ public:
     bool wii_remote_leads() const;
     // A place's motion readings since the last call (its accelerometer and gyroscope, turned on
     // when it has them), oldest first; -1: the real Wii Remote played, else the first other controller with them.
-    std::vector<MotionReading> take_motion(int place);
+    // If requested, report the connection that supplied these samples (zero if none).
+    std::vector<MotionReading> take_motion(int place, uint32_t* controller_instance = nullptr);
     // The mouse wheel's notches turned since the last call (away from the player: positive).
     float take_wheel();
     // A key by its SDL name ("X", "Space", "Left Shift"): a code for key_down,
@@ -104,13 +110,13 @@ public:
     // Show a frame of RGBA8 pixels, at `aspect` (displayed width / height);
     // `lines`: the console picture's height in its own pixels (whole
     // multiples and the CRT's raster go by it). Black around it.
-    void present(uint32_t width, uint32_t height, const uint8_t* rgba, float aspect, uint32_t lines);
-    // Show an image drawn on this display's GPU (in TRANSFER_SRC_OPTIMAL
-    // layout, with sampled usage and a colour view, its work submitted to the
-    // same queue before this call), the same way. It's left as it was given.
-    // The display keeps the handles for present_again: the image must stay
-    // alive, in that layout, until the next present or present_image.
-    void present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines);
+    // False when the frame could not be presented or drawn headless.
+    bool present(uint32_t width, uint32_t height, const uint8_t* rgba, float aspect, uint32_t lines);
+    // Present a sampled color image with its rendering already submitted to
+    // the same queue. A shader-readable source stays in place without a layout
+    // transition. Keep the image, pixels and layout unchanged through present_again.
+    bool present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines,
+                       VkImageLayout source_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     // Show the last picture again (for a menu over a paused game). Not
     // counted in frame_times().
     void present_again();
@@ -181,8 +187,10 @@ VkSurfaceFormatKHR choose_surface_format(const std::vector<VkSurfaceFormatKHR>& 
 // A controller's key (controllers() and the settings' choice), from `family` (its kind and serial,
 // or its name where it has none) and a number telling identical ones apart: the number it had when
 // last opened at the same SDL path (`path`: its USB port, where SDL gives one) if none of those
-// `open` has it, else the lowest free. So two identical controllers without serials, unplugged and
-// plugged in again in the other order, keep their places. `last_paths`: each key's path when last opened.
+// `open` has it; else, where only one of its family is remembered and it is free, that one's number
+// (the same controller on another port); else the lowest free (one without a serial, or among several
+// remembered, skipping the remembered numbers). So two identical controllers without serials, unplugged
+// and plugged in again in the other order, keep their places. `last_paths`: each key's path when last opened.
 std::string controller_key(const std::string& family, const char* path, const std::vector<std::string>& open,
                            const std::map<std::string, std::string>& last_paths);
 
@@ -197,14 +205,16 @@ struct MergingPad { bool remote = false; uint64_t used = 0; bool motion = false;
 struct MergedControllers {
     int remote = -1;     // the real Wii Remote used last (-1: none)
     bool leads = false;  // and it's played
-    int motion = -1;     // whose motion is read: the remote played, else the first other with sensors
+    int motion = -1;     // whose motion is read: the remote played, else the last-used other pad with sensors
 };
 MergedControllers merge_controllers(const std::vector<MergingPad>& pads, uint64_t others_used, uint64_t now);
 // A real Wii Remote's sensors show it in hand: turning faster than about 30 degrees a second, or its
 // acceleration over a quarter of gravity from where it last lay still (`rest`, which then follows it).
 // One at rest reads under both, with its sensors' noise.
 struct RemoteRest { bool known = false; float accel[3] = {0, 0, 0}; };
-bool remote_moving(RemoteRest& rest, const MotionReading& now);
+bool remote_moving(RemoteRest& rest, const MotionReading& now, bool gyro_sample = true);
+// A newly visible infrared dot or one that moved beyond the camera's jitter.
+bool remote_pointing(WiiRemoteState::Dot& aimed, const WiiRemoteState::Dot& dot);
 
 // The mouse left a w x h window (pixels) from (x, y): it's taken to point past the window's edge
 // nearest that, by a quarter of the picture's size (pic_w x pic_h) more, so off the picture

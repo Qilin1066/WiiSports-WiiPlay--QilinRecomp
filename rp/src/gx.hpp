@@ -10,6 +10,7 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -299,18 +300,21 @@ public:
         const bool first = n == 0;
         index_.resize(n + kBlocks);
         uint32_t* at = index_.data() + n;
-        const uint32_t* before = first ? nullptr : at - kBlocks;
-        for (size_t b = 0; b < kBlocks; ++b) {
-            const size_t bytes = b + 1 < kBlocks ? kBlock : sizeof(State) - b * kBlock;
-            if (!first) {
-                if (!((changed >> b) & 1) || std::memcmp(blocks_[before[b]].bytes, from + b * kBlock, bytes) == 0) {
-                    at[b] = before[b];
-                    continue;
-                }
-            }
+        const auto add = [&](size_t b) {
+            const size_t bytes = std::min(kBlock, sizeof(State) - b * kBlock);
             at[b] = uint32_t(blocks_.size());
-            Block& k = blocks_.emplace_back();
-            std::memcpy(k.bytes, from + b * kBlock, bytes);
+            std::memcpy(blocks_.emplace_back().bytes, from + b * kBlock, bytes);
+        };
+        if (first) {
+            for (size_t b = 0; b < kBlocks; ++b) add(b);
+            return;
+        }
+        const uint32_t* before = at - kBlocks;
+        std::memcpy(at, before, kBlocks * sizeof *at);
+        for (changed &= (1u << kBlocks) - 1; changed; changed &= changed - 1) {
+            const size_t b = std::countr_zero(changed);
+            const size_t bytes = std::min(kBlock, sizeof(State) - b * kBlock);
+            if (std::memcmp(blocks_[before[b]].bytes, from + b * kBlock, bytes) != 0) add(b);
         }
     }
     void push_back(const State& s) { push(s); }
@@ -379,8 +383,12 @@ inline void dff_use_memory(uint32_t physical, uint32_t size) {
 // Hand a recorded frame to the renderer (it may wait while the renderer is
 // two frames behind, as the console's CPU waits on a full FIFO).
 void submit(std::unique_ptr<Frame> frame);
-// The renderer's side: the next frame, or null after `timeout_ms`.
-std::unique_ptr<Frame> next_frame(unsigned timeout_ms);
+// The renderer's side: the next frame, or null after `timeout_ms`, or as soon as `stop` (if
+// given; called under the queue's lock, on the waiting thread) says so: the main thread waits for
+// a frame or VI's next retrace, whichever comes first (wake_frame_waiter).
+std::unique_ptr<Frame> next_frame(unsigned timeout_ms, bool (*stop)() = nullptr);
+// Has next_frame's waiter look at its `stop` again (VI's retrace: video.cpp).
+void wake_frame_waiter();
 // Give a drawn frame back, so the recorder reuses its memory: a fight frame's
 // vectors hold 10-20 MB, which allocated fresh each frame cost page faults
 // and copies as they grew.

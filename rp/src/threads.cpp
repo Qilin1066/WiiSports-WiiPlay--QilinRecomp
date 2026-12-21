@@ -100,7 +100,8 @@ std::mutex& g_lock = *new std::mutex;  // guards the hand-over (go flags, condit
 std::map<uint32_t, std::shared_ptr<Thread>>& g_threads = *new std::map<uint32_t, std::shared_ptr<Thread>>;
 Thread* g_current = nullptr;
 std::deque<Thread*> g_ready[32];
-std::map<uint32_t, std::deque<Thread*>> g_waiters;
+uint32_t g_ready_mask = 0;  // one bit per nonempty queue, lowest priority number first
+std::map<uint32_t, std::vector<Thread*>> g_waiters;
 std::set<uint32_t> g_owned;  // the mutexes that have an owner
 uint32_t g_switch_callback = 0;  // OSSetSwitchThreadCallback's: (from, to) at each switch
 
@@ -119,24 +120,33 @@ Thread* thread_at(Cpu& c, uint32_t guest) {
     return it->second.get();
 }
 
+void queue_ready(Thread* t) {
+    g_ready[t->priority].push_back(t);
+    g_ready_mask |= uint32_t{1} << t->priority;
+}
+
 void make_ready(Thread* t) {
     t->state = kReady;
     t->waiting_on = 0;
-    if (t->suspend == 0) g_ready[t->priority].push_back(t);
+    if (t->suspend == 0) queue_ready(t);
     store(t);
 }
 void unready(Thread* t) {
     auto& q = g_ready[t->priority];
+    if (!q.empty() && q.front() == t) {
+        q.pop_front();
+        if (q.empty()) g_ready_mask &= ~(uint32_t{1} << t->priority);
+        return;
+    }
     for (auto it = q.begin(); it != q.end(); ++it)
         if (*it == t) {
             q.erase(it);
+            if (q.empty()) g_ready_mask &= ~(uint32_t{1} << t->priority);
             return;
         }
 }
 Thread* best_ready() {
-    for (auto& q : g_ready)
-        if (!q.empty()) return q.front();
-    return nullptr;
+    return g_ready_mask ? g_ready[std::countr_zero(g_ready_mask)].front() : nullptr;
 }
 
 void host_main(Thread* t);
@@ -241,7 +251,7 @@ void host_main(Thread* t) {
 bool wake_waiters(uint32_t queue) {
     const auto it = g_waiters.find(queue);
     if (it == g_waiters.end() || it->second.empty()) return false;
-    std::deque<Thread*> woken = std::move(it->second);
+    auto woken = std::move(it->second);
     g_waiters.erase(it);
     for (Thread* t : woken)
         if (t->state == kWaiting) make_ready(t);
@@ -312,8 +322,35 @@ uint64_t g_sleep_generation = 0;
 std::vector<Wake> g_sleepers;  // OSSleepTicks
 int resume(Cpu& c, Thread* t);
 
+// A periodic alarm that comes more often than the retrace feeds a stream rather than marking a
+// moment (nw4r's remote speakers: a block of their sound every 6.7 ms, into a queue of 7 to
+// 27 ms, speaker.hpp): with every thread blocked it may come as late as the OS's timer slack
+// (os.hpp, add_timer_source), which spares the yielding before each, 150 a second. The others,
+// and the threads sleeping until a time, are met on time; so is one of these due within 2 ms
+// before a retrace or one of those (next_timer_deadline).
+bool streaming(const Alarm& al) { return al.period != 0 && al.period < kTimerHz / 60; }
+uint64_t g_alarm_deadlines[2] = {UINT64_MAX, UINT64_MAX};  // exact, streaming
+bool g_deadlines_current = true;  // the queues start empty
+
+uint64_t alarm_deadline(bool stream) {
+    if (!g_deadlines_current) {
+        g_alarm_deadlines[0] = g_alarm_deadlines[1] = UINT64_MAX;
+        for (const auto& [a, al] : g_alarms) {
+            if (!al.handler || al.posted) continue;
+            auto& deadline = g_alarm_deadlines[streaming(al)];
+            deadline = std::min(deadline, al.fire);
+        }
+        for (const auto& wake : g_sleepers)
+            g_alarm_deadlines[0] = std::min(g_alarm_deadlines[0], wake.at);
+        g_deadlines_current = true;
+    }
+    return g_alarm_deadlines[stream];
+}
+
 void poll_alarms() {
     const uint64_t now = time_base();
+    if (now < alarm_deadline(false) && now < alarm_deadline(true)) return;
+    g_deadlines_current = false;
     // What is due goes to the interrupts in the order the OS's alarm queue fires it: by time, and
     // among equal times in the order set (InsertAlarm puts an alarm after those of its time), not
     // by the alarms' addresses. (Several are due at once after a stretch with no safe point.)
@@ -321,7 +358,9 @@ void poll_alarms() {
         uint64_t fire, order;
         std::function<void(Cpu&)> work;
     };
+    thread_local std::vector<Due> scratch;
     std::vector<Due> due;
+    due.swap(scratch);
     for (auto& [a, al] : g_alarms) {
         if (al.handler == 0 || al.posted || al.fire > now) continue;
         const uint64_t gen = al.generation;
@@ -345,50 +384,45 @@ void poll_alarms() {
                 if (armed.fire <= t) armed.fire += armed.period * ((t - armed.fire) / armed.period + 1);
                 armed.order = ++g_order;
                 armed.posted = false;
+                g_deadlines_current = false;
                 note_deadline(armed.fire);
                 rt::poke32(alarm + 8, static_cast<uint32_t>(armed.fire >> 32));
                 rt::poke32(alarm + 12, static_cast<uint32_t>(armed.fire));
             } else {
+                g_alarms.erase(it);
                 rt::poke32(alarm, 0);
             }
             guest_callback(c, handler, alarm, g_current ? g_current->guest : 0);
         };
     }
-    for (size_t i = 0; i < g_sleepers.size();) {
-        if (g_sleepers[i].at <= now) {
-            const uint32_t t = g_sleepers[i].thread;
-            const uint64_t generation = g_sleepers[i].generation;
-            due.push_back({g_sleepers[i].at, g_sleepers[i].order, [t, generation](Cpu& c) {  // the OS's SleepAlarmHandler: OSResumeThread
-                const auto it = g_threads.find(t);
-                if (it != g_threads.end() && it->second->sleep_generation == generation) resume(c, it->second.get());
+    // Retain sleepers that are not due without shifting the tail for each wake.
+    auto keep = g_sleepers.begin();
+    for (auto it = g_sleepers.begin(); it != g_sleepers.end(); ++it) {
+        if (it->at <= now) {
+            const uint32_t t = it->thread;
+            const uint64_t generation = it->generation;
+            due.push_back({it->at, it->order, [t, generation](Cpu& c) {  // the OS's SleepAlarmHandler: OSResumeThread
+                const auto thread = g_threads.find(t);
+                if (thread != g_threads.end() && thread->second->sleep_generation == generation) resume(c, thread->second.get());
             }});
-            g_sleepers.erase(g_sleepers.begin() + static_cast<long>(i));
         } else {
-            ++i;
+            if (keep != it) *keep = *it;
+            ++keep;
         }
     }
+    g_sleepers.erase(keep, g_sleepers.end());
     std::ranges::sort(due, [](const Due& x, const Due& y) { return x.fire != y.fire ? x.fire < y.fire : x.order < y.order; });
     for (Due& d : due) post_interrupt(std::move(d.work));
+    // Reuse ordinary batches without keeping a large burst's allocation.
+    if (due.capacity() <= 64) {
+        due.clear();
+        scratch.swap(due);
+    }
 }
-// A periodic alarm that comes more often than the retrace feeds a stream rather than marking a
-// moment (nw4r's remote speakers: a block of their sound every 6.7 ms, into a queue of 7 to
-// 27 ms, speaker.hpp): with every thread blocked it may come as late as the OS's timer slack
-// (os.hpp, add_timer_source), which spares the yielding before each, 150 a second. The others,
-// and the threads sleeping until a time, are met on time; so is one of these due within 2 ms
-// before a retrace or one of those (next_timer_deadline).
-bool streaming(const Alarm& al) { return al.period != 0 && al.period < kTimerHz / 60; }
-uint64_t alarm_deadline(bool stream) {
-    uint64_t t = UINT64_MAX;
-    for (const auto& [a, al] : g_alarms)
-        if (al.handler && !al.posted && streaming(al) == stream) t = std::min(t, al.fire);
-    if (!stream)
-        for (const auto& s : g_sleepers) t = std::min(t, s.at);
-    return t;
-}
-
 void arm(uint32_t a, uint64_t fire, uint64_t period, uint32_t handler) {
     Alarm& al = g_alarms[a];
     al = {fire, period, handler, ++g_generation, ++g_order, false};
+    g_deadlines_current = false;
     note_deadline(fire);  // for a lifted loop running when it comes (the poll clock)
     rt::poke32(a, handler);
     rt::poke32(a + 8, static_cast<uint32_t>(fire >> 32));
@@ -510,6 +544,9 @@ void OSCancelThread(Cpu& c) {
     // One that has ended: nothing, as the OS's switch on the state does (it would wake the
     // thread's join queue a second time).
     if (t->state == kMoribund || t->state == 0) return;
+    // (The main thread runs outside host_main, where ThreadExit is caught: said, as OSExitThread
+    // says it, rather than ending the program on an exception nothing catches.)
+    if (t == g_current && t->guest == default_thread()) rt::fatal(&c, "the main thread cancelled itself (OSCancelThread)");
     if (t == g_current) throw ThreadExit{rt::peek32(t->guest + kVal)};  // the OS's leaves the value alone
     if (t->state == kReady) unready(t);
     leave_queue(t);
@@ -521,7 +558,7 @@ void OSCancelThread(Cpu& c) {
     t->state = kMoribund;
     t->waiting_on = 0;
     t->sleep_generation = 0;
-    std::erase_if(g_sleepers, [t](const Wake& wake) { return wake.thread == t->guest; });
+    if (std::erase_if(g_sleepers, [t](const Wake& wake) { return wake.thread == t->guest; })) g_deadlines_current = false;
     store(t);
     {
         std::lock_guard lock(g_lock);
@@ -616,9 +653,10 @@ void OSSleepTicks(Cpu& c) {
     Thread* me = g_current;
     const uint64_t generation = me->sleep_generation = ++g_sleep_generation;
     g_sleepers.push_back({time_base() + ticks, me->guest, generation, ++g_order});
+    g_deadlines_current = false;
     c.r[3] = me->guest;
     OSSuspendThread(c);
-    std::erase_if(g_sleepers, [generation](const Wake& wake) { return wake.generation == generation; });
+    if (std::erase_if(g_sleepers, [generation](const Wake& wake) { return wake.generation == generation; })) g_deadlines_current = false;
     me->sleep_generation = 0;
 }
 
@@ -635,7 +673,7 @@ void set_priority(Thread* t, int priority) {
     const bool queued = t->state == kReady && t->suspend == 0;
     if (queued) unready(t);
     t->priority = priority;
-    if (queued) g_ready[priority].push_back(t);
+    if (queued) queue_ready(t);
     store(t);
 }
 // Rebuild effective priorities from base priorities and current live waiters.
@@ -796,7 +834,7 @@ void OSReceiveMessage(Cpu& c) {  // (mq, msg*, flags) -> BOOL
 
 // ---- alarms
 void OSCreateAlarm(Cpu& c) {
-    g_alarms.erase(c.r[3]);
+    if (g_alarms.erase(c.r[3])) g_deadlines_current = false;
     rt::poke32(c.r[3], 0);
     rt::poke32(c.r[3] + 4, 0);
 }
@@ -811,7 +849,7 @@ void OSSetPeriodicAlarm(Cpu& c) {  // (alarm, start, period, handler)
     rt::poke32(c.r[3] + 0x24, static_cast<uint32_t>(start));
 }
 void OSCancelAlarm(Cpu& c) {
-    g_alarms.erase(c.r[3]);
+    if (g_alarms.erase(c.r[3])) g_deadlines_current = false;
     rt::poke32(c.r[3], 0);
 }
 void OSSetAlarmUserData(Cpu& c) { rt::poke32(c.r[3] + 0x28, c.r[4]); }
@@ -901,6 +939,18 @@ void wake_all(Cpu& c, uint32_t queue) {
     if (wake_waiters(queue)) reschedule(c);
 }
 
+void io_wait(Cpu& c, uint64_t ticks) {
+    // Not from an interrupt's work, with interrupts off or the scheduler off (no switch is taken
+    // there), nor before the threads are set up: those run on, as the call has finished anyway.
+    if (ticks == 0 || !g_current || in_interrupt() || !interrupts_enabled() || g_scheduler_off > 0) return;
+    const uint32_t r3 = c.r[3], r4 = c.r[4];
+    c.r[3] = static_cast<uint32_t>(ticks >> 32);
+    c.r[4] = static_cast<uint32_t>(ticks);
+    OSSleepTicks(c);  // an OSResumeThread from elsewhere ends it early, as it would the console's wait
+    c.r[3] = r3;
+    c.r[4] = r4;
+}
+
 void wait_on(Cpu& c, uint32_t queue) { sleep_on(c, queue); }
 
 void run_on_host_thread(void (*fn)(void*), void* arg) {
@@ -979,9 +1029,16 @@ std::string describe_running_thread() {
     std::snprintf(text, sizeof text, "thread %08X, LR %08X, r1 %08X; back chain:", t->guest, c.lr, c.r[1]);
     std::string s = text;
     uint32_t sp = c.r[1];
-    for (int i = 0; i < 24 && sp >= 0x80000000u && sp < 0x94000000u && (sp & 3) == 0; ++i) {
+    // Both words must be inside committed MEM1 or MEM2. A back chain can end
+    // with a sentinel, or point into the unmapped hole between the banks.
+    const auto valid_frame = [](uint32_t address) {
+        return (address & 3) == 0 &&
+               ((address >= 0x80000000u && address <= 0x81800000u - 8) ||
+                (address >= 0x90000000u && address <= 0x94000000u - 8));
+    };
+    for (int i = 0; i < 24 && valid_frame(sp); ++i) {
         const uint32_t next = rt::peek32(sp);
-        if (next <= sp) break;
+        if (next <= sp || !valid_frame(next)) break;
         std::snprintf(text, sizeof text, " %08X", rt::peek32(next + 4));
         s += text;
         sp = next;

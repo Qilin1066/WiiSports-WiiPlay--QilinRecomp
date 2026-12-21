@@ -24,11 +24,36 @@ const char* result_name(VkResult r);       // "VK_ERROR_DEVICE_LOST", or "an unk
 // path (its log), which doesn't return. Unset, die writes to stderr and exits.
 void set_fatal_handler(void (*handler)(const char* message));
 
+namespace detail {
+// A driver's list can grow between counting and filling it. Discard partial
+// results and give persistently changing lists a bounded failure path.
+template <typename T, typename Query>
+VkResult enumerate(std::vector<T>& entries, Query query) {
+    std::vector<T> pending;
+    for (unsigned attempt = 0; attempt < 8; ++attempt) {
+        uint32_t count = 0;
+        const auto counted = query(&count, nullptr);
+        if (counted != VK_SUCCESS) return counted;
+        pending.resize(count);
+        if (count != 0) {
+            const auto result = query(&count, pending.data());
+            if (result == VK_INCOMPLETE) continue;
+            if (result != VK_SUCCESS) return result;
+            if (count > pending.size()) return VK_ERROR_INITIALIZATION_FAILED;
+            pending.resize(count);
+        }
+        entries.swap(pending);
+        return VK_SUCCESS;
+    }
+    return VK_INCOMPLETE;
+}
+}  // namespace detail
+
 struct Gpu {
     VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
     VkDevice device = VK_NULL_HANDLE;
-    VkQueue queue = VK_NULL_HANDLE;  // graphics, transfer and (with a surface) present
+    VkQueue queue = VK_NULL_HANDLE;  // graphics, compute, transfer and (with a surface) present
     uint32_t family = 0;
     VkPhysicalDeviceProperties properties{};
     VkPhysicalDeviceMemoryProperties memory{};
@@ -49,6 +74,9 @@ struct Gpu {
     // in (no pipeline to build when the game uses a new one). dynamic_logic:
     // the logic op too (with VK_EXT_extended_dynamic_state2's). QILIN_NO_DYNAMIC_BLEND=1: off.
     bool dynamic_blend = false, dynamic_logic = false;
+    // Storage images read and written without a format in the shader, and the extended storage
+    // formats (AMD FSR 3's passes: host/src/fsr3): both turned on where the device has them.
+    bool storage_without_format = false;
     // Anisotropic texture filtering: the most the device allows, or 1 without it.
     float max_anisotropy = 1.0f;
     // Every device here that could draw (the settings menu offers them).
@@ -69,6 +97,10 @@ struct Gpu {
     // Whether saved pipeline cache data (vkGetPipelineCacheData's) is this device's and driver's, by its
     // header: Vulkan takes only such data, and some drivers fail badly on another's or a damaged one.
     bool pipeline_cache_fits(const void* data, size_t size) const;
+
+private:
+    uint32_t device_local_types_ = 0;
+    uint32_t coherent_host_types_ = 0;
 };
 
 // Saving the pipeline cache and its keys: a save that fails is tried again later, but once
@@ -115,6 +147,7 @@ bool is_depth(VkFormat format);
 // A 4-byte-a-pixel colour image in TRANSFER_SRC_OPTIMAL layout, read back as
 // its bytes, row by row with no padding (F9's capture). Waits for the GPU:
 // the caller must be the one thread submitting to gpu.queue.
-std::vector<uint8_t> read_image(const Gpu& gpu, const Image& image);
+std::vector<uint8_t> read_image(const Gpu& gpu, const Image& image,
+                                VkImageLayout source_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 
 }  // namespace qilin::host

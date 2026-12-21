@@ -224,37 +224,8 @@ struct Target {
         return x ? read(x) : std::vector<uint8_t>{};
     }
     std::vector<uint8_t> read(const host::Image* x) {
-        vkDeviceWaitIdle(gpu.device);
         if (!x) rt::fatal(nullptr, "render_test: no XFB image");
-        const VkImage image = x->image;
-        const uint32_t w = x->width, h = x->height;
-        host::Buffer buf = host::Buffer::host_visible(gpu, VkDeviceSize(w) * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-        VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-        pci.queueFamilyIndex = gpu.family;
-        VkCommandPool pool;
-        vkCreateCommandPool(gpu.device, &pci, nullptr, &pool);
-        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        cai.commandPool = pool;
-        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        cai.commandBufferCount = 1;
-        VkCommandBuffer cmdbuf;
-        vkAllocateCommandBuffers(gpu.device, &cai, &cmdbuf);
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        vkBeginCommandBuffer(cmdbuf, &bi);
-        VkBufferImageCopy r{};
-        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        r.imageExtent = {w, h, 1};
-        vkCmdCopyImageToBuffer(cmdbuf, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf.buffer, 1, &r);
-        vkEndCommandBuffer(cmdbuf);
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &cmdbuf;
-        vkQueueSubmit(gpu.queue, 1, &si, VK_NULL_HANDLE);
-        vkQueueWaitIdle(gpu.queue);
-        std::vector<uint8_t> px(static_cast<const uint8_t*>(buf.mapped), static_cast<const uint8_t*>(buf.mapped) + size_t(w) * h * 4);
-        vkDestroyCommandPool(gpu.device, pool, nullptr);
-        buf.destroy(gpu);
-        return px;
+        return host::read_image(gpu, *x, rp::kXfbLayout);
     }
 };
 
@@ -425,6 +396,38 @@ void copy_filter(Target& t, Gx& g) {
               std::to_string(c) + " " + std::to_string(d) + " (255 191 63 0)");
 }
 
+// --fsr3-test: FSR 3 turned off gives its GPU memory back once it has stayed off for 300 frames (it
+// kept it for the rest of the run), and turned on again draws as before. (A process of its own: the
+// texture cache is the process's, and a renderer made after another meets its textures.)
+void fsr3_release(host::Gpu& gpu) {
+    Target t(gpu, 2);  // (native FSR 3 needs twice the console's resolution)
+    Gx g;
+    g.setup();
+    auto frame = [&](uint8_t r) {
+        quad(g, 0, 0, 640, 528, -0.5f, r, 40, 90);
+        return t.finish(g);
+    };
+    t.renderer.set_fsr3(rp::Fsr3::native, false, 0.8f);
+    auto px = frame(200);
+    if (!t.renderer.fsr3_holding()) {
+        std::puts("render_test: FSR 3 isn't on this device: its release isn't checked");
+        return;
+    }
+    check(near(at(px, 320, 264), 200, 40, 90), "FSR 3 on: the quad drawn (" + rgb(at(px, 320, 264)) + ")");
+    t.renderer.set_fsr3(rp::Fsr3::off, false, 0.8f);
+    for (int i = 0; i < 299; ++i) frame(100);
+    check(t.renderer.fsr3_holding(), "FSR 3 just turned off keeps its memory (turned on again soon, nothing to make again)");
+    px = frame(120);
+    check(!t.renderer.fsr3_holding(), "FSR 3 off for 300 frames: its GPU memory given back");
+    check(near(at(px, 320, 264), 120, 40, 90), "the frame it was given back in drawn (" + rgb(at(px, 320, 264)) + ")");
+    t.renderer.set_fsr3(rp::Fsr3::native, false, 0.8f);
+    px = frame(60);
+    check(t.renderer.fsr3_holding() && near(at(px, 320, 264), 60, 40, 90),
+          "FSR 3 on again: made again, the quad drawn (" + rgb(at(px, 320, 264)) + ")");
+    t.renderer.set_fsr3(rp::Fsr3::off, false, 0.8f);
+    frame(0);
+}
+
 void scaled_copy_filter(host::Gpu& gpu) {
     Target t(gpu, 2);
     Gx g;
@@ -593,17 +596,19 @@ void many_textures(Target& t, Gx& g) {
 }
 
 // A texture's LOD bias, the game's (in 1/32) and the player's (set_lod_bias, as Billy Hatcher's):
-// drawn one texel a pixel, a bias of +1 takes the second level (black here; the first is white).
+// drawn one texel a pixel, a bias of +1 takes the second level (black here; the first is white),
+// not the third (grey): the game's bias counted once, though both the sampler and the shader could give it.
 void lod_bias(Target& t, Gx& g) {
     constexpr uint32_t kMip = 0x00380000u;
     uint8_t* levels = rt::guest_ptr(0x80000000u | kMip);
     std::memset(levels, 0xFF, 256), std::memset(levels + 256, 0x00, 64);  // I8 16x16, then 8x8
+    std::memset(levels + 320, 0x80, 32);                                  // and 4x4 (one 8x4 tile)
     int got[3] = {};
     for (int pass = 0; pass < 3; ++pass) {  // no bias, the game's, the player's
         t.renderer.set_lod_bias(pass == 2 ? 1.0f : 0.0f);
         g.texture(kMip, 16, 16, 1);
         g.BP(0x80, 1u | (1u << 2) | (1u << 5) | (pass == 1 ? 32u << 9 : 0u));  // repeat; the nearest level, nearest texel
-        g.BP(0x84, 16u << 8);                                                // levels 0 to 1
+        g.BP(0x84, 32u << 8);                                                // levels 0 to 2
         g.color_from(8, 5);                                                  // the texture's colour
         quad(g, 0, 0, 16, 16, -0.5f, 255, 255, 255, true);
         // (Off the quad's diagonals: multisampled, the pixels along the edge its two triangles share
@@ -613,7 +618,7 @@ void lod_bias(Target& t, Gx& g) {
     }
     t.renderer.set_lod_bias(0.0f);
     g.no_texture();
-    check(got[0] == 255 && got[1] == 0 && got[2] == 0, "a LOD bias of +1, the game's or the player's, samples the next mip level: " +
+    check(got[0] == 255 && got[1] == 0 && got[2] == 0, "a LOD bias of +1, the game's or the player's, samples the next mip level (once): " +
                                                        std::to_string(got[0]) + " without, " + std::to_string(got[1]) + " the game's, " +
                                                        std::to_string(got[2]) + " the player's");
 }
@@ -921,7 +926,9 @@ int pack_test() {
     check(!gx::parse_pack_name("c4b1ffd06c9b3d39_I8_32x16.jpg", parsed) && !gx::parse_pack_name("c4b1ffd06c9b3d3_I8_32x16.png", parsed) &&
               !gx::parse_pack_name("c4b1ffd06c9b3d39_I9_32x16.png", parsed) && !gx::parse_pack_name("c4b1ffd06c9b3d39_I8_32y16.png", parsed) &&
               !gx::parse_pack_name("c4b1ffd06c9b3d39_C8_32x16.png", parsed) && !gx::parse_pack_name("c4b1ffd06c9b3d39_I8_32x16_0000000000000000.png", parsed) &&
-              !gx::parse_pack_name("c4b1ffd06c9b3d39_I8_32x16x.png", parsed) && !gx::parse_pack_name("notes.txt", parsed),
+              !gx::parse_pack_name("c4b1ffd06c9b3d39_I8_4294967297x16.png", parsed) &&
+              !gx::parse_pack_name("c4b1ffd06c9b3d39_I8_32x4294967297.png", parsed) &&
+              !gx::parse_pack_name("c4b1ffd06c9b3d39_I8_+32x16.png", parsed) && !gx::parse_pack_name("c4b1ffd06c9b3d39_I8_32x16x.png", parsed) && !gx::parse_pack_name("notes.txt", parsed),
           "packs: other names aren't a texture's");
 
     // PNG files.
@@ -1100,6 +1107,35 @@ int pack_test() {
     check(dump2 == 3 && gx::texture_pack_stats().skipped - skipped == 5,
           "packs: a texture changing every frame dumped three times, then skipped (" + std::to_string(dump2) + " files)");
 
+    // Dumps dropped as the writer fell 64 MB behind (a scene's loading): dumped once it has caught
+    // up. They stayed in the cache, so they were never decoded again and never dumped.
+    {
+        gx::set_texture_packs({}, root / "dump3");
+        end_frame();
+        constexpr uint32_t kBig = 0x00400000;  // 1 MB of I8, read as 1024 wide and 24 heights
+        for (uint32_t i = 0; i < (1u << 20); ++i) rt::guest_ptr(0x80000000u | kBig)[i] = uint8_t((i * 2654435761u) >> 13);
+        constexpr unsigned kBigCount = 24;
+        const auto draw_big = [&] {
+            for (unsigned n = 0; n < kBigCount; ++n) {
+                bp[0x80] = 0, bp[0x84] = 0;
+                bp[0x88] = 1023 | (1023 - n * 4) << 10 | 1u << 20, bp[0x94] = kBig >> 5;
+                gx::texture_for(bp, 0, frame, w, h);
+            }
+        };
+        const uint64_t dropped_before = gx::texture_pack_stats().dropped;
+        draw_big();
+        end_frame();
+        const uint64_t dropped = gx::texture_pack_stats().dropped - dropped_before;
+        for (unsigned round = 0; round < 3; ++round) {
+            draw_big();
+            end_frame();
+        }
+        size_t dump3 = 0;
+        for (const auto& e : fs::directory_iterator(root / "dump3", ec)) dump3 += e.is_regular_file();
+        check(dump3 == kBigCount, "packs: textures whose dumps were dropped (" + std::to_string(dropped) + ") are dumped once the writer catches up (" +
+                                       std::to_string(dump3) + " files of " + std::to_string(kBigCount) + ")");
+    }
+
     // A replacement that isn't a PNG: said in the log, and the game's own texture drawn, not a stop.
     fs::create_directories(root / "load_bad", ec);
     {
@@ -1161,6 +1197,25 @@ int pack_test() {
         check(kept <= gx::kCacheBytes, "cache: 200 large textures in 200 frames keep " + std::to_string(kept >> 20) + " MB");
         frame.clear();
     }
+
+    // Mii face textures can be copied at boot and sampled much later. The copy has no RAM
+    // representation, so age alone must not make the renderer discard it.
+    constexpr uint32_t kFaceCopy = 0x00710000;
+    uint8_t* const face_memory = rt::guest_ptr(0x80000000u | kFaceCopy);
+    std::memset(face_memory, 0, 32);
+    const int32_t face = gx::texture_from_copy(kFaceCopy, 8, 4, 8, frame);
+    bp[0x80] = 0, bp[0x84] = 0;
+    bp[0x88] = 7 | (3 << 10) | (1 << 20), bp[0x94] = kFaceCopy >> 5;  // 8x4 I8
+    for (unsigned i = 0; i < 1202; ++i) gx::textures_end_frame(frame);
+    check(std::find(frame.released.begin(), frame.released.end(), face) == frame.released.end() &&
+              gx::texture_for(bp, 0, frame, w, h) == face,
+          "cache: an unused EFB copy survives while its backing memory is unchanged");
+    face_memory[0] = 0xff;
+    frame.clear();
+    for (unsigned i = 0; i < 1202; ++i) gx::textures_end_frame(frame);
+    check(std::find(frame.released.begin(), frame.released.end(), face) != frame.released.end(),
+          "cache: the aged EFB copy is released after its backing memory changes");
+
     fs::remove_all(root, ec);
     std::puts(g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
@@ -1182,6 +1237,11 @@ int main(int argc, char** argv) {
     std::printf("device: %s (logic ops %s, wide lines %s, large points %s)\n", gpu.name.c_str(), gpu.logic_op ? "yes" : "no",
                 gpu.wide_lines ? "yes" : "no", gpu.large_points ? "yes" : "no");
     gx::set_rendering(true);
+    if (argc >= 2 && std::strcmp(argv[1], "--fsr3-test") == 0) {
+        fsr3_release(gpu);
+        gpu.destroy();
+        return g_failures ? 1 : 0;
+    }
     if (argc >= 2 && std::strcmp(argv[1], "--scaled-copy-test") == 0) {
         scaled_copy_filter(gpu);
         gpu.destroy();

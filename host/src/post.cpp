@@ -4,6 +4,7 @@
 // descriptor sets are rewritten and the images remade in place.
 #include "post.hpp"
 
+#include <array>
 #include <cstring>
 #include <span>
 #include <vector>
@@ -44,17 +45,23 @@ VkShaderModule module(const Gpu& gpu, std::span<const uint32_t> code) {
     return m;
 }
 
-void write_image(const Gpu& gpu, VkDescriptorSet set, uint32_t binding, VkDescriptorType type, VkSampler sampler, VkImageView view,
-                 VkImageLayout layout) {
-    const VkDescriptorImageInfo ii{sampler, view, layout};
-    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    w.dstSet = set;
-    w.dstBinding = binding;
-    w.descriptorCount = 1;
-    w.descriptorType = type;
-    w.pImageInfo = &ii;
-    vkUpdateDescriptorSets(gpu.device, 1, &w, 0, nullptr);
-}
+// Three SMAA bindings per pass and two FSR bindings per pass.
+struct ImageWrites {
+    std::array<VkDescriptorImageInfo, 3 * 3 + 2 * 2> images;
+    std::array<VkWriteDescriptorSet, 3 * 3 + 2 * 2> writes;
+    uint32_t count = 0;
+
+    void add(VkDescriptorSet set, uint32_t binding, VkDescriptorType type, VkSampler sampler, VkImageView view, VkImageLayout layout) {
+        images[count] = {sampler, view, layout};
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet = set;
+        write.dstBinding = binding;
+        write.descriptorCount = 1;
+        write.descriptorType = type;
+        write.pImageInfo = &images[count];
+        writes[count++] = write;
+    }
+};
 }  // namespace
 
 void Post::create(const Gpu& gpu) {
@@ -227,44 +234,71 @@ void Post::make_fsr() {
     check(vkAllocateDescriptorSets(gpu.device, &ai, fsr_sets_), "vkAllocateDescriptorSets");
 }
 
+bool Post::fsr_upscales(uint32_t w, uint32_t h, uint32_t out_w, uint32_t out_h) const {
+    return compute_ && w && h && out_w >= w && out_h >= h && (out_w > w || out_h > h) &&
+           out_w <= gpu_->properties.limits.maxImageDimension2D && out_h <= gpu_->properties.limits.maxImageDimension2D;
+}
+
 Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa, bool fsr, uint32_t out_w, uint32_t out_h, float sharpness) {
-    const Gpu& gpu = *gpu_;
-    fsr = fsr && compute_ && out_w && out_h;
-    smaa_ = smaa, fsr_ = fsr, w_ = w, h_ = h, sharpness_ = sharpness;
+    smaa_ = fsr_ = false;
     Result r{source, w, h};
+    if (!source || !w || !h) return r;
+    const Gpu& gpu = *gpu_;
+    fsr = fsr && fsr_upscales(w, h, out_w, out_h);
+    smaa_ = smaa, fsr_ = fsr;
     if (!smaa && !fsr) return r;
     make_shared();
     constexpr VkImageLayout read = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     constexpr VkDescriptorType sampled = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    ImageWrites descriptors;
     if (smaa) {
         make_smaa();
-        if (smaa_images_[0].width != w || smaa_images_[0].height != h)
+        if (smaa_images_[0].width != w || smaa_images_[0].height != h) {
+            smaa_metrics_[2] = float(w), smaa_metrics_[3] = float(h);
+            smaa_metrics_[0] = 1.0f / smaa_metrics_[2], smaa_metrics_[1] = 1.0f / smaa_metrics_[3];
             for (Image& im : smaa_images_) {
                 im.destroy(gpu);
                 im = Image::create(gpu, w, h, kFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
             }
-        // What each pass reads: the colour; the edges, the area and search tables; the colour and the weights.
-        const VkImageView inputs[3][3] = {{source, area_.view, search_.view},
-                                          {smaa_images_[0].view, area_.view, search_.view},
-                                          {source, smaa_images_[1].view, search_.view}};
-        for (uint32_t pass = 0; pass < 3; ++pass)
-            for (uint32_t i = 0; i < 3; ++i) write_image(gpu, smaa_sets_[pass], i, sampled, i == 2 ? nearest_ : linear_, inputs[pass][i], read);
+            // Edge detection and blending read the current picture. All other
+            // bindings survive until the intermediate images are recreated.
+            descriptors.add(smaa_sets_[1], 0, sampled, linear_, smaa_images_[0].view, read);
+            descriptors.add(smaa_sets_[0], 1, sampled, linear_, area_.view, read);
+            descriptors.add(smaa_sets_[1], 1, sampled, linear_, area_.view, read);
+            descriptors.add(smaa_sets_[2], 1, sampled, linear_, smaa_images_[1].view, read);
+            for (const auto set : smaa_sets_) descriptors.add(set, 2, sampled, nearest_, search_.view, read);
+        }
+        descriptors.add(smaa_sets_[0], 0, sampled, linear_, source, read);
+        descriptors.add(smaa_sets_[2], 0, sampled, linear_, source, read);
         r.view = smaa_images_[2].view;
     }
     if (fsr) {
         make_fsr();
-        if (fsr_images_[0].width != out_w || fsr_images_[0].height != out_h)
+        const bool resize = fsr_images_[0].width != out_w || fsr_images_[0].height != out_h;
+        if (resize) {
             for (Image& im : fsr_images_) {
                 im.destroy(gpu);
                 im = Image::create(gpu, out_w, out_h, kFormat, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
             }
-        const VkImageView in[2] = {r.view, fsr_images_[0].view};
-        for (uint32_t pass = 0; pass < 2; ++pass) {
-            write_image(gpu, fsr_sets_[pass], 0, sampled, linear_, in[pass], read);
-            write_image(gpu, fsr_sets_[pass], 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_NULL_HANDLE, fsr_images_[pass].view, VK_IMAGE_LAYOUT_GENERAL);
+            descriptors.add(fsr_sets_[1], 0, sampled, linear_, fsr_images_[0].view, read);
+            for (unsigned pass = 0; pass < 2; ++pass)
+                descriptors.add(fsr_sets_[pass], 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_NULL_HANDLE, fsr_images_[pass].view,
+                                VK_IMAGE_LAYOUT_GENERAL);
         }
+        if (resize || fsr_source_w_ != w || fsr_source_h_ != h) {
+            fsr::easu_constants(w, h, out_w, out_h, fsr_push_[0]);
+            fsr_source_w_ = w, fsr_source_h_ = h;
+        }
+        if (resize || fsr_sharpness_ != sharpness) {
+            fsr::rcas_constants(sharpness, fsr_push_[1]);
+            fsr_sharpness_ = sharpness;
+        }
+        if (resize)
+            for (auto& push : fsr_push_) push[16] = out_w, push[17] = out_h;
+        descriptors.add(fsr_sets_[0], 0, sampled, linear_, r.view, read);
         r = {fsr_images_[1].view, out_w, out_h};
     }
+    vkUpdateDescriptorSets(gpu.device, descriptors.count, descriptors.writes.data(), 0, nullptr);
     return r;
 }
 
@@ -287,7 +321,12 @@ void Post::record(VkCommandBuffer cmd) {
             }
             tables_uploaded_ = true;
         }
-        const float metrics[4] = {1.0f / float(w_), 1.0f / float(h_), float(w_), float(h_)};
+        const VkViewport viewport{0, 0, smaa_metrics_[2], smaa_metrics_[3], 0, 1};
+        const VkRect2D scissor{{0, 0}, {smaa_images_[0].width, smaa_images_[0].height}};
+        vkCmdSetViewport(cmd, 0, 1, &viewport);
+        vkCmdSetScissor(cmd, 0, 1, &scissor);
+        // All three SMAA pipelines use the same layout and metrics.
+        vkCmdPushConstants(cmd, smaa_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof smaa_metrics_, smaa_metrics_);
         for (uint32_t pass = 0; pass < 3; ++pass) {
             Image& out = smaa_images_[pass];
             transition(cmd, out.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -302,13 +341,8 @@ void Post::record(VkCommandBuffer cmd) {
             ri.colorAttachmentCount = 1;
             ri.pColorAttachments = &ca;
             vkCmdBeginRendering(cmd, &ri);
-            const VkViewport viewport{0, 0, float(out.width), float(out.height), 0, 1};
-            const VkRect2D scissor{{0, 0}, {out.width, out.height}};
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, smaa_pipelines_[pass]);
-            vkCmdSetViewport(cmd, 0, 1, &viewport);
-            vkCmdSetScissor(cmd, 0, 1, &scissor);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, smaa_layout_, 0, 1, &smaa_sets_[pass], 0, nullptr);
-            vkCmdPushConstants(cmd, smaa_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof metrics, metrics);
             vkCmdDraw(cmd, 3, 1, 0, 0);
             vkCmdEndRendering(cmd);
             transition(cmd, out.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, read);
@@ -318,13 +352,9 @@ void Post::record(VkCommandBuffer cmd) {
         for (uint32_t pass = 0; pass < 2; ++pass) {
             Image& out = fsr_images_[pass];
             transition(cmd, out.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-            uint32_t push[20] = {};
-            if (pass == 0) fsr::easu_constants(w_, h_, out.width, out.height, push);
-            else fsr::rcas_constants(sharpness_, push);
-            push[16] = out.width, push[17] = out.height;
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fsr_pipelines_[pass]);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fsr_layout_, 0, 1, &fsr_sets_[pass], 0, nullptr);
-            vkCmdPushConstants(cmd, fsr_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, push);
+            vkCmdPushConstants(cmd, fsr_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof fsr_push_[pass], fsr_push_[pass]);
             vkCmdDispatch(cmd, (out.width + 15) / 16, (out.height + 15) / 16, 1);  // a 16x16 tile a group
             transition(cmd, out.image, VK_IMAGE_LAYOUT_GENERAL, read);
         }

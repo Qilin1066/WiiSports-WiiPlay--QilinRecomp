@@ -15,10 +15,12 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
-#include "motion.hpp"
+#include "input.hpp"
 #include "settings.hpp"
 
 namespace qilin::host {
@@ -41,10 +43,9 @@ public:
     void release_all(qilin::host::Display* display);
 
 private:
-    struct Input {
-        Binding::Kind kind;
-        uint32_t pad;
+    struct KeyInput {
         int key;
+        uint32_t controls;
     };
     struct Press {
         double at, length;
@@ -60,9 +61,11 @@ private:
         float point_x = 0, point_y = 0;
         float wheel_twist = 0;
         bool sideways = false;
+        uint32_t controller_instance = 0;
         uint32_t held_before = 0;     // the controls held at the last update
         uint32_t recentre_seq = 0;
         motion::GestureCommand wind[2];
+        std::optional<double> bowling_since;  // game time at the start of an assisted delivery
         bool golf_addressing = false;   // Golf's swing control is held, addressing or winding the club
         double golf_since = 0, golf_until = 0;  // game time at address and end of follow-through
         motion::GestureCommand golf_stroke;
@@ -70,23 +73,31 @@ private:
         motion::GestureCommand strike[2];
         // A motion controller: its readings turned to 200 a second, the pointer's turning, and
         // its tilt (from gravity) for the twist.
+        uint32_t motion_instance = 0;
         uint64_t real_ns = 0;
         double real_due = 0;
         motion::Vec3 real_force{0, 0, 1}, real_rate;
         float real_roll = 0;
         bool real = false;
     };
-    std::vector<Input> bindings_[kControlCount];
+    // Each physical pad or mouse bit can activate several logical controls.
+    std::array<uint32_t, 32> pad_controls_{}, mouse_controls_{};
+    std::array<uint32_t, kControlCount> analog_triggers_{};
+    std::vector<KeyInput> key_controls_;
+    std::array<std::vector<RealSample>, kRemotes> real_out_;
     std::vector<Press> presses_[2];
     std::vector<Point> points_[2];
     bool scripted_second_ = false;
     bool wait_release_ = false;
+    // Every button let go but a stick or trigger still off centre: since when (unset: not so). One that
+    // rests there (drift, a trigger resting at mid-range) stops holding the gate after a moment.
+    std::optional<std::chrono::steady_clock::time_point> analog_wait_since_;
     bool focused_ = true;  // the window had the input focus at the last update
     bool charge_ = false;  // Wii Play's Charge! under way (held sideways)
     int scene_ = -1;       // the game's scene at the last update (logged as it changes)
     std::array<Player, 4> players_;
 
-    uint32_t controls_held(const std::vector<Input>* b, uint32_t pad_buttons, const qilin::host::Display* display, bool keys) const;
+    uint32_t controls_held(uint32_t pad_buttons, const qilin::host::Display* display, bool keys) const;
 };
 
 }  // namespace rp

@@ -32,6 +32,10 @@
 #include <utility>
 #include <vector>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
 #include "audio.hpp"
 #include "speaker.hpp"
 #include "hw.hpp"
@@ -74,14 +78,37 @@ uint16_t g_ar[16] = {};  // AR registers 0x5012..0x502A: kept, the Wii has no AR
 uint32_t g_dma_source = 0;
 uint16_t g_dma_control = 0;  // bit 15 enable, bits 0-14 blocks
 uint32_t g_dma_current = 0, g_dma_blocks = 0;
-uint64_t g_dma_t0 = 0;       // time base at the start of the playing buffer
-uint32_t g_dma_rate = 32000;
+uint64_t g_dma_t0 = 0;       // time base at the last rate change or buffer start
+uint64_t g_dma_progress = 0; // progress at g_dma_t0 in units of kTimerHz per frame
+uint64_t g_dma_deadline = 0;
+uint32_t g_dma_emitted = 0;  // frames already sent to the host from this buffer
+uint32_t g_dma_rate = 32000, g_dma_active_rate = 32000;
 
 // AI.
 uint32_t g_ai_control = 0, g_ai_volume = 0, g_ai_counter = 0, g_ai_timing = 0;
 uint64_t g_ai_counter_t0 = 0;
 
-uint64_t dma_end() { return g_dma_t0 + uint64_t(g_dma_blocks) * 8 * kTimerHz / g_dma_rate; }
+constexpr uint64_t kDmaStall = kTimerHz / 10;
+
+uint64_t dma_length() { return uint64_t(g_dma_blocks) * 8 * kTimerHz; }
+void retime_dma_clock(uint64_t now, uint64_t progress, unsigned rate) {
+    g_dma_t0 = now;
+    g_dma_progress = progress;
+    g_dma_active_rate = rate;
+    const uint64_t remaining = dma_length() - progress;
+    g_dma_deadline = now + (remaining + rate - 1) / rate;
+}
+
+uint64_t dma_progress_at(uint64_t now) {
+    if (now <= g_dma_t0) return g_dma_progress;
+    if (now >= g_dma_deadline) return dma_length();
+    return g_dma_progress + (now - g_dma_t0) * g_dma_active_rate;
+}
+
+void start_dma_clock(uint64_t now, uint64_t progress = 0) {
+    retime_dma_clock(now, progress, g_dma_rate);
+    g_dma_emitted = 0;
+}
 unsigned ai_stream_rate() { return (g_ai_control & 2) ? 48000 : 32000; }
 
 // --- interrupts ---
@@ -210,27 +237,95 @@ uint16_t microcode_control_read() {
 
 // --- audio DMA ---
 
-void play(Cpu* c, uint32_t source, uint32_t blocks) {
-    ++g_stats.dma_periods;
-    const uint32_t frames = blocks * 8;
+void discard_speaker_audio() {
+    for (Speaker& speaker : g_speakers) speaker.discard_playback();
+}
+
+template<bool MixSpeakers>
+void convert_dma_samples(const uint8_t* input, int16_t* output, const int32_t* mono, uint32_t frames) {
+    uint32_t i = 0;
+#if defined(__x86_64__) || defined(_M_X64)
+    // Each big-endian right/left pair becomes one host-endian left/right pair.
+    for (; frames - i >= 4; i += 4) {
+        const __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(input + 4 * i));
+        __m128i stereo = _mm_or_si128(_mm_slli_epi16(packed, 8), _mm_srli_epi16(packed, 8));
+        stereo = _mm_shufflelo_epi16(stereo, _MM_SHUFFLE(2, 3, 0, 1));
+        stereo = _mm_shufflehi_epi16(stereo, _MM_SHUFFLE(2, 3, 0, 1));
+        if constexpr (MixSpeakers) {
+            const __m128i speaker = _mm_loadu_si128(reinterpret_cast<const __m128i*>(mono + i));
+            const __m128i sign = _mm_srai_epi16(stereo, 15);
+            const __m128i low = _mm_add_epi32(_mm_unpacklo_epi16(stereo, sign), _mm_unpacklo_epi32(speaker, speaker));
+            const __m128i high = _mm_add_epi32(_mm_unpackhi_epi16(stereo, sign), _mm_unpackhi_epi32(speaker, speaker));
+            stereo = _mm_packs_epi32(low, high);
+        }
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(output + 2 * i), stereo);
+    }
+#endif
+    for (; i < frames; ++i) {
+        const auto sample = [&](uint32_t k) { return static_cast<int16_t>((input[k] << 8) | input[k + 1]); };
+        if constexpr (MixSpeakers) {
+            output[2 * i] = static_cast<int16_t>(std::clamp(int32_t{sample(4 * i + 2)} + mono[i], -32768, 32767));
+            output[2 * i + 1] = static_cast<int16_t>(std::clamp(int32_t{sample(4 * i)} + mono[i], -32768, 32767));
+        } else {
+            output[2 * i] = sample(4 * i + 2);
+            output[2 * i + 1] = sample(4 * i);
+        }
+    }
+}
+
+void play_dma_to(uint32_t played) {
+    const uint32_t frames = played - g_dma_emitted;
+    if (frames == 0) return;
+    const uint32_t first = g_dma_emitted;
+    g_dma_emitted = played;
     g_stats.frames += frames;
-    if (!g_sink) return;
-    const uint8_t* p = dsp::physical(c, source, blocks * 32);
+    if (!g_sink) {
+        discard_speaker_audio();
+        return;
+    }
+    const uint8_t* p = dsp::physical(nullptr, g_dma_current, g_dma_blocks * 32) + first * 4;
+    static thread_local std::vector<int32_t> mono;
     static thread_local std::vector<int16_t> out;
     out.resize(size_t(frames) * 2);
-    for (uint32_t i = 0; i < frames; ++i) {  // right, left in the buffer
-        const auto s = [&](uint32_t k) { return static_cast<int16_t>((p[k] << 8) | p[k + 1]); };
-        out[2 * i] = s(4 * i + 2);
-        out[2 * i + 1] = s(4 * i);
+
+    if (!g_speakers_on.load(std::memory_order_relaxed)) {
+        // Keep the remotes in time while they are inaudible.
+        for (Speaker& speaker : g_speakers) speaker.mix(nullptr, frames, g_dma_active_rate, false);
+        convert_dma_samples<false>(p, out.data(), nullptr, frames);
+    } else if (std::none_of(std::begin(g_speakers), std::end(g_speakers),
+                           [](const Speaker& speaker) { return speaker.queued() != 0; })) {
+        convert_dma_samples<false>(p, out.data(), nullptr, frames);
+    } else {
+        mono.assign(frames, 0);
+        for (Speaker& speaker : g_speakers) speaker.mix(mono.data(), frames, g_dma_active_rate, true);
+        convert_dma_samples<true>(p, out.data(), mono.data(), frames);
     }
-    // The Wii Remotes' speakers, which the console plays from the remotes in the player's hands:
-    // here from the PC's speakers, with the rest.
-    const bool speakers = g_speakers_on.load(std::memory_order_relaxed);
-    for (Speaker& sp : g_speakers) sp.mix(out.data(), frames, g_dma_rate, speakers);
-    g_sink(out.data(), frames, g_dma_rate, g_sink_user);
+    g_sink(out.data(), frames, g_dma_active_rate, g_sink_user);
 }
 
 bool dma_on() { return (g_dma_control & 0x8000) != 0; }
+
+void stop_dma() {
+    if (!dma_on()) return;
+    const uint64_t now = time_base(), end = g_dma_deadline;
+    if (now < end || now - end < kDmaStall)
+        play_dma_to(static_cast<uint32_t>(dma_progress_at(now) / kTimerHz));
+    else
+        discard_speaker_audio();
+}
+
+void change_dma_rate(unsigned rate) {
+    if (dma_on()) {
+        const uint64_t now = time_base();
+        // Leave an overdue buffer on its old clock until the completion poll.
+        if (now < g_dma_deadline) {
+            const uint64_t progress = dma_progress_at(now);
+            play_dma_to(static_cast<uint32_t>(progress / kTimerHz));
+            retime_dma_clock(now, progress, rate);
+        }
+    }
+    g_dma_rate = rate;
+}
 
 void poll() {
     if (active() && !g_line_posted) {  // raised while the OS had it masked
@@ -243,23 +338,32 @@ void poll() {
     }
     if (!dma_on()) return;
     const uint64_t now = time_base();
-    const uint64_t end = dma_end();
+    const uint64_t end = g_dma_deadline;
     if (now < end) return;
     // 100 ms or more behind (a stall): the old buffer is discarded, but the DMA still reloads and
     // asks AX for a fresh one now. (Leaving without either played the stale buffer a period late
     // and put off the interrupt that queues the next.)
-    const bool stalled = now - end >= kTimerHz / 10;
-    if (stalled) rt::log("audio: %llu ms behind, skipping ahead", static_cast<unsigned long long>((now - end) * 1000 / kTimerHz));
-    else play(nullptr, g_dma_current, g_dma_blocks);
-    g_dma_t0 = stalled ? now : end;
+    const bool stalled = now - end >= kDmaStall;
+    if (stalled) {
+        rt::log("audio: %llu ms behind, skipping ahead", static_cast<unsigned long long>((now - end) * 1000 / kTimerHz));
+        discard_speaker_audio();
+    } else {
+        ++g_stats.dma_periods;
+        play_dma_to(g_dma_blocks * 8);
+    }
+    // The deadline rounds up to a timer tick. Carry the sub-tick overshoot
+    // into the next buffer so successive DMA periods stay on the sample clock.
+    const uint64_t overshoot = (end - g_dma_t0) * g_dma_active_rate - (dma_length() - g_dma_progress);
+    const uint64_t next_progress = stalled ? 0 : overshoot * g_dma_rate / g_dma_active_rate;
     g_dma_current = g_dma_source;
     g_dma_blocks = g_dma_control & 0x7FFF;
     if (!g_dma_blocks) rt::fatal(nullptr, "the audio DMA reloaded a buffer of 0 blocks");
+    start_dma_clock(stalled ? now : end, next_progress);
     raise_flag(kAid);
 }
 uint64_t deadline() {
     uint64_t t = UINT64_MAX;
-    if (dma_on()) t = dma_end();
+    if (dma_on()) t = g_dma_deadline;
     return t;
 }
 
@@ -277,8 +381,7 @@ uint16_t dsp_read16(Cpu& c, uint32_t off) {
         case 0x36: return g_dma_control;
         case 0x3A: {
             if (!dma_on()) return 0;
-            const uint64_t now = time_base();
-            const uint64_t played = now <= g_dma_t0 ? 0 : (now - g_dma_t0) * g_dma_rate / (8 * kTimerHz);
+            const uint64_t played = dma_progress_at(time_base()) / (8 * kTimerHz);
             const uint64_t left = played >= g_dma_blocks ? 0 : g_dma_blocks - played;
             return static_cast<uint16_t>(left > 0 ? left - 1 : 0);
         }
@@ -299,7 +402,10 @@ void dsp_write16(Cpu& c, uint32_t off, uint16_t v) {
         case 0x0A: {
             if (v & 0xF000) rt::fatal(&c, "DSP control written with %04X: the top bits must be 0", v);
             const uint16_t ucode = microcode_control_write(v) & kMicrocodeBits;
-            if (v & kReset) g_dma_control = 0;
+            if (v & kReset) {
+                stop_dma();
+                g_dma_control = 0;
+            }
             uint16_t ctrl = (g_control & 0x0200) | ucode | (v & 0x0150);  // keep ARAM busy; the enables from the write
             ctrl |= g_control & kFlags & ~v;                               // a 1 clears a flag
             g_control = ctrl;
@@ -310,12 +416,13 @@ void dsp_write16(Cpu& c, uint32_t off, uint16_t v) {
         case 0x32: g_dma_source = (g_dma_source & 0xFFFF0000u) | (v & 0xFFE0); return;
         case 0x36: {
             const bool was = dma_on();
+            if (was && !(v & 0x8000)) stop_dma();
             g_dma_control = v;
             if (!was && dma_on()) {  // starts with the source as it is now; asks for the next at once
                 g_dma_current = g_dma_source;
                 g_dma_blocks = v & 0x7FFF;
                 if (!g_dma_blocks) rt::fatal(&c, "the audio DMA was started with 0 blocks");
-                g_dma_t0 = time_base();
+                start_dma_clock(time_base());
                 raise_flag(kAid);
             }
             return;
@@ -354,6 +461,12 @@ uint32_t ai_counter() {
     if (g_ai_control & 1) n += static_cast<uint32_t>((time_base() - g_ai_counter_t0) * ai_stream_rate() / kTimerHz);
     return n;
 }
+// When the running counter next moves on (note_register_change: a loop may be timing it).
+uint64_t ai_counter_next_step() {
+    const uint64_t rate = ai_stream_rate();
+    const uint64_t steps = (time_base() - g_ai_counter_t0) * rate / kTimerHz + 1;
+    return g_ai_counter_t0 + (steps * kTimerHz + rate - 1) / rate;
+}
 void ai_counter_restart(uint32_t value) {
     g_ai_counter = value;
     g_ai_counter_t0 = time_base();
@@ -363,7 +476,9 @@ uint32_t ai_read(Cpu& c, uint32_t a, unsigned size) {
     switch (a & 0x1F) {
         case 0x00: return g_ai_control;
         case 0x04: return g_ai_volume;
-        case 0x08: return ai_counter();
+        case 0x08:
+            if (g_ai_control & 1) note_register_change(ai_counter_next_step());
+            return ai_counter();
         case 0x0C: return g_ai_timing;
         default: rt::fatal(&c, "load from AI register %08X: not handled", a);
     }
@@ -379,7 +494,7 @@ void ai_write(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
             if (v & 0x20) ai_counter_restart(0);
             const unsigned rate = (v & 0x40) ? 32000 : 48000;
             if (rate != g_dma_rate) {
-                g_dma_rate = rate;
+                change_dma_rate(rate);
                 rt::log("audio: DMA rate %u Hz", rate);
             }
             return;

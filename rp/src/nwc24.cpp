@@ -34,6 +34,43 @@ std::map<uint32_t, Letter> g_letters;  // by NWC24MsgObj address
 
 void ok(Cpu& c) { c.r[3] = kOk; }
 
+// A letter's UTF-16 text in UTF-8 for the log, on one line, up to 1024 characters: a Mii's name
+// or a word with an accent (the French and Spanish text) as written, not "?". A lone surrogate is
+// U+FFFD.
+std::string letter_text(const Letter& l) {
+    std::string text;
+    const auto put = [&](uint32_t cp) {
+        if (cp < 0x80) {
+            text += static_cast<char>(cp);
+        } else if (cp < 0x800) {
+            text += static_cast<char>(0xC0 | cp >> 6), text += static_cast<char>(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            text += static_cast<char>(0xE0 | cp >> 12), text += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+            text += static_cast<char>(0x80 | (cp & 0x3F));
+        } else {
+            text += static_cast<char>(0xF0 | cp >> 18), text += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+            text += static_cast<char>(0x80 | ((cp >> 6) & 0x3F)), text += static_cast<char>(0x80 | (cp & 0x3F));
+        }
+    };
+    const uint32_t end = l.size < 2048 ? l.size : 2048;
+    for (uint32_t i = 0; i + 1 < end; i += 2) {
+        const uint32_t ch = rt::peek16(l.text + i);
+        if (ch == 0) break;
+        if (ch == '\n' || ch == '\r' || ch == '\t') {
+            text += ' ';
+        } else if (ch < 0x20 || ch == 0x7F) {
+            text += '?';  // (no control characters in the log)
+        } else if (ch >= 0xD800 && ch < 0xDC00 && i + 3 < end) {
+            const uint32_t low = rt::peek16(l.text + i + 2);
+            if (low >= 0xDC00 && low < 0xE000) put(0x10000 + ((ch - 0xD800) << 10) + (low - 0xDC00)), i += 2;
+            else put(0xFFFD);
+        } else {
+            put(ch >= 0xD800 && ch < 0xE000 ? 0xFFFD : ch);
+        }
+    }
+    return text;
+}
+
 void NWC24SuspendScheduler(Cpu& c) { c.r[3] = g_suspended++; }  // -> how many suspends before (>= 0: done)
 void NWC24ResumeScheduler(Cpu& c) { c.r[3] = g_suspended ? g_suspended-- : 0; }
 void NWC24OpenLib(Cpu& c) {  // (work)
@@ -61,12 +98,7 @@ void NWC24SetMsgText(Cpu& c) {  // (msg, text, size, charset, encoding)
 void NWC24CommitMsg(Cpu& c) {  // (msg)
     const Letter l = g_letters[c.r[3]];
     g_letters.erase(c.r[3]);
-    std::string text;
-    for (uint32_t i = 0; i + 1 < l.size && i < 2048; i += 2) {
-        const uint16_t ch = rt::peek16(l.text + i);
-        if (ch == 0) break;
-        text += ch == '\n' ? ' ' : ch < 0x80 ? static_cast<char>(ch) : '?';
-    }
+    const std::string text = letter_text(l);
     rt::log("Wii Message Board: a letter from the game (there is no board here, so it isn't kept): %s", text.c_str());
     ok(c);
 }

@@ -46,6 +46,8 @@ import bisect
 import collections
 import difflib
 import json
+import hashlib
+from pathlib import Path
 import os
 import re
 import struct
@@ -467,11 +469,39 @@ def segment(funcs, seeds, source, edges, calls, first_text):
 
 # ---------------------------------------------------------------- main
 
-def analyse(qilin, dol_path, game, refs=()):
+def alternate_game(g, dol_path, dol):
+    """Read the identity that the lifter will use for an extracted release."""
+    sys_dir = Path(dol_path).parent
+    boot = (sys_dir / "boot.bin").read_bytes()[:8]
+    if len(boot) != 8 or not re.fullmatch(rb"[A-Z0-9]{6}", boot[:6]):
+        raise SystemExit("sys/boot.bin has no disc ID")
+    disc_id = boot[:6].decode("ascii")
+    if disc_id[:3] != g["id"][:3] or disc_id[4:] != g["id"][4:]:
+        raise SystemExit(f"{disc_id} is not a region or revision of {g['title']}")
+    revision = boot[7]
+    disc_header = sys_dir.parent / "disc" / "header.bin"
+    if disc_header.is_file():
+        with disc_header.open("rb") as source:
+            header = source.read(8)
+        if len(header) == 8 and header[:6] == boot[:6]:
+            revision = header[7]
+
+    variant = dict(g, id=disc_id, revision=revision)
+    if dol.sha256 != g["sha256"]:
+        # Maps for the reference executable cannot name addresses in this executable.
+        variant.update(sha256=dol.sha256, decomp=None, like=None)
+        if disc_id == "RSPE01" and revision == 0 and hashlib.sha1(dol.data).hexdigest() == "affe3e260e4ebf99f13ef291c9504de1bd0bb7ec":
+            variant["decomp"] = os.path.join(games.ROOT, "third_party", "ogws", "RSPE01_00")
+    return variant
+
+
+def analyse(qilin, dol_path, game, refs=(), like_dol=None, *, alternate=False):
     """Everything the library table is built from, for this script and the others in tools/analysis."""
     g = games.game(game)
     dol = Dol(dol_path)
-    if dol.sha256 != g["sha256"]:
+    if alternate:
+        g = alternate_game(g, dol_path, dol)
+    elif dol.sha256 != g["sha256"]:
         sys.exit(f"{dol_path} isn't {g['title']} ({g['id']} revision {g['revision']}): SHA-256 {dol.sha256}")
     with tempfile.TemporaryDirectory() as tmp:
         cfg_path = os.path.join(tmp, "cfg.json")
@@ -522,7 +552,18 @@ def analyse(qilin, dol_path, game, refs=()):
                 learned[cls][group(rlibs[i])] += 1
     learned = {c: n.most_common(1)[0][0] for c, n in learned.items() if len(n) == 1}
 
-    if g["decomp"]:
+    if g.get("like"):
+        # Another region's build of a game with a decomp: its functions aligned with the decomp's build
+        # (`like`), by size and masked code, in order; each takes its counterpart's library and name.
+        if not like_dol:
+            sys.exit(f"{g['title']} is described through {g['like']}'s build: give its main.dol with --like-dol")
+        ref = analyse(qilin, like_dol, g["like"])
+        labels, how["carried"], unmatched = carry_labels(dol, funcs, ref, names, fine)
+        boundaries = []
+        for lo, hi, lib in unmatched:
+            print(f"note: {hi - lo} functions at {funcs[lo][0]:08X}-{funcs[hi - 1][1]:08X} have no counterpart in "
+                  f"{ref['game']['id']}: {lib}")
+    elif g["decomp"]:
         dnames, units = gs.load_decomp(g["decomp"])
         ustarts = [u[0] for u in units]
         libs = {}
@@ -577,6 +618,7 @@ def analyse(qilin, dol_path, game, refs=()):
             if lib and source.get(i) != "code":
                 seeds[i] = lib
                 source[i] = "rtti"
+    described = bool(g["decomp"] or g.get("like"))
     r2, r13 = small_data_bases(insns, struct.unpack(">I", dol.data[0xE0:0xE4])[0])
     refs_ = string_refs(funcs, insns, dol, r2, r13)
     banner = re.compile(r"^<< RVL_SDK - (\w+)")
@@ -587,14 +629,14 @@ def analyse(qilin, dol_path, game, refs=()):
             if m:
                 lib = BANNERS.get(m[1], "RVL/" + m[1])
                 banner_libs[i] = lib
-                if lib in LIBS and not g["decomp"]:
+                if lib in LIBS and not described:
                     seeds[i] = lib
                     source[i] = "banner"
             for needle, lib in STRINGS:
-                if t.startswith(needle) and not g["decomp"]:
+                if t.startswith(needle) and not described:
                     seeds[i] = lib
                     source[i] = "string"
-    if not g["decomp"]:
+    if not described:
         labels, boundaries = segment(funcs, {i: v for i, v in seeds.items() if i >= first_text}, source, edges, calls,
                                      first_text)
     else:
@@ -658,7 +700,7 @@ def analyse(qilin, dol_path, game, refs=()):
     for i, n in names.items():
         by_name[n.rstrip("?")].append(i)
     for first, last, plan, note, *only in EXCEPTIONS:
-        if only and game not in only[0]:
+        if only and game not in only[0] and g.get("like") not in only[0]:  # (another build: its like's)
             continue
         a, b = by_name.get(first, []), by_name.get(last, [])
         if len(a) == 1 and len(b) == 1 and funcs[a[0]][0] <= funcs[b[0]][0]:
@@ -669,6 +711,44 @@ def analyse(qilin, dol_path, game, refs=()):
     return dict(dol=dol, insns=insns, fdefs=fdefs, funcs=funcs, labels=labels, segs=segs, names=names, seeds=seeds,
                 unknown=unknown, boundaries=boundaries, refs=refs_, banner=banner, first_text=first_text, edges=edges,
                 calls=calls, symbol_lib=symbol_lib, exceptions=exceptions, how=how, game=g)
+
+
+def carry_labels(dol, funcs, ref, names, fine):
+    """Each function's library from its counterpart in another build of the same game (`ref`, an
+    analyse() result): the two lists of functions aligned by size and masked code, in order (difflib).
+    A run with no counterpart takes the library around it, or, between two libraries, its
+    counterpart run's position by position when the two runs are as long. Fills names and fine; returns
+    the labels, how many functions were matched, and the runs left to the library before them."""
+    rdol, rfuncs = ref["dol"], ref["funcs"]
+    key = lambda d, s, e: (e - s, gs.code_hash(d.words(s, e)))
+    mine = [key(dol, s, e) for s, e in funcs]
+    theirs = [key(rdol, s, e) for s, e in rfuncs]
+    labels = [None] * len(funcs)
+    matched = 0
+    unmatched = []
+    sm = difflib.SequenceMatcher(None, theirs, mine, autojunk=False)
+    for op, j1, j2, i1, i2 in sm.get_opcodes():
+        if op == "equal" or (op == "replace" and j2 - j1 == i2 - i1):
+            for k in range(i2 - i1):
+                i, j = i1 + k, j1 + k
+                labels[i] = ref["labels"][j]
+                if j in ref["names"]:
+                    names[i] = ref["names"][j]
+                fine[i] = ref["symbol_lib"][j]
+            matched += (i2 - i1) if op == "equal" else 0
+        elif i2 > i1:
+            before = ref["labels"][j1 - 1] if j1 > 0 else None
+            after = ref["labels"][j2] if j2 < len(rfuncs) else before
+            for i in range(i1, i2):
+                labels[i] = before if before == after or j2 == j1 else None
+            if before != after and j2 > j1:  # a run whose counterpart is another length, between two libraries
+                for i in range(i1, i2):  # each takes its counterpart's by its place in the run
+                    labels[i] = ref["labels"][j1 + (i - i1) * (j2 - j1) // (i2 - i1)]
+            unmatched.append((i1, i2, labels[i1] if before == after else f"between {before} and {after}"))
+    for i in range(len(labels)):
+        if labels[i] is None:
+            labels[i] = labels[i - 1] if i else GAME
+    return labels, matched, unmatched
 
 
 def segment_of(result, address):
@@ -690,30 +770,21 @@ def main():
     ap.add_argument("--game", required=True, choices=list(games.GAMES))
     ap.add_argument("--dol", required=True)
     ap.add_argument("--ref", nargs="*", default=[], help="list=main.dol of another game (game_symbols.py's), for names by code")
+    ap.add_argument("--like-dol", help="main.dol of the build a game without its own decomp is aligned with (games.py's like)")
     ap.add_argument("--names-out", help="write the symbol list: ADDRESS SIZE NAME LIBRARY (derived from the game: keep out of git)")
     ap.add_argument("--plan-out", help="write the library plan for qilin lift --plan (start, end, plan, library; tab-separated)")
+    ap.add_argument("--alternate", action="store_true", help="analyse a different extracted region or revision of this game")
     args = ap.parse_args()
-    r = analyse(args.qilin, args.dol, args.game, args.ref)
+    r = analyse(args.qilin, args.dol, args.game, args.ref, args.like_dol, alternate=args.alternate)
     g = r["game"]
     segs, funcs, names, seeds, unknown, boundaries = r["segs"], r["funcs"], r["names"], r["seeds"], r["unknown"], r["boundaries"]
 
     problems = 0
     if args.plan_out:
-        os.makedirs(os.path.dirname(os.path.abspath(args.plan_out)), exist_ok=True)
-        with open(args.plan_out, "w", newline="\n") as f:
-            f.write(f"# The library plan for {g['title']} ({g['id']} revision {g['revision']}): which code is lifted,\n"
-                    "# replaced or dropped (docs/code-analysis.md).\n"
-                    f"# Written by tools/analysis/identify_libraries.py --game {g['key']} --plan-out; read by qilin lift --plan.\n"
-                    "# start\tend\tplan\tlibrary\n")
-            for seg in segs:
-                f.write(f"{seg['start']:08X}\t{seg['end']:08X}\t{LIBS.get(seg['lib'], ('?',))[0]}\t{describe(seg['lib'])}\n")
-            f.write("# Exceptions: narrower ranges that override the library they sit in.\n")
-            for lo, hi, plan, note in r["exceptions"]:
-                if lo is None:
-                    print(f"CHECK: exception not placed: {note}")
-                    problems += 1
-                    continue
-                f.write(f"{lo:08X}\t{hi:08X}\t{plan}\t{note}\n")
+        for lo, _, _, note in r["exceptions"]:
+            if lo is None:
+                print(f"CHECK: exception not placed: {note}")
+                problems += 1
 
     plan_words = collections.Counter()
     print(f"{g['title']}: {len(funcs)} functions; names: " + ", ".join(f"{k} {v}" for k, v in r["how"].items()))
@@ -728,7 +799,7 @@ def main():
     total = sum(plan_words.values())
     print()
     print("Totals: " + ", ".join(f"{k} {v:,} words ({100 * v / total:.0f}%)" for k, v in plan_words.most_common()))
-    if not g["decomp"]:
+    if not g["decomp"] and not g.get("like"):
         print(f"Evidence: {len(seeds)} labelled functions of {len(funcs)}")
     open_ = [(a, lft, rgt, w) for a, lft, rgt, w in boundaries if w]
     if open_:
@@ -752,6 +823,21 @@ def main():
         if n > 1 and not lib.startswith(".init") and LIBS.get(lib, ("?",))[0] != "lift":
             print(f"note: {lib} is in {n} pieces")
     print("checks: " + ("all passed" if not problems else f"{problems} problems"))
+
+    if args.plan_out and (not args.alternate or not problems):
+        os.makedirs(os.path.dirname(os.path.abspath(args.plan_out)), exist_ok=True)
+        with open(args.plan_out, "w", newline="\n") as f:
+            f.write(f"# The library plan for {g['title']} ({g['id']} revision {g['revision']}): which code is lifted,\n"
+                    "# replaced or dropped (docs/code-analysis.md).\n"
+                    f"# Written by tools/analysis/identify_libraries.py --game {g['key']} --plan-out; read by qilin lift --plan.\n"
+                    f"# main.dol SHA-256: {g['sha256']}\n"
+                    "# start\tend\tplan\tlibrary\n")
+            for seg in segs:
+                f.write(f"{seg['start']:08X}\t{seg['end']:08X}\t{LIBS.get(seg['lib'], ('?',))[0]}\t{describe(seg['lib'])}\n")
+            f.write("# Exceptions: narrower ranges that override the library they sit in.\n")
+            for lo, hi, plan, note in r["exceptions"]:
+                if lo is not None:
+                    f.write(f"{lo:08X}\t{hi:08X}\t{plan}\t{note}\n")
 
     if args.names_out:
         with open(args.names_out, "w", newline="\n") as f:

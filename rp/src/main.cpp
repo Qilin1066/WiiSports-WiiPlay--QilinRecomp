@@ -19,6 +19,7 @@
 // RP_POINTER="x,y" holds the pointer there (-1 to 1, y up);
 // "x,y;x,y@40;x,y@52" moves it there at those many seconds.
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -28,6 +29,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <mutex>
 #include <span>
 #include <thread>
@@ -49,13 +51,18 @@
 #include "priority.hpp"
 #include "profile.hpp"
 #include "settings.hpp"
+#include "mii_db.hpp"
 #include "save_history.hpp"
+#include "sc.hpp"
 #include "speaker.hpp"
 #include "game.hpp"
+#include "qilin/rt/lifted_build.hpp"
 #include "qilin/command_line.hpp"
 #include "qilin/host/paths.hpp"
+#include "qilin/disc_assets.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
+#include "qilin/rt/options.hpp"
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
 #include "texture.hpp"
@@ -63,6 +70,8 @@
 #include "qilin/host/audio.hpp"
 #include "qilin/host/display.hpp"
 #include "qilin/host/pacing.hpp"
+#include "qilin/host/refresh_rate.hpp"
+#include <SDL3/SDL_gamepad.h>
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_messagebox.h>
 #include <SDL3/SDL_timer.h>
@@ -112,7 +121,12 @@ extern const ::qilin::rt::FunctionEntry kFunctions[];
 extern const unsigned kFunctionCount;
 extern const ::qilin::rt::ReplacedEntry kReplaced[];
 extern const unsigned kReplacedCount;
+// The build lifted (its build_record.cpp, lifted_build.hpp): what game() describes.
+extern const ::qilin::lifted::Build kLiftedBuild;
 }  // namespace qilin::gen
+namespace {
+[[maybe_unused]] const bool g_lifted_build_known = (qilin::lifted::g_build = &qilin::gen::kLiftedBuild, true);
+}  // namespace
 
 namespace {
 bool g_display_locked = false;  // the retraces run at the display's refresh (or a whole fraction of it)
@@ -123,7 +137,7 @@ bool g_display_locked = false;  // the retraces run at the display's refresh (or
 // display allows, without the slow drift between the two clocks bringing
 // spells where a frame waits most of a refresh. A PI loop on the time from
 // the present to the next vblank (the slack), against a target of 1 ms plus
-// four standard deviations of its spread, at least 3 ms.
+// four standard deviations of its spread, with a 3 ms floor capped at half a refresh.
 struct VblankSteer {
     double mean = 0, var = 0, integral = 0, delta = 0;
     uint64_t last = 0, frames = 0, late = 0, slack_count = 0;
@@ -131,7 +145,7 @@ struct VblankSteer {
 } g_vbl;
 void steer_to_vblank() {
     uint64_t vblank = 0, period = 0;
-    if (!g_display_locked || !rp::display_vblank(vblank, period)) return;
+    if (!g_display_locked || !rp::display_vblank(vblank, period) || !period) return;
     const auto now = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     const double dt = g_vbl.last ? double(now - g_vbl.last) : 0;
@@ -141,10 +155,18 @@ void steer_to_vblank() {
         return;
     }
     const double p = double(period);
-    double since = std::fmod(double(int64_t(now - vblank)), p);
+    const int64_t elapsed = int64_t(now - vblank);
+    // Use exact integer nanoseconds while both arguments fit a double's precision.
+    constexpr int64_t exact_limit = 1ll << 53;
+    double since;
+    if (period <= uint64_t(exact_limit) && elapsed >= -exact_limit && elapsed <= exact_limit) {
+        since = elapsed >= 0 && uint64_t(elapsed) < period ? double(elapsed) : double(elapsed % int64_t(period));
+    } else {
+        since = std::fmod(double(elapsed), p);
+    }
     if (since < 0) since += p;
     const double slack = p - since;  // to the next vblank
-    g_vbl.target = std::clamp(1e6 + 4.0 * std::sqrt(g_vbl.var), 3.0e6, p / 2);
+    g_vbl.target = qilin::host::vblank_slack_target(g_vbl.var, period);
     double e = slack - g_vbl.target;
     if (e > p / 2) e -= p;
     if (e < -p / 2) e += p;
@@ -173,32 +195,47 @@ void steer_to_vblank() {
 void match_retrace_to_display(qilin::host::Display& display) {
     namespace rt = qilin::rt;
     static uint64_t chosen = 0;  // num << 32 | den
-    uint32_t num = 60, den = 1;
+    const uint32_t hz = rp::retrace_hz();  // 60, or 50 on a European console set to 50 Hz (sc.hpp)
+    uint32_t num = hz, den = 1;
     double display_hz = 0;
     bool matched = false;
-    if (display.picture().vsync && !display.picture().variable_refresh) {  // variable refresh follows the game's own 60 Hz
-        auto* window = static_cast<SDL_Window*>(display.sdl_window());
-        const SDL_DisplayMode* m = window ? SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)) : nullptr;
-        if (m) {
-            uint32_t n = static_cast<uint32_t>(m->refresh_rate_numerator), d = static_cast<uint32_t>(m->refresh_rate_denominator);
-            if (n == 0 || d == 0) n = static_cast<uint32_t>(std::lround(m->refresh_rate * 1000.0)), d = 1000;
-            display_hz = d ? double(n) / double(d) : 0;
+    // The game's retraces and the display's refresh are separate clocks.
+    // Interpolation still needs the display rate with VRR or with vsync off.
+    const bool fixed_sync = display.picture().vsync && !display.picture().variable_refresh;
+    auto* window = static_cast<SDL_Window*>(display.sdl_window());
+    const SDL_DisplayMode* mode = window ? SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)) : nullptr;
+    if (mode) {
+        const auto refresh = qilin::host::display_refresh(mode->refresh_rate_numerator, mode->refresh_rate_denominator, mode->refresh_rate);
+        const uint32_t n = refresh.num, d = refresh.den;
+        display_hz = d ? double(n) / double(d) : 0;
+        if (fixed_sync) {
             // (Fullscreen may pick a 300, 360 or 480 Hz mode as even: locking only to
             // multiples up to 4 left such a mode free-running, with uneven frames.)
-            if (const qilin::host::RetraceRate r = qilin::host::retrace_rate(n, d, true, false); r.locked) {
-                num = r.num, den = r.den;
-                matched = true;
+            if (hz == 60) {
+                if (const qilin::host::RetraceRate r = qilin::host::retrace_rate(n, d, true, false); r.locked) {
+                    num = r.num, den = r.den;
+                    matched = true;
+                }
+            } else {  // 50 Hz: a refresh within half a percent of 50 Hz or a multiple of it (up to eight)
+                for (uint32_t k = 1; k <= 8 && !matched && n && d; ++k)
+                    if (const double each = display_hz / k; each >= 49.75 && each <= 50.25) num = n, den = d * k, matched = true;
             }
         }
     }
-    g_display_locked = matched;
-    rp::g_display_hz.store(display_hz > 0 ? display_hz : 0, std::memory_order_relaxed);
     const uint64_t key = uint64_t(num) << 32 | den;
+    const double previous_hz = rp::g_display_hz.exchange(display_hz, std::memory_order_relaxed);
+    if (g_display_locked != matched || previous_hz != display_hz || key != chosen) {
+        rp::set_retrace_speed(1.0);
+        g_vbl = {};
+    }
+    g_display_locked = matched;
     if (key == chosen) return;
     chosen = key;
     rp::set_retrace_rate(num, den);
-    if (num == 60 && den == 1)
-        rt::log("retraces at 60 Hz%s", display_hz > 0 ? " (the display's refresh isn't near a multiple of 60 Hz)" : "");
+    if (num == hz && den == 1)
+        rt::log("retraces at %u Hz%s", hz, fixed_sync && !matched && display_hz > 0 ? (hz == 60 ? " (the display's refresh isn't near a multiple of 60 Hz)"
+                                                                     : " (the display's refresh isn't near a multiple of 50 Hz)")
+                                                           : "");
     else
         rt::log("retraces at %.3f Hz, matching the display's %.3f Hz refresh", double(num) / double(den), display_hz);
 }
@@ -294,12 +331,11 @@ private:
 
 
 // The F3 readout's details (each second) and the timing log (each 5 s).
-static void report_timing(qilin::host::Display* display, rp::Menu* menu, qilin::host::AudioOut* audio) {
+static void report_timing(qilin::host::Display* display, rp::Menu* menu, qilin::host::AudioOut* audio,
+                          std::chrono::steady_clock::time_point t) {
     namespace rt = qilin::rt;
-    using clock = std::chrono::steady_clock;
-    static auto next = clock::now() + std::chrono::seconds(1);
+    static auto next = t + std::chrono::seconds(1);
     static unsigned seconds = 0;
-    const auto t = clock::now();
     if (t < next) return;
     next = t + std::chrono::seconds(1);
     // Per frame over the last second: the game's recording, the main thread's
@@ -445,6 +481,10 @@ int main(int argc, char** argv) {
 #endif
     namespace rt = qilin::rt;
     qilin::host::set_app(rp::game().exe, rp::game().title);  // the data folder, qilin/<exe>
+    // The build (rt::build: the game, its version and the platform): first in the log, named in a
+    // fatal error's or a crash's report (which may be sent on its own, or be all that is left of a
+    // log past its 64 MiB), and before a usage error.
+    rt::set_build((std::string(rp::game().title) + " QilinRecomp " RP_VERSION).c_str());
     // Windows: the arguments in UTF-8 from the UTF-16 command line, not the
     // ANSI code page (a disc folder named in Japanese, or one with accents on a Japanese system).
     const qilin::CommandLine command_line(argc, argv);
@@ -457,17 +497,25 @@ int main(int argc, char** argv) {
     // sleep to a retrace could end a whole frame late. Ended with the process.
     timeBeginPeriod(1);
 #endif
-    rp::tune_process();  // Windows 11: no throttling when the window is hidden or covered
+    rp::tune_process();  // Windows: above-normal priority; no throttling when the window is hidden or covered
     // The main loop presents frames: ahead of shader compiles and cache saves.
     rp::set_this_thread_priority(rp::Priority::high);
     bool headless = false, offscreen = false;
+    const auto scale_override = rt::env_integer<int>("RP_SCALE");
     const char* folder = nullptr;
     // --bench-record <file.dff> [times]: time the recorder on a captured frame (gpu.hpp).
     const char* bench_dff = nullptr;
     unsigned bench_times = 200;
     if (argc >= 3 && std::strcmp(argv[1], "--bench-record") == 0) {
         bench_dff = argv[2];
-        if (argc >= 4) bench_times = unsigned(std::max(1, std::atoi(argv[3])));
+        if (argc >= 4) {
+            const auto times = rt::parse_integer<int>(argv[3]);
+            if (!times) {
+                std::fprintf(stderr, "%s\n--bench-record: invalid count: %s\n", rt::build(), argv[3]);
+                return 2;
+            }
+            bench_times = static_cast<unsigned>(std::max(1, *times));
+        }
         folder = argv[2];
         argc = 1;  // nothing else to read
     }
@@ -477,21 +525,32 @@ int main(int argc, char** argv) {
     unsigned render_loops = 1;
     if (argc >= 4 && std::strcmp(argv[1], "--render-dff") == 0) {
         render_dff = argv[2], render_out = argv[3];
-        if (argc >= 5) render_loops = unsigned(std::max(1, std::atoi(argv[4])));
+        if (argc >= 5) {
+            const auto loops = rt::parse_integer<int>(argv[4]);
+            if (!loops) {
+                std::fprintf(stderr, "%s\n--render-dff: invalid count: %s\n", rt::build(), argv[4]);
+                return 2;
+            }
+            render_loops = static_cast<unsigned>(std::max(1, *loops));
+        }
         folder = argv[2];
         argc = 1;
     }
     // --check-speaker <disc>: the Wii Remote speaker's decoder against the game's own encoder (below).
     bool check_speaker = false;
+    const char* unknown = nullptr;  // an option this program hasn't (a mistyped --offscreen, --bench-record alone)
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--check-speaker") == 0) check_speaker = headless = true;
         else if (std::strcmp(argv[i], "--headless") == 0) headless = true;
         else if (std::strcmp(argv[i], "--offscreen") == 0) offscreen = true;
+        else if (std::strncmp(argv[i], "--", 2) == 0 && !folder) unknown = argv[i], i = argc;  // (taken for the disc's folder, it said that "doesn't exist")
         else if (!folder) folder = argv[i];
         else folder = nullptr, i = argc;  // too many: usage
     }
     const char* exe = rp::game().exe;
-    if (!folder) {
+    if (!folder || unknown) {
+        std::fprintf(stderr, "%s\n", rt::build());
+        if (unknown) std::fprintf(stderr, "%s: unknown option %s (or one missing what follows it)\n", exe, unknown), folder = nullptr;
         std::fprintf(stderr, "usage: %s [--headless | --offscreen] <folder with the extracted disc: sys/main.dol, sys/boot.bin, files/>\n"
                              "       %s --bench-record <file.dff> [times] | --render-dff <file.dff> <out.ppm> [loops]\n"
                              "       %s --check-speaker <folder>\n", exe, exe, exe);
@@ -504,7 +563,7 @@ int main(int argc, char** argv) {
     if (!bench_dff && !render_dff && !check_speaker && !qilin::host::lock_user_folder(3000)) {
         const std::string text = std::string(qilin::host::app_title()) + " is already running with the data folder " + qilin::utf8_path(qilin::host::user_folder()) +
                                  ". Close it first: two copies would overwrite each other's saves and settings.";
-        std::fprintf(stderr, "%s: %s\n", exe, text.c_str());
+        std::fprintf(stderr, "%s\n%s: %s\n", rt::build(), exe, text.c_str());
         if (!headless && !offscreen) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, qilin::host::app_title(), text.c_str(), nullptr);
         return 3;
     }
@@ -541,11 +600,23 @@ int main(int argc, char** argv) {
         }
     }
 #endif
-    // The build, first in the log and named again in a fatal error's or a crash's report (which may
-    // be sent on its own, or be all that is left of a log past its 64 MiB).
-    static const std::string build = std::string(rp::game().title) + " QilinRecomp " RP_VERSION;
-    rt::set_build(build.c_str());
-    rt::log("%s", build.c_str());
+#if defined(_WIN32)
+    // A fatal error (a disc folder that isn't one, a file that can't be read) in a box too, when
+    // the game has a window and nobody reads its output: started from Explorer, a shortcut or the
+    // Play .bat files, its console closes with it and takes the message along. Not when stderr
+    // goes to a file or a pipe: the launcher shows run-errors.log itself, and the tests read it.
+    // (From Wii Fit QilinRecomp.)
+    if (!headless && !offscreen && !bench_dff && !render_dff && !check_speaker) {
+        const HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
+        if (err == nullptr || err == INVALID_HANDLE_VALUE || GetFileType(err) == FILE_TYPE_CHAR) {
+            static const std::string where = "\n\nThe log has more: " + qilin::utf8_path(qilin::host::user_folder() / (std::string(exe) + ".log"));
+            rt::on_fatal([](const char* message) {
+                SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, rp::game().title, (message + where).c_str(), nullptr);
+            });
+        }
+    }
+#endif
+    rt::log("%s", rt::build());  // (the build, first in the log)
     rt::init({std::span(qilin::gen::kFunctions, qilin::gen::kFunctionCount),
               std::span(qilin::gen::kReplaced, qilin::gen::kReplacedCount)});
     rt::provide(rp::os_replacements());
@@ -559,6 +630,8 @@ int main(int argc, char** argv) {
     rt::provide(rp::exec_replacements());
     rt::provide(rp::mtxtag::replacements());  // the tagged matrix loader: pictures between frames (interp.hpp)
     rt::provide(rp::game().main_program().hooks);  // the game's own (game.hpp)
+    rp::enhance::install_draw_distance(rp::game().main_program().camera_set_perspective,
+                                       std::span(qilin::gen::kReplaced, qilin::gen::kReplacedCount));
     rp::init_hardware();
     if (bench_dff) {  // then out at once: the GPU thread is waiting, and exit's destructors would wait for it
         const int code = rp::bench_recording(bench_dff, bench_times);
@@ -577,7 +650,7 @@ int main(int argc, char** argv) {
         o.picture.smooth = false;
         qilin::host::Display display(o);
         unsigned scale = 1;
-        if (const char* e = std::getenv("RP_SCALE")) scale = static_cast<unsigned>(std::clamp(std::atoi(e), 1, 8));
+        if (scale_override) scale = static_cast<unsigned>(std::clamp(*scale_override, 1, 8));
         rp::Renderer renderer(display.gpu(), scale, 1);
         renderer.set_true_color(std::getenv("RP_TRUE_COLOR") != nullptr);  // (the console's 18 bits unless asked)
         // Shown at its own size, a pixel for a pixel (4:3 for a 640x480 picture, in the middle of
@@ -588,12 +661,11 @@ int main(int argc, char** argv) {
         // picture from a captured frame, without the game).
         float wide_shape = 0;
         if (const char* a = std::getenv("RP_ASPECT")) {
-            unsigned aw = 0, ah = 0;
-            char hud[16] = "edges";
-            if (std::sscanf(a, "%u:%u,%15s", &aw, &ah, hud) < 2 || !aw || !ah) rt::fatal(nullptr, "RP_ASPECT: expected w:h[,hud], got %s", a);
-            const rp::Hud place = std::strcmp(hud, "middle") == 0 ? rp::Hud::middle
-                                        : std::strcmp(hud, "stretched") == 0 ? rp::Hud::stretched : rp::Hud::edges;
-            wide_shape = float(aw) / float(ah);
+            const auto aspect = rt::parse_diagnostic_aspect(a);
+            if (!aspect) rt::fatal(nullptr, "RP_ASPECT: expected w:h[,edges|middle|stretched], got %s", a);
+            const rp::Hud place = aspect->hud == "middle" ? rp::Hud::middle
+                                       : aspect->hud == "stretched" ? rp::Hud::stretched : rp::Hud::edges;
+            wide_shape = float(aspect->width) / float(aspect->height);
             rp::enhance::set_aspect(wide_shape, 16.0f / 9.0f, place);
         }
         uint32_t shown_w = 0, shown_h = 0;
@@ -604,42 +676,74 @@ int main(int argc, char** argv) {
                 if (const qilin::host::Image* x = c.to_xfb ? renderer.xfb(c.dest) : nullptr) {
                     shown_w = x->width / scale, shown_h = x->height / scale;
                     if (wide_shape > 0) shown_w = uint32_t(std::lround(float(shown_h) * 16.0f / 9.0f * f.widening));
-                    display.present_image(x->image, x->view, x->width, x->height, float(shown_w) / float(shown_h), shown_h);
+                    display.present_image(x->image, x->view, x->width, x->height, float(shown_w) / float(shown_h), shown_h, rp::kXfbLayout);
                 }
         });
         if (!shown_w) rt::fatal(nullptr, "--render-dff: %s has no copy to the screen", render_dff);
         if (shown_w > 1280 || shown_h > 720) rt::fatal(nullptr, "--render-dff: a %ux%u picture doesn't fit the 1280x720 read back", shown_w, shown_h);
         const std::vector<uint8_t> px = display.read_back();
-        FILE* fp = rt::open_file(qilin::native_path(render_out), "wb");
-        if (!fp) rt::fatal(nullptr, "--render-dff: %s can't be written", render_out);
-        std::fprintf(fp, "P6\n%u %u\n255\n", shown_w, shown_h);
-        const uint32_t x0 = (1280 - shown_w) / 2, y0 = (720 - shown_h) / 2;
-        for (uint32_t y = 0; y < shown_h; ++y)
-            for (uint32_t x = 0; x < shown_w; ++x) std::fwrite(&px[(size_t(y0 + y) * 1280 + x0 + x) * 4], 1, 3, fp);
-        std::fclose(fp);
+        if (!rt::write_ppm(qilin::native_path(render_out), px, 1280, 720, shown_w, shown_h))
+            rt::fatal(nullptr, "--render-dff: %s can't be written", render_out);
         std::fflush(nullptr);
         std::_Exit(0);
     }
     std::string restore_error;
-    if (!rp::apply_save_restore(qilin::host::user_folder(), restore_error))
-        rt::fatal(nullptr, "save recovery: %s", restore_error.c_str());
+    std::filesystem::path restored_file;
+    // A restore that can't be carried out now is said, and the game starts with the save as it is: it
+    // stopped every start before (a read-only save, a sync program holding it), with nothing to do
+    // but find and delete the request by hand. One that can be tried again is, at the next start.
+    if (!rp::apply_save_restore(qilin::host::user_folder(), restore_error, &restored_file)) {
+        rt::log("save recovery: %s; the game starts with the current save", restore_error.c_str());
+        restore_error = "The save you chose couldn't be restored (" + restore_error +
+                        "). The game goes on with the current save; the log has more.";
+    } else {
+        restore_error.clear();
+        // The Miis restored: shared by the three games from now (nand_init's mii::prepare), not put back.
+        std::error_code same_error;
+        if (!restored_file.empty() &&
+            std::filesystem::equivalent(restored_file, qilin::host::user_folder() / "nand" / rp::mii::kDatabasePath, same_error))
+            rp::mii::restored_from_history();
+    }
+    // The settings first: the console's (sc.cpp) are in the low memory load_game writes (its TV format).
+    const std::filesystem::path data = qilin::host::user_folder();
+    std::vector<std::string> settings_problems;
+    rp::Settings settings = rp::load_settings(data, &settings_problems);
+    rp::set_console(settings.language, settings.widescreen, settings.sound, settings.eurgb60);
+    rp::set_retrace_rate(rp::retrace_hz(), 1);  // 50 Hz on a European console set to it, until the display is matched
+    rp::interp::set_tick_rate(rp::retrace_hz());
     rp::load_game(qilin::native_path(folder));
     rp::nand_init();  // the flash and the shared Miis: the games open NAND files without NANDInit
     if (check_speaker) std::_Exit(check_speaker_decoder());
 
-    const std::filesystem::path data = qilin::host::user_folder();
-    std::vector<std::string> settings_problems;
-    rp::Settings settings = rp::load_settings(data, &settings_problems);
-    rp::set_console(settings.language, settings.widescreen, settings.sound);
     // The console's own shape, as it tells the game (sc.cpp); a frame with a scene is shown wider
     // where the settings ask (enhance.hpp): each frame buffer keeps the shape of the frame copied to it.
     const float console_shape = rp::console_aspect(settings);
     rp::enhance::set_aspect(rp::aspect_ratio(settings, console_shape), console_shape, settings.hud);
     rp::enhance::set_hud_insets(settings);
+    rp::enhance::set_draw_distance(settings.draw_distance);
     std::unordered_map<uint32_t, float> xfb_widening;
+    // The VI usually rotates through only a few external framebuffers.
+    // References survive rehashing, and no entry is erased during the run.
+    struct RecentXfb { uint32_t address = ~0u; float* widening = nullptr; };
+    std::array<RecentXfb, 16> recent_xfb{};
+    const auto xfb_slot = [&](uint32_t address) -> RecentXfb& {
+        return recent_xfb[((address >> 5) ^ (address >> 13)) & (recent_xfb.size() - 1)];
+    };
+    const auto remember_widening = [&](uint32_t xfb, float widening) {
+        const uint32_t address = xfb & 0x1FFFFFFFu;
+        auto& slot = xfb_slot(address);
+        if (slot.address != address) slot = {address, &xfb_widening[address]};
+        *slot.widening = widening;
+    };
     const auto aspect_for = [&](uint32_t xfb) {
-        const auto it = xfb_widening.find(xfb & 0x1FFFFFFFu);
-        return console_shape * (it == xfb_widening.end() ? 1.0f : it->second);
+        const uint32_t address = xfb & 0x1FFFFFFFu;
+        auto& slot = xfb_slot(address);
+        if (slot.address != address) {
+            const auto it = xfb_widening.find(address);
+            if (it == xfb_widening.end()) return console_shape * 1.0f;
+            slot = {address, &it->second};
+        }
+        return console_shape * *slot.widening;
     };
     std::unique_ptr<qilin::host::Display> display;
     std::unique_ptr<rp::Renderer> renderer;
@@ -659,11 +763,11 @@ int main(int argc, char** argv) {
         qilin::host::Display::Options o;
         o.title = rp::game().title;
         o.headless = offscreen;
+        if (!offscreen) o.controller_history = data / "controller-paths";
         o.fullscreen = settings.fullscreen;
         o.monitor = settings.monitor;
         o.picture = rp::picture_of(settings);
         display = std::make_unique<qilin::host::Display>(o);
-        if (!display->mode_note().empty()) rt::log("%s", display->mode_note().c_str());
         if (auto* w = static_cast<SDL_Window*>(display->sdl_window()))
             if (const SDL_DisplayMode* m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(w)))
                 rt::log("display: %dx%d at %.2f Hz%s", m->w, m->h, double(m->refresh_rate), settings.variable_refresh ? " (variable refresh)" : "");
@@ -682,11 +786,23 @@ int main(int argc, char** argv) {
 #endif
             rt::log("internal resolution auto: %ux for a screen %d pixels high", scale, h);
         }
-        if (const char* e = std::getenv("RP_SCALE")) scale = static_cast<unsigned>(std::clamp(std::atoi(e), 1, 8));
+        if (scale_override) scale = static_cast<unsigned>(std::clamp(*scale_override, 1, 8));
         renderer = std::make_unique<rp::Renderer>(display->gpu(), scale, settings.anisotropy, settings.msaa);
+        renderer->set_fsr3(settings.fsr3, settings.fsr3_frame_generation, float(settings.sharpness) / 100.0f);
         static rp::Renderer* saving = nullptr;  // what was compiled since the last save, kept for next time
         saving = renderer.get();
-        rp::g_before_exit = [] { saving->save_now(); };
+        // The game leaving (its menu, a reset) ends the program without SDL running again: a pad
+        // rumbling then was never told to stop, and some (XInput, HIDAPI) kept buzzing. Stopped
+        // first, through SDL's own lock (this runs on a game thread).
+        rp::g_before_exit = [] {
+            int n = 0;
+            if (SDL_JoystickID* ids = SDL_GetGamepads(&n)) {
+                for (int i = 0; i < n; ++i)
+                    if (SDL_Gamepad* pad = SDL_GetGamepadFromID(ids[i])) SDL_RumbleGamepad(pad, 0, 0, 0);
+                SDL_free(ids);
+            }
+            saving->save_now();
+        };
         rp::gx::set_rendering(true);
         rt::log("drawing with %s, the EFB at %ux%s%s", display->device_name().c_str(), scale,
                 display->gpu().dynamic_blend ? "; blend state set per draw (no pipeline to build for a new one)" : "",
@@ -695,6 +811,7 @@ int main(int argc, char** argv) {
         if (!offscreen) {
             menu = std::make_unique<rp::Menu>(*display, settings, data);
             menu->set_running_scale(scale);
+            if (!restore_error.empty()) settings_problems.insert(settings_problems.begin(), restore_error);
             if (!settings_problems.empty()) {  // (said on screen: the log is where few players look)
                 std::string text;
                 for (const std::string& line : settings_problems) text += (text.empty() ? "" : "\n") + line;
@@ -730,12 +847,11 @@ int main(int argc, char** argv) {
     // drew before is shown (and hashed), and the program exits (the same end every time).
     static std::atomic<bool> replay_ended{false};
     static const uint32_t replay_end = [] {
-        const char* e = std::getenv("RP_REPLAY_RETRACES");
-        return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 0u;
+        return rt::env_integer<uint32_t>("RP_REPLAY_RETRACES").value_or(0);
     }();
     if (rp::replay() || hashes)
         rp::g_on_retrace = [&controls, &settings](uint32_t retrace) {
-            if (rp::replay()) controls.update(settings, nullptr, rp::frame_count() / 60.0);
+            if (rp::replay()) controls.update(settings, nullptr, rp::frame_count() / double(rp::retrace_hz()));
             if (hashes) hashes->retrace(retrace);
             if (replay_end && retrace >= replay_end) {
                 rt::log("RP_REPLAY_RETRACES: retrace %u, the end", retrace);
@@ -746,33 +862,44 @@ int main(int argc, char** argv) {
     if (rp::replay()) rt::log("RP_REPLAY: guest time, as fast as it runs; the scripted input sampled at each retrace");
     rp::run_on_host_thread([](void*) { rp::start_game(); }, nullptr);
 
-    const char* dump = offscreen ? std::getenv("RP_DUMP") : nullptr;
+    const auto dump_root = offscreen ? rt::environment_path("RP_DUMP") : std::filesystem::path{};
+    std::filesystem::path dump;
     std::ofstream dump_index;
-    if (dump) {
-        std::filesystem::create_directories(dump);
-        dump_index.open(std::filesystem::path(dump) / "frames.csv", std::ios::trunc);
-        if (!dump_index) rt::fatal(nullptr, "cannot write capture frame index");
-        dump_index << "file,vi_retrace\n";
+    if (!dump_root.empty()) {
+        std::error_code error;
+        dump = rt::open_frame_dump(dump_root, error);
+        if (error) rt::fatal(nullptr, "cannot prepare capture folder %s: %s", qilin::utf8_path(dump_root).c_str(),
+                             error.message().c_str());
+        const auto index = dump / "frames.csv";
+        dump_index.open(index, std::ios::app);
+        if (!dump_index) rt::fatal(nullptr, "cannot open capture frame index %s", qilin::utf8_path(index).c_str());
+        rt::log("writing frame dumps to %s", qilin::utf8_path(dump).c_str());
     }
-    const char* every_text = std::getenv("RP_DUMP_EVERY");
-    const uint64_t every = every_text ? std::max<uint64_t>(1, std::strtoull(every_text, nullptr, 10)) : 60;
+    const uint64_t every = std::max<uint64_t>(1, rt::env_integer<uint64_t>("RP_DUMP_EVERY").value_or(60));
     uint64_t sequence = 0, shown = 0;
+    // The wait for a frame to draw ends at VI's next retrace too, which is then shown at once: a
+    // retrace while the main thread waited showed its picture only when a frame came or the
+    // wait's 4 ms ran out, so pictures reached the screen 0-5 ms after their retrace (as measured
+    // in Punch-Out!! QilinRecomp, whose fights' 1% low went from 47 to 54-57 fps with this).
+    static const uint64_t* vi_seen = nullptr;
+    vi_seen = &sequence;
+    const auto vi_ahead = +[] { return rp::xfb_sequence() != *vi_seen; };
     // Pictures between frames (interp.hpp): when the newest frame came, what VI shows, and the
     // clock for presents that nothing else paces. RP_PRESENT_HZ stands in for a display's
     // refresh where there is none (--offscreen), for tests; RP_DUMP_BURST: see the dump.
     const double present_hz_override = [] {
-        const char* t = std::getenv("RP_PRESENT_HZ");
-        return t ? std::clamp(std::atof(t), 1.0, 1000.0) : 0.0;
+        const auto hz = rt::env_finite_real("RP_PRESENT_HZ");
+        return hz ? std::clamp(*hz, 1.0, 1000.0) : 0.0;
     }();
     const uint32_t dump_burst = [] {
-        const char* t = std::getenv("RP_DUMP_BURST");
-        return t ? uint32_t(std::clamp(std::atoi(t), 1, 16)) : 1u;
+        return static_cast<uint32_t>(std::clamp(rt::env_integer<int>("RP_DUMP_BURST").value_or(1), 1, 16));
     }();
     const auto clock_ns = [] {
         return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     };
     uint64_t arrived_ns = 0, next_present_ns = 0;
     uint32_t vi_xfb = 0, vi_h = 0;
+    std::optional<uint32_t> held_last_xfb;
     bool was_between = false, was_unlimited = false;
     double shown_phase = 1.0;
     std::unique_ptr<rp::gx::Frame> waiting_frame;  // taken while waiting to present, drawn next pass
@@ -784,7 +911,7 @@ int main(int argc, char** argv) {
     if (menu)
         menu->set_frame_source([&](std::vector<uint8_t>& out, uint32_t& width, uint32_t& height) {
             if (shown_image) {
-                out = qilin::host::read_image(display->gpu(), *shown_image);
+                out = qilin::host::read_image(display->gpu(), *shown_image, rp::kXfbLayout);
                 width = shown_image->width, height = shown_image->height;
             } else {
                 out = rgba, width = shown_w, height = shown_h;
@@ -795,11 +922,36 @@ int main(int argc, char** argv) {
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
     bool parked_for_background = false;  // the app in the background: the game parked, its sound paused
 #endif
+    struct RendererSettings {
+        unsigned anisotropy;
+        int lod_bias;
+        bool true_color;
+        unsigned msaa;
+        rp::Fsr3 fsr3;
+        bool frame_generation;
+        unsigned sharpness;
+        bool operator==(const RendererSettings&) const = default;
+    };
+    // The renderer lives for the run, including across swapchain rebuilds.
+    std::optional<RendererSettings> applied_renderer_settings;
+    struct HudSettings {
+        float shape;
+        rp::Hud place;
+        rp::HudPlacement placement;
+        unsigned inset_x, inset_y;
+        bool operator==(const HudSettings&) const = default;
+    };
+    std::optional<HudSettings> applied_hud_settings;
+    // The matrix loader was installed at startup and its tagging support is fixed for this run.
+    const bool can_interpolate = rp::interp::supported();
+    uint64_t main_passes = 0;
     for (;;) {
-        g_main_passes.fetch_add(1, std::memory_order_relaxed);
+        g_main_passes.store(++main_passes, std::memory_order_relaxed);  // this thread is the only writer
         if (audio) audio->set_volume(settings.volume, settings.mute_unfocused && display && display->sdl_window() && !display->focused());
         if (display && !display->poll()) {
             rt::log("window closed");
+            if (menu) menu->save_if_open();  // (the menu's changes were lost when the window closed over it)
+            if (menu) menu->finish_pending_capture();
             rp::before_exit();
             std::fflush(nullptr);
             std::_Exit(0);  // guest threads are parked on host threads: no static destructors
@@ -838,12 +990,15 @@ int main(int argc, char** argv) {
             if (rp::android_touch::take_menu_request()) menu->request_toggle();  // (the app's Settings button)
 #endif
             menu->tick();
+            // A save that couldn't be written (nand.cpp): on screen, with what to do about it.
+            if (const std::string warning = rp::take_save_warning(); !warning.empty()) menu->notify(warning, 30000);
 #if defined(QILIN_ANDROID)
             // The open menu has every touch: the overlay hides, and holds nothing for the game.
             rp::android_touch::update_ui(menu->is_active(), menu->is_active());
 #endif
             if (menu->quit_requested()) {
                 rt::log("quit from the settings menu");
+                if (menu) menu->finish_pending_capture();
                 rp::before_exit();
                 std::fflush(nullptr);
                 std::_Exit(0);
@@ -857,22 +1012,40 @@ int main(int argc, char** argv) {
                 continue;
             }
         }
-        if (renderer) renderer->set_anisotropy(settings.anisotropy);  // the menu's, once it's closed (unchanged: nothing to do)
-        if (renderer) renderer->set_lod_bias(float(settings.lod_bias) / 4.0f);
-        if (renderer) renderer->set_true_color(settings.true_color);
-        if (renderer) renderer->set_msaa(settings.msaa);  // (applied at the next frame's start, when changed)
+        if (renderer) {
+            const RendererSettings current{settings.anisotropy, settings.lod_bias, settings.true_color, settings.msaa,
+                                           settings.fsr3, settings.fsr3_frame_generation, settings.sharpness};
+            if (applied_renderer_settings != current) {
+                renderer->set_anisotropy(current.anisotropy);
+                renderer->set_lod_bias(float(current.lod_bias) / 4.0f);
+                renderer->set_true_color(current.true_color);
+                renderer->set_msaa(current.msaa);
+                renderer->set_fsr3(current.fsr3, current.frame_generation, float(current.sharpness) / 100.0f);
+                applied_renderer_settings = current;
+            }
+        }
         apply_texture_packs();
+        rp::enhance::set_draw_distance(settings.draw_distance);
         if (display) {  // the picture's shape and the HUD's place, as they are now (auto: the window's own)
-            int ww = 0, wh = 0;
-            if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) SDL_GetWindowSizeInPixels(w, &ww, &wh);
-            rp::enhance::set_aspect(rp::aspect_ratio(settings, wh > 0 ? float(ww) / float(wh) : console_shape), console_shape, settings.hud);
-            rp::enhance::set_hud_insets(settings);
+            float screen_shape = console_shape;
+            if (settings.aspect_auto) {
+                int ww = 0, wh = 0;
+                if (auto* w = static_cast<SDL_Window*>(display->sdl_window())) SDL_GetWindowSizeInPixels(w, &ww, &wh);
+                if (wh > 0) screen_shape = float(ww) / float(wh);
+            }
+            const HudSettings current{rp::aspect_ratio(settings, screen_shape, console_shape), settings.hud,
+                                      settings.hud_placement, settings.hud_inset_x, settings.hud_inset_y};
+            if (applied_hud_settings != current) {
+                rp::enhance::set_aspect(current.shape, console_shape, current.place);
+                rp::enhance::set_hud_insets(settings);
+                applied_hud_settings = current;
+            }
         }
         rp::g_speakers_on = settings.speaker;  // (read by the guest's sound thread: a bool, set from here alone)
         // The players' Wii Remotes (without a display, --headless: the scripted presses and pointer alone).
-        if (!rp::replay()) controls.update(settings, display.get(), rp::frame_count() / 60.0);  // (game time: see the top)
+        if (!rp::replay()) controls.update(settings, display.get(), rp::frame_count() / double(rp::retrace_hz()));  // (game time: see the top)
         if (!renderer) {  // headless: nothing shows the frames, so they're only waited for, not converted
-            if (audio) report_timing(nullptr, nullptr, audio.get());  // (RP_AUDIO: the sound queue's numbers)
+            if (audio) report_timing(nullptr, nullptr, audio.get(), std::chrono::steady_clock::now());  // (RP_AUDIO: the sound queue's numbers)
             uint32_t xfb, w, h;
             rp::take_xfb(&sequence, 10, xfb, w, h);
             continue;
@@ -880,42 +1053,47 @@ int main(int argc, char** argv) {
         // RP_SPECIALIZE_FROM=<seconds of game time>: the ubershader until
         // then (for comparing the two on the same scene).
         static const double specialize_from = [] {
-            const char* t = std::getenv("RP_SPECIALIZE_FROM");
-            return t ? std::atof(t) : -1.0;
+            return rt::env_finite_real("RP_SPECIALIZE_FROM").value_or(-1.0);
         }();
-        if (specialize_from >= 0) renderer->set_specialization(rp::frame_count() / 60.0 >= specialize_from);
+        if (specialize_from >= 0) renderer->set_specialization(rp::frame_count() / double(rp::retrace_hz()) >= specialize_from);
         // The frame rate (interp.hpp): the game's own, or pictures between its frames at the
         // display's rate (or as fast as they draw, without vsync). The display's refresh as last
         // looked at (below), or RP_PRESENT_HZ's stand-in.
-        const double present_hz = present_hz_override > 0 ? present_hz_override : rp::g_display_hz.load(std::memory_order_relaxed);
-        if (rp::interp::supported()) rp::interp::set_frame_rate(settings.frame_rate, present_hz);
-        // (At the display's rate on a display no faster than the game there is nothing to put
-        // between: the frames as they come, with no tick of latency added.)
-        const bool between = !rp::replay() && rp::interp::between_frames() && (rp::interp::unlimited() || present_hz > 60.5);
+        double present_hz = 0;
+        bool unlimited = false, between = false;
+        if (can_interpolate) {
+            present_hz = present_hz_override > 0 ? present_hz_override : rp::g_display_hz.load(std::memory_order_relaxed);
+            rp::interp::set_frame_rate(settings.frame_rate, present_hz);
+            unlimited = settings.frame_rate == rp::FrameRate::unlimited;
+            // At the display's rate on a display no faster than the game, there is no picture to insert.
+            between = !rp::replay() && (unlimited || (settings.frame_rate == rp::FrameRate::display && present_hz > double(rp::retrace_hz()) + 0.5));
+        }
         if (between != was_between) {
             renderer->discard_held();
             arrived_ns = next_present_ns = 0;
             rt::log(between ? "frame rate: pictures between the game's frames (%s)" : "frame rate: the game's own%s",
-                    !between ? "" : rp::interp::unlimited() ? "unlimited, no vsync" : "the display's refresh rate");
+                    !between ? "" : unlimited ? "unlimited, no vsync" : "the display's refresh rate");
             was_between = between;
         }
-        if (display->sdl_window() && rp::interp::unlimited() && display->picture().vsync) {  // unlimited presents without waiting for the retrace
+        if (unlimited && display->sdl_window() && display->picture().vsync) {  // unlimited presents without waiting for the retrace
             qilin::host::Picture p = display->picture();
             p.vsync = false;
             display->set_picture(p);
             was_unlimited = true;
-        } else if (!rp::interp::unlimited() && was_unlimited) {  // and back to the settings' own
+        } else if (!unlimited && was_unlimited) {  // and back to the settings' own
             display->set_picture(rp::picture_of(settings));
             was_unlimited = false;
         }
         bool frame_came = false;
         // Draw what the guest recorded, then show what VI shows.
         for (int i = 0; i < 2; ++i)  // what's queued (two at most), then on to showing
-            if (auto f = waiting_frame ? std::move(waiting_frame) : rp::gx::next_frame(between ? 0 : i == 0 ? 4 : 0)) {
+            if (auto f = waiting_frame ? std::move(waiting_frame) : rp::gx::next_frame(between ? 0 : i == 0 ? 4 : 0, vi_ahead)) {
                 for (const auto& c : f->copies)
-                    if (c.to_xfb) xfb_widening[c.dest & 0x1FFFFFFFu] = f->widening;
+                    if (c.to_xfb) remember_widening(c.dest, f->widening);
                 if (between) {  // drawn as ever, and kept: the pictures until the next one are blended towards it
                     if (f->captured) rt::log("RP_DFF: no picture of the captured frame while pictures between frames are on (frame_rate)");
+                    const auto last = std::find_if(f->copies.rbegin(), f->copies.rend(), [](const auto& c) { return c.to_xfb; });
+                    held_last_xfb = last == f->copies.rend() ? std::nullopt : std::optional{last->dest};
                     renderer->render_held(std::move(f));
                     arrived_ns = clock_ns(), frame_came = true;
                     continue;
@@ -927,7 +1105,7 @@ int main(int argc, char** argv) {
                         if (c.to_xfb) last = &c;
                     if (const qilin::host::Image* x = last ? renderer->xfb(last->dest) : nullptr) {
                         renderer->set_shown(x);
-                        display->present_image(x->image, x->view, x->width, x->height, aspect_for(last->dest), x->height / renderer_scale);
+                        display->present_image(x->image, x->view, x->width, x->height, aspect_for(last->dest), x->height / renderer_scale, rp::kXfbLayout);
                         hashes->picture(f->retrace, f->serial, display->read_back());
                     }
                 }
@@ -935,24 +1113,23 @@ int main(int argc, char** argv) {
                     for (const auto& c : f->copies)
                         if (const qilin::host::Image* x = c.to_xfb ? renderer->xfb(c.dest) : nullptr) {
                             renderer->set_shown(x);
-                            display->present_image(x->image, x->view, x->width, x->height, aspect_for(c.dest), x->height / renderer_scale);
+                            display->present_image(x->image, x->view, x->width, x->height, aspect_for(c.dest), x->height / renderer_scale, rp::kXfbLayout);
                             const std::vector<uint8_t> px = display->read_back();
-                            std::string name = std::getenv("RP_DFF");
+                            std::string name = qilin::utf8_path(rt::environment_path("RP_DFF"));
                             name = name.substr(0, name.rfind('@')) + ".ppm";
-                            if (FILE* fp = std::fopen(name.c_str(), "wb")) {
-                                std::fprintf(fp, "P6\n1280 720\n255\n");
-                                for (size_t k = 0; k + 3 < px.size(); k += 4) std::fwrite(&px[k], 1, 3, fp);
-                                std::fclose(fp);
+                            if (rt::write_ppm(qilin::native_path(name), px, 1280, 720, 1280, 720))
                                 rt::log("RP_DFF: our picture of the frame: %s", name.c_str());
-                            }
+                            else
+                                rt::log("RP_DFF: can't write %s", name.c_str());
                         }
                 }
-                rp::gx::recycle_frame(std::move(f));
+                renderer->finished(std::move(f));  // (kept for FSR 3's motion, else back to the recorder)
             }
             else break;
         if (replay_ended.load(std::memory_order_acquire)) {  // the frames drawn before the end, then out
             if ((waiting_frame = rp::gx::next_frame(500))) continue;
             rt::log("RP_REPLAY_RETRACES: every frame shown");
+            if (menu) menu->finish_pending_capture();
             rp::before_exit();
             std::fflush(nullptr);
             std::_Exit(0);
@@ -960,14 +1137,15 @@ int main(int argc, char** argv) {
         // Every second: the retrace rate follows the display (it may have moved, or changed mode).
         if (display) {
             static auto next_match = std::chrono::steady_clock::time_point{};
-            if (const auto t = std::chrono::steady_clock::now(); t >= next_match) {
+            auto t = std::chrono::steady_clock::now();
+            if (t >= next_match) {
                 next_match = t + std::chrono::seconds(1);
                 match_retrace_to_display(*display);
+                t = std::chrono::steady_clock::now();
             }
+            // Every second: frame timing for F3, also logged every five seconds.
+            report_timing(display.get(), menu.get(), audio.get(), t);
         }
-        // Every second: where a frame's time goes, for the F3 readout; every
-        // 5 s, the log has it with how evenly frames reached the screen.
-        if (display) report_timing(display.get(), menu.get(), audio.get());
         uint32_t xfb, w, h;
         const bool vi_new = rp::take_xfb(&sequence, 0, xfb, w, h);
         if (vi_new) vi_xfb = xfb, vi_h = h;
@@ -976,15 +1154,19 @@ int main(int argc, char** argv) {
         // after it came). Not while VI shows nothing or before a frame is held: then, and at the
         // game's own rate, the path below, which shows each frame as VI shows it and nothing else.
         const rp::gx::Frame* newest = between ? renderer->held() : nullptr;
+        bool presented = false;
         if (newest && vi_xfb) {
-            const bool vsynced = display->sdl_window() && display->picture().vsync;
+            const bool vsynced = display->sdl_window() && display->picture().vsync && !display->picture().variable_refresh;
             uint64_t now = clock_ns(), seen = now;
-            if (rp::interp::unlimited()) {
+            if (unlimited) {
                 // as fast as they draw
             } else if (vsynced) {
                 // The present itself waits for the display; the picture is seen at the next vblank.
                 uint64_t vblank = 0, period = 0;
-                if (rp::display_vblank(vblank, period) && period) seen = vblank + ((now > vblank ? (now - vblank) / period : 0) + 1) * period;
+                // The first vblank from now: DWM's may be one still ahead (priority.cpp), which is that one
+                // itself, not a refresh after it (that put every picture's phase a whole refresh late).
+                if (rp::display_vblank(vblank, period) && period)
+                    seen = now >= vblank ? vblank + ((now - vblank) / period + 1) * period : vblank - (vblank - now) / period * period;
             } else {
                 // No vsync, or no window: a clock at the display's rate (60 if that isn't known).
                 const uint64_t period = static_cast<uint64_t>(1e9 / (present_hz > 0 ? present_hz : 60.0));
@@ -1001,10 +1183,7 @@ int main(int argc, char** argv) {
             const qilin::host::Image* x = phase < 1.0 ? renderer->render_between(float(phase)) : nullptr;
             float picture_aspect = console_shape * newest->widening;
             if (!x) {  // the newest frame itself (its phase has come, or it can't be blended): its own picture
-                uint32_t at = vi_xfb;
-                for (const auto& c : newest->copies)
-                    if (c.to_xfb) at = c.dest;
-                x = renderer->xfb(at);
+                x = renderer->xfb(held_last_xfb.value_or(vi_xfb));
                 if (!x) x = renderer->xfb(vi_xfb), picture_aspect = aspect_for(vi_xfb);
                 shown_phase = 1.0;
             } else {
@@ -1012,10 +1191,10 @@ int main(int argc, char** argv) {
             }
             if (!x) continue;  // (no picture of it yet)
             renderer->set_shown(x);  // (kept for the menu: renderer.hpp)
-            display->present_image(x->image, x->view, x->width, x->height, picture_aspect, vi_h ? vi_h : x->height / renderer_scale);
+            presented = display->present_image(x->image, x->view, x->width, x->height, picture_aspect, vi_h ? vi_h : x->height / renderer_scale, rp::kXfbLayout);
             shown_image = x;
-            if (menu) menu->frame_shown();  // (F9: a capture takes it)
-            if (frame_came) steer_to_vblank();
+            if (menu && presented) menu->frame_shown();  // (F9: a capture takes it)
+            if (presented && frame_came) steer_to_vblank();
         } else {
             if (!vi_new) {
                 if (between) std::this_thread::sleep_for(std::chrono::milliseconds(1));  // (frames aren't waited for above)
@@ -1024,34 +1203,32 @@ int main(int argc, char** argv) {
             shown_phase = 1.0;
             if (const qilin::host::Image* x = xfb ? renderer->xfb(xfb) : nullptr) {
                 renderer->set_shown(x);  // (kept for the menu: renderer.hpp)
-                display->present_image(x->image, x->view, x->width, x->height, aspect_for(xfb), h);
+                presented = display->present_image(x->image, x->view, x->width, x->height, aspect_for(xfb), h, rp::kXfbLayout);
                 shown_image = x;
-                if (menu) menu->frame_shown();  // (F9: a capture takes it)
-                steer_to_vblank();
+                if (menu && presented) menu->frame_shown();  // (F9: a capture takes it)
+                if (presented) steer_to_vblank();
             } else {
                 uint64_t s2 = sequence - 1;
                 if (rp::take_frame(&s2, 0, rgba, w, h)) {
                     if (renderer) renderer->set_shown(nullptr);
-                    display->present(w, h, rgba.data(), console_shape, h);
+                    presented = display->present(w, h, rgba.data(), console_shape, h);
                     shown_image = nullptr, shown_w = w, shown_h = h;
-                    if (menu) menu->frame_shown();  // (F9: a capture takes it)
+                    if (menu && presented) menu->frame_shown();  // (F9: a capture takes it)
                 }
             }
         }
-        if (dump && ++shown % every == 0) {
+        if (presented && !dump.empty() && ++shown % every == 0) {
             const auto write = [&](const char* name, const std::vector<uint8_t>& px, double phase) {
-                FILE* fp = std::fopen(name, "wb");
-                if (!fp) return;
-                std::fprintf(fp, "P6\n1280 720\n255\n");
-                for (size_t i = 0; i + 3 < px.size(); i += 4) std::fwrite(&px[i], 1, 3, fp);
-                std::fclose(fp);
-                dump_index << std::filesystem::path(name).filename().string() << ',' << sequence << '\n';
+                const auto path = dump / name;
+                if (!rt::write_ppm(path, px, 1280, 720, 1280, 720))
+                    rt::fatal(nullptr, "cannot write capture frame %s", qilin::utf8_path(path).c_str());
+                dump_index << name << ',' << sequence << '\n';
                 dump_index.flush();
                 if (!dump_index) rt::fatal(nullptr, "capture frame index write failed");
-                rt::log("dumped %s at %.1f s of game time (phase %.3f)", name, rp::frame_count() / 60.0, phase);
+                rt::log("dumped %s at %.1f s of game time (phase %.3f)", name, rp::frame_count() / double(rp::retrace_hz()), phase);
             };
-            char name[512];
-            std::snprintf(name, sizeof name, "%s/frame%05llu.ppm", dump, static_cast<unsigned long long>(shown / every));
+            char name[80];
+            std::snprintf(name, sizeof name, "frame%05llu.ppm", static_cast<unsigned long long>(shown / every));
             write(name, display->read_back(), shown_phase);
             // RP_DUMP_BURST=n, with pictures between frames: the same two frames at phases 1/n
             // to n/n as well (whatever the clock says), for comparing a picture between with its
@@ -1062,16 +1239,13 @@ int main(int argc, char** argv) {
                     const qilin::host::Image* x = k < dump_burst ? renderer->render_between(float(phase)) : nullptr;
                     const bool blended = x != nullptr;
                     if (!x) {
-                        uint32_t at = vi_xfb;
-                        for (const auto& c : kept->copies)
-                            if (c.to_xfb) at = c.dest;
-                        x = renderer->xfb(at);
+                        x = renderer->xfb(held_last_xfb.value_or(vi_xfb));
                     }
                     if (!x) break;
                     renderer->set_shown(x);
-                    display->present_image(x->image, x->view, x->width, x->height, console_shape * kept->widening,
-                                           vi_h ? vi_h : x->height / renderer_scale);
-                    std::snprintf(name, sizeof name, "%s/frame%05llu_%uof%u%s.ppm", dump, static_cast<unsigned long long>(shown / every), k,
+                    if (!display->present_image(x->image, x->view, x->width, x->height, console_shape * kept->widening,
+                                                vi_h ? vi_h : x->height / renderer_scale, rp::kXfbLayout)) continue;
+                    std::snprintf(name, sizeof name, "frame%05llu_%uof%u%s.ppm", static_cast<unsigned long long>(shown / every), k,
                                   dump_burst, blended || k == dump_burst ? "" : "_unblended");
                     write(name, display->read_back(), phase);
                 }
@@ -1109,7 +1283,7 @@ std::string disc_in_documents() {
         if (const fs::path here = disc_folder_in(documents); !here.empty()) found.push_back(here);
         for (fs::directory_iterator it(documents, ec), end; !ec && it != end; it.increment(ec)) {
             const std::string name = qilin::utf8_path(it->path().filename());
-            if (name.empty() || name[0] == '.' || name == "sys" || name == "files" || name == "DATA") continue;
+            if (name.empty() || name[0] == '.' || name == "sys" || name == "files" || name == "root" || name == "DATA") continue;
             std::error_code type_ec;
             if (!it->is_directory(type_ec)) continue;
             if (const fs::path disc = disc_folder_in(it->path()); !disc.empty()) found.push_back(disc);
@@ -1126,7 +1300,7 @@ std::string disc_in_documents() {
             const fs::path& disc = found[0];
             std::error_code e1, e2, e3;
             if (fs::is_regular_file(disc / "sys" / "boot.bin", e1) && fs::is_regular_file(disc / "sys" / "fst.bin", e2) &&
-                fs::is_directory(disc / "files", e3))
+                fs::is_directory(qilin::disc_assets(disc), e3))
                 return qilin::utf8_path(disc);
             title = "The disc isn't all there";
             text = shown(disc) + " has the game's main.dol but not the rest of the disc (sys/boot.bin, sys/fst.bin and files). Copy "

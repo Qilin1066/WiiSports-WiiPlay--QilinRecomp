@@ -5,6 +5,10 @@
 #include <iterator>
 #include <cstdio>
 #include <random>
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#endif
 namespace fs = std::filesystem;
 int main() {
     fs::path folder = fs::temp_directory_path() / u8"wiiplay-history-セーブ-é-";  // a name outside the code page
@@ -64,16 +68,135 @@ int main() {
         fs::remove_all(folder / "save-backups/title/00010000");
         fs::remove_all(nand / "title/00010000");
     }
+    const auto check_retention = [&](const char* fixture, bool restore) {
+        const auto home = folder / fixture;
+        const auto root = home / "nand";
+        const auto live = root / "title/game/shared.dat";
+        fs::create_directories(live.parent_path());
+        const auto write_live = [&](const std::string& data) { std::ofstream(live, std::ios::binary) << data; };
+        const std::string prefix(16401, 'a');
+        bool saved = true;
+        for (int i = 0; i < 5; ++i) {
+            write_live(prefix + std::to_string(i));
+            saved = rp::backup_save(root, live, error) && saved;
+        }
+        const auto original = rp::save_backups(home);
+        check(saved && original.size() == 5 && read(original.back().file) == prefix + "0",
+              "distinct saves spanning multiple comparison chunks fill the history");
+        if (original.size() != 5) return;
+        const auto selected = original.back().file;
+        if (!restore) {
+            for (int i = 0; i < 7; ++i)
+                saved = rp::backup_save(root, live, error) && saved;
+            const auto kept = rp::save_backups(home);
+            check(saved && kept.size() == 5 && read(selected) == prefix + "0",
+                  "identical writes preserve distinct restore points");
+            return;
+        }
+#ifdef _WIN32
+        write_live("current save before refused restore");
+        check(rp::request_save_restore(home, selected, error), "queue the oldest backup before a refused restore");
+        const HANDLE locked = CreateFileW(live.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                          nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(locked != INVALID_HANDLE_VALUE, "lock the restore destination without delete sharing");
+        if (locked != INVALID_HANDLE_VALUE) {
+            check(!rp::apply_save_restore(home, error) && error.find("cannot restore save") != std::string::npos,
+                  "locked destination makes restore fail at replacement");
+            CloseHandle(locked);
+            check(read(live) == "current save before refused restore" &&
+                  read(selected) == prefix + "0" && rp::save_backups(home).size() == 5,
+                  "a failed restore preserves the live save and all previous restore points");
+            check(rp::save_restore_pending(home), "the interrupted restore remains pending");
+            check(rp::apply_save_restore(home, error) && read(live) == prefix + "0" &&
+                  !rp::save_restore_pending(home), "unlocking the live save lets the pending restore finish");
+        }
+#endif
+    };
+    check_retention("repeat-fixture", false);
+#ifdef _WIN32
+    check_retention("restore-fixture", true);
+#endif
+
+    {
+        const auto fixture = folder / "occupied-stages";
+        const auto root = fixture / "nand";
+        const auto live = root / "title/game/shared.dat";
+        fs::create_directories(live.parent_path());
+        std::ofstream(live, std::ios::binary) << "backup";
+        const bool backed_up = rp::backup_save(root, live, error);
+        const auto history = rp::save_backups(fixture);
+        std::ofstream(live, std::ios::binary) << "current";
+        auto old_stage = live;
+        old_stage += ".restore.tmp";
+        std::ofstream(old_stage, std::ios::binary) << "neighbor";
+        for (int i = 0; i < 64; ++i) {
+            auto occupied = live;
+            occupied += ".stage" + std::to_string(i);
+            fs::create_directory(occupied);
+        }
+        const bool restored = backed_up && history.size() == 1 &&
+            rp::request_save_restore(fixture, history.front().file, error) &&
+            rp::apply_save_restore(fixture, error);
+        auto last_stage = live;
+        last_stage += ".stage63";
+        bool leaked = false;
+        for (const auto& entry : fs::directory_iterator(live.parent_path()))
+            leaked |= entry.path().filename().string().starts_with(".qilin-restore-");
+        check(restored && read(live) == "backup" && read(old_stage) == "neighbor" &&
+              fs::is_directory(last_stage) && !leaked,
+              "restore reserves a fresh stage without touching old staging paths");
+    }
+    {
+        const auto fixture = folder / "failure-records";
+        const auto request = fixture / "restore-save.txt";
+        const auto first = fixture / "restore-save.failed.txt";
+        const auto second = fixture / "restore-save.failed.1.txt";
+        fs::create_directories(fixture);
+        std::ofstream(first, std::ios::binary) << "earlier failure";
+        fs::create_directory(second);
+        std::ofstream(second / "note", std::ios::binary) << "neighbor";
+        std::ofstream(request, std::ios::binary) << "next invalid request";
+        const bool failed = !rp::apply_save_restore(fixture, error);
+        check(failed && !fs::exists(request) && read(first) == "earlier failure" &&
+              read(second / "note") == "neighbor" &&
+              read(fixture / "restore-save.failed.2.txt") == "next invalid request",
+              "quarantine preserves prior failed requests and occupied paths");
+    }
     const auto selected = backups.back().file; // oldest retained: exercises pruning during restore
     const std::string selected_data = read(selected);
     write("current save");
+    const fs::path old_temporary = folder / "restore-save.txt.tmp";
+    fs::create_directory(old_temporary);
+    const auto pending_request_path = folder / "restore-save.txt";
+    check(rp::request_save_restore(folder, backups.front().file, error), "queue a backup to supersede");
+    const auto superseded_request = read(pending_request_path);
     check(rp::request_save_restore(folder, selected, error), "restore request queued");
+    fs::rename(pending_request_path, folder / "restore-save.applying.txt");
+    std::ofstream(pending_request_path, std::ios::binary) << superseded_request;
     check(read(save) == "current save", "queued restore leaves running game's save untouched");
+    fs::path neighboring_save = save;
+    neighboring_save += ".restore.tmp";
+    std::ofstream(neighboring_save, std::ios::binary) << "another save";
+    fs::path occupied_stage = save;
+    occupied_stage += ".stage0";
+    fs::create_directory(occupied_stage);
+    std::ofstream(occupied_stage / "save", std::ios::binary) << "already there";
+    fs::path occupied_file = save;
+    occupied_file += ".stage1";
+    std::ofstream(occupied_file, std::ios::binary) << "also there";
     check(rp::apply_save_restore(folder, error) && read(save) == selected_data, "restore applied before next boot");
+    check(!fs::exists(pending_request_path), "a completed restore clears the superseded request");
+    fs::remove(pending_request_path);
+    fs::path owned_stage = save;
+    owned_stage += ".stage2";
+    check(read(neighboring_save) == "another save" && read(occupied_stage / "save") == "already there" &&
+              read(occupied_file) == "also there" && !fs::exists(owned_stage),
+          "restore preserves neighboring files and removes only its own stage");
     bool current_preserved = false;
     for (const auto& item : rp::save_backups(folder)) current_preserved |= read(item.file) == "current save";
     check(current_preserved, "pre-restore save can be recovered");
     check(!fs::exists(folder / "restore-save.txt"), "completed restore request removed");
+    check(fs::is_directory(old_temporary), "queueing a restore leaves a pre-existing staging path alone");
     check(!rp::request_save_restore(folder, folder / "../outside.bak", error), "outside path rejected");
     { std::ofstream invalid(folder / "restore-save.txt"); invalid << "../../outside.bak\n"; }
     check(!rp::apply_save_restore(folder, error) && read(save) == selected_data, "bad request cannot modify current save");
@@ -93,6 +216,11 @@ int main() {
     check(rp::apply_save_restore(folder, error) && read(save) == second_data, "request with a byte-order mark and CR LF applied");
     { std::ofstream huge(folder / "restore-save.txt", std::ios::binary); huge << std::string(2000, 'a') << '\n'; }
     check(!rp::apply_save_restore(folder, error), "oversized request refused");
+#if defined(_WIN32)
+    { std::ofstream malformed(folder / "restore-save.txt", std::ios::binary); malformed << "\xC3\x28\n"; }
+    check(!rp::apply_save_restore(folder, error) && !fs::exists(folder / "restore-save.txt"),
+          "a restore request with an invalid UTF-8 path is set aside");
+#endif
     fs::remove(folder / "restore-save.txt");
     // A stale staging file from an interrupted operation is never offered as a backup.
     { fs::path tmp = backups.front().file; tmp += ".tmp"; std::ofstream partial(tmp); partial << "partial"; }
@@ -115,7 +243,7 @@ int main() {
         std::ofstream(folder / "save-backups" / "title/game/save.dat.history" / "00007258118400000002-000000.bak.tmp", std::ios::binary) << "cut short";
         write("after a copy was cut short");
         check(rp::backup_save(nand, save, error), "a backup where a crash left a copy under its name");
-        check(!fs::exists(folder / "save-backups" / "title/game/save.dat.history" / "00007258118400000002-000000.bak.tmp"), "the leftover is gone");
+        check(fs::exists(folder / "save-backups" / "title/game/save.dat.history" / "00007258118400000002-000000.bak.tmp"), "a new snapshot leaves a recent legacy temporary alone");
     }
     {
         // Copies cut short under names that never come round again go at the next start, unless recent.
@@ -132,6 +260,44 @@ int main() {
         check(fs::exists(recent), "a recent one stays (it may be being written)");
         check(fs::exists(other), "a file that isn't a backup copy stays");
         check(rp::save_backups(folder).size() == before, "the backups themselves stay");
+    }
+    {
+        const fs::path request = folder / "restore-save.txt";
+        const fs::path failed = folder / "restore-save.failed.txt";
+        const std::string earlier_failure = "previous failure";
+        std::ofstream(failed, std::ios::binary) << earlier_failure;
+        fs::create_directory(request);
+        std::ofstream(request / "notes", std::ios::binary) << "keep";
+        check(!rp::apply_save_restore(folder, error) && error == "restore request is not a regular file" &&
+                  read(request / "notes") == "keep" && read(failed) == earlier_failure,
+              "a directory at the request path stays in place");
+        fs::remove(request / "notes");
+        fs::remove(request);
+        fs::remove(failed);
+
+        fs::create_directory(failed);
+        std::ofstream(request, std::ios::binary) << "invalid request";
+        check(!rp::apply_save_restore(folder, error) && fs::is_directory(failed) &&
+                  (!fs::exists(request) || read(request) == "invalid request"),
+              "a directory at the first failure-record path stays in place");
+        fs::remove(request);
+        fs::remove(failed);
+
+        check(rp::apply_save_restore(folder, error) && error.empty(),
+              "a start with no request clears earlier restore errors");
+    }
+    {
+        const fs::path test_folder = folder / "ordering";
+        const fs::path history = test_folder / "save-backups" / "title/game";
+        const fs::path a = history / "a.history" / "00000000000000000001-000000.bak";
+        const fs::path z = history / "z.history" / a.filename();
+        fs::create_directories(a.parent_path());
+        fs::create_directories(z.parent_path());
+        std::ofstream(a, std::ios::binary) << "first";
+        std::ofstream(z, std::ios::binary) << "second";
+        const auto sorted = rp::save_backups(test_folder);
+        check(sorted.size() == 2 && sorted[0].file == z && sorted[1].file == a,
+              "backups with matching timestamps have a stable path order");
     }
     fs::remove_all(folder);
     return failures ? 1 : 0;

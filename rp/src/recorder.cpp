@@ -55,6 +55,16 @@ bool g_dirty = true;
 uint32_t g_state = 0;
 int32_t g_tev_regs[4][4] = {}, g_konst[4][4] = {};
 float g_last_normal[3] = {0, 0, 1}, g_last_tangent[3] = {}, g_last_binormal[3] = {};
+bool g_has_carried_nbt = false;
+
+void carry_nbt(const float* tangent, const float* binormal) {
+    static constexpr float kZero[3]{};
+    std::memcpy(g_last_tangent, tangent, sizeof g_last_tangent);
+    std::memcpy(g_last_binormal, binormal, sizeof g_last_binormal);
+    // Test the representation so signed zero and other float bit patterns remain significant.
+    g_has_carried_nbt = std::memcmp(tangent, kZero, sizeof kZero) != 0 ||
+                        std::memcmp(binormal, kZero, sizeof kZero) != 0;
+}
 
 // ---- vertices
 
@@ -274,7 +284,7 @@ size_t read_vertex(const Registers& r, const Format& f, const uint8_t* p, Vertex
             }
             has |= kHasNormal | (f.nbt ? kHasTangent | kHasBinormal : 0);
             std::memcpy(g_last_normal, v.normal, 12);
-            if (f.nbt) std::memcpy(g_last_tangent, v.tangent, 12), std::memcpy(g_last_binormal, v.binormal, 12);
+            if (f.nbt) carry_nbt(v.tangent, v.binormal);
         }
         if (!(has & kHasNormal)) std::memcpy(v.normal, g_last_normal, 12);
         if (!(has & kHasTangent)) std::memcpy(v.tangent, g_last_tangent, 12), std::memcpy(v.binormal, g_last_binormal, 12);
@@ -314,11 +324,13 @@ struct Step {
     enum Kind : uint8_t { kPosMtx, kTexMtx, kPos, kNormal, kColor, kUv } kind;
     uint8_t how, fmt, n, slot, cs;  // n: components (or normal vectors); slot: matrix, colour or UV number
     float scale;
+    unsigned offset = 0;
 };
 struct Plan {
     Step steps[24];
     unsigned count = 0;
     uint8_t mtx[9];
+    unsigned vertex_size = 0;
     uint32_t has = 0;  // what the attributes give
     bool usable = true;
     // A decoder specialised to this layout where it is one of the game's common ones (decode_fused); else null.
@@ -332,7 +344,15 @@ Plan plan_of(const Registers& r, const Format& f) {
     pl.mtx[0] = uint8_t(ia & 63);
     for (int i = 0; i < 4; ++i) pl.mtx[1 + i] = uint8_t((ia >> (6 + 6 * i)) & 63);
     for (int i = 0; i < 4; ++i) pl.mtx[5 + i] = uint8_t((ib >> (6 * i)) & 63);
-    const auto add = [&](Step st) { pl.steps[pl.count++] = st; };
+    const auto add = [&](Step st) {
+        st.offset = pl.vertex_size;
+        if (st.how == 0 || st.how == 2) pl.vertex_size += 1;
+        else if (st.how == 3) pl.vertex_size += 2;
+        else if (st.kind == Step::kColor) pl.vertex_size += st.cs;
+        else if (st.kind == Step::kNormal) pl.vertex_size += st.cs * 3u * st.n;
+        else pl.vertex_size += st.cs * st.n;
+        pl.steps[pl.count++] = st;
+    };
     if (f.vcd_lo & 1) add({Step::kPosMtx, 0, 0, 0, 0, 0, 0}), pl.has |= kHasPosMatrix;
     for (uint8_t i = 0; i < 8; ++i)
         if (f.vcd_lo & (2u << i)) add({Step::kTexMtx, 0, 0, 0, i, 0, 0}), pl.has |= kHasTexMatrix0 << i;
@@ -447,7 +467,7 @@ size_t decode_vertex(const Registers& r, const Format& f, const Plan& pl, const 
                 normal = true;
                 std::memcpy(g_last_normal, nbt[0], 12);
                 if (st.n == 3) {
-                    std::memcpy(g_last_tangent, nbt[1], 12), std::memcpy(g_last_binormal, nbt[2], 12);
+                    carry_nbt(nbt[1], nbt[2]);
                     if constexpr (kFull) std::memcpy(v.tangent, nbt[1], 12), std::memcpy(v.binormal, nbt[2], 12);
                 }
                 break;
@@ -491,6 +511,19 @@ void each_at(const Registers& r, const Array& a, unsigned array, uint32_t bytes,
     const bool dff = g_dff_use;
     const uint8_t* const host = a.host;
     const uint32_t stride = a.stride, last = a.any ? a.last : 0;
+    if constexpr (How == 2 || How == 3) {
+        constexpr uint32_t max_index = How == 2 ? 255 : 65535;
+        // Every encoded index fits in this array. Keep the checked path for
+        // narrow arrays and captures, which also record the memory ranges.
+        if (!dff && a.any && last >= max_index) {
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint8_t* p = data + size_t(i) * size + off;
+                const uint32_t index = How == 2 ? p[0] : be16(p);
+                body(i, host + size_t(index) * stride);
+            }
+            return;
+        }
+    }
     for (uint32_t i = 0; i < count; ++i) {
         const uint8_t* p = data + size_t(i) * size + off;
         if constexpr (How == 1) {
@@ -524,17 +557,7 @@ void each_element(unsigned how, const Registers& r, const Array& a, unsigned arr
 template <class V>
 size_t decode_columns(const Registers& r, const Format& f, const Plan& pl, const uint8_t* data, uint32_t count, V* out) {
     constexpr bool kFull = std::is_same_v<V, Vertex>;
-    // Each step's offset in a vertex, and the vertex's size.
-    unsigned at[24], size = 0;
-    for (unsigned i = 0; i < pl.count; ++i) {
-        const Step& st = pl.steps[i];
-        at[i] = size;
-        if (st.kind == Step::kPosMtx || st.kind == Step::kTexMtx) size += 1;
-        else if (st.how == 2) size += 1;
-        else if (st.how == 3) size += 2;
-        else size += st.kind == Step::kPos ? st.cs * st.n : st.kind == Step::kNormal ? st.cs * 3u * st.n
-                     : st.kind == Step::kColor ? st.cs : st.cs * st.n;
-    }
+    const unsigned size = pl.vertex_size;
     // The defaults for what the format doesn't give.
     uint32_t m0 = 0, m1 = 0;
     for (int k = 0; k < 4; ++k) m0 |= uint32_t(pl.mtx[k]) << (8 * k), m1 |= uint32_t(pl.mtx[4 + k]) << (8 * k);
@@ -549,7 +572,7 @@ size_t decode_columns(const Registers& r, const Format& f, const Plan& pl, const
     }
     for (unsigned s = 0; s < pl.count; ++s) {
         const Step& st = pl.steps[s];
-        const unsigned off = at[s];
+        const unsigned off = st.offset;
         // Each vertex's element of the step's array, inline or by index, given to `body`.
         const auto each = [&](unsigned array, uint32_t bytes, auto&& body) {
             each_element(st.how, r, f.arrays[array], array, bytes, data, size, off, count, body);
@@ -581,7 +604,12 @@ size_t decode_columns(const Registers& r, const Format& f, const Plan& pl, const
             case Step::kNormal: {
                 const uint32_t bytes = st.cs * 3u * st.n;
                 if (st.n == 1) {
-                    if (st.fmt == 4) {
+                    if (count >= 4 && st.fmt == 3) {
+                        each(1, bytes, [&](uint32_t i, const uint8_t* d) {
+                            for (unsigned j = 0; j < 3; ++j)
+                                out[i].normal[j] = float(static_cast<int16_t>(be16(d + j * 2))) * (1.0f / 16384.0f);
+                        });
+                    } else if (st.fmt == 4) {
                         each(1, bytes, [&](uint32_t i, const uint8_t* d) {
                             for (unsigned j = 0; j < 3; ++j) out[i].normal[j] = as_float(be32(d + 4 * j));
                         });
@@ -597,7 +625,7 @@ size_t decode_columns(const Registers& r, const Format& f, const Plan& pl, const
                             for (unsigned j = 0; j < 3; ++j) nbt[k][j] = normal_component(d + (3 * k + j) * st.cs, st.fmt);
                         std::memcpy(out[i].normal, nbt[0], 12);
                         if constexpr (kFull) std::memcpy(out[i].tangent, nbt[1], 12), std::memcpy(out[i].binormal, nbt[2], 12);
-                        if (i + 1 == count) std::memcpy(g_last_tangent, nbt[1], 12), std::memcpy(g_last_binormal, nbt[2], 12);
+                        if (i + 1 == count) carry_nbt(nbt[1], nbt[2]);
                     });
                 }
                 std::memcpy(g_last_normal, out[count - 1].normal, 12);
@@ -634,26 +662,43 @@ size_t decode_columns(const Registers& r, const Format& f, const Plan& pl, const
     }
     // One colour given: both are it (decode_vertex's rule).
     const bool c0 = pl.has & kHasColor0, c1 = pl.has & kHasColor1;
-    if (c0 != c1)
-        for (uint32_t i = 0; i < count; ++i)
-            c0 ? std::memcpy(out[i].color1, out[i].color0, 4) : std::memcpy(out[i].color0, out[i].color1, 4);
+    if (c0 && !c1) {
+        for (uint32_t i = 0; i < count; ++i) std::memcpy(out[i].color1, out[i].color0, 4);
+    } else if (c1 && !c0) {
+        for (uint32_t i = 0; i < count; ++i) std::memcpy(out[i].color0, out[i].color1, 4);
+    }
     return size_t(size) * count;
 }
 
-// Most vertices come in a handful of layouts, every attribute by an index of
-// one size (Punch-Out!!'s fighters: position, normal and three texture
-// coordinates by 16-bit indices, in primitives of hundreds of vertices; Wii
-// Play's: by 8-bit indices). For those, a decoder compiled for the layout: one
-// pass a vertex, each attribute at a constant offset with a constant format,
-// and every byte of the vertex written once (decode_columns' results, the same
-// bytes). As Mario Kart's (docs/graphics.md there).
-enum Code : uint8_t { kCPosMtx, kCPosF3, kCNrmF, kCNrmS8, kCNrmS16, kCColRGBA8, kCUv0S16, kCUv1S16, kCUv2S16, kCUv0F };
-constexpr unsigned code_bytes(Code c, unsigned index) { return c == kCPosMtx ? 1 : index; }
-template <unsigned Index, Code... C>
-constexpr std::array<unsigned, sizeof...(C)> code_offsets() {
-    std::array<unsigned, sizeof...(C)> at{};
+// Most vertices come in a handful of layouts, every attribute by an index
+// (Punch-Out!!'s fighters: position, normal and three texture coordinates by
+// 16-bit indices, in primitives of hundreds of vertices; Wii Play's: by 8-bit
+// indices; Wii Sports' Miis and courts: 16-bit positions and normals, often a
+// 16-bit index for the position and 8-bit ones for the rest). For those, a
+// decoder compiled for the layout: one pass a vertex, each attribute at a
+// constant offset with a constant format and index size, and every byte of the
+// vertex written once (decode_columns' results, the same bytes). As Mario
+// Kart's (docs/graphics.md there).
+enum Code : uint8_t {
+    kCPosMtx, kCTexMtx,  // a matrix index in the vertex (a byte)
+    kCPosF3, kCPosS16,   // three floats; three signed 16-bit, by the format's scale
+    kCNrmF, kCNrmS8, kCNrmS16,
+    kCColRGBA8,          // colour 0, the only one
+    kCUvF, kCUvS16, kCUvU16, kCUvU8,  // a pair (component's rules: 8-bit ones scaled only when the format says)
+};
+// A step of a layout: its code, the bytes of its index (1 or 2; a matrix index is its own byte) and,
+// for a texture coordinate or texture matrix, its number.
+using Op = uint16_t;
+constexpr Op op(Code c, unsigned index, unsigned slot = 0) { return Op(c | index << 8 | slot << 12); }
+constexpr Code op_code(Op o) { return Code(o & 255); }
+constexpr unsigned op_index(Op o) { return (o >> 8) & 15; }
+constexpr unsigned op_slot(Op o) { return o >> 12; }
+constexpr unsigned op_bytes(Op o) { return op_code(o) <= kCTexMtx ? 1 : op_index(o); }
+template <Op... O>
+constexpr std::array<unsigned, sizeof...(O)> op_offsets() {
+    std::array<unsigned, sizeof...(O)> at{};
     unsigned o = 0, i = 0;
-    ((at[i++] = o, o += code_bytes(C, Index)), ...);
+    ((at[i++] = o, o += op_bytes(O)), ...);
     return at;
 }
 struct FusedIn {
@@ -668,13 +713,22 @@ struct FusedIn {
         return array_data(r, array, index, bytes);
     }
 };
-template <unsigned Index, Code C, unsigned At, class V>
+template <Op O, unsigned At, class V>
 QILIN_RECORDER_INLINE void fused_step(const FusedIn& in, const uint8_t* p, V& v) {
+    constexpr Code C = op_code(O);
+    constexpr unsigned Index = op_index(O), slot = op_slot(O);
     if constexpr (C == kCPosMtx) {
         v.matrices[0] = (v.matrices[0] & ~0xFFu) | (p[At] & 63u);
+    } else if constexpr (C == kCTexMtx) {
+        constexpr unsigned m = 1 + slot, word = m / 4, shift = 8 * (m % 4);
+        v.matrices[word] = (v.matrices[word] & ~(0xFFu << shift)) | ((p[At] & 63u) << shift);
     } else if constexpr (C == kCPosF3) {
         const uint8_t* d = in.template element<Index>(0, 12, p + At);
         v.pos[0] = as_float(be32(d)), v.pos[1] = as_float(be32(d + 4)), v.pos[2] = as_float(be32(d + 8));
+    } else if constexpr (C == kCPosS16) {
+        const uint8_t* d = in.template element<Index>(0, 6, p + At);
+        const float scale = in.f.pos_scale;
+        for (unsigned j = 0; j < 3; ++j) v.pos[j] = float(static_cast<int16_t>(be16(d + 2 * j))) * scale;
     } else if constexpr (C == kCNrmF) {
         const uint8_t* d = in.template element<Index>(1, 12, p + At);
         for (unsigned j = 0; j < 3; ++j) v.normal[j] = as_float(be32(d + 4 * j));
@@ -687,28 +741,39 @@ QILIN_RECORDER_INLINE void fused_step(const FusedIn& in, const uint8_t* p, V& v)
     } else if constexpr (C == kCColRGBA8) {  // the only colour: both channels are it
         const uint8_t* d = in.template element<Index>(2, 4, p + At);
         std::memcpy(v.color0, d, 4), std::memcpy(v.color1, d, 4);
-    } else if constexpr (C == kCUv0F) {
-        const uint8_t* d = in.template element<Index>(4, 8, p + At);
-        v.uv[0][0] = as_float(be32(d)), v.uv[0][1] = as_float(be32(d + 4));
-    } else {
-        constexpr unsigned slot = C == kCUv0S16 ? 0 : C == kCUv1S16 ? 1 : 2;
+    } else if constexpr (C == kCUvF) {
+        const uint8_t* d = in.template element<Index>(4 + slot, 8, p + At);
+        v.uv[slot][0] = as_float(be32(d)), v.uv[slot][1] = as_float(be32(d + 4));
+    } else if constexpr (C == kCUvS16) {
         const uint8_t* d = in.template element<Index>(4 + slot, 4, p + At);
         const float scale = in.f.tc_scale[slot];
         v.uv[slot][0] = float(int16_t(be16(d))) * scale;
         v.uv[slot][1] = float(int16_t(be16(d + 2))) * scale;
+    } else if constexpr (C == kCUvU16) {
+        const uint8_t* d = in.template element<Index>(4 + slot, 4, p + At);
+        const float scale = in.f.tc_scale[slot];
+        v.uv[slot][0] = float(be16(d)) * scale;
+        v.uv[slot][1] = float(be16(d + 2)) * scale;
+    } else {
+        static_assert(C == kCUvU8);
+        const uint8_t* d = in.template element<Index>(4 + slot, 2, p + At);
+        const float scale = in.f.dequant ? in.f.tc_scale[slot] : 1.0f;  // (times 1: the same float)
+        v.uv[slot][0] = float(d[0]) * scale;
+        v.uv[slot][1] = float(d[1]) * scale;
     }
 }
 // A vertex's steps, forced inline (as a lambda over the index sequence, MSVC called it for every vertex).
-template <class V, unsigned Index, Code... C, size_t... I>
+template <class V, Op... O, size_t... I>
 QILIN_RECORDER_INLINE void fused_vertex(const FusedIn& in, const uint8_t* p, V& v, std::index_sequence<I...>) {
-    static constexpr auto kAt = code_offsets<Index, C...>();
-    (fused_step<Index, C, kAt[I]>(in, p, v), ...);
+    static constexpr auto kAt = op_offsets<O...>();
+    (fused_step<O, kAt[I]>(in, p, v), ...);
 }
-template <class V, unsigned Index, Code... C>
+template <class V, Op... O>
 size_t decode_fused(const Registers& r, const Format& f, const Plan& pl, const uint8_t* data, uint32_t count, V* out) {
     constexpr bool kFull = std::is_same_v<V, Vertex>;
-    constexpr unsigned kSize = (code_bytes(C, Index) + ...);
-    constexpr bool kNormal = ((C == kCNrmF || C == kCNrmS8 || C == kCNrmS16) || ...), kColor = ((C == kCColRGBA8) || ...);
+    constexpr unsigned kSize = (op_bytes(O) + ...);
+    constexpr bool kNormal = ((op_code(O) == kCNrmF || op_code(O) == kCNrmS8 || op_code(O) == kCNrmS16) || ...);
+    constexpr bool kColor = ((op_code(O) == kCColRGBA8) || ...);
     uint32_t m0 = 0, m1 = 0;
     for (int k = 0; k < 4; ++k) m0 |= uint32_t(pl.mtx[k]) << (8 * k), m1 |= uint32_t(pl.mtx[4 + k]) << (8 * k);
     const uint32_t m2 = pl.mtx[8];
@@ -721,70 +786,102 @@ size_t decode_fused(const Registers& r, const Format& f, const Plan& pl, const u
         if constexpr (!kColor) std::memset(v.color0, 255, 4), std::memset(v.color1, 255, 4);
         std::memset(v.uv, 0, sizeof v.uv);
         v.matrices[0] = m0, v.matrices[1] = m1, v.matrices[2] = m2;
-        fused_vertex<V, Index, C...>(in, p, v, std::make_index_sequence<sizeof...(C)>{});
+        fused_vertex<V, O...>(in, p, v, std::make_index_sequence<sizeof...(O)>{});
     }
     if constexpr (kNormal) std::memcpy(g_last_normal, out[count - 1].normal, 12);
     return size_t(kSize) * count;
 }
 struct Fused {
-    unsigned index;  // the indices' bytes
-    Code codes[6];
+    Op ops[8];
     unsigned n;
     decltype(Plan::fused_small) small;
     decltype(Plan::fused_full) full;
 };
-template <unsigned Index, Code... C>
+template <Op... O>
 constexpr Fused fused() {
-    return {Index, {C...}, sizeof...(C), &decode_fused<SmallVertex, Index, C...>, &decode_fused<Vertex, Index, C...>};
+    static_assert(sizeof...(O) <= 8);
+    return {{O...}, sizeof...(O), &decode_fused<SmallVertex, O...>, &decode_fused<Vertex, O...>};
 }
 // The layouts, as counted in captured frames: Punch-Out!!'s fight (the first two are 98% of its vertices),
-// Wii Play's Shooting Range (the 8-bit ones: 91%).
+// Wii Play's Shooting Range (the 8-bit ones: 91%), and Wii Sports' Tennis, Golf and Bowling with
+// their menus (the rest: 90% of their vertices; without them nearly all took decode_columns, and
+// Bowling's recording, 9 ms a frame, was most of it).
 constexpr Fused kFused[] = {
-    fused<2, kCPosF3, kCNrmF, kCUv0S16, kCUv1S16, kCUv2S16>(),
-    fused<2, kCPosF3, kCNrmS8, kCUv0S16, kCUv1S16, kCUv2S16>(),
-    fused<2, kCPosMtx, kCPosF3, kCNrmF, kCUv0S16>(),
-    fused<2, kCPosF3, kCColRGBA8, kCUv0S16>(),
-    fused<2, kCPosF3, kCColRGBA8, kCUv0F>(),
-    fused<2, kCPosF3, kCNrmF, kCUv0S16>(),
-    fused<2, kCPosF3, kCNrmF>(),
-    fused<2, kCPosF3, kCUv0S16>(),
-    fused<1, kCPosMtx, kCPosF3, kCNrmF, kCUv0F>(),
-    fused<1, kCPosF3, kCNrmF, kCUv0F>(),
-    fused<1, kCPosF3, kCNrmF, kCColRGBA8, kCUv0F>(),
+    fused<op(kCPosF3, 2), op(kCNrmF, 2), op(kCUvS16, 2, 0), op(kCUvS16, 2, 1), op(kCUvS16, 2, 2)>(),
+    fused<op(kCPosF3, 2), op(kCNrmS8, 2), op(kCUvS16, 2, 0), op(kCUvS16, 2, 1), op(kCUvS16, 2, 2)>(),
+    fused<op(kCPosMtx, 0), op(kCPosF3, 2), op(kCNrmF, 2), op(kCUvS16, 2)>(),
+    fused<op(kCPosF3, 2), op(kCColRGBA8, 2), op(kCUvS16, 2)>(),
+    fused<op(kCPosF3, 2), op(kCColRGBA8, 2), op(kCUvF, 2)>(),
+    fused<op(kCPosF3, 2), op(kCNrmF, 2), op(kCUvS16, 2)>(),
+    fused<op(kCPosF3, 2), op(kCNrmF, 2)>(),
+    fused<op(kCPosF3, 2), op(kCUvS16, 2)>(),
+    fused<op(kCPosMtx, 0), op(kCPosF3, 1), op(kCNrmF, 1), op(kCUvF, 1)>(),
+    fused<op(kCPosF3, 1), op(kCNrmF, 1), op(kCUvF, 1)>(),
+    fused<op(kCPosF3, 1), op(kCNrmF, 1), op(kCColRGBA8, 1), op(kCUvF, 1)>(),
+    // Wii Sports, the most vertices first.
+    fused<op(kCPosF3, 2), op(kCNrmF, 1), op(kCColRGBA8, 1), op(kCUvU16, 1)>(),
+    fused<op(kCPosS16, 2), op(kCNrmS16, 2), op(kCUvU8, 1)>(),
+    fused<op(kCPosS16, 2), op(kCNrmS16, 2), op(kCUvU16, 2)>(),
+    fused<op(kCPosS16, 1), op(kCNrmS16, 1), op(kCUvS16, 1)>(),
+    fused<op(kCPosS16, 1), op(kCNrmS16, 1)>(),
+    fused<op(kCPosMtx, 0), op(kCTexMtx, 0, 1), op(kCTexMtx, 0, 2), op(kCPosS16, 2), op(kCNrmS16, 1), op(kCColRGBA8, 1), op(kCUvS16, 1)>(),
+    fused<op(kCPosS16, 1), op(kCNrmS16, 1), op(kCUvU8, 1)>(),
+    fused<op(kCPosF3, 2), op(kCNrmF, 2), op(kCColRGBA8, 1), op(kCUvF, 2)>(),
+    fused<op(kCPosF3, 2), op(kCNrmF, 1), op(kCColRGBA8, 1), op(kCUvF, 2)>(),
+    fused<op(kCPosF3, 2), op(kCNrmS16, 1), op(kCColRGBA8, 1), op(kCUvU16, 1)>(),
+    fused<op(kCPosS16, 2), op(kCNrmS16, 1), op(kCColRGBA8, 1), op(kCUvS16, 1)>(),
+    fused<op(kCPosMtx, 0), op(kCTexMtx, 0, 1), op(kCTexMtx, 0, 2), op(kCPosS16, 1), op(kCNrmS16, 1), op(kCColRGBA8, 1), op(kCUvS16, 1)>(),
+    fused<op(kCPosS16, 1), op(kCNrmS16, 1), op(kCColRGBA8, 1), op(kCUvU16, 1)>(),
+    fused<op(kCPosF3, 2), op(kCNrmS16, 1), op(kCColRGBA8, 1), op(kCUvU8, 1)>(),
+    fused<op(kCPosF3, 1), op(kCNrmF, 1), op(kCColRGBA8, 1), op(kCUvS16, 1)>(),
+    fused<op(kCPosF3, 2), op(kCNrmF, 1), op(kCColRGBA8, 1), op(kCUvF, 1)>(),
+    fused<op(kCPosF3, 2), op(kCNrmS16, 1), op(kCColRGBA8, 1), op(kCUvF, 1)>(),
+    fused<op(kCPosS16, 2), op(kCNrmS8, 2), op(kCUvU16, 2)>(),
+    fused<op(kCPosF3, 2), op(kCNrmS16, 1), op(kCColRGBA8, 1), op(kCUvS16, 1)>(),
+    fused<op(kCPosS16, 2), op(kCNrmS16, 1)>(),
+    fused<op(kCPosS16, 1), op(kCNrmS16, 1), op(kCUvS16, 2)>(),
+    fused<op(kCPosF3, 2), op(kCColRGBA8, 1), op(kCUvF, 2)>(),
+    fused<op(kCPosF3, 2), op(kCNrmS8, 1), op(kCColRGBA8, 1), op(kCUvS16, 1)>(),
+    fused<op(kCPosF3, 2), op(kCNrmF, 1), op(kCColRGBA8, 1), op(kCUvF, 2, 0), op(kCUvS16, 2, 1)>(),
+    fused<op(kCPosF3, 2), op(kCNrmF, 1), op(kCColRGBA8, 1), op(kCUvS16, 2, 0), op(kCUvS16, 2, 1)>(),
+    fused<op(kCPosF3, 1), op(kCNrmF, 1), op(kCColRGBA8, 1), op(kCUvS16, 1, 0), op(kCUvS16, 1, 1)>(),
+    fused<op(kCPosF3, 2), op(kCNrmF, 2), op(kCColRGBA8, 1), op(kCUvS16, 2)>(),
+    fused<op(kCPosF3, 1), op(kCColRGBA8, 1), op(kCUvF, 1)>(),
 };
 void choose_fused(Plan& pl) {
-    if (!pl.usable || pl.count > 6) return;
-    Code codes[6];
-    unsigned how = 0;  // every index of one size
+    if (!pl.usable || pl.count > 8) return;
+    Op ops[8];
     for (unsigned i = 0; i < pl.count; ++i) {
         const Step& st = pl.steps[i];
-        if (st.kind != Step::kPosMtx && st.kind != Step::kTexMtx) {
-            if (how && st.how != how) return;
-            how = st.how;
-        }
-        const bool indexed = st.how >= 2;  // (by an index of either size)
+        const unsigned index = st.how == 2 ? 1 : st.how == 3 ? 2 : 0;  // the index's bytes (0: inline)
         switch (st.kind) {
-            case Step::kPosMtx: codes[i] = kCPosMtx; break;
-            case Step::kTexMtx: return;
-            case Step::kPos: if (!indexed || st.fmt != 4 || st.n != 3) return; codes[i] = kCPosF3; break;
+            case Step::kPosMtx: ops[i] = op(kCPosMtx, 0); continue;
+            case Step::kTexMtx: ops[i] = op(kCTexMtx, 0, st.slot); continue;
+            default: break;
+        }
+        if (!index) return;  // (inline attributes: decode_columns)
+        switch (st.kind) {
+            case Step::kPos:
+                if (st.n != 3 || (st.fmt != 3 && st.fmt != 4)) return;
+                ops[i] = op(st.fmt == 4 ? kCPosF3 : kCPosS16, index);
+                break;
             case Step::kNormal:
-                if (!indexed || st.n != 1 || (st.fmt != 1 && st.fmt != 3 && st.fmt != 4)) return;
-                codes[i] = st.fmt == 1 ? kCNrmS8 : st.fmt == 3 ? kCNrmS16 : kCNrmF;
+                if (st.n != 1 || (st.fmt != 1 && st.fmt != 3 && st.fmt != 4)) return;
+                ops[i] = op(st.fmt == 1 ? kCNrmS8 : st.fmt == 3 ? kCNrmS16 : kCNrmF, index);
                 break;
             case Step::kColor:
-                if (!indexed || st.fmt != 5 || st.slot != 0) return;
-                codes[i] = kCColRGBA8;
+                if (st.fmt != 5 || st.slot != 0) return;
+                ops[i] = op(kCColRGBA8, index);
                 break;
             case Step::kUv:
-                if (!indexed || st.n != 2 || st.slot > 2) return;
-                if (st.fmt == 4 && st.slot == 0) codes[i] = kCUv0F;
-                else if (st.fmt == 3) codes[i] = st.slot == 0 ? kCUv0S16 : st.slot == 1 ? kCUv1S16 : kCUv2S16;
-                else return;
+                if (st.n != 2 || st.slot > 2 || st.fmt == 1) return;
+                ops[i] = op(st.fmt == 4 ? kCUvF : st.fmt == 3 ? kCUvS16 : st.fmt == 2 ? kCUvU16 : kCUvU8, index, st.slot);
                 break;
+            default: return;
         }
     }
     for (const Fused& k : kFused)
-        if (k.index + 1 == how && k.n == pl.count && std::equal(codes, codes + pl.count, k.codes)) {
+        if (k.n == pl.count && std::equal(ops, ops + pl.count, k.ops)) {
             pl.fused_small = k.small, pl.fused_full = k.full;
             return;
         }
@@ -813,7 +910,7 @@ size_t decode_checked(const Registers& r, const Format& f, const Plan& pl, const
     const size_t used = decode_best(r, f, pl, data, count, out);
     float after[3][3];
     std::memcpy(after[0], g_last_normal, 12), std::memcpy(after[1], g_last_tangent, 12), std::memcpy(after[2], g_last_binormal, 12);
-    std::memcpy(g_last_normal, last[0], 12), std::memcpy(g_last_tangent, last[1], 12), std::memcpy(g_last_binormal, last[2], 12);
+    std::memcpy(g_last_normal, last[0], 12), carry_nbt(last[1], last[2]);
     std::vector<V> ref(count);
     size_t ref_used = 0;
     for (uint32_t i = 0; i < count; ++i) ref_used += decode_vertex(r, f, pl, data + ref_used, ref[i]);
@@ -1139,7 +1236,8 @@ void viewport_and_scissor(const Registers& r, Draw& d) {
 void bind_textures(const Registers& r, Draw& d) {
     for (auto& t : d.textures) t = -1;
     const uint32_t gen = r.bp[0x00];
-    const unsigned stages = ((gen >> 10) & 15) + 1, ind_stages = (gen >> 16) & 7;
+    // (Four indirect stages at most: a bad count read no stage's bits, or shifted past 31.)
+    const unsigned stages = ((gen >> 10) & 15) + 1, ind_stages = std::min((gen >> 16) & 7, 4u);
     bool used[8] = {};
     for (unsigned s = 0; s < stages; ++s) {
         const uint32_t order = r.bp[0x28 + s / 2] >> ((s & 1) ? 12 : 0);
@@ -1173,6 +1271,8 @@ void bind_textures(const Registers& r, Draw& d) {
 std::mutex& g_queue_lock = *new std::mutex;
 std::condition_variable& g_queue_cv = *new std::condition_variable;
 std::deque<std::unique_ptr<Frame>> g_queue;
+// Published only on empty/nonempty transitions, under g_queue_lock.
+std::atomic<bool> g_queue_ready{false};
 bool g_rendering = false;
 
 }  // namespace
@@ -1190,6 +1290,7 @@ void submit(std::unique_ptr<Frame> frame) {
     g_queue_cv.wait(l, [] { return g_queue.size() < 2 || !g_rendering; });
     g_stats.wait_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
     g_queue.push_back(std::move(frame));
+    if (g_queue.size() == 1) g_queue_ready.store(true, std::memory_order_release);
     g_queue_cv.notify_all();
 }
 
@@ -1210,13 +1311,22 @@ static std::unique_ptr<Frame> spare_frame() {
     return f;
 }
 
-std::unique_ptr<Frame> next_frame(unsigned timeout_ms) {
+std::unique_ptr<Frame> next_frame(unsigned timeout_ms, bool (*stop)()) {
+    if (timeout_ms == 0 && !g_queue_ready.load(std::memory_order_acquire)) return nullptr;
     std::unique_lock l(g_queue_lock);
-    if (!g_queue_cv.wait_for(l, std::chrono::milliseconds(timeout_ms), [] { return !g_queue.empty(); })) return nullptr;
+    if (g_queue.empty() && timeout_ms)
+        g_queue_cv.wait_for(l, std::chrono::milliseconds(timeout_ms), [stop] { return !g_queue.empty() || (stop && stop()); });
+    if (g_queue.empty()) return nullptr;
     auto f = std::move(g_queue.front());
     g_queue.pop_front();
+    if (g_queue.empty()) g_queue_ready.store(false, std::memory_order_release);
     g_queue_cv.notify_all();
     return f;
+}
+
+void wake_frame_waiter() {
+    { std::lock_guard l(g_queue_lock); }  // (a waiter is either before its look at `stop` or waiting: not between)
+    g_queue_cv.notify_all();
 }
 
 void state_changed() { g_dirty = true, g_parts = kPartAll; }
@@ -1248,8 +1358,10 @@ void xf_changed(uint32_t address, uint32_t count) {
     const auto overlaps = [&](uint32_t lo, uint32_t hi) { return address < hi && end > lo; };
     // A partial or untagged write supersedes the old object's load too.
     // Full tagged loads follow this call and install their new provenance.
-    for (unsigned slot = 0; slot < kMatrixSlots; ++slot)
-        if (overlaps(slot * 12, (slot + 1) * 12)) g_slot_load[slot] = kNoLoad;
+    const uint32_t slot_end = std::min(end, 12 * kMatrixSlots);
+    if (address < slot_end)
+        for (unsigned slot = address / 12; slot <= (slot_end - 1) / 12; ++slot)
+            g_slot_load[slot] = kNoLoad;
     uint32_t parts = 0;
     if (overlaps(0x000, 0x100)) parts |= kPartPos, g_pos_lo = std::min(g_pos_lo, address), g_pos_hi = std::max(g_pos_hi, std::min(end, 0x100u));
     if (overlaps(0x400, 0x460)) parts |= kPartNormal;
@@ -1299,17 +1411,15 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
     // and no texture coordinates past the fourth. Decoding can't change the
     // answer: the last tangents only change in a format that has them.
     constexpr uint32_t kBig = kHasTangent | kHasBinormal | (((1u << (8 - kSmallUvs)) - 1) * (kHasUv0 << kSmallUvs));
-    static constexpr float kZero3[3] = {};
     static const bool force_full = [] {  // RP_FULL_VERTICES=1: always the full layout (tests both)
         const char* e = std::getenv("RP_FULL_VERTICES");
         return e && *e && *e != '0';
     }();
-    const bool no_last_nbt = std::memcmp(g_last_tangent, kZero3, 12) == 0 && std::memcmp(g_last_binormal, kZero3, 12) == 0;
     bool small;
     uint32_t first;
     if (plan.usable) {  // straight into the frame's vertices
         has = plan.has;
-        small = !force_full && !(has & kBig) && no_last_nbt;
+        small = !force_full && !(has & kBig) && !g_has_carried_nbt;
         if (small) {
             first = uint32_t(f.small.size());
             f.small.resize(first + count);
@@ -1323,8 +1433,7 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
         thread_local std::vector<Vertex> decoded;
         decoded.resize(count);
         for (uint32_t i = 0; i < count; ++i) data += read_vertex(r, fmt, data, decoded[i], has);
-        small = !force_full && !(has & kBig) && std::memcmp(g_last_tangent, kZero3, 12) == 0 &&
-                std::memcmp(g_last_binormal, kZero3, 12) == 0;
+        small = !force_full && !(has & kBig) && !g_has_carried_nbt;
         if (small) {
             first = uint32_t(f.small.size());
             f.small.resize(first + count);
@@ -1373,10 +1482,16 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
             case 3: {  // strip: every other triangle's first two vertices swapped, so all wind alike
                 if (n < 3) break;
                 uint32_t* o = grow(size_t(n - 2) * 3);
-                for (uint32_t i = 0; i + 2 < n; ++i, o += 3) {
+                const uint32_t triangle_count = n - 2;
+                uint32_t i = 0;
+                for (; i + 1 < triangle_count; i += 2, o += 6) {
                     const uint32_t v = base + i;
-                    if (i & 1) o[0] = v + 1, o[1] = v, o[2] = v + 2;
-                    else o[0] = v, o[1] = v + 1, o[2] = v + 2;
+                    o[0] = v, o[1] = v + 1, o[2] = v + 2;
+                    o[3] = v + 2, o[4] = v + 1, o[5] = v + 3;
+                }
+                if (i < triangle_count) {
+                    const uint32_t v = base + i;
+                    o[0] = v, o[1] = v + 1, o[2] = v + 2;
                 }
                 break;
             }
@@ -1629,12 +1744,31 @@ uint64_t now_ns() {
     return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
+namespace {
+// Compare the same masked registers as shape_of without building its key on a cache hit.
+bool matches_shape(const uint32_t* bp, const ShapeWords& shape) {
+    constexpr unsigned kCommands = 1;
+    constexpr unsigned kOrders = kCommands + 0x10;
+    constexpr unsigned kCombiners = kOrders + 0xB;
+    constexpr unsigned kDepth = kCombiners + 0x20;
+    constexpr unsigned kKonst = kDepth + 1;
+    constexpr unsigned kAlpha = kKonst + 8;
+    static_assert(kAlpha + 1 == kShapeWords);
+    return shape[0] == (bp[0x00] & 0x73C00u) && shape[kDepth] == (bp[0xF5] & 0xFu) &&
+           shape[kAlpha] == ((bp[0xF3] >> 16) & 0xFFu) &&
+           std::memcmp(shape.data() + kCombiners, bp + 0xC0, 0x20 * sizeof(uint32_t)) == 0 &&
+           std::memcmp(shape.data() + kCommands, bp + 0x10, 0x10 * sizeof(uint32_t)) == 0 &&
+           std::memcmp(shape.data() + kOrders, bp + 0x25, 0xB * sizeof(uint32_t)) == 0 &&
+           std::memcmp(shape.data() + kKonst, bp + 0xF6, 8 * sizeof(uint32_t)) == 0;
+}
+}  // namespace
+
 uint32_t shape_id(const uint32_t* bp) {
     // The draw before's, mostly (a material's draws share one): compared before the table is searched.
     static ShapeWords last{};
     static uint32_t last_id = kNoLoad;
+    if (last_id != kNoLoad && matches_shape(bp, last)) return last_id;
     const ShapeWords w = shape_of(bp);
-    if (last_id != kNoLoad && w == last) return last_id;
     const auto [it, added] = g_shape_ids.try_emplace(w, uint32_t(g_shape_ids.size()));
     if (added) {
         std::lock_guard lock(g_shapes_lock);

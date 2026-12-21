@@ -2,30 +2,52 @@
 // virtual joystick), connected before the window opens as a player's usually
 // is, and one connected later. Each press must show in Display::buttons().
 // Needs a window: skips (exit 77) where there's no display or no Vulkan 1.3.
+// Runs headless by default: SDL's offscreen video driver (a window that is
+// never shown, on a Vulkan headless surface), its keyboard focus given as a
+// video driver gives it, so a plain ctest shows nothing and takes no focus;
+// where Vulkan has no VK_EXT_headless_surface (most Windows drivers) it skips
+// (77). A real window only with QILIN_WINDOW_TESTS=1 or QILIN_REQUIRE_GRAPHICS
+// (CI, which has no desktop to disturb, sets them). Billy Hatcher's convention.
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
+#include "../src/gamepad_sensors.hpp"
 #include "qilin/host/display.hpp"
+#include "qilin/host/vulkan.hpp"
 
 namespace {
+// Whether the Vulkan loader SDL loaded offers an instance extension.
+bool has_instance_extension(const char* name) {
+    const auto get = reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_Vulkan_GetVkGetInstanceProcAddr());
+    const auto list = get ? reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(get(nullptr, "vkEnumerateInstanceExtensionProperties")) : nullptr;
+    uint32_t n = 0;
+    if (!list || list(nullptr, &n, nullptr) != VK_SUCCESS) return false;
+    std::vector<VkExtensionProperties> extensions(n);
+    if (list(nullptr, &n, extensions.data()) != VK_SUCCESS) return false;
+    for (uint32_t i = 0; i < n; ++i)
+        if (std::strcmp(extensions[i].extensionName, name) == 0) return true;
+    return false;
+}
 int g_failures = 0;
 void check(bool ok, const char* what) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
     if (!ok) ++g_failures;
 }
 
-SDL_JoystickID attach_pad(const char* name) {
+SDL_JoystickID attach_pad(const char* name, Uint16 vendor = 0x045e /* Microsoft */,
+                          Uint16 product = 0x0b12 /* Xbox Series controller */) {
     SDL_VirtualJoystickDesc desc;
     SDL_INIT_INTERFACE(&desc);
     desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
     desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
     desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
-    desc.vendor_id = 0x045e;  // Microsoft
-    desc.product_id = 0x0b12; // Xbox Series controller
+    desc.vendor_id = vendor;
+    desc.product_id = product;
     desc.name = name;
     const auto id = SDL_AttachVirtualJoystick(&desc);
     if (SDL_Joystick* joystick = SDL_OpenJoystick(id)) {
@@ -44,6 +66,52 @@ bool reaches(qilin::host::Display& d, uint32_t want) {
         SDL_Delay(5);
     }
     return false;
+}
+
+void sided_motion(SDL_SensorType accel, SDL_SensorType gyro, qilin::host::Display* display = nullptr) {
+    const SDL_VirtualJoystickSensorDesc sensors[] = {{accel, 250}, {gyro, 250}};
+    SDL_VirtualJoystickDesc desc;
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+    desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+    desc.name = "Gamepad with side-specific motion sensors";
+    desc.nsensors = 2;
+    desc.sensors = sensors;
+    desc.SetSensorsEnabled = [](void*, bool) { return true; };
+    const auto id = SDL_AttachVirtualJoystick(&desc);
+    SDL_Joystick* joystick = SDL_OpenJoystick(id);
+    check(id && joystick, "a gamepad with side-specific sensors attaches");
+    if (!joystick) return;
+    if (!display) {
+        SDL_Gamepad* pad = SDL_OpenGamepad(id);
+        check(pad != nullptr, "SDL opens the virtual gamepad");
+        if (pad) {
+            const auto selected = qilin::host::gamepad_sensors(pad, false);
+            check(selected.accel == accel && selected.gyro == gyro, "the game's motion sensors use the available side");
+            const auto wii = qilin::host::gamepad_sensors(pad, true);
+            check(wii.accel == SDL_SENSOR_ACCEL && wii.gyro == SDL_SENSOR_GYRO,
+                  "Wii Remote motion selection leaves the Nunchuk alone");
+            SDL_CloseGamepad(pad);
+        }
+        SDL_CloseJoystick(joystick);
+        SDL_DetachVirtualJoystick(id);
+        return;
+    }
+    display->poll();
+    const float acceleration[] = {0, SDL_STANDARD_GRAVITY, 0}, rotation[] = {0, 0, 2};
+    for (int i = 0; i < 5; ++i) {
+        SDL_SendJoystickVirtualSensorData(joystick, accel, SDL_GetTicksNS(), acceleration, 3);
+        SDL_SendJoystickVirtualSensorData(joystick, gyro, SDL_GetTicksNS(), rotation, 3);
+        display->poll();
+        SDL_Delay(5);
+    }
+    const auto readings = display->take_motion(-1);
+    check(!readings.empty() && readings.back().accel[1] == SDL_STANDARD_GRAVITY && readings.back().gyro[2] == 2,
+          "side-specific accelerometer and gyroscope reports reach the game together");
+    SDL_CloseJoystick(joystick);
+    SDL_DetachVirtualJoystick(id);
+    display->poll();
 }
 
 void wii_remote(qilin::host::Display& display, bool motion_plus) {
@@ -111,7 +179,21 @@ void wii_remote(qilin::host::Display& display, bool motion_plus) {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--motion-sensors") == 0) {
+        if (!SDL_Init(SDL_INIT_GAMEPAD)) {
+            std::printf("padtest: SDL gamepad initialization failed (%s)\n", SDL_GetError());
+            return 1;
+        }
+        sided_motion(SDL_SENSOR_ACCEL_L, SDL_SENSOR_GYRO_L);
+        sided_motion(SDL_SENSOR_ACCEL_R, SDL_SENSOR_GYRO_R);
+        SDL_Quit();
+        return g_failures != 0;
+    }
+    // A real window only where that is asked for; otherwise the offscreen driver: nothing is shown
+    // on somebody's desktop and no focus is taken from it.
+    const bool headless = !std::getenv("QILIN_WINDOW_TESTS") && !std::getenv("QILIN_REQUIRE_GRAPHICS");
+    if (headless) SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "offscreen", SDL_HINT_OVERRIDE);
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         std::printf("padtest: no display here (%s): skipped\n", SDL_GetError());
         return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;
@@ -121,6 +203,14 @@ int main() {
     if (!SDL_Vulkan_LoadLibrary(nullptr)) {
         std::printf("padtest: no Vulkan here (%s): skipped\n", SDL_GetError());
         return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;
+    }
+    // The offscreen window's surface is VK_EXT_headless_surface, which Mesa's drivers have and most
+    // Windows drivers don't: without it Display couldn't make its window (a fatal stop), so a skip.
+    if (headless && !has_instance_extension("VK_EXT_headless_surface")) {
+        std::puts("padtest: this Vulkan has no headless surface (VK_EXT_headless_surface): skipped "
+                  "(QILIN_WINDOW_TESTS=1 uses a real window)");
+        SDL_Vulkan_UnloadLibrary();
+        return 77;
     }
     SDL_Vulkan_UnloadLibrary();
     const SDL_JoystickID first = attach_pad("Virtual Xbox controller");
@@ -193,6 +283,22 @@ int main() {
     SDL_CloseJoystick(j); SDL_DetachVirtualJoystick(returned);
     SDL_CloseJoystick(j2); SDL_DetachVirtualJoystick(second);
     d.poll();
+    // A Switch Pro Controller: SDL calls its east button, printed A, its A.
+    const SDL_JoystickID nintendo = attach_pad("Virtual Switch Pro controller", 0x057e, 0x2009);
+    SDL_Joystick* jn = SDL_OpenJoystick(nintendo);
+    SDL_SetJoystickVirtualButton(jn, SDL_GAMEPAD_BUTTON_EAST, true);
+    check(reaches(d, h::kPadA), "a Switch pad's A (east) is A");
+    SDL_SetJoystickVirtualButton(jn, SDL_GAMEPAD_BUTTON_EAST, false);
+    SDL_SetJoystickVirtualButton(jn, SDL_GAMEPAD_BUTTON_SOUTH, true);
+    SDL_SetJoystickVirtualButton(jn, SDL_GAMEPAD_BUTTON_NORTH, true);
+    check(reaches(d, h::kPadB | h::kPadX), "a Switch pad's B (south) is B and its X (north) is X");
+    SDL_SetJoystickVirtualButton(jn, SDL_GAMEPAD_BUTTON_SOUTH, false);
+    SDL_SetJoystickVirtualButton(jn, SDL_GAMEPAD_BUTTON_NORTH, false);
+    check(reaches(d, 0), "let go of the Switch pad");
+    SDL_CloseJoystick(jn); SDL_DetachVirtualJoystick(nintendo);
+    d.poll();
+    sided_motion(SDL_SENSOR_ACCEL_L, SDL_SENSOR_GYRO_L, &d);
+    sided_motion(SDL_SENSOR_ACCEL_R, SDL_SENSOR_GYRO_R, &d);
     wii_remote(d, false);
     wii_remote(d, true);
 

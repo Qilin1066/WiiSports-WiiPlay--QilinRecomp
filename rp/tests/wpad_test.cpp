@@ -55,7 +55,11 @@ int main() {
     rp::g_remote_input[0].nunchuk = true;
     call(c, "WPADInit");
     call(c, "WPADSetExtensionCallback", kCallback);
+    rt::g_poll_due.store(false);
     call(c, "WPADSetConnectCallback", kCallback);
+    // The connect is taken at the game's next chance, not left for the poll clock's next tick (Wii Sports
+    // went on meanwhile into code that set the handler up but not yet what it reads: a crash at start).
+    check(rt::g_poll_due.load(), "the remote's connect asks for the game's next safe point");
     rp::deliver_interrupts_idle(c);
     call(c, "WPADiControlMpls", 5);
     sample(c, 60);
@@ -95,6 +99,15 @@ int main() {
     check(rt::peek16(kStatus + 8) == 308 && rt::peek16(kStatus + 10) == 598 && rt::peek16(kStatus + 12) == 1,
           "a physical IR dot reaches the guest without virtual pointer movement");
     check(int16_t(rt::peek16(kStatus + 0x2A)) == -100, "the physical Nunchuk's acceleration reaches the guest");
+    // WPADGetInfo's battery: a real remote's as it reports it, a remote that tells none full.
+    constexpr uint32_t kInfo = kStatus + 0x200;
+    rp::g_remote_input[0].battery = 20;
+    call(c, "WPADGetInfoAsync", kInfo);
+    check(c.r[3] == 0 && (rt::peek16(kInfo + 20) >> 8) == 1 && rt::peek32(kInfo + 12) == 1 && rt::peek32(kInfo + 16) == 0,
+          "a real remote at 20% reads one bar, low");
+    rp::g_remote_input[0].battery = -1;
+    call(c, "WPADGetInfoAsync", kInfo);
+    check((rt::peek16(kInfo + 20) >> 8) == 4 && rt::peek32(kInfo + 12) == 0, "a remote that tells no battery reads full");
     rp::g_remote_input[0].motion_plus = false;
     sample(c);
     call(c, "WPADiControlMpls", 4);

@@ -1,4 +1,4 @@
-"""The three games this project lifts, for the scripts in tools/analysis.
+"""The three games this project lifts (and their other supported builds), for the scripts in tools/analysis.
 
 Each entry: the build (disc ID, revision, title, main.dol's SHA-256, as in
 recomp/src/dol.cpp), where the decompilation's symbols and splits for exactly
@@ -23,6 +23,12 @@ GAMES = {
                    sha256="95d273a31ebe1ef50fd1a1b847f75082525db970195126305dc967c119d8890e",
                    decomp=None, game="Game: Wii Sports Resort",
                    text_data=((0x80004380, 0x800043B0), (0x80006624, 0x800066A8), (0x800066B4, 0x800066CC))),
+    # Wii Sports (Europe, Australia), revision 1: no decomp of its own; its functions are aligned with
+    # the USA revision 1's (`like`, identify_libraries.py --like-dol), which the ogws decomp describes.
+    "sports_eur": dict(id="RSPP01", revision=1, title="Wii Sports (Europe)",
+                       sha256="8c07719eda7765dafbd04c0a289b46e01eb89ca1abf0b7b88ee611ebfc9fc15b",
+                       decomp=None, like="sports", game="Game: Wii Sports (RPSports)",
+                       text_data=((0x80006420, 0x800064A4), (0x800064B0, 0x800064C8))),
 }
 for key, g in GAMES.items():
     g["key"] = key

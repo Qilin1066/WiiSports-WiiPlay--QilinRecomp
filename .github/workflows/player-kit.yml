@@ -20,10 +20,11 @@ env:
   LLVM_MINGW_CROSS_SHA256: 919380403de87dca3c581c2053230cd298af5e891286628ba0613b7fed370926
   LLVM_MINGW_WINDOWS_SHA256: 552191b5754c49a5a20723276a6fc56541ea1922c4c50b7b669022333fc1b40f
 
-# A newer push to a branch replaces the run before it; a tag's run (a release) is never cancelled.
+# A newer run replaces older work for the same branch or pull request.
+# Release tags and manually dispatched runs each keep their own group.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && github.run_id || 'latest' }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
 
 jobs:
   package:
@@ -33,6 +34,7 @@ jobs:
     env:
       PACKAGE: WiiSports-WiiPlay--QilinRecomp
       TITLE: Wii Sports and Wii Play
+      DISPLAY_TITLE: Wii Sports, Wii Play and Wii Sports Resort   # (games.sh: game.txt's title)
     steps:
       - uses: actions/checkout@v5
         with:
@@ -82,7 +84,8 @@ jobs:
           tr -d '\r' < "$top/kit/VERSION" | grep -qx "$VERSION"
           tr -d '\r' < "$top/kit/game.txt" > "$RUNNER_TEMP/game.txt"
           grep -qx "game=wiisports-wiiplay" "$RUNNER_TEMP/game.txt"
-          grep -qx "title=$TITLE" "$RUNNER_TEMP/game.txt"
+          grep -qx "title=$DISPLAY_TITLE" "$RUNNER_TEMP/game.txt"
+          grep -qx "old_files=Play $TITLE.bat" "$RUNNER_TEMP/game.txt"
           grep -qx "games=wiisports; wiiplay; wiisportsresort" "$RUNNER_TEMP/game.txt"
           grep -qx "release_asset_prefix=$PACKAGE-" "$RUNNER_TEMP/game.txt"
           grep -qx 'release_tag_prefix=v' "$RUNNER_TEMP/game.txt"

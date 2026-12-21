@@ -139,6 +139,15 @@ void lifted_loop(Cpu& c, int ms) {
     while (std::chrono::steady_clock::now() < end)
         if (rt::poll_due()) c.hooks->poll(c);
 }
+// The same loop until the log holds `awaited` (a thread an alarm readied has run at a safe point).
+// A fixed 100 ms window failed when this thread or the poll clock got no core for that long (a
+// computer busy with builds); 30 s only bounds a hang. The order of the notes is still checked.
+void lifted_loop_until(Cpu& c, const std::string& awaited) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    const auto seen = [&] { return std::find(g_log.begin(), g_log.end(), awaited) != g_log.end(); };
+    while (!seen() && std::chrono::steady_clock::now() < end)
+        if (rt::poll_due()) c.hooks->poll(c);
+}
 
 void fn_high(Cpu& c) {  // runs as soon as it's resumed, and returns a value
     note("high " + std::to_string(c.r[3]));
@@ -746,16 +755,61 @@ void test_periodic_backlog(Cpu& c) {
     const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(6);
     while (std::chrono::steady_clock::now() < until) rp::poll_loop(c);  // periods pass; delivery waits
     note(g_periodic == 0 ? "held" : "ran with interrupts off");
+    rt::call(c, kGetTime);  // just before the firing: it comes no earlier than this
+    const uint64_t restored = uint64_t{c.r[3]} << 32 | c.r[4];
     os(c, kRestoreInterrupts, was);  // the firing arrives here
     const int fired = g_periodic;
     rt::call(c, kGetTime);
     const uint64_t now = uint64_t{c.r[3]} << 32 | c.r[4];
     const uint64_t next = uint64_t{rt::peek32(kAlarm + 8)} << 32 | rt::peek32(kAlarm + 12);
     note("fired " + std::to_string(fired));
-    note(next > now - period && (next - start) % period == 0 ? "next after then" : "next behind");
+    // Its next time is the first period after the firing: after `restored`, and no more than a period
+    // after `now`. (next > now - period alone failed whenever this thread lost its core for a period
+    // between the firing and reading the time, as on a computer busy with builds.)
+    note(next > restored && next <= now + period && (next - start) % period == 0 ? "next after then" : "next behind");
     os(c, kCancelAlarm, kAlarm);
     expect("a periodic alarm held by interrupts off fires once, then goes on from then",
            {"held", "fired 1", "next after then"});
+}
+
+// With the game parked (the menu open) its time stands still, so the next timer never comes:
+// the poll clock waited out the same few milliseconds to it again and again the whole pause
+// (hundreds of wakes a second); it waits for the pause to end instead.
+void test_parked_clock_idle(Cpu& c) {
+    const uint64_t ms = rp::kTimerHz / 1000;
+    os(c, kCreateAlarm, kAlarm);
+    c.r[3] = kAlarm, c.r[4] = 0, c.r[5] = 0, c.r[6] = static_cast<uint32_t>(2 * ms), c.r[7] = kFnPeriodic;
+    rt::call(c, kSetAlarm);  // 2 ms ahead, in time that stops
+    rp::request_pause(true);
+    std::thread parked(rp::park_if_requested);
+    while (!rp::game_parked()) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const uint64_t before = rp::poll_clock_turns();
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    const uint64_t turns = rp::poll_clock_turns() - before;
+    rp::request_pause(false);
+    parked.join();
+    os(c, kCancelAlarm, kAlarm);
+    std::printf("     the poll clock woke %llu times in 400 ms parked\n", static_cast<unsigned long long>(turns));
+    note(turns <= 10 ? "idle" : "busy");  // (every 4 ms would be 100)
+    expect("the poll clock idles while the game is parked", {"idle"});
+}
+
+// A loop polling a register that changes by itself microseconds from now (the AI's sample counter,
+// which the SDK's AIInit times to within microseconds) goes round again at once: it slept a
+// millisecond, and AIInit retried for seconds. One a while away is slept up to, not past.
+void test_register_change(Cpu& c) {
+    const uint64_t us = rp::kTimerHz / 1000000;
+    const uint64_t idle = rp::idle_time_ns();
+    for (int i = 0; i < 20; ++i) {
+        rp::note_register_change(rp::time_base() + 20 * us);
+        rp::poll_loop(c);
+    }
+    note(rp::idle_time_ns() == idle ? "spun" : "slept");
+    // (Without one the loop sleeps: the check above means something.)
+    rp::poll_loop(c);
+    note(rp::idle_time_ns() > idle ? "slept" : "spun");
+    expect("a loop waiting for a register's change microseconds away doesn't sleep", {"spun", "slept"});
 }
 
 // Interrupts wait for the CPU's enable and the OS's mask (os.cpp): one raised with interrupts
@@ -791,7 +845,7 @@ void test_safe_points(Cpu& c) {
     create(c, kThreadA, kFnHigh, 7, kStackA, 8);
     alarm_in(3 * ms, kFnResumeA);
     note("looping");
-    lifted_loop(c, 100);
+    lifted_loop_until(c, "high 7");
     note("loop-done");
     os(c, kJoinThread, kThreadA, kOut);
     expect("a loop's back edge is a safe point: an alarm's thread runs inside it", {"looping", "high 7", "loop-done"});
@@ -809,7 +863,7 @@ void test_safe_points(Cpu& c) {
     create(c, kThreadA, kFnHigh, 9, kStackA, 8);
     alarm_in(3 * ms, kFnLoopingHandler);
     note("looping");
-    lifted_loop(c, 100);
+    lifted_loop_until(c, "high 9");
     note("loop-done");
     os(c, kJoinThread, kThreadA, kOut);
     expect("a handler's loop switches nothing: the thread it readied runs after it",
@@ -963,6 +1017,8 @@ int main(int argc, char** argv) {
     test_periodic_alarm(c);
     test_periodic_now(c);
     test_periodic_backlog(c);
+    test_parked_clock_idle(c);
+    test_register_change(c);
     test_interrupts(c);
     test_safe_points(c);
     test_calendar(c);

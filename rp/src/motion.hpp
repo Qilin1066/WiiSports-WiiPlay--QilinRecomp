@@ -193,6 +193,11 @@ struct GestureCommand {
 };
 constexpr double kWindSeconds = 0.35;  // to draw all the way back
 
+// Wii Sports Bowling reads B while the remote is still, through the backswing, and into the delivery.
+constexpr double kBowlingGripSeconds = 0.2;
+constexpr double kBowlingWindSeconds = 0.8;
+constexpr double kBowlingReleaseSeconds = 0.15;
+
 // Where a gesture has the remote at time t (seconds since it began), as an
 // offset from the rest pose: a rotation (world) about the hand and a move.
 // Done once it has run its length. wound_at: drawn back that far (0 to 1).

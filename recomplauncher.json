@@ -1,0 +1,327 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Wii Sports",
+  "repo": "Qilin1066/WiiSports-WiiPlay--QilinRecomp",
+  "inputs": [
+    {
+      "id": "wiisports",
+      "label": "Wii Sports (RSPE01, revision 1)",
+      "help": "Your disc image (.wbfs, .iso, .rvz, .wia, .gcz or .ciso), or the folder you extracted the disc into (the one holding sys and files), or sys/main.dol inside that folder. Read on this computer, nothing uploaded: .rvz and .wia by this setup itself, the others by Dolphin's disc tool, which setup downloads once from dolphin-emu.org. Keep it for updates.",
+      "role": "disc",
+      "formats": [
+        {
+          "type": "folder"
+        },
+        {
+          "type": "file",
+          "extensions": [
+            "iso",
+            "wbfs",
+            "rvz",
+            "wia",
+            "gcz",
+            "ciso"
+          ],
+          "requires": [
+            "dolphin"
+          ]
+        },
+        {
+          "type": "file",
+          "extensions": ["dol"]
+        }
+      ]
+    },
+    {
+      "id": "wiiplay",
+      "label": "Wii Play (RHAE01, revision 1)",
+      "help": "Your disc image (.wbfs, .iso, .rvz, .wia, .gcz or .ciso), or the folder you extracted the disc into (the one holding sys and files), or sys/main.dol inside that folder. Read on this computer, nothing uploaded: .rvz and .wia by this setup itself, the others by Dolphin's disc tool, which setup downloads once from dolphin-emu.org. Keep it for updates.",
+      "role": "disc",
+      "formats": [
+        {
+          "type": "folder"
+        },
+        {
+          "type": "file",
+          "extensions": [
+            "iso",
+            "wbfs",
+            "rvz",
+            "wia",
+            "gcz",
+            "ciso"
+          ],
+          "requires": [
+            "dolphin"
+          ]
+        },
+        {
+          "type": "file",
+          "extensions": ["dol"]
+        }
+      ]
+    },
+    {
+      "id": "wiisportsresort",
+      "label": "Wii Sports Resort (RZTE01, revision 1)",
+      "help": "Your disc image (.wbfs, .iso, .rvz, .wia, .gcz or .ciso), or the folder you extracted the disc into (the one holding sys and files), or sys/main.dol inside that folder. Read on this computer, nothing uploaded: .rvz and .wia by this setup itself, the others by Dolphin's disc tool, which setup downloads once from dolphin-emu.org. Keep it for updates.",
+      "role": "disc",
+      "formats": [
+        {
+          "type": "folder"
+        },
+        {
+          "type": "file",
+          "extensions": [
+            "iso",
+            "wbfs",
+            "rvz",
+            "wia",
+            "gcz",
+            "ciso"
+          ],
+          "requires": [
+            "dolphin"
+          ]
+        },
+        {
+          "type": "file",
+          "extensions": ["dol"]
+        }
+      ]
+    },
+    {
+      "id": "dolphin",
+      "label": "Dolphin (optional: only if this computer is offline)",
+      "help": "Not needed: setup reads .rvz and .wia images itself, and downloads Dolphin's disc tool (once, from dolphin-emu.org) for the others. Pick an installed Dolphin here (Dolphin.exe, Dolphin.app or the folder holding it) only if setup can't download it, or on Linux, where Dolphin has no download to fetch.",
+      "role": "other",
+      "optional": true,
+      "formats": [
+        {
+          "type": "file"
+        },
+        {
+          "type": "folder"
+        }
+      ]
+    }
+  ],
+  "start": {
+    "program": [
+      "Play Wii Sports and Wii Play.exe",
+      "Play Wii Sports and Wii Play",
+      "Wii Sports and Wii Play.app"
+    ],
+    "args": [
+      "--recomplauncher-play",
+      "--save-env=RP_SAVE_DIR"
+    ]
+  },
+  "prepare": {
+    "program": [
+      "Play Wii Sports and Wii Play.exe",
+      "Play Wii Sports and Wii Play",
+      "Wii Sports and Wii Play.app"
+    ],
+    "args": [
+      "--recomplauncher-prepare",
+      "--save-env=RP_SAVE_DIR",
+      "--disc=wiisports:{input:wiisports}",
+      "--disc=wiiplay:{input:wiiplay}",
+      "--disc=wiisportsresort:{input:wiisportsresort}",
+      "--dolphin={input:dolphin}"
+    ],
+    "label": "Build the recomp from your game files"
+  },
+  "config": [
+    {
+      "id": "wiisports",
+      "format": "ini",
+      "file": [
+        {
+          "path": "{data}/wiisports/wiisports.ini"
+        }
+      ]
+    },
+    {
+      "id": "wiiplay",
+      "format": "ini",
+      "file": [
+        {
+          "path": "{data}/wiiplay/wiiplay.ini"
+        }
+      ]
+    },
+    {
+      "id": "wiisportsresort",
+      "format": "ini",
+      "file": [
+        {
+          "path": "{data}/wiisportsresort/wiisportsresort.ini"
+        }
+      ]
+    }
+  ],
+  "settings": [
+    {
+      "id": "wiisports_fullscreen",
+      "label": "Fullscreen",
+      "in": "wiisports",
+      "group": "Wii Sports",
+      "defaults": {
+        "display/fullscreen": "false"
+      },
+      "choices": [
+        {
+          "label": "Windowed",
+          "set": {
+            "display/fullscreen": "false"
+          }
+        },
+        {
+          "label": "Borderless fullscreen",
+          "set": {
+            "display/fullscreen": "true"
+          }
+        }
+      ]
+    },
+    {
+      "id": "wiisports_volume",
+      "label": "Volume",
+      "in": "wiisports",
+      "group": "Wii Sports",
+      "slider": {
+        "key": "controls/volume",
+        "min": 0,
+        "max": 100,
+        "step": 1
+      }
+    },
+    {
+      "id": "wiiplay_fullscreen",
+      "label": "Fullscreen",
+      "in": "wiiplay",
+      "group": "Wii Play",
+      "defaults": {
+        "display/fullscreen": "false"
+      },
+      "choices": [
+        {
+          "label": "Windowed",
+          "set": {
+            "display/fullscreen": "false"
+          }
+        },
+        {
+          "label": "Borderless fullscreen",
+          "set": {
+            "display/fullscreen": "true"
+          }
+        }
+      ]
+    },
+    {
+      "id": "wiiplay_volume",
+      "label": "Volume",
+      "in": "wiiplay",
+      "group": "Wii Play",
+      "slider": {
+        "key": "controls/volume",
+        "min": 0,
+        "max": 100,
+        "step": 1
+      }
+    },
+    {
+      "id": "wiisportsresort_fullscreen",
+      "label": "Fullscreen",
+      "in": "wiisportsresort",
+      "group": "Wii Sports Resort",
+      "defaults": {
+        "display/fullscreen": "false"
+      },
+      "choices": [
+        {
+          "label": "Windowed",
+          "set": {
+            "display/fullscreen": "false"
+          }
+        },
+        {
+          "label": "Borderless fullscreen",
+          "set": {
+            "display/fullscreen": "true"
+          }
+        }
+      ]
+    },
+    {
+      "id": "wiisportsresort_volume",
+      "label": "Volume",
+      "in": "wiisportsresort",
+      "group": "Wii Sports Resort",
+      "slider": {
+        "key": "controls/volume",
+        "min": 0,
+        "max": 100,
+        "step": 1
+      }
+    }
+  ],
+  "games": [
+    {
+      "id": "wiisports",
+      "name": "Wii Sports",
+      "args": [
+        "--game=wiisports"
+      ],
+      "inputs": [
+        "wiisports"
+      ],
+      "saves": [
+        "{data}/wiisports/nand"
+      ]
+    },
+    {
+      "id": "wiiplay",
+      "name": "Wii Play",
+      "args": [
+        "--game=wiiplay"
+      ],
+      "inputs": [
+        "wiiplay"
+      ],
+      "saves": [
+        "{data}/wiiplay/nand"
+      ]
+    },
+    {
+      "id": "wiisportsresort",
+      "name": "Wii Sports Resort",
+      "args": [
+        "--game=wiisportsresort"
+      ],
+      "inputs": [
+        "wiisportsresort"
+      ],
+      "saves": [
+        "{data}/wiisportsresort/nand"
+      ]
+    }
+  ],
+  "folders": {
+    "logs": [
+      {
+        "path": "{data}/wiisports"
+      },
+      {
+        "path": "{data}/wiiplay"
+      },
+      {
+        "path": "{data}/wiisportsresort"
+      }
+    ]
+  }
+}

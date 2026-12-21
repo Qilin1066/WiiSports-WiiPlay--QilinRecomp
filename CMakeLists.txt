@@ -12,7 +12,7 @@ if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 10.15 CACHE STRING "oldest macOS the runtime runs on")
 endif()
 # The single source of the version number (see CHANGELOG.md for the scheme).
-project(WiiSportsWiiPlayQilinRecomp VERSION 0.2.4 LANGUAGES C CXX)
+project(WiiSportsWiiPlayQilinRecomp VERSION 0.3.4 LANGUAGES C CXX)
 
 # ---- Language: C++23 everywhere (recompiler, runtime, generated code) ----
 set(CMAKE_CXX_STANDARD 23)
@@ -68,8 +68,9 @@ endif()
 # QILIN_ANDROID is defined for every compile: the host layer's Android side
 # (the app's files, the background), SDL_main and the touch controls (rp/src).
 if(ANDROID)
-    if(NOT CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
-        message(FATAL_ERROR "the experimental Android kit supports arm64-v8a only")
+    # x86_64 only for CI's self-test APK (android-apk.yml), which the emulator runs natively
+    if(NOT CMAKE_ANDROID_ARCH_ABI MATCHES "^(arm64-v8a|x86_64)$")
+        message(FATAL_ERROR "the experimental Android kit supports arm64-v8a (and x86_64, for CI's self-test) only")
     endif()
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
     add_compile_definitions(QILIN_ANDROID=1)
@@ -154,6 +155,67 @@ add_library(qilin_dol STATIC recomp/src/dol.cpp recomp/src/sha256.cpp)
 target_include_directories(qilin_dol PUBLIC recomp/src)
 target_link_libraries(qilin_dol PUBLIC qilin_paths PRIVATE qilin_warnings)
 
+# ---- Compressed disc images (compressed_disc.hpp): GCZ, WIA and RVZ, read in place ----
+# The decompressors come from libchdr (BSD-3-Clause) v0.3.0, fetched and
+# pinned as in Toy Commander, of which only the libraries it bundles are built:
+# the LZMA SDK's decoder (public domain; LZMA, and LZMA2's chunks on top of
+# it), miniz (Unlicense; zlib, for GCZ) and zstd's decompressor (taken under
+# its BSD licence; RVZ). Its own CMake project is added by hand (SOURCE_SUBDIR
+# points nowhere) so its test programs stay out of the build; its CHD library
+# is never built (nothing links it). Runtime code: no std::format.
+include(FetchContent)
+FetchContent_Declare(libchdr
+    URL https://github.com/rtissera/libchdr/archive/93d8c239ff0d4e8d7722985992649fce12d2463b.tar.gz
+    URL_HASH SHA256=f38fb1b3e907c8927271a57ad6e3c02347eaa2d5803f910880b4b3c3021b3657
+    SOURCE_SUBDIR no-cmake)
+FetchContent_MakeAvailable(libchdr)
+set(qilin_saved_shared ${BUILD_SHARED_LIBS})
+set(BUILD_SHARED_LIBS OFF)
+set(WITH_SYSTEM_ZLIB OFF CACHE BOOL "" FORCE)
+set(WITH_SYSTEM_ZSTD OFF CACHE BOOL "" FORCE)
+set(WITH_LZMA_ASM OFF CACHE BOOL "" FORCE)  # plain C: no assembler needed on any target
+add_subdirectory(${libchdr_SOURCE_DIR} ${libchdr_BINARY_DIR} EXCLUDE_FROM_ALL SYSTEM)
+set(BUILD_SHARED_LIBS ${qilin_saved_shared})
+# bzip2 is a separate dependency for WIA and RVZ. Build the library only.
+FetchContent_Declare(bzip2
+    URL https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz
+    URL_HASH SHA256=ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269
+    SOURCE_SUBDIR no-cmake)
+FetchContent_MakeAvailable(bzip2)
+add_library(qilin_bzip2 STATIC
+    ${bzip2_SOURCE_DIR}/blocksort.c ${bzip2_SOURCE_DIR}/huffman.c
+    ${bzip2_SOURCE_DIR}/crctable.c ${bzip2_SOURCE_DIR}/randtable.c
+    ${bzip2_SOURCE_DIR}/compress.c ${bzip2_SOURCE_DIR}/decompress.c
+    ${bzip2_SOURCE_DIR}/bzlib.c)
+target_include_directories(qilin_bzip2 SYSTEM PUBLIC ${bzip2_SOURCE_DIR})
+# bzlib.h uses DLL function pointers on Windows unless BZ_EXPORT is defined.
+target_compile_definitions(qilin_bzip2 PUBLIC
+    $<$<PLATFORM_ID:Windows>:BZ_EXPORT;NOMINMAX>)
+configure_file("${bzip2_SOURCE_DIR}/LICENSE" "${CMAKE_BINARY_DIR}/_deps/bzip2-LICENSE.txt" COPYONLY)
+set(QILIN_DECOMPRESSORS chdr-lzma miniz zstd qilin_bzip2)
+foreach(library IN LISTS QILIN_DECOMPRESSORS)
+    set_target_properties(${library} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    if(MSVC)
+        target_compile_options(${library} PRIVATE /W0)  # third-party code: its warnings aren't ours
+    else()
+        target_compile_options(${library} PRIVATE -w)
+    endif()
+endforeach()
+add_library(qilin_compressed STATIC recomp/src/compressed_disc.cpp)
+target_include_directories(qilin_compressed PUBLIC recomp/src)
+target_include_directories(qilin_compressed SYSTEM PRIVATE ${libchdr_SOURCE_DIR}/deps/lzma-25.01/include
+                           ${libchdr_SOURCE_DIR}/deps/miniz-3.1.1 ${libchdr_SOURCE_DIR}/deps/zstd-1.5.7)
+target_link_libraries(qilin_compressed PRIVATE ${QILIN_DECOMPRESSORS} qilin_warnings)
+set_target_properties(qilin_compressed PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# zstd's licence text, which libchdr's copy of its code doesn't carry: for the
+# downloads' LICENSES folder (libchdr's LICENSE.txt, the LZMA SDK's LICENSE and
+# miniz's notice at the top of miniz.c are in ${libchdr_SOURCE_DIR}).
+set(QILIN_ZSTD_LICENSE "${CMAKE_BINARY_DIR}/_deps/zstd-LICENSE.txt")
+if(NOT EXISTS "${QILIN_ZSTD_LICENSE}")
+    file(DOWNLOAD https://raw.githubusercontent.com/facebook/zstd/v1.5.7/LICENSE "${QILIN_ZSTD_LICENSE}"
+         EXPECTED_HASH SHA256=7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8)
+endif()
+
 # ---- Recompiler core ----
 add_library(qilin_core STATIC
     recomp/src/dol_json.cpp
@@ -162,10 +224,25 @@ add_library(qilin_core STATIC
     recomp/src/lift.cpp
     recomp/src/idle.cpp
     recomp/src/identify.cpp
+    recomp/src/extract.cpp
+    recomp/src/sdk_match.cpp
 )
 target_include_directories(qilin_core PUBLIC recomp/src)
-target_link_libraries(qilin_core PUBLIC qilin_dol PRIVATE qilin_warnings)
+target_link_libraries(qilin_core PUBLIC qilin_dol qilin_compressed PRIVATE qilin_warnings)
 qilin_tool(qilin_core)
+# identify accepts a build other than the supported ones once it has a library plan of its own
+# (data/<ID>_<revision>/plan.tsv): the plans' folders, as this qilin is built.
+file(GLOB qilin_plan_files RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/data" CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/data/*/plan.tsv")
+list(TRANSFORM qilin_plan_files REPLACE "/plan\\.tsv$" "")
+list(SORT qilin_plan_files)
+list(JOIN qilin_plan_files "," qilin_plans)
+# Source builds use the same plan selection as the player kit.
+set(qilin_plan_dir "${CMAKE_CURRENT_SOURCE_DIR}/data")
+set(qilin_plan_dependencies)
+foreach(plan_id IN LISTS qilin_plan_files)
+    list(APPEND qilin_plan_dependencies "${qilin_plan_dir}/${plan_id}/plan.tsv")
+endforeach()
+set_property(SOURCE recomp/src/identify.cpp APPEND PROPERTY COMPILE_DEFINITIONS "QILIN_PLANS=\"${qilin_plans}\"")
 
 add_executable(qilin recomp/src/main.cpp)
 target_link_libraries(qilin PRIVATE qilin_core qilin_warnings)
@@ -285,8 +362,10 @@ if(QILIN_HOST)
         file(DOWNLOAD ${pin_url} ${QILIN_POST_SOURCES}/${pin_path} EXPECTED_HASH SHA256=${pin_hash} TLS_VERIFY ON)
     endforeach()
     add_library(qilin_host STATIC host/src/vulkan.cpp host/src/display.cpp host/src/post.cpp host/src/fsr_constants.cpp
-                host/src/audio.cpp host/src/paths.cpp host/src/image.cpp host/src/capture.cpp host/src/cache_file.cpp)
-    target_include_directories(qilin_host PUBLIC host/include PRIVATE runtime/include ${QILIN_POST_SOURCES})  # (qilin/path.hpp)
+                host/src/audio.cpp host/src/paths.cpp host/src/image.cpp host/src/capture.cpp host/src/cache_file.cpp
+                host/src/fsr3/fsr3_upscale.cpp host/src/fsr3/fsr3_fg.cpp host/src/fsr3/fsr3_inputs.cpp)
+    # (host/src/fsr3: AMD FSR 3's upscaler, frame generation and inputs, which the renderer runs.)
+    target_include_directories(qilin_host PUBLIC host/include host/src/fsr3 PRIVATE runtime/include ${QILIN_POST_SOURCES})  # (qilin/path.hpp)
     target_link_libraries(qilin_host PUBLIC qilin_volk PRIVATE SDL3::SDL3-static qilin_warnings)
     if(QILIN_IOS)
         target_sources(qilin_host PRIVATE host/src/ios.cpp host/src/moltenvk.cpp)
@@ -295,7 +374,8 @@ if(QILIN_HOST)
     # (On the sources, so it comes after -Wextra on the command line.)
     if(NOT MSVC)
         set_source_files_properties(host/src/vulkan.cpp host/src/display.cpp host/src/post.cpp host/src/audio.cpp host/src/paths.cpp
-                                    host/src/ios.cpp host/tests/vktest.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
+                                    host/src/ios.cpp host/tests/vktest.cpp host/src/fsr3/fsr3_upscale.cpp host/src/fsr3/fsr3_fg.cpp
+                                    host/src/fsr3/fsr3_inputs.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
     endif()
     # AMD's own header, built for the CPU: its warnings aren't ours.
     set_source_files_properties(host/src/fsr_constants.cpp PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W0,-w>")
@@ -312,6 +392,8 @@ if(QILIN_HOST)
     add_executable(qilin_paths_test host/tests/paths_test.cpp)
     target_link_libraries(qilin_paths_test PRIVATE qilin_host qilin_rt qilin_warnings)
     add_test(NAME qilin_paths_test COMMAND qilin_paths_test)
+    # QILIN_SAVE_DIR, as the player kit's launcher passes the data folder (the game's own variable unset).
+    add_test(NAME qilin_paths_launcher_test COMMAND qilin_paths_test launcher)
     # v0.17.0's folder moved to the new place, or played from while the move fails.
     add_test(NAME qilin_paths_move_test COMMAND qilin_paths_test move)
 
@@ -325,6 +407,7 @@ if(QILIN_HOST)
     add_executable(qilin_padtest host/tests/padtest.cpp)
     target_link_libraries(qilin_padtest PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
     add_test(NAME qilin_padtest COMMAND qilin_padtest)
+    add_test(NAME qilin_motion_sensors_test COMMAND qilin_padtest --motion-sensors)
     set_tests_properties(qilin_padtest PROPERTIES SKIP_RETURN_CODE 77)
     # The game's renderer end to end, without the game: GX register writes through
     # the recorder and renderer, the frame read back (skipped without Vulkan 1.3).
@@ -339,6 +422,8 @@ if(QILIN_HOST)
     add_test(NAME rp_render_test COMMAND rp_render_test)
     add_test(NAME rp_render_test_scaled_copy COMMAND rp_render_test --scaled-copy-test)
     set_tests_properties(rp_render_test_scaled_copy PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500)
+    add_test(NAME rp_render_test_fsr3 COMMAND rp_render_test --fsr3-test)
+    set_tests_properties(rp_render_test_fsr3 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
     # (25 minutes each: under ASan with lavapipe, CI's sanitizer job, they take many times a plain run.)
     set_tests_properties(rp_render_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500)
     # The same checks on each pixel shader path: the ubershader alone, and
@@ -362,7 +447,7 @@ if(QILIN_HOST)
     set(QILIN_GRAPHICS_TEST_ENV "" CACHE STRING "Extra environment for the tests that draw (VAR=value;...)")
     if(QILIN_GRAPHICS_TEST_ENV)
         set_property(TEST qilin_vktest qilin_padtest rp_render_test rp_render_test_ubershader
-                     rp_render_test_specialized rp_render_test_full_vertices rp_render_test_msaa rp_render_test_scaled_copy APPEND PROPERTY ENVIRONMENT ${QILIN_GRAPHICS_TEST_ENV})
+                     rp_render_test_specialized rp_render_test_full_vertices rp_render_test_msaa rp_render_test_scaled_copy rp_render_test_fsr3 APPEND PROPERTY ENVIRONMENT ${QILIN_GRAPHICS_TEST_ENV})
     endif()
 
     # The downloads' launcher, `Play <game>` (Windows: .exe; macOS: the
@@ -397,9 +482,16 @@ endif()
 
 # ---- Tests (no game files needed) ----
 add_executable(qilin_tests recomp/tests/tests.cpp)
-target_link_libraries(qilin_tests PRIVATE qilin_core qilin_rt qilin_warnings)
+target_link_libraries(qilin_tests PRIVATE qilin_core qilin_bzip2 qilin_rt qilin_warnings)
 qilin_tool(qilin_tests)
 add_test(NAME qilin_tests COMMAND qilin_tests)
+# The SDK matcher (recomp/src/sdk_match.hpp): its shapes against the table the runtime has
+# (rp/src/sdk_symbols.inc), and matching on a made-up program. No game files.
+add_executable(qilin_sdk_match_test recomp/tests/sdk_match_test.cpp)
+target_include_directories(qilin_sdk_match_test PRIVATE rp/src)
+target_link_libraries(qilin_sdk_match_test PRIVATE qilin_core qilin_warnings)
+qilin_tool(qilin_sdk_match_test)
+add_test(NAME qilin_sdk_match_test COMMAND qilin_sdk_match_test)
 # Paired singles as vectors (cpu.hpp, ps::V) against the scalar single-mode helpers: the
 # implementation this build uses, the plain pairs every other host gets, and on x86 the NEON
 # one's logic over x86 stand-ins for its intrinsics.
@@ -429,7 +521,7 @@ if(NOT QILIN_SANITIZE)
     target_link_libraries(qilin_crash_report_test PRIVATE qilin_rt qilin_warnings)
     add_test(NAME qilin_crash_report_test_fault COMMAND qilin_crash_report_test fault)
     set_tests_properties(qilin_crash_report_test_fault PROPERTIES TIMEOUT 30
-        PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread[^\n]*\n  build: the test's build 1.2.3")
+        PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread[^\n]*\n  build: the test's build 1.2.3 \\((Windows|Linux|macOS) (x86-64|ARM64)\\)")
     add_test(NAME qilin_crash_report_test_overflow COMMAND qilin_crash_report_test overflow)
     set_tests_properties(qilin_crash_report_test_overflow PROPERTIES TIMEOUT 30
         PASS_REGULAR_EXPRESSION "crashed: (a stack overflow|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread")
@@ -476,12 +568,15 @@ target_include_directories(rp_threads_test PRIVATE rp/src)
 target_link_libraries(rp_threads_test PRIVATE rp_test_game qilin_rt qilin_warnings)
 qilin_tool(rp_threads_test)
 add_test(NAME rp_threads_test COMMAND rp_threads_test)
-set_tests_properties(rp_threads_test PROPERTIES TIMEOUT 30)
+# The thread model's tests: 0.3 s on an idle computer, 107 s measured (2026-12-17, Wii Sports) while a
+# parallel build (-j 32 on 16 cores) loaded every core: each guest thread switch waits for a host thread
+# to be woken. 300 s leaves room for a slower runner.
+set_tests_properties(rp_threads_test PROPERTIES TIMEOUT 300)
 add_test(NAME rp_threads_test_shutdown COMMAND rp_threads_test)
-set_tests_properties(rp_threads_test_shutdown PROPERTIES TIMEOUT 30 ENVIRONMENT THREADS_TEST_LEAVE=shutdown
+set_tests_properties(rp_threads_test_shutdown PROPERTIES TIMEOUT 300 ENVIRONMENT THREADS_TEST_LEAVE=shutdown
                      PASS_REGULAR_EXPRESSION "the game chose to power off: closing")
 add_test(NAME rp_threads_test_restart COMMAND rp_threads_test)
-set_tests_properties(rp_threads_test_restart PROPERTIES TIMEOUT 30 ENVIRONMENT THREADS_TEST_LEAVE=restart
+set_tests_properties(rp_threads_test_restart PROPERTIES TIMEOUT 300 ENVIRONMENT THREADS_TEST_LEAVE=restart
                      PASS_REGULAR_EXPRESSION "OSRestart started the program again(.|\n)*all passed")
 # The same with Wii Sports Resort's 2009 OS, which replaces OSDisableScheduler too.
 add_executable(rp_threads_test_resort rp/tests/threads_test.cpp rp/src/threads.cpp rp/src/os.cpp rp/src/restart.cpp
@@ -490,7 +585,7 @@ target_include_directories(rp_threads_test_resort PRIVATE rp/src)
 target_link_libraries(rp_threads_test_resort PRIVATE rp_test_game_resort qilin_rt qilin_warnings)
 qilin_tool(rp_threads_test_resort)
 add_test(NAME rp_threads_test_resort COMMAND rp_threads_test_resort)
-set_tests_properties(rp_threads_test_resort PROPERTIES TIMEOUT 30)
+set_tests_properties(rp_threads_test_resort PROPERTIES TIMEOUT 300)
 
 # The guest's clock: pauses and host stops (sleep, a debugger) left out of the time base.
 add_executable(rp_guest_clock_test rp/tests/guest_clock_test.cpp)
@@ -599,7 +694,8 @@ if(ANDROID)
     list(APPEND rp_runtime_sources rp/src/android_touch.cpp)  # the app's touch controls and their JNI natives
 endif()
 # The games' descriptions (game.hpp): data only, in the runtime and in the tests.
-set(rp_game_descriptions rp/games/RSPE01.cpp rp/games/RHAE01.cpp rp/games/RZTE01.cpp)
+set(rp_game_descriptions rp/games/RSPE01.cpp rp/games/RHAE01.cpp rp/games/RZTE01.cpp rp/games/RSPE01_00.cpp rp/games/RSPP01.cpp
+    rp/games/all.cpp)
 # The games: program name, the name of its description in rp::games, its
 # disc ID, its title, how many files its lifted code is split into (by its
 # size: Resort's main.dol is about twice the others'), and the cache variable
@@ -654,7 +750,8 @@ if(QILIN_HOST)
         target_link_libraries(rp_wpad_test PRIVATE rp_runtime qilin_warnings)
         add_test(NAME rp_wpad_test COMMAND rp_wpad_test)
         set_tests_properties(rp_wpad_test PROPERTIES TIMEOUT 30)
-        set_tests_properties(rp_gpu_test PROPERTIES TIMEOUT 30)
+        # 0.1 s idle; it waits up to 30 s for the renderer thread (a bound on a hang, for a computer busy with builds).
+        set_tests_properties(rp_gpu_test PROPERTIES TIMEOUT 120 ENVIRONMENT "RP_GPU_THREAD=1;RP_REPLAY=0")
         # The texture cache's page watch, and each writer of guest memory against it (77: protection can't be used here).
         add_test(NAME rp_watch_test COMMAND rp_gpu_test --watch-test)
         set_tests_properties(rp_watch_test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
@@ -704,11 +801,6 @@ function(rp_game exe description id title lift_files dol_variable)
         return()
     endif()
     set(dol "${${dol_variable}}")
-    set(plan "${CMAKE_CURRENT_SOURCE_DIR}/data/${id}/plan.tsv")
-    if(dol AND NOT EXISTS "${plan}")
-        message(WARNING "${dol_variable} is set but there is no library plan for ${title} (data/${id}/plan.tsv): ${exe} isn't built")
-        set(dol "")
-    endif()
     if(NOT dol)
         if(NOT QILIN_IOS AND NOT ANDROID)
             # The selector is compiled into the program, not linked from rp_game_<exe>:
@@ -724,8 +816,10 @@ function(rp_game exe description id title lift_files dol_variable)
     if(QILIN_IOS)
         message(FATAL_ERROR "iOS builds make the iOS kit only: the game is linked by its Xcode project (tools/player-kit/ios)")
     endif()
+    get_filename_component(sys_dir "${dol}" DIRECTORY)
+    file(GLOB disc_headers CONFIGURE_DEPENDS "${sys_dir}/boot.bin" "${sys_dir}/../disc/header.bin")
     set(gen ${CMAKE_CURRENT_BINARY_DIR}/generated/${exe})
-    set(gen_sources ${gen}/table.cpp ${gen}/replaced.cpp)
+    set(gen_sources ${gen}/table.cpp ${gen}/replaced.cpp ${gen}/build_record.cpp)
     math(EXPR last "${lift_files} - 1")
     foreach(i RANGE ${last})
         string(LENGTH "${i}" len)
@@ -738,8 +832,8 @@ function(rp_game exe description id title lift_files dol_variable)
     endforeach()
     add_custom_command(
         OUTPUT ${gen}/functions.hpp ${gen_sources}
-        COMMAND qilin lift ${dol} -o ${gen} --plan ${plan} --files ${lift_files}
-        DEPENDS qilin ${dol} ${plan}
+        COMMAND qilin lift ${dol} -o ${gen} --plans "${qilin_plan_dir}" --files ${lift_files} --game ${id}
+        DEPENDS qilin ${dol} ${disc_headers} ${qilin_plan_dependencies}
         COMMENT "Lifting ${title}'s main.dol to C++"
         VERBATIM)
     add_executable(${exe} ${gen_sources} rp/games/select.cpp)
@@ -767,6 +861,12 @@ endfunction()
 set(QILIN_MSVC_MP 6 CACHE STRING "Files of a game MSVC compiles at once (/MP<n>)")
 foreach(exe IN LISTS rp_games)
     rp_game(${exe} ${rp_game_${exe}_args})
+    # With the player's main.dol: the SDK found by its shape there is the table's, exactly (qilin sdk).
+    list(GET rp_game_${exe}_args 1 id)
+    list(GET rp_game_${exe}_args 4 dol_variable)
+    if(${dol_variable})
+        add_test(NAME qilin_sdk_match_${exe} COMMAND qilin sdk ${${dol_variable}} --game ${id})
+    endif()
 endforeach()
 
 # ---- The player kit: everything the games' programs need but the code lifted from main.dol ----
@@ -807,6 +907,20 @@ target_include_directories(rp_nand_test PRIVATE rp/src host/include)
 target_link_libraries(rp_nand_test PRIVATE rp_test_game qilin_rt qilin_warnings)
 qilin_tool(rp_nand_test)
 add_test(NAME rp_nand_test COMMAND rp_nand_test)
+
+# The console's settings (sc.cpp) and WiiConnect24 offline (nwc24.cpp): what the games are told,
+# the language a disc doesn't have, the MotionPlus movie's mark, and the Message Board's letters in the log.
+# Which description a lifted build gets (rp/games/all.cpp, game.hpp's choose_game), and the regions.
+add_executable(rp_game_choice_test rp/tests/game_choice_test.cpp)
+target_include_directories(rp_game_choice_test PRIVATE rp/src)
+target_link_libraries(rp_game_choice_test PRIVATE rp_test_game qilin_rt qilin_warnings)
+qilin_tool(rp_game_choice_test)
+add_test(NAME rp_game_choice_test COMMAND rp_game_choice_test)
+add_executable(rp_console_test rp/tests/console_test.cpp rp/src/sc.cpp rp/src/nwc24.cpp)
+target_include_directories(rp_console_test PRIVATE rp/src host/include)
+target_link_libraries(rp_console_test PRIVATE rp_test_game qilin_rt qilin_warnings)
+qilin_tool(rp_console_test)
+add_test(NAME rp_console_test COMMAND rp_console_test)
 
 # The Mii database: its build and CRC, the starter Miis against RFL's checks, edits, sharing between the games.
 add_executable(rp_mii_test rp/tests/mii_test.cpp rp/src/mii_db.cpp rp/src/save_history.cpp)
@@ -853,6 +967,11 @@ target_include_directories(qilin_analog_test PRIVATE host/include)
 target_link_libraries(qilin_analog_test PRIVATE qilin_warnings)
 qilin_tool(qilin_analog_test)
 add_test(NAME qilin_analog_test COMMAND qilin_analog_test)
+add_executable(qilin_face_buttons_test host/tests/face_buttons_test.cpp)
+target_include_directories(qilin_face_buttons_test PRIVATE host/include)
+target_link_libraries(qilin_face_buttons_test PRIVATE qilin_warnings)
+qilin_tool(qilin_face_buttons_test)
+add_test(NAME qilin_face_buttons_test COMMAND qilin_face_buttons_test)
 if(QILIN_HOST)
     add_executable(qilin_audio_callback_test host/tests/audio_callback_test.cpp)
     target_link_libraries(qilin_audio_callback_test PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
@@ -863,8 +982,14 @@ endif()
 
 if(Python3_FOUND)
     add_test(NAME rp_timing_check_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/timing_check_test.py)
+    # tools/shader_build_common.py's generated files: a new one's mode (the umask's, not 0600), the script its messages name.
+    add_test(NAME rp_shader_build_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shader_build_test.py)
     # The Android setup's scripts (downloads, the SDK Manager's prompts, recovery), without downloading anything.
     add_test(NAME rp_android_builder_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_builder_test.py)
+    # The Android app's table of the games against games.sh's and package-android.py's (they're kept by hand).
+    add_test(NAME rp_android_games_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_games_test.py)
+    # The Android app's launcher and game processes: Tap the game's own, touch passed along, the game's process ended.
+    add_test(NAME rp_android_app_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_app_test.py)
     # The Android overlay's own pointer handling and layout, on a desktop Java where there is one.
     find_package(Java QUIET COMPONENTS Runtime Development)
     if(Java_FOUND)
@@ -879,6 +1004,13 @@ find_program(QILIN_POWERSHELL NAMES pwsh powershell)
 if(QILIN_POWERSHELL)
     add_test(NAME rp_powershell_syntax_test COMMAND ${QILIN_POWERSHELL} -NoProfile -ExecutionPolicy Bypass
              -File ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/powershell_syntax_test.ps1)
+endif()
+# rp.sh, the Linux and macOS players' build from source, read by sh (no CI job runs it otherwise):
+# every line parses, and --help answers.
+find_program(QILIN_SH NAMES sh)
+if(QILIN_SH)
+    add_test(NAME rp_shell_syntax_test COMMAND ${QILIN_SH} -c "sh -n \"$1\" && sh \"$1\" --help >/dev/null" sh
+             ${CMAKE_CURRENT_SOURCE_DIR}/rp.sh)
 endif()
 
 # Bounded DOL loading, including an allocation-limited oversized-file regression.

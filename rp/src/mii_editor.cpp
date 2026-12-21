@@ -79,7 +79,7 @@ int64_t now_seconds() {
 
 struct Editor {
     bool loaded = false, dirty = false;
-    std::vector<uint8_t> db;
+    std::vector<uint8_t> db, original;
     int selected = -1;
     char name[64] = {}, creator[64] = {};
     std::string note;
@@ -88,7 +88,7 @@ struct Editor {
 
     void load() {
         dir = mii::shared_folder();
-        db = mii::load_shared(dir);
+        original = db = mii::load_shared(dir);
         loaded = true, dirty = false;
         selected = -1;
         for (unsigned i = 0; i < mii::kSlots && selected < 0; ++i)
@@ -117,16 +117,19 @@ struct Editor {
         select(at);
         return true;
     }
-    void save() {
+    bool save() {
         std::string error;
-        mii::seal(db);
-        if (mii::save_shared(dir, db, error)) {
-            dirty = false;
-            note = "Saved. The games read their Miis when they start: a game that is running now shows the change the next "
-                   "time it starts.";
-        } else {
+        if (!mii::save_shared_edits(dir, original, db, error)) {
             note = "Not saved: " + error;
+            return false;
         }
+        original = db;
+        dirty = false;
+        if (selected >= 0 && !mii::slot_used(db, unsigned(selected))) selected = -1;
+        select(selected);
+        note = "Saved. The games read their Miis when they start: a game that is running now shows the change the next "
+               "time it starts.";
+        return true;
     }
 };
 Editor g_editor;
@@ -349,8 +352,7 @@ void mii_page() {
                               : said;
     }
     ImGui::SameLine();
-    if (ImGui::Button("Export")) {
-        if (e.dirty) e.save();
+    if (ImGui::Button("Export") && (!e.dirty || e.save())) {
         fs::path written;
         std::string error;
         e.note = mii::export_shared(e.dir, written, error)

@@ -52,30 +52,59 @@ constexpr uint16_t kButtonZ = 0x2000, kButtonC = 0x4000;
 constexpr uint8_t kMplsOff = 0, kMplsAlone = 4, kMplsNunchuk = 5, kMplsClassic = 7, kMplsCheck = 0x80;
 constexpr uint64_t kMplsCompletionQueued = UINT64_MAX;
 constexpr uint64_t kSampleTicks = kTimerHz / 200;  // the remote reports at 200 Hz
+constexpr uint64_t kQueuedSamples = 8;  // At most 40 ms of reports await guest interrupt delivery.
 constexpr RealSample kStillRemote{{0, 0, 1}, {}};
 // KPAD's aiming height: the pointer's middle sits this far up the camera's picture (bar below the screen) or down (above).
 // The games set their own (KPADSetSensorHeight: RP's engine asks 0.35 with the bar below, -0.15 above), and the pose that
 // puts the pointer where the player points has to use the same: it is read from KPAD's channel (the level KPADSetSensorHeight
 // keeps, negated, after the zero it keeps for x), else the console's usual 0.2.
 double sensor_height(uint32_t ch) {
-    struct Kpad {
-        const char* id;
-        uint32_t base, stride, offset;
-    };
-    static constexpr Kpad kKpad[] = {{"RSPE01", 0x8040E158u, 1316, 188}, {"RHAE01", 0x803A2BD8u, 1316, 188},
-                                     {"RZTE01", 0x8076A018u, 1640, 296}};
-    if (rt::guest_base())
-        for (const Kpad& k : kKpad)
-            if (std::strcmp(game().id, k.id) == 0) {
-                const float h = std::bit_cast<float>(rt::peek32(k.base + ch * k.stride + k.offset));
-                if (std::isfinite(h) && std::fabs(h) < 0.7f) return h;
-            }
+    // (KPAD's channels: where the build's description says, game.hpp's KpadLayout.)
+    const KpadLayout& k = game().main_program().kpad;
+    if (const auto* memory = k.base ? rt::guest_base() : nullptr) {
+        uint32_t value;
+        std::memcpy(&value, memory + (k.base + ch * k.stride + k.height), sizeof value);
+        const float h = std::bit_cast<float>(std::byteswap(value));
+        if (std::isfinite(h) && std::fabs(h) < 0.7f) return h;
+    }
     return console_settings().sensor_bar_top ? -0.2 : 0.2;
 }
+
+// Reuse the target poses for repeated reports. Only the target is cached:
+// the accumulated rotation and both bodies still advance for every sample.
+struct PoseTargets {
+    std::array<uint64_t, 6> remote_key{};
+    std::array<uint32_t, 2> nunchuk_key{};
+    m::Pose remote_pose, nunchuk_pose;
+    bool remote_valid = false, nunchuk_valid = false;
+
+    m::Pose remote(const RemoteInput& in, double height) {
+        // Bit keys preserve signed zero in the angles and coordinates.
+        const std::array<uint64_t, 6> key{std::bit_cast<uint32_t>(in.point_x), std::bit_cast<uint32_t>(in.point_y),
+            std::bit_cast<uint32_t>(in.twist), std::bit_cast<uint32_t>(in.tilt), std::bit_cast<uint64_t>(height), in.sideways};
+        if (!remote_valid || key != remote_key) {
+            remote_pose = m::hold(in.point_x, -in.point_y, in.twist, in.tilt, height, in.sideways);
+            remote_key = key;
+            remote_valid = true;
+        }
+        return remote_pose;
+    }
+
+    const m::Pose& nunchuk(const RemoteInput& in) {
+        const std::array key{std::bit_cast<uint32_t>(in.nunchuk_twist), std::bit_cast<uint32_t>(in.nunchuk_tilt)};
+        if (!nunchuk_valid || key != nunchuk_key) {
+            nunchuk_pose = m::nunchuk_hold(in.nunchuk_twist, in.nunchuk_tilt);
+            nunchuk_key = key;
+            nunchuk_valid = true;
+        }
+        return nunchuk_pose;
+    }
+};
 
 struct Channel {
     uint32_t connect_cb = 0, extension_cb = 0, sampling_cb = 0;
     bool connected = false;      // once its connect callback has run
+    bool connecting = false, disconnecting = false;  // transitions awaiting delivery
     uint32_t format = 0;
     uint32_t dpd = 0;            // the camera's mode: 0 off, 1 basic, 3 standard, 5 extended
     bool speaker = false;
@@ -87,12 +116,15 @@ struct Channel {
     uint64_t mpls_due = 0;
     uint32_t mpls_cb = 0;
     uint64_t next_sample = 0;
+    uint64_t pending_samples = 0, sample_epoch = 0;
     m::Body remote, nunchuk_body;
+    PoseTargets targets;
     m::Quat rotation;
     uint32_t recentre_seq = 0;
     uint32_t seen_strike[2] = {0, 0};
     double held[2] = {0, 0};
     RealSample last_real = kStillRemote;
+    uint32_t motion_instance = 0;
     m::Sample sample;
     uint16_t buttons = 0;  // with the sample
 };
@@ -126,9 +158,10 @@ uint8_t device_for(const Channel& c) {
 void announce_extension(Cpu& c, uint32_t ch) {
     Channel& p = g_ch[ch];
     p.dev = device_for(p);
-    if (p.extension_cb) {
-        guest_callback(c, p.extension_cb, ch, kDevInitializing);
-        guest_callback(c, p.extension_cb, ch, p.dev);
+    if (const uint32_t cb = p.extension_cb) {
+        guest_callback(c, cb, ch, kDevInitializing);
+        // The guest may unregister or replace the callback while handling initialization.
+        if (p.extension_cb == cb) guest_callback(c, cb, ch, p.dev);
     }
 }
 
@@ -142,8 +175,12 @@ bool present(uint32_t ch) {
 // on a remote that is already on: the console's remotes take seconds to connect, after everything
 // has set its callback, so each one set learns of the remote.
 void connect(uint32_t ch) {
+    if (g_ch[ch].connecting) return;
+    g_ch[ch].connecting = true;
     post_interrupt([ch](Cpu& c) {
         Channel& p = g_ch[ch];
+        p.connecting = false;
+        if (!p.connect_cb || !present(ch)) return;
         if (!p.connected) {
             p.next_sample = 0;
             std::lock_guard lock(g_input_lock);
@@ -155,13 +192,26 @@ void connect(uint32_t ch) {
         if (p.connect_cb) guest_callback(c, p.connect_cb, ch, kErrNone);
         if (p.extension_cb) guest_callback(c, p.extension_cb, ch, p.dev);
     });
+    // Taken at the game's next chance (a loop going round, interrupts let in), as a raised line is: left
+    // for the poll clock's next tick, it waited a varying while, and now and then the game had gone on
+    // into the code that set the callback's handler up and not yet what the handler reads. Wii Sports
+    // sets its handler in RPSysCoreControllerMgr::create (revision 1: 0x801A6D54) and creates the sound
+    // manager the handler reads only after: taken in between, the connect crashed the game at start.
+    rt::g_poll_due.store(true, std::memory_order_relaxed);
 }
 void disconnect(uint32_t ch) {
+    if (g_ch[ch].disconnecting) return;
+    g_ch[ch].disconnecting = true;
     post_interrupt([ch](Cpu& c) {
         Channel& p = g_ch[ch];
-        if (!p.connected) return;
+        p.disconnecting = false;
+        if (!p.connected || present(ch)) return;
         const uint32_t mpls_cb = p.mpls_cb;
         p.connected = false;
+        ++p.sample_epoch;
+        p.pending_samples = 0;
+        g_speakers[ch].reset();
+        g_speakers[ch].set_muted(false);
         p.dpd = 0, p.speaker = false, p.mpls = kMplsOff, p.mpls_cb = 0, p.mpls_due = 0;
         // A new controller on this channel starts without the previous one's input or motion.
         p.buttons = 0;
@@ -170,6 +220,7 @@ void disconnect(uint32_t ch) {
         p.nunchuk_body = {};
         p.held[0] = p.held[1] = 0;
         p.last_real = kStillRemote;
+        p.motion_instance = 0;
         p.rotation = {};
         {
             std::lock_guard lock(g_input_lock);
@@ -188,12 +239,15 @@ void make_sample(Cpu& c, uint32_t ch) {
     {
         std::lock_guard lock(g_input_lock);
         in = g_remote_input[ch];
+        if (in.motion_instance != p.motion_instance) {
+            p.last_real = kStillRemote;
+            p.motion_instance = in.motion_instance;
+        }
         auto& q = g_real_samples[ch];
         if (!q.empty()) {
             p.last_real = q.front();
             q.pop_front();
         }
-        while (q.size() > 8) q.pop_front();  // (more than 40 ms behind: catch up)
     }
     p.nunchuk = in.nunchuk;
     const bool motion_plus_available = !in.native || in.motion_plus;
@@ -225,7 +279,7 @@ void make_sample(Cpu& c, uint32_t ch) {
     if (in.real || in.recentre_seq != p.recentre_seq) p.rotation = {};
     p.recentre_seq = in.recentre_seq;
     p.rotation = (p.rotation * m::Quat::exp(in.turn * (1 / m::kSampleHz))).normalized();
-    m::Pose target = m::hold(in.point_x, -in.point_y, in.twist, in.tilt, sensor_height(ch), in.sideways);
+    m::Pose target = p.targets.remote(in, sensor_height(ch));
     target.q = (target.q * p.rotation).normalized();
     m::Body::Real real;
     if (in.real) real = {true, p.last_real.force_g, p.last_real.rate};
@@ -235,11 +289,15 @@ void make_sample(Cpu& c, uint32_t ch) {
     s.dots = in.native && !in.native_idle ? in.dots : in.pointer_on ? m::camera(pose) : std::array<m::Dot, 4>{};
     m::gyroscope(p.remote.rate(), s.gyro, s.gyro_slow);
     // The Nunchuk: in the other hand, pointing ahead (level unless the player tilts or twists it).
-    p.nunchuk_body.step(m::nunchuk_hold(in.nunchuk_twist, in.nunchuk_tilt), {});
-    m::accelerometer_body(p.nunchuk_body.force_g(), m::kNunchukOneG, s.nunchuk_acc);
-    if (in.native && !in.native_idle) m::accelerometer_body(in.nunchuk_force, m::kNunchukOneG, s.nunchuk_acc);
-    s.stick[0] = static_cast<int8_t>(std::lround(std::clamp(in.stick_x, -1.0f, 1.0f) * 82));
-    s.stick[1] = static_cast<int8_t>(std::lround(std::clamp(in.stick_y, -1.0f, 1.0f) * 82));
+    p.nunchuk_body.step(p.targets.nunchuk(in), {});
+    const auto nunchuk_force = in.native && !in.native_idle ? in.nunchuk_force : p.nunchuk_body.force_g();
+    m::accelerometer_body(nunchuk_force, m::kNunchukOneG, s.nunchuk_acc);
+    if (in.stick_x == 0.0f && in.stick_y == 0.0f) {
+        s.stick[0] = s.stick[1] = 0;
+    } else {
+        s.stick[0] = static_cast<int8_t>(std::lround(std::clamp(in.stick_x, -1.0f, 1.0f) * 82));
+        s.stick[1] = static_cast<int8_t>(std::lround(std::clamp(in.stick_y, -1.0f, 1.0f) * 82));
+    }
     p.buttons = static_cast<uint16_t>(in.buttons | (in.c ? kButtonC : 0) | (in.z ? kButtonZ : 0));
     // The extension callback can read this report before the sampling callback runs.
     if (device_for(p) != p.dev) announce_extension(c, ch);
@@ -274,12 +332,19 @@ void poll_remotes() {
             });
         }
         if (p.next_sample == 0) p.next_sample = now;
-        while (now >= p.next_sample) {
-            p.next_sample += kSampleTicks;
-            post_interrupt([ch](Cpu& c) {
-                if (!g_ch[ch].connected) return;
+        if (now < p.next_sample) continue;
+        const uint64_t elapsed = (now - p.next_sample) / kSampleTicks + 1;
+        p.next_sample += elapsed * kSampleTicks;
+        const uint64_t count = std::min(elapsed, kQueuedSamples - p.pending_samples);
+        p.pending_samples += count;
+        for (uint64_t i = 0; i < count; ++i) {
+            post_interrupt([ch, epoch = p.sample_epoch](Cpu& c) {
+                Channel& remote = g_ch[ch];
+                if (remote.sample_epoch != epoch) return;
+                --remote.pending_samples;
+                if (!remote.connected) return;
                 make_sample(c, ch);
-                if (g_ch[ch].sampling_cb) guest_callback(c, g_ch[ch].sampling_cb, ch, 0);
+                if (remote.sampling_cb) guest_callback(c, remote.sampling_cb, ch, 0);
             });
         }
     }
@@ -351,7 +416,12 @@ void WPADProbe(Cpu& c) {  // (chan, s32* type) -> error
     if (c.r[4]) rt::poke32(c.r[4], on ? uint32_t{g_ch[c.r[3]].dev} : uint32_t{kDevNotFound});
     c.r[3] = on ? kErrNone : kErrNoController;
 }
-void WPADDisconnect(Cpu& c) { c.r[3] = here(c.r[3]) ? kErrNone : kErrNoController; }  // (the player's controller stays: so does the remote)
+void WPADDisconnect(Cpu& c) {  // (the player's controller stays: so does the remote)
+    // A disconnected remote's motor stops (the game does this before leaving for the Wii Menu):
+    // a rumble on at that moment kept the player's controller buzzing.
+    if (here(c.r[3])) g_rumble[c.r[3] & 3].store(false, std::memory_order_relaxed);
+    c.r[3] = here(c.r[3]) ? kErrNone : kErrNoController;
+}
 void WPADGetDataFormat(Cpu& c) { c.r[3] = g_ch[c.r[3] & 3].format; }
 void WPADSetDataFormat(Cpu& c) {
     g_ch[c.r[3] & 3].format = c.r[4];
@@ -366,9 +436,17 @@ void WPADGetInfoAsync(Cpu& c) {  // (chan, WPADInfo*, cb) -> error
     rt::poke32(info + 0, g_ch[ch].dpd != 0);
     rt::poke32(info + 4, g_ch[ch].speaker);
     rt::poke32(info + 8, g_ch[ch].dev != kDevCore);  // something plugged in
-    rt::poke32(info + 12, 0);  // battery not low
-    rt::poke32(info + 16, 0);
-    rt::poke8(info + 20, 4);   // battery: full
+    // The battery: a real remote's as it reports it (the HOME Menu's bars, the low-battery warning);
+    // a virtual one's full. It was full for a real remote too, whose batteries then died unwarned.
+    int percent = -1;
+    {
+        std::lock_guard lock(g_input_lock);
+        percent = g_remote_input[ch & 3].battery;
+    }
+    const uint8_t level = percent < 0 ? 4 : percent >= 75 ? 4 : percent >= 50 ? 3 : percent >= 25 ? 2 : percent >= 10 ? 1 : 0;
+    rt::poke32(info + 12, level <= 1);  // low
+    rt::poke32(info + 16, level == 0);  // nearly empty
+    rt::poke8(info + 20, level);        // 0 to 4
     rt::poke8(info + 21, static_cast<uint8_t>(1u << ch));  // its player's light
     later(cb, ch, kErrNone);
     c.r[3] = kErrNone;
@@ -382,16 +460,16 @@ void WPADGetAccGravityUnit(Cpu& c) {  // (chan, type, WPADAccGravityUnit*): 1 g 
 // ---- reading: WPADStatus and the larger ones after it, as motion::pack_status lays them out.
 void WPADRead(Cpu& c) {
     const uint32_t ch = c.r[3], s = c.r[4];
-    m::StatusInfo info;
     if (here(ch)) {
         const Channel& p = g_ch[ch];
-        info = {p.format, p.dev, p.buttons, p.dpd != 0, p.nunchuk, p.mpls == kMplsNunchuk, g_resort};
+        const m::StatusInfo info{p.format, p.dev, p.buttons, p.dpd != 0, p.nunchuk, p.mpls == kMplsNunchuk, g_resort};
+        m::pack_status(info, p.sample, rt::guest_ptr(s));
     } else {
+        m::StatusInfo info;
         info.dev = kDevNotFound, info.present = false;
+        static constexpr m::Sample disconnected{};
+        m::pack_status(info, disconnected, rt::guest_ptr(s));
     }
-    uint8_t out[m::kStatusMax];
-    const size_t n = m::pack_status(info, here(ch) ? g_ch[ch].sample : m::Sample{}, out);
-    std::memcpy(rt::guest_ptr(s), out, n);
 }
 
 // ---- rumble
@@ -441,7 +519,7 @@ void WPADSendStreamData(Cpu& c) {  // (chan, data, length): 20 bytes of 4-bit AD
         c.r[3] = kErrNoController;
         return;
     }
-    if (n > 64) rt::fatal(&c, "WPADSendStreamData(%u, %08X, %u): more than a report holds", ch, c.r[4], n);
+    if (n > 64) rt::fatal(&c, "WPADSendStreamData(%u, %08X, %u): more than 64 bytes (a speaker report holds 20)", ch, c.r[4], n);
     if (g_ch[ch].speaker) g_speakers[ch].send(rt::guest_ptr(c.r[4]), n);
     c.r[3] = kErrNone;
 }

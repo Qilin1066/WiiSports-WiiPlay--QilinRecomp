@@ -36,6 +36,33 @@ void check(bool ok, const std::string& what) {
 bool close(float a, float b, float tolerance = 0.02f) { return std::fabs(a - b) <= tolerance; }
 uint32_t f2u(float f) { return std::bit_cast<uint32_t>(f); }
 
+constexpr uint32_t kCameraSetter = 0x80004010u;
+constexpr rt::ReplacedEntry kCameraPlan[] = {{kCameraSetter, "NW4R camera", false}};
+
+void test_draw_distance() {
+    constexpr uint32_t wrapper = 0x80005000u, camera = 0x80005100u;
+    rt::poke32(wrapper, camera);
+    rt::poke32(camera + 0x70, 0x414243F4u);
+    enhance::install_draw_distance(kCameraSetter, kCameraPlan);
+    check(enhance::draw_distance_supported(), "the compiled camera plan enables draw distance");
+    auto cpu = rt::new_cpu();
+    cpu.ps0[1] = 45.0;
+    cpu.ps0[2] = 4.0 / 3.0;
+    cpu.ps0[3] = 2.0;
+    cpu.ps0[4] = 5000.0;
+    enhance::set_draw_distance(16);
+    cpu.r[3] = wrapper;
+    cpu.hooks->replaced(cpu, kCameraSetter);
+    check(rt::peek32(camera + 0xB8) == f2u(80000.0f) &&
+          rt::peek32(camera + 0xB4) == f2u(2.0f) &&
+          rt::peek32(camera + 0x70) == 0x41424324u,
+          "16x extends the camera's far plane and preserves the near plane and camera mode");
+    enhance::set_draw_distance(1);
+    cpu.r[3] = wrapper;
+    cpu.hooks->replaced(cpu, kCameraSetter);
+    check(rt::peek32(camera + 0xB8) == f2u(5000.0f), "1x restores the game's own far plane");
+}
+
 // ---- The settings' side ----
 
 void test_settings_side() {
@@ -682,12 +709,24 @@ void test_texture_expiry() {
     for (unsigned i = 0; i < 300; ++i) gx::textures_end_frame(frame);
     check(!released(idle) && !released(idle_copy), "unused texture entries are retained for 600 frames");
     gx::textures_end_frame(frame);
-    check(released(idle) && released(idle_copy), "unused texture entries are released on frame 601");
+    check(released(idle), "unused texture entries are released on frame 601");
+    // An EFB copy exists only on the GPU (its memory never got the copy's texels): unused, it stays
+    // while its memory holds what it did, as Wii Sports' Mii faces, made a minute before they're shown.
+    check(!released(idle_copy), "an unused EFB copy whose memory is unchanged is kept");
     check(!released(active) && !released(active_copy), "refreshed texture entries keep their own deadline");
     for (unsigned i = 0; i < 299; ++i) gx::textures_end_frame(frame);
     check(!released(active) && !released(active_copy), "refreshed entries remain until 600 frames after their hit");
     gx::textures_end_frame(frame);
-    check(released(active) && released(active_copy), "refreshed entries expire on their new deadline");
+    check(released(active), "refreshed entries expire on their new deadline");
+    check(!released(active_copy), "a refreshed EFB copy with unchanged memory is kept past its deadline");
+    for (unsigned i = 0; i < 1200; ++i) gx::textures_end_frame(frame);
+    check(!released(idle_copy) && !released(active_copy), "unchanged EFB copies are kept however long they go unused");
+    // The game writes over one copy's memory: it can never be found again, so it goes at a sweep.
+    rt::guest_ptr(0x80000000u | (kBase + 192))[5] ^= 0x5Au;
+    for (unsigned i = 0; i < 601; ++i) gx::textures_end_frame(frame);
+    check(released(active_copy), "an unused EFB copy goes once its memory has changed");
+    check(!released(idle_copy), "...and only that one");
+    check(use(kBase + 128) == idle_copy, "an EFB copy kept unused is found again at its address");
 }
 
 }  // namespace
@@ -697,8 +736,9 @@ int main() {
     test_rgb16_tiles();
     test_cmpr_palette_modes();
     test_indexed_tiles();
-    rt::init({kNoFunctions, {}});  // guest memory
+    rt::init({kNoFunctions, kCameraPlan});  // guest memory
     gx::set_rendering(true);       // (frames are kept for whoever takes them: here, the test)
+    test_draw_distance();
     test_settings_side();
     test_hud();
     test_vertex_array_changes();

@@ -11,6 +11,9 @@
 #include <windows.h>
 #include <dwmapi.h>  // the types only: the function is looked up at run time
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #elif defined(__APPLE__)
 #include <pthread.h>
 #include <pthread/qos.h>
@@ -53,6 +56,15 @@ bool set_this_thread_priority(Priority p) {
 }
 
 void tune_process() {
+#if defined(_WIN32)
+    // Above normal (RP_PRIORITY=normal: not), so that a busy machine's other programs at
+    // normal priority (a build, say) don't take the core from the game's threads: their
+    // threads at normal or above outrank anything of a normal process, and the retrace or a
+    // frame then waits for them. The background threads stay below the high ones as before.
+    const char* e = std::getenv("RP_PRIORITY");
+    if (!(e && std::strcmp(e, "normal") == 0) && !SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS))
+        std::fprintf(stderr, "rp: the process's priority stays normal (error %lu)\n", static_cast<unsigned long>(GetLastError()));
+#endif
 #if defined(_WIN32) && defined(PROCESS_POWER_THROTTLING_CURRENT_VERSION)
     PROCESS_POWER_THROTTLING_STATE t{};
     t.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
@@ -72,17 +84,28 @@ void tune_process() {
 bool display_vblank(uint64_t& vblank_ns, uint64_t& period_ns) {
 #if defined(_WIN32)
     using Get = HRESULT(WINAPI*)(HWND, DWM_TIMING_INFO*);
-    static const Get get = from_dll<Get>(L"dwmapi.dll", "DwmGetCompositionTimingInfo");
-    if (!get) return false;
-    DWM_TIMING_INFO ti{};
+    // The counter frequency is fixed at boot.
+    struct Timing {
+        Get get;
+        double ns_per_tick;
+    };
+    static const Timing timing = [] {
+        const auto get = from_dll<Get>(L"dwmapi.dll", "DwmGetCompositionTimingInfo");
+        if (!get) return Timing{};
+        LARGE_INTEGER freq;
+        QueryPerformanceFrequency(&freq);
+        return Timing{get, 1e9 / double(freq.QuadPart)};
+    }();
+    if (!timing.get) return false;
+    DWM_TIMING_INFO ti;
     ti.cbSize = sizeof ti;
-    if (FAILED(get(nullptr, &ti)) || ti.qpcRefreshPeriod == 0) return false;
-    LARGE_INTEGER freq, now;
-    QueryPerformanceFrequency(&freq);
+    ti.qpcVBlank = ti.qpcRefreshPeriod = 0;  // the two fields we read
+    if (FAILED(timing.get(nullptr, &ti)) || ti.qpcRefreshPeriod == 0) return false;
+    LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     const auto steady = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-    const double ns_per_tick = 1e9 / double(freq.QuadPart);
+    const double ns_per_tick = timing.ns_per_tick;
     const double ago = double(int64_t(now.QuadPart) - int64_t(ti.qpcVBlank)) * ns_per_tick;  // negative: a vblank ahead
     vblank_ns = uint64_t(int64_t(steady) - int64_t(ago));
     period_ns = uint64_t(double(ti.qpcRefreshPeriod) * ns_per_tick);

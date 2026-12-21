@@ -1,12 +1,15 @@
 // Flush a complete write to the backing file before replacing the previous copy.
 #pragma once
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <span>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <system_error>
 #if defined(_WIN32)
 #include <io.h>
@@ -16,9 +19,18 @@
 #endif
 
 namespace qilin::rt {
+inline bool valid_file_path(const std::filesystem::path& path) {
+    return !path.empty() &&
+           path.native().find(std::filesystem::path::value_type{}) == std::filesystem::path::string_type::npos;
+}
+
 // std::fopen on a path: through its UTF-16 name on Windows, where a narrow
 // name is read in the ANSI code page (a folder named in Japanese, say).
 inline FILE* open_file(const std::filesystem::path& path, const char* mode) {
+    if (!valid_file_path(path)) {
+        errno = EINVAL;
+        return nullptr;
+    }
 #if defined(_WIN32)
     const std::wstring wide_mode(mode, mode + std::char_traits<char>::length(mode));
     return _wfopen(path.c_str(), wide_mode.c_str());
@@ -53,7 +65,8 @@ inline int64_t tell_file(FILE* file) {
 inline size_t read_file_to_guest(FILE* file, void* out, size_t bytes) {
     constexpr size_t kChunk = size_t(1) << 20;
     thread_local std::unique_ptr<unsigned char[]> buffer;
-    if (!buffer) buffer = std::make_unique<unsigned char[]>(kChunk);
+    // fread initializes the bytes copied out of this buffer.
+    if (!buffer) buffer.reset(new unsigned char[kChunk]);
     size_t done = 0;
     while (done < bytes) {
         const size_t want = (std::min)(kChunk, bytes - done);  // (parenthesised: windows.h's min macro)
@@ -68,6 +81,17 @@ inline size_t read_file_to_guest(FILE* file, void* out, size_t bytes) {
 // through on Windows, the folder synced elsewhere): a file synced and swapped in this way is the
 // new one after a power cut that follows, not the one it replaced. ec as std::filesystem::rename's.
 void rename_file(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& ec);
+// Read a complete file, changing bytes only on success.
+bool read_file(const std::filesystem::path& path, std::string& bytes);
+// Reserve a frame dump directory and initialize its CSV index. Occupied roots get numbered run folders.
+std::filesystem::path open_frame_dump(const std::filesystem::path& root, std::error_code& ec);
+// Read an environment variable as a native filesystem path.
+std::filesystem::path environment_path(const char* name);
+// Write a centered crop of a complete RGBA readback as PPM.
+bool write_ppm(const std::filesystem::path& path, std::span<const uint8_t> rgba,
+               uint32_t source_width, uint32_t source_height, uint32_t width, uint32_t height);
+// Store a complete file through an exclusive sibling temporary, preserving an old copy on failure.
+bool write_file_atomically(const std::filesystem::path& path, std::string_view bytes, std::error_code* error = nullptr);
 #if !defined(_WIN32)
 // fsync, but on macOS and iOS F_FULLFSYNC first: their fsync only hands the data to the drive, whose
 // own cache can still lose it at a power cut (Apple's fsync(2)); F_FULLFSYNC has the drive write it

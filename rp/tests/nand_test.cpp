@@ -25,6 +25,7 @@ fs::path folder;
 std::vector<std::function<void(rt::Cpu&)>> pending;
 unsigned callbacks = 0;
 uint32_t last_callback_result = 0;
+uint64_t waited = 0;  // the ticks io_wait was asked for
 }
 namespace qilin::host {
 fs::path user_folder() { return folder; }
@@ -32,6 +33,7 @@ fs::path user_folder() { return folder; }
 namespace rp {
 void post_interrupt(std::function<void(rt::Cpu&)> fn) { pending.push_back(std::move(fn)); }
 void guest_callback(rt::Cpu&, uint32_t, uint32_t result, uint32_t) { ++callbacks; last_callback_result = result; }
+void io_wait(rt::Cpu&, uint64_t ticks) { waited += ticks; }
 }
 int main() {
     // A data folder named outside the system's code page (Japanese, accents),
@@ -86,9 +88,40 @@ int main() {
     std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(buffer)), "C:outside.dat");
     check(call("NANDCreate", buffer) == -8 && call("NANDGetType", buffer, result) == -8 && call("NANDChangeDir", buffer) == -8,
           "a path with a colon is invalid");
+    // Names Windows reads as a device, or with a trailing dot or space it drops, never reach the host.
+    for (const char* odd : {"CON", "aux.dat", "nul.txt", "COM1", "lpt9.bin", "save.", "save "}) {
+        std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(buffer)), odd);
+        check(call("NANDCreate", buffer) == -8 && call("NANDOpen", buffer, info, 1) == -8, odd);
+    }
+    std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(buffer)), "console.dat");
+    check(call("NANDCreate", buffer) == 0 && call("NANDDelete", buffer) == 0, "a name merely starting like a device is fine");
     check(call("NANDOpen", path, info, 3) == 0, "read-write open");
+    rt::poke32(result, 0xEEEEEEEE);
+    check(call("NANDGetLength", info, result) == 0 && rt::peek32(result) == 0, "the open descriptor is usable");
+    check(call("NANDRead", info, 0, 0) == 0 && call("NANDWrite", info, 0, 0) == 0,
+          "zero-byte transfers do not touch a guest buffer");
+    std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(buffer)), "/");
+    check(call("NANDDelete", buffer) == -8 && fs::is_directory(folder / "nand"), "NAND deletion protects the root directory");
     std::memcpy(rt::guest_ptr(buffer), "old-save", 8);
+    waited = 0;
     check(call("NANDWrite", info, buffer, 8) == 8, "write original save");
+    // The writing thread waits as the console's flash takes (a millisecond and more), so the game's
+    // other threads run meanwhile; nothing written, no wait.
+    check(waited >= rp::kTimerHz / 1000 && waited < rp::kTimerHz / 100, "a write waits a millisecond or so");
+    {
+        const uint64_t small = waited;
+        waited = 0;
+        check(call("NANDWrite", info, 0, 0) == 0 && waited == 0, "an empty write doesn't wait");
+        // A save's size (80 KB) in a file of its own: tens of milliseconds.
+        constexpr uint32_t big_path = 0x80300000, big_info = big_path + 0x100, big_data = 0x80400000;
+        std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(big_path)), "big.dat");
+        std::memset(rt::guest_ptr(big_data), 0x5A, 0x14000);
+        check(call("NANDCreate", big_path) == 0 && call("NANDOpen", big_path, big_info, 2) == 0 &&
+                  call("NANDWrite", big_info, big_data, 0x14000) == 0x14000 && waited > small * 10 &&
+                  waited < rp::kTimerHz / 10,
+              "a save's 80 KB waits tens of milliseconds");
+        check(call("NANDClose", big_info) == 0 && call("NANDDelete", big_path) == 0, "and its file goes");
+    }
     check(call("NANDSeek", info, 3, 0) == 3 && call("NANDGetLength", info, result) == 0 && rt::peek32(result) == 8,
           "length query reads correct length");
     check(call("NANDSeek", info, 0, 1) == 3, "length query preserves position");
@@ -110,6 +143,16 @@ int main() {
     std::memcpy(rt::guest_ptr(buffer + 16), "-", 1);
     check(call("NANDSeek", info, 3, 0) == 3 && call("NANDWrite", info, buffer + 16, 1) == 1 && now_reads("old-save"), "and put back");
     check(call("NANDClose", info) == 0 && rt::peek32(info) == 0xFFFFFFFFu, "close invalidates descriptor");
+    check(call("NANDClose", info) == -8 && call("NANDRead", info, buffer, 1) == -8 &&
+              call("NANDSeek", info, 0, 0) == -8 && call("NANDGetLength", info, result) == -8,
+          "operations on a closed descriptor report INVALID");
+    {
+        // The new file was empty when first written: no copy of nothing in the history (it took one
+        // of the five places and restoring it wiped the save).
+        size_t copies = 0;
+        for (const auto& b : rp::save_backups(folder)) copies += b.label.find("save.dat") != std::string::npos;
+        check(copies == 0, "a new file's first write keeps no empty copy in the history");
+    }
     const size_t backups = rp::save_backups(folder).size();
     check(call("NANDOpen", path, info, 1) == 0, "read-only open");
     check(call("NANDWrite", info, buffer, 8) == -1, "a write of a file opened for reading is refused (ACCESS)");
@@ -128,6 +171,19 @@ int main() {
     check(call("NANDWrite", info, buffer, 8) == 8 && content() == "old-save", "safe write keeps old save until close");
     check(call("NANDSafeCloseAsync", info, 123, block) == 0 && content() == "new-save", "safe close commits complete replacement");
     check(fs::is_empty(folder / "nand/tmp"), "successful safe save leaves no temporary copies");
+    // One home for every region (nand.cpp's one_home): the European, Japanese and Korean title folders
+    // of the same game are the USA one's; another game's, or a longer ID, is its own.
+    for (const char* other : {"/title/00010000/52484150/data/save.dat", "/title/00010000/5248414a/data/save.dat",
+                              "/title/00010000/5248414b/data/save.dat"}) {
+        std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(path)), other);
+        check(call("NANDOpen", path, info, 1) == 0 && call("NANDRead", info, buffer + 16, 8) == 8 &&
+                  std::memcmp(rt::guest_ptr(buffer + 16), "new-save", 8) == 0 && call("NANDClose", info) == 0,
+              "another region's title folder is the same save");
+    }
+    std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(path)), "/title/00010000/52535045/data/save.dat");
+    check(call("NANDOpen", path, info, 1) == -12, "another game's title folder is its own");
+    std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(path)), "/title/00010000/52484145/data/save.dat");
+    check(rp::take_save_warning().empty(), "a save that is written leaves nothing to tell the player");
     check(call("NANDOpen", path, info, 1) == 0 && call("NANDRead", info, buffer, 32) == 8 &&
           std::memcmp(rt::guest_ptr(buffer), "new-save", 8) == 0, "short read at EOF returns bytes, not an error");
     call("NANDClose", info);
@@ -149,6 +205,12 @@ int main() {
             for (auto& fn : pending) fn(cpu);
             pending.clear();
             check(int32_t(last_callback_result) == -1, "failed safe close reaches its callback");
+            {
+                const std::string said = rp::take_save_warning();
+                check(said.find("save.dat") != std::string::npos && said.find("disk space") != std::string::npos,
+                      "a failed write is told to the player, naming the save and what to do");
+                check(rp::take_save_warning().empty(), "and told once");
+            }
         } else { call("NANDClose", info); }
         std::signal(SIGXFSZ, signal_before);
     } else { call("NANDClose", info); }
@@ -163,6 +225,7 @@ int main() {
     for (auto& fn : pending) fn(cpu);
     pending.clear();
     check(int32_t(last_callback_result) == -1 && content() == "new-save", "backup failure aborts save replacement");
+    check(rp::take_save_warning().find("save.dat") != std::string::npos, "a save that can't be swapped in is told to the player");
     fs::remove(folder / "save-backups"); fs::rename(folder / "saved-history", folder / "save-backups");
     // Descriptor limit, followed by reuse of a released slot.
     for (uint32_t i = 0; i < 15; ++i) check(call("NANDOpen", path, info + i * 4, 1) == 0, "open within descriptor limit");
@@ -171,13 +234,50 @@ int main() {
     check(call("NANDOpen", path, info, 1) == 0, "released descriptor is reusable");
     call("NANDClose", info);
     {
+        // A NANDFileInfo opened again while still open: the SDK writes the new descriptor over the old
+        // one, which stays open out of reach. A safe write left so is never swapped in, and its copy goes.
+        check(call("NANDPrivateSafeOpenAsync", path, info, 3, buffer, 32, 123, block) == 0, "a safe open");
+        for (auto& fn : pending) fn(cpu);
+        pending.clear();
+        const uint32_t safe_fd = rt::peek32(info);
+        std::memcpy(rt::guest_ptr(buffer), "lost-sav", 8);
+        check(call("NANDWrite", info, buffer, 8) == 8, "written to");
+        check(call("NANDOpen", path, info, 3) == 0 && rt::peek32(info) != safe_fd, "the same file info opened again: a new descriptor");
+        check(content() == "new-save" && fs::is_empty(folder / "nand/tmp"), "the safe write left open is never swapped in");
+        check(call("NANDRead", info, buffer, 8) == 8 && std::memcmp(rt::guest_ptr(buffer), "new-save", 8) == 0 &&
+                  call("NANDClose", info) == 0, "the new descriptor reads and closes");
+        // A plain open left so doesn't hold the save open: a safe save onto it still swaps in (Windows
+        // refuses a rename onto an open file).
+        check(call("NANDOpen", path, info, 1) == 0, "a plain open");
+        const uint32_t plain_fd = rt::peek32(info);
+        // An open that fails writes nothing to the info: the descriptor it holds stays its own.
+        std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(buffer)), "missing.dat");
+        check(call("NANDOpen", buffer, info, 1) == -12 && rt::peek32(info) == plain_fd &&
+                  call("NANDGetLength", info, result) == 0 && rt::peek32(result) == 8,
+              "a failed open again leaves the info's descriptor open and usable");
+        check(call("NANDOpen", path, info, 1) == 0 && rt::peek32(info) != plain_fd && call("NANDClose", info) == 0,
+              "a plain open opened again");
+        check(call("NANDPrivateSafeOpenAsync", path, info, 3, buffer, 32, 123, block) == 0, "a safe open after it");
+        for (auto& fn : pending) fn(cpu);
+        pending.clear();
+        std::memcpy(rt::guest_ptr(buffer), "re-saved", 8);
+        check(call("NANDWrite", info, buffer, 8) == 8 && call("NANDSafeCloseAsync", info, 123, block) == 0, "written");
+        for (auto& fn : pending) fn(cpu);
+        pending.clear();
+        check(last_callback_result == 0 && content() == "re-saved", "and swapped in");
+        // The two left open keep their places among the 15.
+        for (uint32_t i = 0; i < 13; ++i) check(call("NANDOpen", path, info + i * 4, 1) == 0, "open beside those left open");
+        check(call("NANDOpen", path, info + 52, 1) == -10, "the fourteenth reports the descriptor limit");
+        for (uint32_t i = 0; i < 13; ++i) call("NANDClose", info + i * 4);
+    }
+    {
         // A save deleted goes to the save history first (a game that deletes it and makes it again).
         const size_t before = rp::save_backups(folder).size();
         check(call("NANDDelete", path) == 0 && !fs::exists(saved), "a save deleted");
         bool kept = false;
         for (const auto& backup : rp::save_backups(folder)) kept |= [&] {
             std::ifstream in(backup.file, std::ios::binary);
-            return std::string(std::istreambuf_iterator<char>(in), {}) == "new-save";
+            return std::string(std::istreambuf_iterator<char>(in), {}) == "re-saved";
         }();
         check(rp::save_backups(folder).size() == before + 1 && kept, "is in the save history");
     }
@@ -270,13 +370,56 @@ int main() {
         check(call("NANDMove", path, buffer) == 0 && read(home / "moved.dat") == "moved-save" && !fs::exists(folder / "nand/tmp/moved.dat"),
               "a file is moved from /tmp into the save's folder");
         { std::ofstream(folder / "nand/tmp/moved.dat", std::ios::binary) << "second"; }
-        check(call("NANDMove", path, buffer) == -6 && read(home / "moved.dat") == "moved-save" && read(folder / "nand/tmp/moved.dat") == "second",
-              "onto a file that is there: EXISTS, both left as they were");
+        // Onto a file that is there: replaced, as the console's rename does (it said EXISTS, so a save
+        // made in /tmp and moved home over the one before never arrived); the one before in the history.
+        const size_t kept_before = rp::save_backups(folder).size();
+        check(call("NANDMove", path, buffer) == 0 && read(home / "moved.dat") == "second" && !fs::exists(folder / "nand/tmp/moved.dat") &&
+                  rp::save_backups(folder).size() == kept_before + 1,
+              "onto a file that is there: replaced, the one before kept in the save history");
+        { std::ofstream(folder / "nand/tmp/moved.dat", std::ios::binary) << "third"; }
+        fs::create_directories(home / "taken");
+        fs::rename(folder / "nand/tmp/moved.dat", folder / "nand/tmp/taken");
+        std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(path)), "/tmp/taken");
+        std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(buffer)), "/title/00010000/52484145/data");
+        check(call("NANDMove", path, buffer) == -8 && fs::is_directory(home / "taken") && read(folder / "nand/tmp/taken") == "third",
+              "a file onto a folder: INVALID, both left as they were");
+        fs::remove(folder / "nand/tmp/taken");
+        fs::remove(home / "taken");
         fs::create_directories(folder / "nand/tmp/folder");
         { std::ofstream(folder / "nand/tmp/folder/inside.dat", std::ios::binary) << "inside"; }
         std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(path)), "/tmp/folder");
         check(call("NANDMove", path, buffer) == 0 && read(home / "folder/inside.dat") == "inside" && !fs::exists(folder / "nand/tmp/folder"),
               "a folder is moved with what it holds");
+    }
+    {
+        // A save the game holds open for reading while a safe write replaces it (the console allows
+        // it): on Windows the open file blocked the swap (ACCESS after a second's retries), and the save
+        // failed.
+        const uint32_t reader = info + 0x40, writer = info + 0x80;
+        std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(path)), "/title/00010000/52484145/data/held.dat");
+        check(call("NANDCreate", path) == 0 && call("NANDOpen", path, writer, 2) == 0 && call("NANDWrite", writer, buffer, 4) == 4 &&
+                  call("NANDClose", writer) == 0,
+              "a save made");
+        check(call("NANDOpen", path, reader, 1) == 0, "and held open for reading");
+        std::memcpy(rt::guest_ptr(buffer + 64), "newer", 5);
+        pending.clear();
+        last_callback_result = 0xEEEEEEEEu;
+        check(call("NANDPrivateSafeOpenAsync", path, writer, 3, buffer, 32, 123, block) == 0 &&
+                  call("NANDWrite", writer, buffer + 64, 5) == 5 && call("NANDSafeCloseAsync", writer, 123, block) == 0,
+              "a safe write of it meanwhile");
+        for (auto& fn : pending) fn(cpu);
+        pending.clear();
+        std::ifstream in(folder / "nand/title/00010000/52484145/data/held.dat", std::ios::binary);
+        check(last_callback_result == 0 && std::string(std::istreambuf_iterator<char>(in), {}) == "newer",
+              "replaces it while it is held open");
+        in.close();
+        check(call("NANDClose", reader) == 0, "and the reader's close is fine");
+        // A name longer than the console's twelve characters is refused, as the SDK's NAND does.
+        std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(path)), "thirteen.char");
+        check(call("NANDCreate", path) == -8 && !fs::exists(folder / "nand/title/00010000/52484145/data/thirteen.char"),
+              "a name of 13 characters is INVALID");
+        std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(path)), "twelve.chars");
+        check(call("NANDCreate", path) == 0 && call("NANDDelete", path) == 0, "one of 12 is made");
     }
     fs::remove_all(folder);
     return failures ? 1 : 0;

@@ -11,6 +11,8 @@
 
 namespace rp {
 
+inline constexpr VkImageLayout kXfbLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
 class Renderer {
 public:
     // `scale`: the EFB's resolution as a multiple of the console's 640x528. `msaa`: set_msaa's.
@@ -26,7 +28,7 @@ public:
     // that goes back to the recorder). Its own picture is xfb()'s as ever.
     void render_held(std::unique_ptr<gx::Frame> frame);
     // The held frame's picture at `phase`, above 0 (the frame before it) and up to 1 (itself),
-    // submitted to the GPU on return; in TRANSFER_SRC_OPTIMAL layout like xfb()'s, and good
+    // submitted to the GPU on return; in kXfbLayout like xfb()'s, and good
     // until the third call after this one. Null when this frame can't be blended (the first
     // frame, a frame that doesn't start from a cleared EFB, a change of scene): show xfb()'s.
     const qilin::host::Image* render_between(float phase);
@@ -39,7 +41,7 @@ public:
     const interp::Blender::Counts& pairing() const;
     double between_gpu_ms() const;
     // The latest external frame buffer copied to `address` (in
-    // TRANSFER_SRC_OPTIMAL layout, sampled usage), or null if there's none.
+    // kXfbLayout, with sampled usage), or null if there's none.
     const qilin::host::Image* xfb(uint32_t address) const;
     // The picture last given to Display::present_image (xfb()'s), which the display draws again
     // under the settings menu (present_again): it isn't reused or destroyed until another takes
@@ -60,7 +62,17 @@ public:
     // (the GPU idle, the EFB's picture carried over).
     void set_msaa(unsigned samples);
     unsigned msaa() const;      // what set_msaa asked for, after the device's limit
+    // AMD FSR 3 (docs/enhancements.md, C), in multisampling's place: `mode` where the internal
+    // resolution allows it (fsr3_allowed; otherwise off, and multisampling as set), its frame
+    // generation for the pictures between frames, and its sharpening, 0 to 1. From the next frame.
+    void set_fsr3(Fsr3 mode, bool frame_generation, float sharpness);
+    // A frame render() drew, done with: kept while FSR 3 runs (the next frame's motion pairs its
+    // matrices with this one's), else given back to the recorder.
+    void finished(std::unique_ptr<gx::Frame> frame);
     unsigned max_msaa() const;  // the device's most (1: none)
+    // Whether FSR 3 holds its GPU memory: made and in use, or turned off under five seconds ago
+    // (then given back; made again when it's turned on).
+    bool fsr3_holding() const;
     // Write the pipeline cache and the keys met since the last save, now (the
     // program is about to end without its destructors).
     void save_now();

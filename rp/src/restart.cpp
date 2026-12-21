@@ -2,8 +2,10 @@
 // process with the original command line replaces this one. The game's state,
 // threads, window and sound go with the old process; saves are already on disk
 // (NAND writes are synchronous).
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -60,14 +62,17 @@ void restart_program() {
     std::fflush(nullptr);
     std::_Exit(0);  // guest threads are parked on host threads: no static destructors
 #elif defined(QILIN_ANDROID)
-    // Android's app can't start itself again either: as iPadOS's, it closes,
-    // and the player opens it again (a save chosen in the menu is restored then).
+    // Android's game can't start itself again either: its process ends (the
+    // game runs in a process of its own, GameActivity's, in every kind of APK)
+    // and the player is back on the app's screen, where Play starts it afresh
+    // (a save chosen in the menu is restored then).
     std::error_code ec;
     const bool restoring = std::filesystem::exists(qilin::host::user_folder() / "restore-save.txt", ec);
-    qilin::rt::log("reset: the app closes; opened again, the game starts afresh");
+    qilin::rt::log("reset: the game closes; started again (Play), it starts afresh");
     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, game().title,
-                             restoring ? "The save you chose is restored when the game starts again. It closes now: open it again."
-                                       : "The game asked to start again. It closes now: open it again.",
+                             restoring ? "The save you chose is restored when the game starts again. It closes now: tap Play "
+                                         "to start it again."
+                                       : "The game asked to start again. It closes now: tap Play to start it again.",
                              nullptr);
     std::fflush(nullptr);
     std::_Exit(0);
@@ -92,7 +97,16 @@ void restart_program() {
     for (std::string& a : g_args) argv.push_back(a.data());
     argv.push_back(nullptr);
     execvp(argv[0], argv.data());  // returns only on failure
-    qilin::rt::fatal(nullptr, "reset: cannot start %s again", argv[0]);
+    int error = errno;
+#if defined(__linux__)
+    // A bare name that isn't on PATH (started by a program that gave none), or a program moved meanwhile:
+    // this one's own file, as the kernel knows it (unless an update has replaced it since).
+    if (error == ENOENT || error == EACCES) {
+        execv("/proc/self/exe", argv.data());
+        error = errno;
+    }
+#endif
+    qilin::rt::fatal(nullptr, "reset: cannot start %s again (%s): start the game again yourself", argv[0], std::strerror(error));
 #endif
 }
 

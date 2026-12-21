@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "game.hpp"
+#include "qilin/rt/lifted_build.hpp"
 #include "qilin/rt/system.hpp"
 
 namespace rp {
@@ -45,15 +46,18 @@ inline uint32_t sdk_address(std::string_view id, std::string_view name) {
                 if (name == s.name) return s.address[column];
     return 0;
 }
-// The same in the running game.
+// The same in the running game: where the lift found it by its shape (lifted_build.hpp; for a
+// supported build, the same as sdk_symbols.inc's), else the table's column for the game.
 inline uint32_t sdk_address(std::string_view name) {
-    return sdk_detail::g_lookup ? sdk_detail::g_lookup(name) : sdk_address(game().id, name);
+    if (sdk_detail::g_lookup) return sdk_detail::g_lookup(name);
+    if (const qilin::lifted::Build* b = qilin::lifted::build()) return b->symbol(name);
+    return sdk_address(game().id, name);
 }
 // The same, fatal if there is none: for what the runtime can't do without.
 inline uint32_t sdk_required(std::string_view name) {
     const uint32_t a = sdk_address(name);
     if (!a)
-        qilin::rt::fatal(nullptr, "%.*s's address in %s isn't known (rp/src/sdk_symbols.inc)", int(name.size()), name.data(),
+        qilin::rt::fatal(nullptr, "%.*s's address in %s isn't known (rp/src/sdk_symbols.inc, or the lift's build_record.cpp)", int(name.size()), name.data(),
                          game().title);
     return a;
 }

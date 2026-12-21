@@ -24,6 +24,9 @@
 #endif
 
 #include "qilin/host/paths.hpp"
+#include <fstream>
+#include <limits>
+
 #include "qilin/rt/file.hpp"
 
 namespace fs = std::filesystem;
@@ -140,6 +143,28 @@ int main() {
         check(mii::creator(m) == u"Zed" && h(m, 0x36) == 'Z' && h(m, 0x3C) == 0, "the creator at 0x36");
         check(mii::from_utf8("Zoë ✓") == u"Zoë ✓" && mii::to_utf8(u"Zoë ✓") == "Zoë ✓" && mii::from_utf8("\xF0\x9F\x98\x80") == u"?",
               "UTF-8 to and from the Wii's UTF-16");
+    }
+
+    {
+        mii::Raw m{};
+        mii::set_name(m, std::u16string_view(u"A\0Tail", 6));
+        check(mii::name(m) == u"A" && h(m, 0x06) == 0, "bytes after a name terminator are cleared");
+        check(mii::from_utf8("\xC0\x80" "A\xE0\x80\x80" "B") == u"?A?B", "overlong UTF-8 does not produce embedded terminators");
+
+        std::vector<uint8_t> short_db(4 + mii::kMiiSize + 1, 0);
+        mii::put_slot(short_db, 0, m);
+        const auto original = short_db;
+        mii::put_slot(short_db, 1, m);
+        mii::clear_slot(short_db, 1);
+        mii::seal(short_db);
+        check(short_db == original && mii::slot(short_db, 1) == mii::Raw{} && !mii::slot_used(short_db, 1),
+              "an incomplete slot and incomplete database footer are left alone");
+        mii::set_create_id(m, mii::new_create_id({}, 0));
+        mii::put_slot(short_db, 0, m);
+        check(mii::first_free_slot(short_db) == -1 && mii::new_create_id(short_db, 0) != mii::create_id(m),
+              "the existing complete slot is considered and no incomplete slot is offered");
+        check(mii::new_create_id({}, std::numeric_limits<int64_t>::min()) == mii::new_create_id({}, 0),
+              "dates before the Mii epoch use the first timestamp bucket");
     }
 
     // ---- the starter Miis
@@ -308,6 +333,21 @@ int main() {
                   mii::valid_database(file(shared_db), why) && fs::is_directory(shared / "save-backups" / "RFL_DB.dat.history"),
               "the menu saves an edit (the one before in the shared save history)");
         check(mii::name(mii::slot(file(in_play), 0)) != u"Edited", "the running game's flash copy is left alone");
+        const auto previous_play = file(in_play);
+        const fs::path play_history = play / "save-backups";
+        const bool had_history = fs::exists(play_history);
+        const fs::path kept_history = play / "saved-history";
+        if (had_history) fs::rename(play_history, kept_history);
+        { std::ofstream blocked(play_history); blocked << "obstruction"; }
+        mii::prepare(play / "nand", play, shared, log);
+        check(file(in_play) == previous_play, "startup preserves the game's Miis when it cannot back them up");
+        fs::remove(play_history);
+        if (had_history) fs::rename(kept_history, play_history);
+        auto invalid = edit;
+        invalid[0] = 0;
+        const auto previous_shared = file(shared_db);
+        check(!mii::save_shared(shared, invalid, error) && file(shared_db) == previous_shared,
+              "the editor cannot replace a database with invalid format markers");
 
         // Then the running game (Wii Play, prepared last) writes its hidden part.
         std::vector<uint8_t> g = file(in_play);
@@ -373,6 +413,27 @@ int main() {
         }
 #endif
 
+        // The game's copy restored from its save history (an older set of Miis): shared, not put back.
+        {
+            std::vector<uint8_t> older = mii::empty_database();
+            mii::put_slot(older, 2, starters[1]);
+            mii::put_slot(older, 4, starters[2]);
+            mii::seal(older);
+            const auto before_restore = file(shared_db);
+            mii::write_all(in_play, older);
+            mii::restored_from_history();
+            mii::prepare(play / "nand", play, shared, log);
+            check(file(in_play) == older && file(shared_db) == older && mii::count_miis(file(shared_db)) == 2,
+                  "a restored database's Miis are shared, not replaced by the shared ones");
+            mii::prepare(sports / "nand", sports, shared, log);
+            check(file(in_sports) == older, "and the other game gets them");
+            mii::write_all(in_play, before_restore);  // (no restore this time: the shared ones are put back)
+            mii::prepare(play / "nand", play, shared, log);
+            check(file(in_play) == older, "a restore is shared once, at the start after it");
+            mii::write_all(shared_db, before_restore);  // (as it was, for what follows)
+            mii::write_all(in_play, before_restore);
+        }
+
         // No Miis left: the starters come back, the hidden part kept.
         std::vector<uint8_t> none = file(shared_db);
         mii::clear_slot(none, 7);
@@ -407,6 +468,8 @@ int main() {
         release.join();
         check(file(aside) == s && mii::valid_database(file(shared_db), why),
               "held for a moment, a damaged shared database is set aside once let go, then replaced");
+        const auto previous_aside = file(aside);
+        s[0x380] ^= 1;
         mii::write_all(shared_db, s);
         held = _wfsopen(shared_db.c_str(), L"rb", _SH_DENYRW);
         said.clear();
@@ -414,7 +477,8 @@ int main() {
         if (held) std::fclose(held);
         bool told = false;
         for (const std::string& line : said) told = told || line.find("can't be set aside") != std::string::npos;
-        check(told && file(shared_db) == s, "held throughout, it is left as it is, and said so");
+        check(told && file(shared_db) == s && file(aside) == previous_aside,
+              "held throughout, the shared database and last recovery copy are preserved");
 #endif
 
         // A game's database from an earlier version, with Miis of its own, is shared when there's none yet.
@@ -427,6 +491,76 @@ int main() {
         mii::prepare(sports / "nand", sports, shared, log);
         check(mii::count_miis(file(shared_db)) == 1 && mii::slot(file(shared_db), 0) == starters[6] && file(shared_db).size() == mii::kFileSize,
               "an earlier version's own Miis become the shared ones");
+    }
+
+    {
+        const fs::path obstructed = folder / "blocked-export";
+        fs::create_directories(obstructed / "child");
+        const std::vector<uint8_t> bytes = {1, 2, 3};
+        check(!mii::write_all(obstructed, bytes) && fs::is_directory(obstructed / "child"),
+              "a failed atomic replacement reports failure and leaves the destination alone");
+        std::vector<uint8_t> readback = bytes;
+        check(!mii::read_all(folder / "missing", readback) && readback == bytes, "a failed read leaves the previous buffer alone");
+        {
+            const fs::path huge = folder / "huge.dat";
+            {
+                std::ofstream out(huge, std::ios::binary);
+                const std::vector<char> block(1 << 20, 'x');
+                for (int i = 0; i < 5; ++i) out.write(block.data(), std::streamsize(block.size()));
+            }
+            check(!mii::read_all(huge, readback) && readback == bytes, "a file far larger than any Mii database isn't read whole");
+        }
+
+        const fs::path shared = folder / "legacy-miis", data = folder / "legacy-game", nand = data / "nand";
+        const mii::Log log = [](const std::string&) {};
+        const fs::path database = mii::shared_file(shared);
+        fs::create_directories(database.parent_path());
+        auto legacy = mii::starter_database();
+        legacy.resize(mii::kDatabaseSize);
+        check(mii::write_all(database, legacy), "write a legacy database with only its metadata");
+        mii::prepare(nand, data, shared, log);
+        const auto published = file(nand / mii::kDatabasePath);
+        check(published.size() == mii::kFileSize && std::equal(legacy.begin(), legacy.end(), published.begin()),
+              "startup installs a whole game database from valid legacy metadata");
+
+        fs::remove(database);
+        fs::create_directories(database / "leave-alone");
+        mii::prepare(nand, data, shared, log);
+        check(fs::is_directory(database / "leave-alone") && !fs::exists(database.parent_path() / "RFL_DB.dat.damaged"),
+              "startup leaves a non-file obstruction at the database path untouched");
+    }
+
+    {
+        const fs::path shared = folder / "concurrent-miis";
+        const auto initial = mii::load_shared(shared);
+        auto first = initial, second = initial, conflict = initial;
+        auto edit_slot = [](std::vector<uint8_t>& db, unsigned i, std::u16string_view name) {
+            auto m = mii::slot(db, i);
+            mii::set_name(m, name);
+            mii::put_slot(db, i, m);
+        };
+        edit_slot(first, 0, u"First");
+        edit_slot(second, 1, u"Second");
+        edit_slot(conflict, 0, u"Conflict");
+        std::string error;
+        check(mii::save_shared_edits(shared, initial, first, error) && mii::save_shared_edits(shared, initial, second, error) &&
+                  mii::name(mii::slot(second, 0)) == u"First" && mii::name(mii::slot(second, 1)) == u"Second",
+              "two editors' independent slot changes survive both saves");
+        check(!mii::save_shared_edits(shared, initial, conflict, error) && error.find("slot 1") != std::string::npos &&
+                  mii::name(mii::slot(conflict, 0)) == u"Conflict" && file(mii::shared_file(shared)) == second,
+              "two edits to one slot leave the saved change and the pending edit intact");
+#if defined(_WIN32)
+        const fs::path lock_file = shared / "database.lock";
+        FILE* held = _wfsopen(lock_file.c_str(), L"rb", _SH_DENYRW);
+        check(held != nullptr, "hold the interprocess lock from a separate file handle");
+        auto retry = second;
+        edit_slot(retry, 2, u"Retry");
+        check(!mii::save_shared_edits(shared, second, retry, error) && file(mii::shared_file(shared)) == second &&
+                  error.find("locked") != std::string::npos, "a held database lock prevents writing and explains why");
+        if (held) std::fclose(held);
+        check(mii::save_shared_edits(shared, second, retry, error) && file(mii::shared_file(shared)) == retry,
+              "a save can retry once the database lock is released");
+#endif
     }
 
     std::error_code ec;

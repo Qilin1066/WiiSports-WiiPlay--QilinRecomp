@@ -1,6 +1,8 @@
 // The settings menu (menu.hpp). Runtime code: no std::format.
 #include "menu.hpp"
 
+#include <utility>
+#include <array>
 #include <cmath>
 
 #include <SDL3/SDL.h>
@@ -15,15 +17,19 @@
 #include <system_error>
 #include <vector>
 
+#include "enhance.hpp"
 #include "game.hpp"
 #include "input.hpp"
 #include "interp.hpp"
+#include "qilin/host/pacing.hpp"
+#include "sc.hpp"
 #include "mii_editor.hpp"
 #include "os.hpp"
 #include "save_history.hpp"
 #include "qilin/host/audio.hpp"
 #include "qilin/host/capture.hpp"
 #include "qilin/path.hpp"
+#include "qilin/rt/report.hpp"
 #include "qilin/rt/system.hpp"
 
 #ifndef RP_VERSION
@@ -48,6 +54,8 @@ constexpr const char* kHint = "Settings, at the top right (controller: Back + St
 #else
 constexpr const char* kHint = "F1 or Esc (controller: Back + Start): settings";
 #endif
+// (A controller's Start closes the menu too: said, as nothing else did.)
+constexpr const char* kCloseLabel = "Close (Esc or Start)";
 constexpr uint64_t kBannerMs = 6000;    // how long a capture's file name shows
 constexpr unsigned kCaptureFrames = 4;  // F9: this many pictures in a row
 constexpr const char* kLanguages[] = {"", "English", "German", "French", "Spanish", "Italian"};
@@ -82,16 +90,15 @@ void usable_area(SDL_Window* window, ImVec2& pos, ImVec2& size) {
 // The menu's scale: 1.25x, as the other recomps have it, times the display's own.
 float menu_scale(SDL_Window* window) {
     float dpi = SDL_GetWindowDisplayScale(window);
+    // ImGui's framebuffer scale already accounts for physical pixels per window coordinate.
+    const float density = SDL_GetWindowPixelDensity(window);
+    if (std::isfinite(density) && density > 0.0f) dpi /= density;
+    if (!std::isfinite(dpi) || dpi <= 0.0f) return 1.0f;
 #if defined(QILIN_IOS)
-    // UIKit's window is in points already: the display's scale is mostly
-    // its pixel density, which ImGui's framebuffer scale covers.
-    if (const float density = SDL_GetWindowPixelDensity(window); density > 0.0f) dpi /= density;
-    if (dpi < 1.0f) dpi = 1.0f;
+    dpi = std::max(1.0f, dpi);
 #endif
-    if (!(dpi > 0.0f)) dpi = 1.0f;
     return dpi;
-}
-// The style at that scale, made again from the start (ScaleAllSizes multiplies what is there).
+}// The style at that scale, made again from the start (ScaleAllSizes multiplies what is there).
 void scale_style(float dpi) {
     ImGuiStyle style;
     ImGui::StyleColorsDark(&style);
@@ -124,6 +131,7 @@ std::string input_label(const Binding& b) {
 
 Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path folder)
     : display_(display), s_(settings), folder_(std::move(folder)) {
+    restore_pending_ = save_restore_pending(folder_);
     auto* window = static_cast<SDL_Window*>(display.sdl_window());
     if (!window) return;
     IMGUI_CHECKVERSION();
@@ -152,34 +160,36 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
     ii.Device = gpu.device;
     ii.QueueFamily = gpu.family;
     ii.Queue = gpu.queue;
-    ii.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLER_POOL_SIZE;
+    ii.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE;
     ii.MinImageCount = std::max(2u, display.swap_image_count());
     ii.ImageCount = ii.MinImageCount;
     ii.UseDynamicRendering = true;
-    static VkFormat format;  // the backend keeps a pointer to it
-    format = display.swap_format();
-    VkPipelineRenderingCreateInfoKHR& pr = ii.PipelineInfoMain.PipelineRenderingCreateInfo;
-    pr = {};
-    pr.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
-    pr.colorAttachmentCount = 1, pr.pColorAttachmentFormats = &format;
+    VkFormat format = display.swap_format();
+    if (format != VK_FORMAT_UNDEFINED) {
+        auto& rendering = ii.PipelineInfoMain.PipelineRenderingCreateInfo;
+        rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
+        rendering.colorAttachmentCount = 1;
+        rendering.pColorAttachmentFormats = &format;
+    }
     ii.CheckVkResultFn = check;
     vulkan_backend_ = ImGui_ImplVulkan_Init(&ii);
     if (!vulkan_backend_) {
         qilin::rt::log("the settings menu can't start (its Vulkan side)");
         return;
     }
-    display.set_overlay([this](VkCommandBuffer cb) {
+    display.set_overlay([this, format](VkCommandBuffer cb) mutable {
         if (!drawn_) return;
-        // Its pipeline for the window's format as it is now: a window minimised at the start had
-        // none yet (no swapchain), and one made again (on another display) can have another.
-        if (const VkFormat now = display_.swap_format(); now != format && now != VK_FORMAT_UNDEFINED) {
-            format = now;
-            vkDeviceWaitIdle(display_.gpu().device);  // (the old pipeline out of use)
-            ImGui_ImplVulkan_PipelineInfo pi{};
-            pi.PipelineRenderingCreateInfo = {};
-            pi.PipelineRenderingCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
-            pi.PipelineRenderingCreateInfo.colorAttachmentCount = 1, pi.PipelineRenderingCreateInfo.pColorAttachmentFormats = &format;
-            ImGui_ImplVulkan_CreateMainPipeline(&pi);
+        const VkFormat current = display_.swap_format();
+        if (current == VK_FORMAT_UNDEFINED) return;
+        if (current != format) {
+            // The old swapchain's draws have finished. Match the new attachment before recording.
+            ImGui_ImplVulkan_PipelineInfo pipeline{};
+            auto& rendering = pipeline.PipelineRenderingCreateInfo;
+            rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
+            rendering.colorAttachmentCount = 1;
+            rendering.pColorAttachmentFormats = &current;
+            ImGui_ImplVulkan_CreateMainPipeline(&pipeline);
+            format = current;
         }
         ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cb);
     });
@@ -220,30 +230,70 @@ bool Menu::take_reload_textures() {
 
 void Menu::save() {
     s_.fullscreen = display_.fullscreen();
-    if (!save_settings(folder_, s_)) qilin::rt::log("the settings can't be saved to %s", qilin::utf8_path(settings_file(folder_)).c_str());
+    if (save_settings(folder_, s_)) return;
+    const std::string file = qilin::utf8_path(settings_file(folder_));
+    qilin::rt::log("the settings can't be saved to %s", file.c_str());
+    // (When saving is off for this run, the start said so already: settings.cpp's load_settings.)
+    if (s_.save_allowed)
+        notify("The settings couldn't be saved: they last until the game closes. Check that the data folder can be\n"
+               "written (not read-only, nor held by a sync or backup program, with some disk space free):\n" + file);
 }
 
 bool Menu::handle(const void* event) {
     const SDL_Event& e = *static_cast<const SDL_Event*>(event);
     if (!ok_) return false;
+    const bool lost_focus = e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_WILL_ENTER_BACKGROUND ||
+                            e.type == SDL_EVENT_DID_ENTER_BACKGROUND;
+    if (lost_focus) {
+        menu_shortcut_.clear();
+        preview_input_.clear();
+    }
+    const bool sync_backend = e.type == SDL_EVENT_MOUSE_BUTTON_UP || e.type == SDL_EVENT_WINDOW_MOUSE_ENTER ||
+                              e.type == SDL_EVENT_WINDOW_MOUSE_LEAVE || e.type == SDL_EVENT_WINDOW_FOCUS_GAINED ||
+                              e.type == SDL_EVENT_WINDOW_FOCUS_LOST;
+    if (sync_backend) ImGui_ImplSDL3_ProcessEvent(&e);
+    if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND)
+        ImGui::GetIO().AddFocusEvent(false);
+    if (e.type == SDL_EVENT_GAMEPAD_REMOVED || e.type == SDL_EVENT_GAMEPAD_REMAPPED)
+        menu_shortcut_.remove(e.gdevice.which);
+
+    bool pad_shortcut = false;
+    if ((e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
+        (e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK || e.gbutton.button == SDL_GAMEPAD_BUTTON_START)) {
+        pad_shortcut = menu_shortcut_.button(e.gbutton.which, e.gbutton.button == SDL_GAMEPAD_BUTTON_START,
+                                             e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN, open_,
+                                             display_.focused() && !peek_ && !preview_input_.waiting() && capture_ < 0 && !wait_release_);
+    }
+    if (capture_ >= 0 && lost_focus) {
+        end_capture(0);
+        note_ = "Binding cancelled: the window lost focus.";
+    }
     if (!display_.focused() && (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP ||
         e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP ||
         e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_MOUSE_WHEEL ||
         e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP ||
         e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION || e.type == SDL_EVENT_TEXT_INPUT)) return false;
-    // Looking at the picture: any key or button brings the menu back.
-    if (peek_ && (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN)) {
+    const auto preview_event = preview_input_.update(e, peek_);
+    if (preview_event.reveal) {
         peek_ = false;
-        return true;
+        auto& io = ImGui::GetIO();
+        io.ClearEventsQueue();
+        io.ClearInputKeys();
+        io.ClearInputMouse();
     }
+    if (preview_event.consume) return true;
     // Setting a control: the key pressed (pad buttons and clicks are read in tick).
     if (capture_ >= 0 && e.type == SDL_EVENT_KEY_DOWN) {
+        if (!capture_ready()) return true;
         if (!e.key.repeat) {
             const char* name = SDL_GetScancodeName(e.key.scancode);
             if (e.key.scancode == SDL_SCANCODE_ESCAPE) {
-                capture_ = -1, wait_release_ = true, note_.clear();
+                end_capture(0);
+                note_.clear();
             } else if (name && *name && !key_reserved(name)) {
                 bind({Binding::kKey, 0, name});
+            } else if (name && *name) {  // (it waited on, saying nothing)
+                note_ = std::string(name) + " is kept for the program (settings, frame times, capture, full screen): press another key.";
             }
         }
         return true;
@@ -251,6 +301,9 @@ bool Menu::handle(const void* event) {
     const bool shown = open_ || opening_;
     switch (e.type) {
         case SDL_EVENT_KEY_DOWN:
+            // Give an active editor or popup the first chance to handle Escape.
+            if (e.key.key == SDLK_ESCAPE && open_ &&
+                (ImGui::GetIO().WantTextInput || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup))) break;
             if (!e.key.repeat && (e.key.key == SDLK_F1 || e.key.key == SDLK_ESCAPE)) {
                 toggle();
                 return true;
@@ -263,19 +316,16 @@ bool Menu::handle(const void* event) {
             if (!e.key.repeat && e.key.key == SDLK_F9) {  // a capture of the next frames, for a report
                 if (!frames_wanted_) {
                     frames_wanted_ = kCaptureFrames, frames_.clear();
-                    capture_asked_ms_ = SDL_GetTicks(), capture_asked_frame_ = frames_shown_;
+                    capture_last_frame_ms_ = capture_last_picture_ms_ = SDL_GetTicks();
                 }
                 return true;
             }
             break;
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN: {
-            if (capture_ >= 0) break;
+            if (capture_ >= 0 || wait_release_) break;
             // Back and Start together (alone they're the remote's - and +);
             // with the menu open, Start alone closes it too.
-            SDL_Gamepad* pad = SDL_GetGamepadFromID(e.gbutton.which);
-            const bool back = pad && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_BACK);
-            const bool start = pad && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_START);
-            if ((back && start) || (open_ && e.gbutton.button == SDL_GAMEPAD_BUTTON_START)) {
+            if (pad_shortcut) {
                 toggle();
                 return true;
             }
@@ -285,7 +335,8 @@ bool Menu::handle(const void* event) {
     }
     // ImGui's SDL side opens the controllers it reads at a controller's coming or going only: one
     // plugged in (or in again) while the menu was closed couldn't work it.
-    if (open_ || e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED) ImGui_ImplSDL3_ProcessEvent(&e);
+    if (!sync_backend && (open_ || e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED))
+        ImGui_ImplSDL3_ProcessEvent(&e);
     if (!shown) return false;
     switch (e.type) {  // the game doesn't see input while the menu is up
         case SDL_EVENT_KEY_DOWN:
@@ -308,13 +359,16 @@ void Menu::toggle() {
         return;
     }
     history_loaded_ = false;
+    sound_devices_loaded_ = false;  // (a headset connected since is listed)
     opening_ = true;
     request_pause(true);  // the game parks at its next retrace; tick() opens then
 }
 
 void Menu::close() {
     if (open_) save();
+    if (open_) ImGui::SetWindowFocus(nullptr);
     open_ = opening_ = peek_ = false;
+    preview_input_.clear();
     capture_ = -1;
     drawn_ = false;
     ImGuiIO& io = ImGui::GetIO();
@@ -323,31 +377,64 @@ void Menu::close() {
     request_pause(false);
 }
 
+void Menu::begin_capture(int control) {
+    capture_ = control;
+    capture_until_ = SDL_GetTicks() + kCaptureMs;
+    capture_held_ = display_.buttons_for_menu();
+    wait_release_ = false;
+    note_.clear();
+    auto& io = ImGui::GetIO();
+    io.ConfigFlags = (io.ConfigFlags & ~ImGuiConfigFlags_NavEnableGamepad) | ImGuiConfigFlags_NoMouse;
+}
+
+void Menu::end_capture(uint32_t release_buttons) {
+    capture_ = -1;
+    capture_held_ = release_buttons;
+    wait_release_ = true;
+}
+
+bool Menu::capture_ready() {
+    if (!display_.focused()) {
+        end_capture(0);
+        note_ = "Binding cancelled: the window lost focus.";
+        return false;
+    }
+    if (SDL_GetTicks() >= capture_until_) {
+        end_capture(0);
+        note_ = "Nothing was pressed: unchanged.";
+        return false;
+    }
+    return true;
+}
+
 void Menu::bind(const Binding& b) {
     note_.clear();
     for (unsigned c = 0; c < kControlCount; ++c) {
         auto& list = s_.controls[c];
-        const auto it = std::find(list.begin(), list.end(), b);
-        if (it == list.end()) continue;
+        if (!std::erase(list, b)) continue;
         if (int(c) != capture_) note_ = input_label(b) + " moved here from " + control_label(Control(c)) + ".";
-        list.erase(it);
     }
     s_.controls[capture_].push_back(b);
     controls_changed_ = true;
-    capture_ = -1;
-    wait_release_ = true;
+    uint32_t release_buttons = 0;
+    if (b.kind == Binding::kPad) release_buttons = b.pad;
+    if (b.kind == Binding::kMouse) release_buttons = b.pad ? b.pad : host::kPadClick;
+    end_capture(release_buttons);
 }
 
 void Menu::tick() {
     if (!ok_) return;
     if (opening_ && game_parked()) {
         opening_ = false, open_ = true, hint_ = false;
+        focus_next_ = true;  // (see draw: the window is focused at each visit's first frame)
+        ImGui::GetIO().ClearEventsQueue();
         ImGui::GetIO().ClearInputKeys();
+        ImGui::GetIO().ClearInputMouse();
     }
     ImGuiIO& io = ImGui::GetIO();
-    if (open_ && capture_ >= 0) {
+    if (open_ && capture_ >= 0 && capture_ready()) {
         // A pad button or a click pressed since it began sets the control.
-        const uint32_t held = display_.buttons();
+        const uint32_t held = display_.buttons_for_menu();
         const uint32_t fresh = held & ~capture_held_;
         capture_held_ &= held;  // let go, a button counts again
         if (fresh) {
@@ -355,30 +442,33 @@ void Menu::tick() {
             bind(bit == host::kPadClick ? Binding{Binding::kMouse, 0, {}}
                  : bit == host::kPadMouseRight || bit == host::kPadMouseMiddle ? Binding{Binding::kMouse, bit, {}}
                                                                                  : Binding{Binding::kPad, bit, {}});
-        } else if (SDL_GetTicks() >= capture_until_) {
-            capture_ = -1, wait_release_ = true;
-            note_ = "Nothing was pressed: unchanged.";
         }
     }
     // The mouse and the pad's navigation come back once the press that set a control is let go.
-    if (wait_release_ && display_.buttons() == 0) {
+    if (wait_release_ && (display_.buttons_for_menu() & capture_held_) == 0) {
         io.ConfigFlags = (io.ConfigFlags | ImGuiConfigFlags_NavEnableGamepad) & ~ImGuiConfigFlags_NoMouse;
         wait_release_ = false;
     }
-    // F9 with the game parked under the menu: its picture, once. With the game
-    // showing no new frame a second after F9 (stuck: what a report most
-    // needs), the picture as it is, with the log so far.
-    if (frames_wanted_ && (open_ || (SDL_GetTicks() - capture_asked_ms_ > 1000 && frames_shown_ == capture_asked_frame_))) {
-        capture_stuck_ = !open_;
-        if (capture_stuck_) qilin::rt::log("F9: the game has shown no new frame since it was pressed: capturing the picture as it is");
-        take_capture_frame();
-        finish_capture();
-        capture_stuck_ = false;
+    // Finish partial reports if the game pauses or no readable frame arrives for a second.
+    if (frames_wanted_) {
+        const auto now = SDL_GetTicks();
+        if (open_ || now - capture_last_picture_ms_ >= 1000) {
+            capture_stuck_ = !open_ && now - capture_last_frame_ms_ >= 1000;
+            if (!open_) {
+                if (capture_stuck_) qilin::rt::log("F9: no new frame for a second: finishing the capture");
+                else qilin::rt::log("F9: no readable frame for a second: finishing the capture");
+            }
+            if (frames_.empty()) take_capture_frame();
+            finish_capture();
+            capture_stuck_ = false;
+        }
     }
     if (open_) {
         follow_scale(static_cast<SDL_Window*>(display_.sdl_window()), dpi_);
         ImGui_ImplVulkan_NewFrame();
         ImGui_ImplSDL3_NewFrame();
+        if (!display_.focused() || peek_ || preview_input_.waiting())
+            ImGui::GetIO().BackendFlags &= ~ImGuiBackendFlags_HasGamepad;
         ImGui::NewFrame();
         if (!peek_) draw_menu();
         ImGui::Render();
@@ -392,7 +482,8 @@ void Menu::tick() {
         return;
     }
     if (hint_ && SDL_GetTicks() >= hint_until_) hint_ = false;
-    const bool banner = SDL_GetTicks() < banner_until_;
+    if (banner_until_ && SDL_GetTicks() >= banner_until_) banner_until_ = 0;
+    const bool banner = banner_until_ != 0;
 #if defined(QILIN_IOS)
     no_controls_ = display_.controllers().empty() && !SDL_HasKeyboard();
 #endif
@@ -400,6 +491,8 @@ void Menu::tick() {
         follow_scale(static_cast<SDL_Window*>(display_.sdl_window()), dpi_);
         ImGui_ImplVulkan_NewFrame();
         ImGui_ImplSDL3_NewFrame();
+        if (!display_.focused() || peek_ || preview_input_.waiting())
+            ImGui::GetIO().BackendFlags &= ~ImGuiBackendFlags_HasGamepad;
         ImGui::NewFrame();
         if (hint_ || banner || no_controls_) draw_hint();
         if (s_.performance_overlay) draw_frame_times();
@@ -415,43 +508,51 @@ bool Menu::frame_times_shown() const { return s_.performance_overlay; }
 void Menu::frame_shown() {
     ++frames_shown_;
     if (!ok_ || !frames_wanted_) return;
-    take_capture_frame();
+    capture_last_frame_ms_ = SDL_GetTicks();
+    if (!take_capture_frame()) return;
+    capture_last_picture_ms_ = SDL_GetTicks();
     if (--frames_wanted_ == 0) finish_capture();
 }
 
-void Menu::take_capture_frame() {
+bool Menu::take_capture_frame() {
     std::vector<uint8_t> rgba;
     uint32_t w = 0, h = 0;
-    if (frame_source_ && frame_source_(rgba, w, h) && !rgba.empty()) frames_.push_back(host::png_rgb(rgba.data(), w, h));
+    if (!frame_source_ || !frame_source_(rgba, w, h)) return false;
+    auto png = host::png_rgb(rgba, w, h);
+    if (png.empty()) return false;
+    frames_.push_back(std::move(png));
+    return true;
 }
 
 // captures/capture-<date>-<time>.tar in the data folder: the pictures, the
 // log so far, the settings, and what the program knows of the machine (from
 // Mario Kart: Double Dash!!'s and Ridge Racer 7's).
-void Menu::finish_capture() {
+void Menu::finish_pending_capture() {
+    if (!frames_wanted_) return;
+    finish_capture(true);
+}
+
+void Menu::finish_capture(bool exiting) {
     frames_wanted_ = 0;
     std::fflush(nullptr);  // the log, as far as it has got
-    char stamp[32] = "unknown";
-    const std::time_t now = std::time(nullptr);
-    if (const std::tm* local = std::localtime(&now)) std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", local);
     const std::filesystem::path dir = folder_ / "captures";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    // A second capture within the same second gets a name of its own instead of replacing the first.
-    const std::string base = std::string("capture-") + stamp;
-    std::string name = base;
-    for (int n = 2; n < 100 && std::filesystem::exists(dir / (name + ".tar"), ec); ++n) name = base + "-" + std::to_string(n);
+    const std::string name = qilin::host::capture_archive_name();
     const std::filesystem::path file = dir / (name + ".tar");
     host::TarWriter tar(file);
     for (size_t i = 0; i < frames_.size(); ++i)
         tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", frames_[i].data(), frames_[i].size());
     const std::string settings = settings_text(s_);
     const std::string exe = game().exe;
-    tar.add(name + "/" + exe + ".ini", settings.data(), settings.size());
-    tar.add_file(name + "/" + exe + ".log", folder_ / (exe + ".log"));  // (main.cpp; on iPadOS too, host/src/ios.cpp)
-    std::string info = std::string(game().title) + " QilinRecomp " + RP_VERSION + "\n";
+    tar.add_text(name + "/" + exe + ".ini", settings);
+    tar.add_text_file(name + "/" + exe + ".log", folder_ / (exe + ".log"));  // (main.cpp; on iPadOS too, host/src/ios.cpp)
+    std::string info = std::string(game().title) + " QilinRecomp " + RP_VERSION + " (" + qilin::rt::platform() + ")\n";
     info += "graphics device: " + display_.device_name() + "\n";
     info += "internal resolution: " + std::to_string(running_scale_) + "x\n";
+    // (The .ini holds the player's own display settings; with Original ticked the frames were drawn
+    // without them, which the report has to say.)
+    if (s_.enhanced_display) info += "display: Original was ticked (the console's picture; the .ini holds the settings it set aside)\n";
     const host::FrameTimes::Summary ft = display_.frame_times().summary();
     char line[192];
     std::snprintf(line, sizeof line, "frame times: %.1f fps (%.2f ms), 1%% low %.1f, 0.1%% low %.1f, worst %.1f ms over %u frames\n", ft.fps,
@@ -459,11 +560,12 @@ void Menu::finish_capture() {
     info += line;
     for (const std::string& detail : frame_details_) info += detail + "\n";
     info += "frames captured: " + std::to_string(frames_.size()) +
-            (open_            ? " (the settings menu was open: the paused picture)\n"
-             : capture_stuck_ ? " (the game showed no new frame for a second after F9: stuck? the picture as it was)\n"
+            (exiting ? " (capture ended when the game closed)\n"
+             : open_ ?  " (capture ended while settings paused the game)\n"
+             : capture_stuck_ ? " (the game stopped drawing before capture completed)\n"
                               : "\n");
     info += "frames shown so far: " + std::to_string(frames_shown_) + "\n";
-    tar.add(name + "/info.txt", info.data(), info.size());
+    tar.add_text(name + "/info.txt", info);
     const bool ok = tar.close();
     frames_.clear();
     notify(ok ? "Captured for a report: " + qilin::utf8_path(file) : "The capture couldn't be written to " + qilin::utf8_path(file), kBannerMs);
@@ -488,19 +590,24 @@ void Menu::draw_frame_times() {
         ImGui::Text("%.1f fps  %.2f ms", s.fps, s.average_ms);
         ImGui::Text("1%% low %.1f  0.1%% low %.1f", s.low1_fps, s.low01_fps);
         ImGui::Text("worst %.1f ms", s.worst_ms);
-        // The game draws 60 frames a second, as on the Wii; a faster display
-        // shows each one more than once, with less wait before it's seen.
+        // At a fixed refresh, whole multiples of the guest clock have even cadence.
         const double hz = rp::g_display_hz.load(std::memory_order_relaxed);
         if (hz > 0) {
-            const double k = hz / 60.0;
-            if (std::fabs(k - std::round(k)) * 60.0 <= 0.3 && std::round(k) >= 2)
-                ImGui::Text("display %.0f Hz: each frame shown %d times", hz, int(std::round(k)));
-            else if (std::fabs(k - std::round(k)) * 60.0 > 0.3)
-                ImGui::Text("display %.1f Hz: not a multiple of 60 (uneven)", hz);
+            const unsigned guest_hz = rp::retrace_hz();
+            const double k = hz / guest_hz;
+            if (display_.picture().variable_refresh)
+                ImGui::Text("display %.0f Hz with variable refresh", hz);
+            else if (!display_.picture().vsync || interp::between_frames())
+                ImGui::Text("display %.0f Hz", hz);
+            else if (!qilin::host::even_refresh(hz, guest_hz))
+                ImGui::Text("display %.1f Hz: uneven cadence at %u Hz", hz, guest_hz);
+            else if (std::round(k) >= 2)
+                ImGui::Text("display %.0f Hz: %d refreshes per %u Hz game tick", hz, int(std::round(k)), guest_hz);
             else
                 ImGui::Text("display %.0f Hz", hz);
         }
-        const std::vector<float> recent = t.recent(240);
+        std::array<float, 240> samples;
+        const auto recent = t.recent(samples);
         ImGui::PlotLines("##ft", recent.data(), int(recent.size()), 0, nullptr, 0.0f, 50.0f, ImVec2(240.0f, 48.0f));
     }
     for (const std::string& line : frame_details_) ImGui::TextUnformatted(line.c_str());
@@ -519,7 +626,17 @@ void Menu::draw_hint() {
 #if defined(QILIN_IOS)
     ImGui::TextUnformatted(SDL_GetTicks() < banner_until_ ? banner_.c_str() : no_controls_ ? kNoControls : kHint);
 #else
-    ImGui::TextUnformatted(SDL_GetTicks() < banner_until_ ? banner_.c_str() : kHint);
+    // A notice wraps at the screen's width (its end, which says what to do, ran off the screen), and
+    // the way to the settings it may send the player to stays under it.
+    const bool banner = SDL_GetTicks() < banner_until_;
+    ImGui::PushTextWrapPos(std::max(ImGui::GetFontSize() * 10.0f, size.x - 4 * pad));
+    if (banner) {
+        ImGui::TextUnformatted(banner_.c_str());
+        ImGui::TextDisabled("%s", kHint);
+    } else {
+        ImGui::TextUnformatted(kHint);
+    }
+    ImGui::PopTextWrapPos();
 #endif
     ImGui::End();
 }
@@ -530,18 +647,36 @@ void Menu::draw_menu() {
     ImGui::SetNextWindowPos(at);
     ImGui::SetNextWindowSize(size);
     ImGui::SetNextWindowBgAlpha(0.88f);
+    // close() clears ImGui's focus, and ImGui focuses a window by itself only when it is new or missed a frame:
+    // with no frames between visits the window would open unfocused, and a controller or the keyboard can't move in it
+    // (ToyCommander issue 11). So it is focused at the first frame of every visit.
+    if (std::exchange(focus_next_, false)) ImGui::SetNextWindowFocus();
     ImGui::Begin("Settings", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
     ImGui::Text("%s - settings (the game is paused)", game().title);
     // Close and Quit, top right on every page (Quit was at the bottom of the Game page, easy to miss).
     const ImGuiStyle& st = ImGui::GetStyle();
-    const float buttons = ImGui::CalcTextSize("Close (Esc)").x + ImGui::CalcTextSize("Quit the game").x + 4 * st.FramePadding.x + st.ItemSpacing.x;
-    // (Where the title leaves no room for them, on a line of their own: in a narrow window they were
-    // drawn over the title, and in a very narrow one off the window's left edge, out of reach.)
-    const float right = ImGui::GetContentRegionAvail().x - buttons + ImGui::GetCursorPosX();
-    if (right >= ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + st.ItemSpacing.x) ImGui::SameLine(right);
-    if (ImGui::Button("Close (Esc)")) close_asked_ = true;  // tick() closes it, once the frame is built
-    ImGui::SameLine();
-    if (ImGui::Button("Quit the game")) quit_ = true;
+    const float buttons = ImGui::CalcTextSize(kCloseLabel).x + ImGui::CalcTextSize("Quit the game").x +
+                          4 * st.FramePadding.x + st.ItemSpacing.x;
+    const float available = ImGui::GetContentRegionAvail().x;
+    const float offset = available - buttons;
+    if (offset >= ImGui::GetItemRectMax().x - ImGui::GetCursorScreenPos().x + st.ItemSpacing.x)
+        ImGui::SameLine(ImGui::GetCursorPosX() + offset);
+    if (ImGui::Button(kCloseLabel)) close_asked_ = true;  // tick() closes it, once the frame is built
+    if (available >= buttons) ImGui::SameLine();
+    // Quit asks first: it is one press beside Close, where the menu opens, and the game's progress
+    // since its last save goes with it.
+    if (ImGui::Button("Quit the game")) ImGui::OpenPopup("Quit?");
+    if (ImGui::BeginPopupModal("Quit?", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
+        ImGui::Text("Quit %s? Progress since the game last saved is lost.", game().title);
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+        if (ImGui::Button("Keep playing")) ImGui::CloseCurrentPopup();
+        ImGui::SameLine();
+        if (ImGui::Button("Quit")) {
+            quit_ = true;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
     ImGui::Separator();
     if (ImGui::BeginTabBar("pages")) {
         if (ImGui::BeginTabItem("Controls")) {
@@ -580,29 +715,41 @@ void Menu::controls_page() {
     // A controller any other player has by name can't be chosen: the settings refuse two players
     // with the same one (each place once looked at only one other's, so three could take two's).
     std::string* const chosen[4] = {&s_.controller1, &s_.controller2, &s_.controller3, &s_.controller4};
+    // Only the places the Second player setting plays (controls.cpp; below): off, player one's alone; with
+    // player one on the keyboard, players two to four's. An unused one's choice did nothing, yet greyed its
+    // controller out of the others' lists.
+    const auto used = [&](int player) { return s_.second_player == 1 || (s_.second_player == 2 ? player > 0 : player == 0); };
+    // Two controllers of one kind (two Xbox pads, the usual pair) are told apart by their order.
+    const auto shown_name = [&](size_t i, std::string& numbered) -> const char* {
+        size_t same = 0, nth = 0;
+        for (size_t k = 0; k < devices.size(); ++k)
+            if (devices[k].name == devices[i].name) ++same, nth += k <= i ? 1 : 0;
+        if (same <= 1) return devices[i].name.c_str();
+        numbered = devices[i].name + " (" + std::to_string(nth) + ")";
+        return numbered.c_str();
+    };
     const auto select_pad = [&](const char* label, int player) {
         std::string& selected = *chosen[player];
-        std::string preview = selected.empty() ? "Automatic" : "Saved controller (disconnected)";
-        for (const auto& device : devices) if (device.key == selected) preview = device.name;
-        if (ImGui::BeginCombo(label, preview.c_str())) {
+        std::string numbered;
+        const char* preview = selected.empty() ? "Automatic" : "Saved controller (disconnected)";
+        for (size_t i = 0; i < devices.size(); ++i) if (devices[i].key == selected) preview = shown_name(i, numbered);
+        if (ImGui::BeginCombo(label, preview)) {
             if (ImGui::Selectable("Automatic", selected.empty())) selected.clear();
-            for (const auto& device : devices) {
+            for (size_t i = 0; i < devices.size(); ++i) {
+                const auto& device = devices[i];
                 bool taken = false;
-                for (int other = 0; other < 4; ++other) taken = taken || (other != player && *chosen[other] == device.key);
+                for (int other = 0; other < 4; ++other) taken = taken || (other != player && used(other) && *chosen[other] == device.key);
                 ImGui::PushID(int(device.id));
                 ImGui::BeginDisabled(taken);
-                if (ImGui::Selectable(device.name.c_str(), selected == device.key)) selected = device.key;
+                if (ImGui::Selectable(shown_name(i, numbered), selected == device.key)) selected = device.key;
                 ImGui::EndDisabled(); ImGui::PopID();
             }
             ImGui::EndCombo();
         }
     };
-    select_pad("Player one controller", 0);
-    select_pad("Player two controller", 1);
-    if (s_.second_player != 0) {
-        select_pad("Player three controller", 2);
-        select_pad("Player four controller", 3);
-    }
+    static constexpr const char* kPlaces[] = {"Player one controller", "Player two controller", "Player three controller", "Player four controller"};
+    for (int player = 0; player < 4; ++player)
+        if (used(player)) select_pad(kPlaces[player], player);
     if (ImGui::Button("Reset automatic player order")) display_.reset_player_order();
     ImGui::TextDisabled("Automatic slots stay reserved while unplugged. Explicit choices are remembered.");
     const auto percent = [](const char* label, unsigned& value, int lo, int hi) {
@@ -615,8 +762,10 @@ void Menu::controls_page() {
     percent("Rumble strength", s_.rumble_strength, 0, 100);
     percent("Playback volume", s_.volume, 0, 100);
     ImGui::Checkbox("Mute when unfocused", &s_.mute_unfocused);
-    if (!sound_devices_loaded_) sound_devices_ = host::AudioOut::playback_devices(), sound_devices_loaded_ = true;
     if (ImGui::BeginCombo("Sound device (from the next start)", s_.sound_device.empty() ? "The system's default" : s_.sound_device.c_str())) {
+        // Read each time the list opens: a headset plugged in after the first look is there too.
+        if (ImGui::IsWindowAppearing() || !sound_devices_loaded_)
+            sound_devices_ = host::AudioOut::playback_devices(), sound_devices_loaded_ = true;
         if (ImGui::Selectable("The system's default", s_.sound_device.empty())) s_.sound_device.clear();
         for (const std::string& name : sound_devices_)
             if (ImGui::Selectable(name.c_str(), s_.sound_device == name)) s_.sound_device = name;
@@ -636,7 +785,12 @@ void Menu::controls_page() {
     static const char* const kSecond[] = {"None: every controller is player one's", "The second controller to press a button",
                                           "The first controller (player one on the keyboard)"};
     int second = static_cast<int>(std::min(s_.second_player, 2u));
-    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 22);
+    // As wide as its longest choice (a fixed 22 characters cut "player one's" short), the label kept in the window.
+    float second_width = 0.0f;
+    for (const char* choice : kSecond) second_width = std::max(second_width, ImGui::CalcTextSize(choice).x);
+    second_width += ImGui::GetFrameHeight() + 2.0f * ImGui::GetStyle().FramePadding.x;
+    const float second_room = ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize("Second player").x - ImGui::GetStyle().ItemInnerSpacing.x;
+    ImGui::SetNextItemWidth(std::max(std::min(second_width, second_room), ImGui::GetFontSize() * 8.0f));
     if (ImGui::Combo("Second player", &second, kSecond, 3)) s_.second_player = static_cast<unsigned>(second);
     if (s_.second_player == 1)
         ImGui::TextDisabled("Player one: the first controller to have a button pressed, and the keyboard and mouse. "
@@ -658,7 +812,7 @@ void Menu::controls_page() {
     if (s_.nunchuk != 0 && !real_remote.present) {  // back to the game's usual (the file's nunchuk = game)
         ImGui::SameLine();
         if (ImGui::SmallButton("As the game has it")) s_.nunchuk = 0;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Wii Sports: plugged in for Boxing; Resort: for the sports that use it; Wii Play: never.");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Wii Sports: plugged in for Boxing; Resort and Wii Play: unplugged (tick it for Resort's Archery, Cycling and Power Cruising).");
     }
     if (real_remote.present)
         ImGui::TextDisabled("Real Wii Remote connected. Its physical Nunchuk is used automatically. MotionPlus %s.",
@@ -669,7 +823,6 @@ void Menu::controls_page() {
                           "accelerometer and MotionPlus, and points where it's turned.");
 
     ImGui::SeparatorText("The Wii Remote and Nunchuk");
-    ImGuiIO& io = ImGui::GetIO();
     if (ImGui::BeginTable("bindings", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
         ImGui::TableSetupColumn("Button", ImGuiTableColumnFlags_WidthStretch, 0.28f);
         ImGui::TableSetupColumn("Pressed by (click one to remove it)", ImGuiTableColumnFlags_WidthStretch, 0.57f);
@@ -705,12 +858,7 @@ void Menu::controls_page() {
             ImGui::TableNextColumn();
             ImGui::BeginDisabled(capture_ >= 0);
             if (ImGui::SmallButton("Add")) {
-                capture_ = int(c);
-                capture_until_ = SDL_GetTicks() + kCaptureMs;
-                capture_held_ = display_.buttons();
-                note_.clear();
-                // The mouse and the pad's navigation are the control's to take until it's set.
-                io.ConfigFlags = (io.ConfigFlags & ~ImGuiConfigFlags_NavEnableGamepad) | ImGuiConfigFlags_NoMouse;
+                begin_capture(int(c));
             }
             ImGui::EndDisabled();
             ImGui::PopID();
@@ -739,6 +887,16 @@ void Menu::controls_page() {
 }
 
 void Menu::display_page() {
+    bool original = bool(s_.enhanced_display);
+    if (ImGui::Checkbox("Original", &original)) set_original_display(s_, original);
+    if (original) {
+        ImGui::TextWrapped("Resume the game to compare. Untick Original to use your display settings.");
+        // (Its 1x internal resolution is read at the next start: the comparison until then is drawn
+        // at the resolution running now, which the menu said nothing of.)
+        if (running_scale_ > 1)
+            ImGui::TextDisabled("The internal resolution stays at %ux until the next start: Original's 1x is used from then.", running_scale_);
+        return;
+    }
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // iPadOS and Android: the whole screen, always
     ImGui::SeparatorText("Window");
     bool full = display_.fullscreen();
@@ -768,6 +926,16 @@ void Menu::display_page() {
 #endif
 
     ImGui::SeparatorText("Picture");
+    if (enhance::draw_distance_supported()) {
+        const std::string label = std::to_string(s_.draw_distance) + "x";
+        if (ImGui::BeginCombo("Draw distance", label.c_str())) {
+            for (const unsigned multiplier : {1u, 2u, 4u, 8u, 16u}) {
+                const std::string choice = std::to_string(multiplier) + "x";
+                if (ImGui::Selectable(choice.c_str(), s_.draw_distance == multiplier)) s_.draw_distance = multiplier;
+            }
+            ImGui::EndCombo();
+        }
+    }
     {
         // The picture's shape: a 3D scene widened to it (enhance.hpp), as Mario Kart's menu has it.
         struct Shape {
@@ -776,7 +944,7 @@ void Menu::display_page() {
             const char* name;
         };
         static constexpr Shape kShapes[] = {
-            {0, 0, false, "The console's (16:9, or 4:3: Game page)"}, {0, 0, true, "Auto (the screen's shape)"},
+            {0, 0, false, "The console's (16:9, or 4:3: Game page)"}, {0, 0, true, "Auto (the window's shape)"},
             {16, 10, false, "16:10"}, {16, 9, false, "16:9"}, {64, 27, false, "21:9 ultrawide"}, {32, 9, false, "32:9 super ultrawide"},
         };
         const auto is = [&](const Shape& k) { return k.automatic ? s_.aspect_auto : !s_.aspect_auto && k.w == s_.aspect_w && k.h == s_.aspect_h; };
@@ -784,8 +952,15 @@ void Menu::display_page() {
         for (const Shape& k : kShapes)
             if (is(k)) current = k.name;
         if (ImGui::BeginCombo("Aspect ratio", current.c_str())) {
-            for (const Shape& k : kShapes)
-                if (ImGui::Selectable(k.name, is(k))) s_.aspect_w = k.w, s_.aspect_h = k.h, s_.aspect_auto = k.automatic;
+            // A shape narrower than the console's own (16:10 with Widescreen on) shows the console's:
+            // said beside it, where it was offered as if it did something.
+            const float console = console_aspect(s_);
+            for (const Shape& k : kShapes) {
+                const bool narrower = k.w && k.h && float(k.w) / float(k.h) < console - 0.001f;
+                std::string label = k.name;
+                if (narrower) label += " (as the console's 16:9 while Widescreen is on)";
+                if (ImGui::Selectable(label.c_str(), is(k))) s_.aspect_w = k.w, s_.aspect_h = k.h, s_.aspect_auto = k.automatic;
+            }
             ImGui::EndCombo();
         }
         static constexpr const char* kHud[] = {"At the screen's edges", "In the middle (as on the console's shape)", "Stretched (as the game draws it)"};
@@ -820,7 +995,7 @@ void Menu::display_page() {
     ImGui::TextDisabled(!display_.fsr_available()                    ? "(this graphics device has no compute shaders)"
                         : s_.scaling == host::Scaling::integer ? "(not at whole multiples)"
                                                                : "(where the picture is shown larger than it's drawn)");
-    if (s_.fsr) {
+    if (s_.fsr || s_.fsr3 != Fsr3::off) {  // FSR 1's and FSR 3's
         int sharp = int(s_.sharpness);
         if (ImGui::SliderInt("FSR sharpness", &sharp, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.sharpness = unsigned(sharp);
     }
@@ -866,26 +1041,13 @@ void Menu::display_page() {
     ImGui::Checkbox("Frame times (F3)", &s_.performance_overlay);
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // iPadOS and Android: the display's own refresh, no modes to choose
     ImGui::SeparatorText("Refresh rate");
-    const bool was_match = s_.match_refresh, was_vrr = s_.variable_refresh;
-    ImGui::Checkbox("Fullscreen at a multiple of 60 Hz (120 Hz on a 144 Hz monitor)", &s_.match_refresh);
     ImGui::Checkbox("Variable refresh (G-Sync, FreeSync: on in the driver too)", &s_.variable_refresh);
-    if ((was_match != s_.match_refresh || was_vrr != s_.variable_refresh) && display_.fullscreen()) {
-        display_.set_picture(picture_of(s_));
-        display_.set_fullscreen(true);  // the mode for the new choice
-    }
-    if (!display_.mode_note().empty()) ImGui::TextWrapped("%s", display_.mode_note().c_str());
 #endif
     if (ImGui::Button("Look at the picture")) peek_ = true;
     ImGui::SameLine();
     ImGui::TextDisabled("(any key or button comes back)");
 
     ImGui::SeparatorText("Enhancements");
-    static constexpr const char* kPresets[] = {"original", "low-end", "desktop"};
-    if (ImGui::BeginCombo("Preset", s_.preset.c_str())) {
-        for (const char* p : kPresets)
-            if (ImGui::Selectable(p, s_.preset == p)) apply_preset(s_, p);
-        ImGui::EndCombo();
-    }
     int scale = int(s_.scale);
     char label[96];
     if (scale == 0) std::snprintf(label, sizeof label, "Auto (the screen's height: %ux now)", running_scale_);
@@ -923,12 +1085,45 @@ void Menu::display_page() {
         if (s_.msaa > 1 && !(counts & s_.msaa)) ImGui::TextDisabled("This GPU hasn't %ux: the most below it is used.", s_.msaa);
         else ImGui::TextDisabled("Smooths polygons' and cut-outs' (leaves, grass) edges; costs GPU time and memory, more at a high resolution.");
     }
-    float lod = float(s_.lod_bias) / 4.0f;
-    if (ImGui::SliderFloat("Texture LOD bias", &lod, -2.0f, 2.0f, s_.lod_bias == 0 ? "0 (the game's)" : "%+.2f", ImGuiSliderFlags_AlwaysClamp))
-        s_.lod_bias = int(std::lround(lod * 4.0f));
+    {  // AMD FSR 3, in MSAA's place: each mode only where the internal resolution running allows it (fsr3_allowed)
+        static const char* const kModes[] = {"Off", "Native", "Quality (1.5x smaller)", "Balanced (1.7x smaller)", "Performance (2x smaller)"};
+        const unsigned at = running_scale_;
+        ImGui::BeginDisabled(s_.fsr3 == Fsr3::off && !fsr3_allowed(Fsr3::native, at));
+        if (ImGui::BeginCombo("AMD FSR 3", kModes[int(s_.fsr3)])) {
+            for (int m = 0; m < 5; ++m) {
+                const Fsr3 f = Fsr3(m);
+                const bool can = f == Fsr3::off || fsr3_allowed(f, at);
+                if (ImGui::Selectable(kModes[m], s_.fsr3 == f, can ? 0 : ImGuiSelectableFlags_Disabled)) s_.fsr3 = f;
+                if (!can) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("(raise internal resolution to %ux for FSR 3)", fsr3_least_scale(f));
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+        if (s_.fsr3 == Fsr3::off && !fsr3_allowed(Fsr3::native, at))
+            ImGui::TextDisabled("Raise internal resolution to %ux for FSR 3.", fsr3_least_scale(Fsr3::native));
+        else if (s_.fsr3 != Fsr3::off && !fsr3_allowed(s_.fsr3, at))
+            ImGui::TextDisabled("Raise internal resolution to %ux for FSR 3 (it's %ux): MSAA is used until then.", fsr3_least_scale(s_.fsr3), at);
+        else
+            ImGui::TextDisabled("The 3D scene smoothed over frames, the HUD drawn after it; in MSAA's place. Quality and below draw it smaller.");
+        if (s_.fsr3 != Fsr3::off) {
+            ImGui::Checkbox("FSR 3 frame generation", &s_.fsr3_frame_generation);
+            ImGui::TextDisabled("With a frame rate above 60: FSR 3's frames made between the game's are the pictures between.");
+        }
+    }
+    // In quarters, as the file keeps it: a controller's or the keyboard's step on a float slider
+    // (1% of the range) rounded back to the same quarter, so only the mouse could move it.
+    {
+        int quarters = std::clamp(s_.lod_bias, -8, 8);
+        char shown[24];
+        if (quarters == 0) std::snprintf(shown, sizeof shown, "0 (the game's)");
+        else std::snprintf(shown, sizeof shown, "%+.2f", double(quarters) / 4.0);
+        if (ImGui::SliderInt("Texture LOD bias", &quarters, -8, 8, shown, ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_NoInput))
+            s_.lod_bias = quarters;
+    }
     ImGui::TextDisabled("Below 0: sharper textures in the distance (they may shimmer); above, blurrier.");
-    ImGui::Checkbox("True colour", &s_.true_color);
-    ImGui::TextDisabled(s_.true_color ? "24-bit colour: smooth gradients." : "The console's 18-bit colour and its dither pattern, as on a Wii.");
 
     ImGui::SeparatorText("Graphics device");
     const std::string chosen = s_.gpu.empty() ? "The best one" : s_.gpu;
@@ -948,7 +1143,7 @@ void Menu::display_page() {
     ImGui::EndDisabled();
     ImGui::TextDisabled("PNG files in textures/load in the data folder (or folders in it), drawn in place of the textures they are named after.");
     ImGui::Checkbox("Dump textures", &s_.texture_dump);
-    ImGui::TextDisabled("Each texture the game draws saved once to textures/dump, named <hash>_<format>_<width>x<height>.png.");
+    ImGui::TextDisabled("Each texture the game draws saved once to textures/dump, named <hash>_<format>_<width>x<height>.png (C4, C8 and C14X2 add _<palette hash>).");
     ImGui::TextDisabled("Both take effect when the menu closes (loading switched on reads the folder again; Reload reads it again for");
     ImGui::TextDisabled("files added, edited or removed while the game runs).");
 }
@@ -965,16 +1160,32 @@ void Menu::game_page() {
             ImGui::TextWrapped("%s", backups[i].label.c_str());
             if (ImGui::Button("Restore and restart")) {
                 s_.fullscreen = display_.fullscreen();
-                if (!save_settings(folder_, s_)) restore_note_ = "Settings could not be saved; restore was not queued.";
-                else if (request_save_restore(folder_, backups[i].file, restore_note_)) restart_program();
+                // The settings are saved on the way if they can be; a run whose settings can't be
+                // saved (the .ini unreadable, a read-only folder) can still restore a save.
+                const bool settings_saved = save_settings(folder_, s_);
+                if (request_save_restore(folder_, backups[i].file, restore_note_)) {
+                    if (!settings_saved) qilin::rt::log("settings: not saved before the save restore's restart");
+                    restore_pending_ = true;
+                    restart_program();
+                }
             }
             ImGui::PopID();
         }
         ImGui::TreePop();
     }
+    if (restore_pending_) {
+        ImGui::TextUnformatted("A save restore is queued for the next start.");
+        if (ImGui::Button("Cancel queued restore") && cancel_save_restore(folder_, restore_note_))
+            restore_pending_ = false;
+    }
     if (!restore_note_.empty()) ImGui::TextWrapped("%s", restore_note_.c_str());
     ImGui::SeparatorText("The Wii's own settings (read the next time the game starts)");
-    const int lang = std::clamp(int(s_.language), 1, 5);  // (the disc's own: game.hpp)
+    // The language the game uses (sc.cpp): the one asked for if the disc has it, else the disc's first
+    // (an ini's German on a USA disc showed "German", which the list doesn't offer, as the game spoke English).
+    int lang = game().languages.empty() ? 1 : game().languages[0];
+    for (const uint8_t i : game().languages)
+        if (i == s_.language) lang = i;
+    lang = std::clamp(lang, 1, 5);
     if (ImGui::BeginCombo("Language", kLanguages[lang])) {
         for (const uint8_t i : game().languages)
             if (i >= 1 && i <= 5 && ImGui::Selectable(kLanguages[i], i == lang)) s_.language = i;
@@ -984,6 +1195,11 @@ void Menu::game_page() {
     static constexpr const char* kSound[] = {"Mono", "Stereo"};
     int sound = std::clamp(int(s_.sound), 0, 1);
     if (ImGui::Combo("Sound", &sound, kSound, 2)) s_.sound = unsigned(sound);
+    if (area_of(game().id) == Area::europe) {  // a European disc: the Wii's 60 Hz (EuRGB60) or 50 Hz
+        static constexpr const char* kTv[] = {"50 Hz", "EuRGB60 (60 Hz)"};
+        int tv = s_.eurgb60 ? 1 : 0;
+        if (ImGui::Combo("TV", &tv, kTv, 2)) s_.eurgb60 = tv == 1;
+    }
 
     ImGui::SeparatorText("About");
     ImGui::TextWrapped("%s QilinRecomp %s: a static recompilation, the game's own code compiled for this computer.",

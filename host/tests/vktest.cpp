@@ -119,8 +119,8 @@ int mouse_report_test() {
 }
 
 // Two identical controllers without serials (one family), at two USB ports: unplugged and plugged in
-// again in the other order, each takes its own number back. Without a path, or with its number in use,
-// the lowest free one; another family's number at the same path isn't taken.
+// again in the other order, each takes its own number back. An unknown or missing path does not
+// take a known device's number. Another family at the same path still has its own numbers.
 int controller_key_test() {
     using qilin::host::controller_key;
     std::map<std::string, std::string> last;
@@ -135,14 +135,27 @@ int controller_key_test() {
     const auto expect = [&](const std::string& got, const char* want, const char* what) {
         if (got != want) std::printf("vktest: controller keys: %s is %s, not %s\n", what, got.c_str(), want), ++failures;
     };
+    {
+        const std::map<std::string, std::string> known{{"model:n:previous:2", "HID#A"}};
+        expect(controller_key("model:n:new", "HID#A", {}, known), "model:n:previous:2", "a renamed controller");
+        expect(controller_key("model:s:serial", "HID#A", {}, known), "model:n:previous:2", "a serial that appeared");
+        expect(controller_key("model:n:previous", "HID#B", {}, known), "model:n:previous:2", "the only one remembered, on a new port");
+        expect(controller_key("model:n:previous", nullptr, {}, known), "model:n:previous:2", "the only one remembered, without a path");
+        expect(controller_key("model:n:previous", "HID#B", {"model:n:previous:2"}, known), "model:n:previous:0",
+               "a twin of the only one remembered, while it is connected");
+#if defined(_WIN32)
+        expect(controller_key("model:n:previous", "hid#a", {}, known), "model:n:previous:2", "different case in a Windows HID path");
+#endif
+    }
     expect(plug("pad", "usb1"), "pad:0", "the first");
     expect(plug("pad", "usb2"), "pad:1", "the second");
     open.clear();
     expect(plug("pad", "usb2"), "pad:1", "the second, back first");
     expect(plug("pad", "usb1"), "pad:0", "the first, back second");
     open.clear();
-    expect(plug("pad", nullptr), "pad:0", "one without a path");
-    expect(plug("pad", "usb1"), "pad:1", "the first, its number in use");
+    expect(plug("pad", nullptr), "pad:2", "one without a path");
+    expect(plug("pad", "usb3"), "pad:3", "one with an unfamiliar path");
+    expect(plug("pad", "usb1"), "pad:0", "the first, with its number still available");
     expect(plug("other", "usb2"), "other:0", "another kind at the second's port");
     expect(plug("pa", "usb2"), "pa:0", "a kind whose name begins the other's");
     return failures;
@@ -176,6 +189,23 @@ int merge_test() {
         expect({{true, t, true}, {false, t, true}}, t, t, 0, true, 0, "both used each poll");
         expect({{true, t - 1000, true}, {false, t, true}}, t, t, 0, true, 0, "both used each poll, the pad stamped later");
     }
+    expect({{true, s, true}, {false, 2 * s, true}, {false, 10 * s, true}}, 0, 10 * s, 0, false, 2,
+           "the last-used motion pad takes over from an idle remote");
+    expect({{false, 2 * s, true}, {false, 10 * s, false}, {false, 6 * s, true}}, 0, 10 * s, -1, false, 2,
+           "the last-used pad with motion wins over newer input without sensors");
+
+    qilin::host::WiiRemoteState::Dot aimed{};
+    using qilin::host::remote_pointing;
+    const bool acquired = remote_pointing(aimed, {500, 300, 1});
+    const bool jitter = remote_pointing(aimed, {501, 298, 1});
+    const bool moved = remote_pointing(aimed, {533, 300, 1});
+    const bool disappeared = remote_pointing(aimed, {});
+    const bool reacquired = remote_pointing(aimed, {533, 300, 1});
+    if (!acquired || jitter || !moved || disappeared || !reacquired) {
+        std::printf("vktest: remote pointing must detect acquisition, movement and reacquisition\n");
+        ++failures;
+    }
+
     // A remote at rest, with its sensors' noise, isn't in use; tipped or turned, it is.
     qilin::host::RemoteRest rest;
     const auto moving = [&](float ax, float ay, float az, float turn) {
@@ -381,6 +411,29 @@ int main() {
         d.set_picture(pic);
         d.present(16, 9, halves.data(), 16.0f / 9.0f, 9);
         const std::vector<uint8_t> both = d.read_back();
+        d.present_again();
+        if (d.read_back() != both) {
+            std::puts("vktest: redrawing the last frame changes its post-processing");
+            ++failures;
+        }
+        pic.sharpness = 0.15f;
+        d.set_picture(pic);
+        d.present_again();
+        const auto adjusted = d.read_back();
+        d.present(16, 9, halves.data(), 16.0f / 9.0f, 9);
+        if (d.read_back() != adjusted || adjusted == both) {
+            std::puts("vktest: changing post-processing while redrawing does not match a new frame");
+            ++failures;
+        }
+        auto flipped = halves;
+        for (size_t i = 0; i < flipped.size(); ++i)
+            if (i % 4 != 3) flipped[i] ^= 255;
+        d.present(16, 9, flipped.data(), 16.0f / 9.0f, 9);
+        const auto changed = d.read_back();
+        if (changed[(18 * 64 + 4) * 4] != 255 || changed[(18 * 64 + 60) * 4] != 0) {
+            std::puts("vktest: reusing the same upload image shows old pixels");
+            ++failures;
+        }
         if (both[(18 * 64 + 4) * 4] != 0 || both[(18 * 64 + 60) * 4] != 255) {
             std::puts("vktest: SMAA and FSR together: the flat areas changed");
             ++failures;

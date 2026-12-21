@@ -5,7 +5,9 @@
 80004000	80004134	lift	.init: EABI runtime (memcpy, __fill_mem, memset)
 80004134	800060BC	drop	.init: debugger stub and interrupt vectors
 800060BC	80006420	replace	.init: OS start-up
-80007800	80083528	lift	NW4R (NintendoWare for Revolution: ut, ef, math, snd, g3d, lyt)
+80007800	8006C8D8	lift	NW4R (NintendoWare for Revolution: ut, ef, math, snd, g3d, lyt)
+8006C8D8	8006C910	replace	NW4R/g3d: Camera::SetPerspective (draw distance)
+8006C910	80083528	lift	NW4R (NintendoWare for Revolution: ut, ef, math, snd, g3d, lyt)
 80083528	800B1BD4	lift	EGG (Nintendo's EGG framework, under the RP engine)
 800B1BD4	800B2918	lift	Runtime (EABI runtime: save/restore helpers, C++ support)
 800B2918	800C15E4	lift	MSL (EABI MSL (C library))

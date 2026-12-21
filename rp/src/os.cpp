@@ -14,7 +14,9 @@
 #include "audio.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -74,6 +76,11 @@ void WriteUARTN(Cpu& c) {                    // (buffer, count) -> 0
     g_console.append(reinterpret_cast<const char*>(rt::guest_ptr(c.r[3])), c.r[4]);
     for (size_t nl; (nl = g_console.find('\n')) != std::string::npos; g_console.erase(0, nl + 1))
         rt::log("game: %s", g_console.substr(0, nl).c_str());
+    // Output that never ends its line is logged in pieces, rather than kept for the whole run.
+    if (g_console.size() > 4096) {
+        rt::log("game: %s", g_console.c_str());
+        g_console.clear();
+    }
     c.r[3] = 0;
 }
 
@@ -177,11 +184,13 @@ void __OSUnmaskInterrupts(Cpu& c) {
     const uint32_t was = g_mask;
     g_mask &= ~c.r[3];
     dsp_interrupt_enables(g_mask);
-    for (uint32_t due = g_held & ~g_mask, n = 0; due; ++n)
-        if (due & (0x80000000u >> n)) {
-            due &= ~(0x80000000u >> n), g_held &= ~(0x80000000u >> n);
-            raise_interrupt(n);
-        }
+    for (uint32_t due = g_held & ~g_mask; due;) {
+        const auto n = static_cast<uint32_t>(std::countl_zero(due));
+        const uint32_t bit = 0x80000000u >> n;
+        due &= ~bit;
+        g_held &= ~bit;
+        raise_interrupt(n);
+    }
     c.r[3] = was;
 }
 // Contexts: the guest's thread switching is native, so only bookkeeping is left.
@@ -414,13 +423,42 @@ void PPCMtmsr(Cpu& c) {
 }
 // NETCalcCRC32(data, length) -> the CRC-32 (zlib's: reflected 0xEDB88320, from
 // and to all ones) that the save data carries.
+constexpr auto kCrcTables = [] {
+    std::array<std::array<uint32_t, 256>, 8> tables{};
+    for (uint32_t byte = 0; byte < tables[0].size(); ++byte) {
+        uint32_t crc = byte;
+        for (int bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+        tables[0][byte] = crc;
+    }
+    for (size_t i = 1; i < tables.size(); ++i)
+        for (uint32_t byte = 0; byte < tables[i].size(); ++byte) {
+            const uint32_t crc = tables[i - 1][byte];
+            tables[i][byte] = tables[0][crc & 0xFFu] ^ (crc >> 8);
+        }
+    return tables;
+}();
+
 void NETCalcCRC32(Cpu& c) {
+    const auto read_le32 = [](const uint8_t* p) {
+        uint32_t word;
+        std::memcpy(&word, p, sizeof word);
+        if constexpr (std::endian::native == std::endian::little) return word;
+        else if constexpr (std::endian::native == std::endian::big) return std::byteswap(word);
+        else return uint32_t{p[0]} | uint32_t{p[1]} << 8 | uint32_t{p[2]} << 16 | uint32_t{p[3]} << 24;
+    };
     uint32_t crc = 0xFFFFFFFFu;
     const uint8_t* p = rt::guest_ptr(c.r[3]);
-    for (uint32_t i = 0; i < c.r[4]; ++i) {
-        crc ^= p[i];
-        for (int bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    uint32_t remaining = c.r[4];
+    // Each table combines one byte at its position in an eight-byte block.
+    for (; remaining >= 8; remaining -= 8, p += 8) {
+        const uint32_t first = crc ^ read_le32(p);
+        const uint32_t second = read_le32(p + 4);
+        crc = kCrcTables[7][first & 0xFFu] ^ kCrcTables[6][(first >> 8) & 0xFFu] ^
+              kCrcTables[5][(first >> 16) & 0xFFu] ^ kCrcTables[4][first >> 24] ^
+              kCrcTables[3][second & 0xFFu] ^ kCrcTables[2][(second >> 8) & 0xFFu] ^
+              kCrcTables[1][(second >> 16) & 0xFFu] ^ kCrcTables[0][second >> 24];
     }
+    for (; remaining; --remaining, ++p) crc = kCrcTables[0][(crc ^ *p) & 0xFFu] ^ (crc >> 8);
     c.r[3] = ~crc;
 }
 // OSFillFPUContext and OSProtectRange are the crash handler's: nothing to do here.
@@ -474,13 +512,19 @@ bool replay() {
 
 namespace {
 const auto g_boot = std::chrono::steady_clock::now();
+// Cache the boot setting for time_base(), which runs after this initialization.
+const bool g_clock_replay = replay();
 // On the Wii the time base counts from 1 January 2000, 00:00 local time (the
 // OS sets it from the console's clock at boot), so OSGetTime is the date.
 // Here: the PC's local time at start-up, then a steady clock.
 const uint64_t g_epoch = [] {
-    if (replay()) return static_cast<uint64_t>(days_from_civil(2026, 1, 1) - days_from_civil(2000, 1, 1)) * 86400 * kTimerHz;
+    if (g_clock_replay) return static_cast<uint64_t>(days_from_civil(2026, 1, 1) - days_from_civil(2000, 1, 1)) * 86400 * kTimerHz;
     const std::time_t now = std::time(nullptr);
-    const std::tm local = *std::localtime(&now);  // before any other thread
+    // (Null for a time it can't convert: a clock that failed (time_t -1, which MSVC's localtime
+    // refuses) or one set far outside its range. The console's clock starts at 2000 then.)
+    const std::tm* const converted = now == std::time_t(-1) ? nullptr : std::localtime(&now);  // before any other thread
+    if (!converted) return uint64_t{0};
+    const std::tm local = *converted;
     const int64_t days = days_from_civil(local.tm_year + 1900, unsigned(local.tm_mon + 1), unsigned(local.tm_mday)) -
                          days_from_civil(2000, 1, 1);
     const int64_t seconds = days * 86400 + local.tm_hour * 3600 + local.tm_min * 60 + std::min(local.tm_sec, 59);
@@ -532,28 +576,36 @@ namespace {
 // RP_REPLAY's clock (os.hpp): ticks since boot, moved on by the guest's
 // threads alone (one runs at a time), and the safe points it brings due.
 std::atomic<uint64_t> g_replay_ticks{0};
-void replay_due(uint64_t t);
+void replay_due(uint64_t now);
 }  // namespace
 
 uint64_t replay_clock() { return g_replay_ticks.load(std::memory_order_relaxed); }
 
 uint64_t time_base() {
-    if (replay()) {
+    if (g_clock_replay) {
         const uint64_t t = g_replay_ticks.fetch_add(kReplayReadTicks, std::memory_order_relaxed) + kReplayReadTicks;
-        replay_due(t);
-        return g_epoch + t;
+        const uint64_t now = g_epoch + t;
+        replay_due(now);
+        return now;
     }
-    return g_epoch + static_cast<uint64_t>(g_clock.read(host_ns)) * 243u / 4000u;  // 60.75 MHz
+    const auto ns = static_cast<uint64_t>(g_clock.read(host_ns));
+    if (ns <= UINT64_MAX / 243u) return g_epoch + ns * 243u / 4000u;
+    // At 60.75 MHz, split the quotient and remainder once the product would overflow.
+    return g_epoch + ns / 4000u * 243u + ns % 4000u * 243u / 4000u;
 }
 
 namespace {
+void wake_clock();
 void ask_pause(bool& reason, bool on) {
+    bool asked;
     {
         std::lock_guard l(g_pause_lock);
         reason = on;
-        g_pause_asked.store(g_menu_pause || g_background_pause, std::memory_order_relaxed);
+        asked = g_menu_pause || g_background_pause;
+        g_pause_asked.store(asked, std::memory_order_relaxed);
     }
     g_pause_cv.notify_all();
+    if (!asked) wake_clock();  // (the poll clock idles while the game is parked: back at once)
 }
 }  // namespace
 
@@ -613,6 +665,12 @@ struct IdleTimer {
         fine = h != nullptr;
         if (!h) h = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);  // older Windows: the 1 ms tick's
     }
+    // (One per host thread that idles: let go with the thread, not kept until the program ends.)
+    ~IdleTimer() {
+        if (h) CloseHandle(h);
+    }
+    IdleTimer(const IdleTimer&) = delete;
+    IdleTimer& operator=(const IdleTimer&) = delete;
 };
 }  // namespace
 static void idle_sleep_for(uint64_t ns, bool on_time) {
@@ -708,7 +766,7 @@ uint64_t idle_time_ns() { return g_idle_ns.load(std::memory_order_relaxed); }
 // deadline wherever it works it out; the clock waits for it, woken early if a
 // sooner one is published.
 namespace {
-std::atomic<uint64_t> g_poll_points{0}, g_clock_sets{0};
+std::atomic<uint64_t> g_poll_points{0}, g_clock_sets{0}, g_clock_turns{0};
 std::atomic<uint64_t> g_due_at{UINT64_MAX};  // the next deadline, as the guest's thread last published it
 std::atomic<uint64_t> g_published_at{0};     // when (time base)
 std::atomic<uint64_t> g_clock_until{0};      // what the clock waits for
@@ -739,20 +797,34 @@ void wake_clock() {
 // readings: a safe point when the published deadline has come, and every 4 ms
 // of guest time in case a timer was set without a word (as clock_main's kStale).
 std::atomic<uint64_t> g_replay_stale{0};
-void replay_due(uint64_t t) {
-    if (t < g_due_at.load(std::memory_order_relaxed) && t < g_replay_stale.load(std::memory_order_relaxed)) return;
-    g_replay_stale.store(t + kTimerHz / 250, std::memory_order_relaxed);
+void replay_due(uint64_t now) {
+    if (now < g_due_at.load(std::memory_order_relaxed) && now < g_replay_stale.load(std::memory_order_relaxed)) return;
+    g_replay_stale.store(now + kTimerHz / 250, std::memory_order_relaxed);
     rt::g_poll_due.store(true, std::memory_order_relaxed);
 }
-void publish_deadline(uint64_t t, uint64_t now) {
-    const uint64_t was = g_due_at.exchange(t, std::memory_order_relaxed);
-    g_published_at.store(now, std::memory_order_relaxed);
-    if (t < was && t < g_clock_until.load(std::memory_order_relaxed) && g_clock_running.load(std::memory_order_relaxed)) wake_clock();
+void publish_deadline(uint64_t t) {
+    // Woken only for a deadline sooner than its wait. The clock stores its wait and then reads
+    // the deadline again, this exchanges the deadline and then reads the wait (all four
+    // sequentially consistent): one of the two sees the other's, so no sooner deadline is
+    // missed. A wake made before the clock's wait starts stays set.
+    // Only the guest's thread publishes. A repeated deadline still refreshes the
+    // timestamp, but needs no new handshake with the poll clock.
+    const uint64_t was = g_due_at.load(std::memory_order_relaxed) == t ? t : g_due_at.exchange(t);
+    // In replay, reading the clock itself checks the published deadline.
+    g_published_at.store(time_base(), std::memory_order_relaxed);
+    if (t < was && t < g_clock_until.load() && g_clock_running.load(std::memory_order_relaxed)) wake_clock();
 }
 }  // namespace
 
+namespace {
+std::atomic<uint64_t> g_register_change{UINT64_MAX};  // note_register_change's, until a poll_loop takes it
+}
+void note_register_change(uint64_t t) {
+    if (t < g_register_change.load(std::memory_order_relaxed)) g_register_change.store(t, std::memory_order_relaxed);
+}
+
 void note_deadline(uint64_t t) {
-    if (t < g_due_at.load(std::memory_order_relaxed)) publish_deadline(t, time_base());
+    if (t < g_due_at.load(std::memory_order_relaxed)) publish_deadline(t);
 }
 
 uint64_t next_timer_deadline(bool& exact) {
@@ -765,7 +837,7 @@ uint64_t next_timer_deadline(bool& exact) {
     // An inexact one just before an exact one is met on time too: a wake as late as the OS's
     // slack (up to a couple of milliseconds) would make the exact one late with it.
     exact = t_exact != UINT64_MAX && t_exact - t <= kTimerHz / 500;
-    publish_deadline(t, time_base());
+    publish_deadline(t);
     return t;
 }
 uint64_t next_timer_deadline() {
@@ -777,8 +849,12 @@ void set_interrupts_enabled(bool on) { g_enabled = on; }
 bool in_interrupt() { return g_in_interrupt; }
 
 namespace {
-bool run_pending(Cpu& c) {
+void poll_timers() {
     for (const auto& timer : g_timers) timer.poll();
+}
+
+bool run_pending(Cpu& c) {
+    poll_timers();
     bool ran = false;
     while (!g_pending.empty()) {
         auto work = std::move(g_pending.front());
@@ -807,7 +883,7 @@ void poll_loop(Cpu& c) {
             return;
         }
     } else {
-        for (const auto& timer : g_timers) timer.poll();  // the hardware's state moves on; delivery waits
+        poll_timers();  // the hardware's state moves on; delivery waits
     }
     // Nothing came: wait for the next timed event, a millisecond at most, rather than spin.
     // Only a timer's own deadline needs meeting on time; the millisecond is a bound. Every
@@ -818,17 +894,24 @@ void poll_loop(Cpu& c) {
     // initialisation times one step of the sample counter (31 us at 32 kHz) to within 3 us, and
     // a millisecond's jump made every measurement fail (it retried for good).
     const uint64_t now = time_base(), timer = next_timer_deadline(),
-                   next = std::min(timer, now + (replay() ? kTimerHz / 1000000 : kTimerHz / 1000));
-    if (next > now) idle_sleep((next - now) * 4000 / 243, next == timer);
+                   change = g_register_change.exchange(UINT64_MAX, std::memory_order_relaxed);
+    // A register the loop reads changes within 100 us (note_register_change): round again at once,
+    // as the console's loop would, rather than sleep (at least half a millisecond) past the change.
+    // (RP_REPLAY: the clock only moves by sleeping, so the sleep goes to the change instead.)
+    if (!replay() && change <= now + kTimerHz / 10000) return;
+    const uint64_t next = std::min({timer, change, now + (replay() ? kTimerHz / 1000000 : kTimerHz / 1000)});
+    if (next > now) idle_sleep((next - now) * 4000 / 243, next == timer || next == change);
 }
 
 uint64_t poll_point_count() { return g_poll_points.load(std::memory_order_relaxed); }
 uint64_t poll_clock_count() { return g_clock_sets.load(std::memory_order_relaxed); }
+uint64_t poll_clock_turns() { return g_clock_turns.load(std::memory_order_relaxed); }
 
 void poll_point(Cpu& c) {
     rt::g_poll_due.store(false, std::memory_order_relaxed);
     g_poll_points.fetch_add(1, std::memory_order_relaxed);
-    deliver_interrupts(c);
+    if (g_enabled && !g_in_interrupt) deliver_interrupts(c);
+    else poll_timers();
     next_timer_deadline();  // published: the clock's next wait
 }
 
@@ -845,12 +928,14 @@ void clock_wait(uint64_t until) {
     const HANDLE event = clock_event();
     LARGE_INTEGER due;
     due.QuadPart = -std::max<int64_t>(1, ns / 100);
-    if (!timer.h || !event || !SetWaitableTimer(timer.h, &due, 0, nullptr, nullptr, FALSE)) {
-        std::this_thread::sleep_for(std::chrono::nanoseconds(ns));
-        return;
+    if (timer.h && event && SetWaitableTimer(timer.h, &due, 0, nullptr, nullptr, FALSE)) {
+        const HANDLE both[2] = {event, timer.h};
+        if (WaitForMultipleObjects(2, both, FALSE, INFINITE) != WAIT_FAILED) return;
     }
-    const HANDLE both[2] = {event, timer.h};
-    WaitForMultipleObjects(2, both, FALSE, INFINITE);
+    // A normal event wait still notices a new deadline if the timer is unavailable.
+    const auto milliseconds = static_cast<DWORD>((ns + 999999) / 1000000);
+    if (event && WaitForSingleObject(event, milliseconds) != WAIT_FAILED) return;
+    std::this_thread::sleep_for(std::chrono::nanoseconds(ns));
 #else
     std::unique_lock l(g_clock_lock);
     g_clock_cv.wait_for(l, std::chrono::nanoseconds(ns), [] { return g_clock_woken; });
@@ -867,6 +952,20 @@ void clock_main() {
         g_clock_sets.fetch_add(1, std::memory_order_relaxed);
     };
     for (uint64_t flagged_stale = UINT64_MAX;;) {
+        g_clock_turns.fetch_add(1, std::memory_order_relaxed);
+        // The game parked (the menu open, the app in the background): its time stands still, so
+        // a deadline already due stayed due and this woke every 4 ms, 250 times a second, for
+        // nothing the whole pause. It waits for the pause to end instead (ask_pause wakes it).
+        if (g_pause_asked.load(std::memory_order_relaxed) && game_parked()) {
+#if defined(_WIN32)
+            if (const HANDLE event = clock_event()) WaitForSingleObject(event, 250);
+#else
+            std::unique_lock l(g_clock_lock);
+            g_clock_cv.wait_for(l, std::chrono::milliseconds(250), [] { return g_clock_woken; });
+            g_clock_woken = false;
+#endif
+            continue;
+        }
         const uint64_t now = time_base(), due = g_due_at.load(std::memory_order_relaxed);
         const uint64_t published = g_published_at.load(std::memory_order_relaxed);
         uint64_t until;
@@ -889,7 +988,10 @@ void clock_main() {
         } else {
             until = flagged_stale == published ? due : std::min(due, published + kStale);
         }
-        g_clock_until.store(until, std::memory_order_relaxed);
+        g_clock_until.store(until);
+        // A deadline published meanwhile that ends the wait sooner (publish_deadline). Against
+        // `until`, not `due`: when already due the wait runs past it.
+        if (const uint64_t d = g_due_at.load(); d != due && d < until) continue;
         clock_wait(until);
     }
 }

@@ -30,6 +30,8 @@ Vec3 Quat::log() const {
     return Vec3{q.x, q.y, q.z} * (angle / s);
 }
 Quat Quat::exp(Vec3 r) {
+    // An exact zero rotation keeps the sign of each zero component.
+    if (r.x == 0.0 && r.y == 0.0 && r.z == 0.0) return {1.0, r.x, r.y, r.z};
     const double angle = r.length();
     if (angle < 1e-12) return Quat{1, r.x / 2, r.y / 2, r.z / 2}.normalized();
     return axis_angle(r * (1 / angle), angle);
@@ -42,12 +44,13 @@ int16_t counts(double g, int one_g) {
 }
 
 // The two lights in the camera's picture, in pixels (unrounded); false when one is behind it.
-bool project(const Pose& p, double px[2], double py[2]) {
+bool project(const Pose& p, double px[2], double py[2], double* depths = nullptr) {
     const Vec3 r = p.right(), f = p.forward(), u = p.up();
     for (int i = 0; i < 2; ++i) {
         const Vec3 d = Vec3{i == 0 ? -kLedHalfSeparation : kLedHalfSeparation, 0, 0} - p.pos;
         const double depth = dot(d, f);
         if (depth <= 0.05) return false;
+        if (depths) depths[i] = depth;
         // KPAD's units put the picture's middle half a pixel in (1023/1024, 767/1024): so does the lens.
         px[i] = 511.5 + kFocal * dot(d, r) / depth;
         py[i] = 383.5 - kFocal * dot(d, u) / depth;
@@ -67,15 +70,32 @@ constexpr double kDeg = kPi / 180;
 
 std::array<Dot, 4> camera(const Pose& p) {
     std::array<Dot, 4> dots{};
-    double px[2], py[2];
-    if (!project(p, px, py)) return dots;
+    double px[2], py[2], depths[2];
+    if (!project(p, px, py, depths)) return dots;
     for (int i = 0; i < 2; ++i) {
-        const long x = std::lround(px[i]), y = std::lround(py[i]);
-        if (x < 0 || x > 1023 || y < 0 || y > 767) continue;
+        // Reject coordinates outside the range whose nearest pixel is visible.
+        // Keep lround's behavior on exceptional inputs where the conversion can overflow.
+        const auto nearest_pixel = [](double coordinate) {
+            const int pixel = static_cast<int>(coordinate);
+            return pixel + (coordinate - pixel >= 0.5);
+        };
+        long x, y, size;
+        const double apparent_size = 4.0 / depths[i];
+        if (px[i] > -0.5 && px[i] < 1023.5 && py[i] > -0.5 && py[i] < 767.5) {
+            x = nearest_pixel(px[i]);
+            y = nearest_pixel(py[i]);
+            size = nearest_pixel(apparent_size);
+        } else {
+            constexpr double kSafe = 0x1p30;
+            if (px[i] > -kSafe && px[i] < kSafe && py[i] > -kSafe && py[i] < kSafe) continue;
+            x = std::lround(px[i]);
+            y = std::lround(py[i]);
+            if (x < 0 || x > 1023 || y < 0 || y > 767) continue;
+            size = std::lround(apparent_size);
+        }
         // A light's size shrinks with distance (about 2 pixels at the usual 2 m).
-        const double depth = dot(Vec3{i == 0 ? -kLedHalfSeparation : kLedHalfSeparation, 0, 0} - p.pos, p.forward());
         dots[static_cast<size_t>(i)] = {static_cast<uint16_t>(x), static_cast<uint16_t>(y),
-                                        static_cast<uint8_t>(std::clamp<long>(std::lround(4.0 / depth), 1, 15))};
+                                        static_cast<uint8_t>(std::clamp<long>(size, 1, 15))};
     }
     return dots;
 }
@@ -164,23 +184,27 @@ Pose aim(double x, double y, double roll, double sensor_height) {
     // right and up or down, from the angles a pinhole camera gives.
     const double scale = pointer_scale(sensor_height);
     const double want_x = -x / scale, want_y = sensor_height - y / scale;
-    const auto pose_of = [](double yaw, double pitch) {
+    const auto yaw_rotation = [](double angle) { return Quat::axis_angle({0, 0, -1}, angle); };
+    const auto pitch_rotation = [](double angle) { return Quat::axis_angle({1, 0, 0}, angle); };
+    const auto pose_of = [](Quat yaw, Quat pitch) {
         Pose p;
-        p.q = Quat::axis_angle({0, 0, -1}, yaw) * Quat::axis_angle({1, 0, 0}, pitch);
+        p.q = yaw * pitch;
         return p;
     };
     double yaw = std::atan(-want_x * kCameraTan), pitch = std::atan(want_y * kCameraTan) + std::atan2(0.0, kRestDistance);
     for (int i = 0; i < 6; ++i) {
         double cx, cy, ax, ay, bx, by;
         constexpr double h = 1e-5;
-        const auto centre = [&](double yw, double pt, double& ox, double& oy) {
+        const auto centre = [&](Quat yw, Quat pt, double& ox, double& oy) {
             const Pose p = pose_of(yw, pt);
             double px[2], py[2];
             if (!project(p, px, py)) return false;
             ox = ((px[0] + px[1]) - 1023.0) / 1024.0, oy = ((py[0] + py[1]) - 767.0) / 1024.0;
             return true;
         };
-        if (!centre(yaw, pitch, cx, cy) || !centre(yaw + h, pitch, ax, ay) || !centre(yaw, pitch + h, bx, by)) break;
+        const Quat yaw_q = yaw_rotation(yaw), pitch_q = pitch_rotation(pitch);
+        if (!centre(yaw_q, pitch_q, cx, cy) || !centre(yaw_rotation(yaw + h), pitch_q, ax, ay) ||
+            !centre(yaw_q, pitch_rotation(pitch + h), bx, by)) break;
         const double j11 = (ax - cx) / h, j21 = (ay - cy) / h, j12 = (bx - cx) / h, j22 = (by - cy) / h;
         const double det = j11 * j22 - j12 * j21;
         if (std::fabs(det) < 1e-12) break;
@@ -188,7 +212,7 @@ Pose aim(double x, double y, double roll, double sensor_height) {
         yaw += (j22 * ex - j12 * ey) / det;
         pitch += (-j21 * ex + j11 * ey) / det;
     }
-    Pose p = pose_of(yaw, pitch);
+    Pose p = pose_of(yaw_rotation(yaw), pitch_rotation(pitch));
     // A twist about where it points turns the picture about its middle; KPAD turns it back.
     p.q = Quat::axis_angle(p.forward(), roll) * p.q;
     return p;
@@ -227,8 +251,23 @@ namespace {
 Vec3 swing_axis(const GestureCommand& g, Vec3 f) {
     Vec3 d{g.dir_x, 0, g.dir_y};
     d = d - f * dot(d, f);
-    if (d.length() < 1e-6) d = Vec3{1, 0, 0} - f * f.x;
-    const Vec3 axis = cross(f, d * (1 / d.length()));
+    double length = d.length();
+    if (length < 1e-6) {
+        // Pointing along the swing (a sideways remote swung left or right): across it, on the side
+        // asked for (the old fallback, x again, was left to rounding: both swings went the same way,
+        // or NaN when it came out exactly 0).
+        d = cross(Vec3{0, 0, 1}, f) * (g.dir_x < 0 ? -1.0 : 1.0);
+        length = d.length();
+        if (length < 1e-6) {
+            d = Vec3{0, 1, 0} - f * f.y;
+            length = d.length();
+        }
+        if (length < 1e-6) {
+            d = Vec3{0, 0, 1};
+            length = 1.0;
+        }
+    }
+    const Vec3 axis = cross(f, d * (1 / length));
     return axis * (1 / axis.length());
 }
 constexpr double kSwingBack = 45 * kDeg;  // drawn all the way back

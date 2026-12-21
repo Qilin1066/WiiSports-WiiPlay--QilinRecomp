@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <string>
 #include <system_error>
+#include <algorithm>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -63,7 +65,8 @@ std::filesystem::path user_data_base() {
 #elif defined(__APPLE__)
     if (const char* p = std::getenv("HOME"); p && *p) return std::filesystem::path(p) / "Library" / "Application Support";
 #else
-    if (const char* p = std::getenv("XDG_DATA_HOME"); p && *p) return p;
+    // (A relative one is ignored, as the XDG spec says: it put the saves under whichever folder the game was started from.)
+    if (const char* p = std::getenv("XDG_DATA_HOME"); p && *p && std::filesystem::path(p).is_absolute()) return p;
     if (const char* p = std::getenv("HOME"); p && *p) return std::filesystem::path(p) / ".local" / "share";
 #endif
     return {};
@@ -193,11 +196,14 @@ std::filesystem::path move_old_folder(const std::filesystem::path& before, const
     // start makes it again), and the old folder goes once every game has its copy.
     fs::create_directories(now.parent_path(), ec);
     const std::u8string staging_prefix = now.filename().u8string() + u8".copying-";
-    for (const auto& e : fs::directory_iterator(now.parent_path(), ec))  // a copy cut short before
-        if (e.path().filename().u8string().starts_with(staging_prefix)) {
-            std::error_code ignored;
-            fs::remove_all(e.path(), ignored);
-        }
+    // A copy cut short before. (Stepped with an error code: a range-for's step throws on an error.)
+    std::vector<fs::path> cut_short;
+    for (fs::directory_iterator it(now.parent_path(), ec), end; !ec && it != end; it.increment(ec))
+        if (it->path().filename().u8string().starts_with(staging_prefix)) cut_short.push_back(it->path());
+    for (const fs::path& path : cut_short) {
+        std::error_code ignored;
+        fs::remove_all(path, ignored);
+    }
     ec.clear();
     const std::string pid = std::to_string(process_id());
     const fs::path staging = now.parent_path() / (staging_prefix + std::u8string(pid.begin(), pid.end()));
@@ -234,11 +240,18 @@ std::filesystem::path user_folder() {
     static const std::filesystem::path folder = [] {
         std::filesystem::path p;
         std::error_code ec;
+        // RP_SAVE_DIR, or QILIN_SAVE_DIR, which the player kit's launcher takes for the same folder
+        // (tools/player-kit/launcher/kit.hpp: its own state and build cache beside the saves) and passes
+        // to the game as the game's own folder. (As Punch-Out!!, Mario Kart: Double Dash!! and Billy
+        // Hatcher QilinRecomp's.)
 #if defined(_WIN32)
-        if (const wchar_t* env = _wgetenv(L"RP_SAVE_DIR"); env && *env) {
+        const wchar_t* env = _wgetenv(L"RP_SAVE_DIR");  // (wide, as LOCALAPPDATA above)
+        if (!env || !*env) env = _wgetenv(L"QILIN_SAVE_DIR");
 #else
-        if (const char* env = std::getenv("RP_SAVE_DIR"); env && *env) {
+        const char* env = std::getenv("RP_SAVE_DIR");
+        if (!env || !*env) env = std::getenv("QILIN_SAVE_DIR");
 #endif
+        if (env && *env) {
             p = env;
         } else {
             const std::filesystem::path base = user_data_base();
@@ -258,15 +271,20 @@ HANDLE g_lock = INVALID_HANDLE_VALUE;  // the data folder's lock, opened unshare
 #else
 int g_lock = -1;  // the data folder's lock, under flock (closed on exec: restart.cpp's execvp takes it again)
 #endif
+std::mutex g_lock_mutex;
 }  // namespace
 
 bool lock_user_folder(unsigned wait_ms) {
     const std::filesystem::path path = user_folder() / (std::string(g_folder) + ".lock");
     const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
     for (;;) {
+        std::unique_lock lock(g_lock_mutex);
 #if defined(_WIN32)
         // No sharing: a second open fails with a sharing violation while this handle lives.
-        const HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        // Deleted when the handle closes (on unlock, or by Windows when the process ends, however it ends), so
+        // no .lock is left in the folder after the game for a player to take as a sign it didn't close properly.
+        const HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 0, nullptr, OPEN_ALWAYS,
+                                     FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
         if (h != INVALID_HANDLE_VALUE) {
             g_lock = h;
             return true;
@@ -278,30 +296,36 @@ bool lock_user_folder(unsigned wait_ms) {
             return true;
         }
 #else
-        const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        int fd;
+        do { fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644); } while (fd < 0 && errno == EINTR);
         if (fd < 0) {
             std::fprintf(stderr, "%s: %s can't be opened (%s): another copy of the game on this folder won't be noticed\n", g_program_name,
                          path.c_str(), std::strerror(errno));
             return true;
         }
-        if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+        int result;
+        do { result = flock(fd, LOCK_EX | LOCK_NB); } while (result != 0 && errno == EINTR);
+        if (result == 0) {
             g_lock = fd;
             return true;
         }
         const int error = errno;
         close(fd);
-        if (error != EWOULDBLOCK) {
+        if (error != EWOULDBLOCK && error != EAGAIN) {
             std::fprintf(stderr, "%s: %s can't be locked (%s): another copy of the game on this folder won't be noticed\n", g_program_name,
                          path.c_str(), std::strerror(error));
             return true;
         }
 #endif
-        if (std::chrono::steady_clock::now() >= until) return false;
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        lock.unlock();
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= until) return false;
+        std::this_thread::sleep_until(std::min(until, now + std::chrono::milliseconds(50)));
     }
 }
 
 void unlock_user_folder() {
+    const std::lock_guard lock(g_lock_mutex);
 #if defined(_WIN32)
     if (g_lock != INVALID_HANDLE_VALUE) CloseHandle(g_lock), g_lock = INVALID_HANDLE_VALUE;
 #else

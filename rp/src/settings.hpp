@@ -3,15 +3,16 @@
 // [console] sections, written with every key and its comments the first time
 // the game runs. The settings menu (F1 or Esc in the game) changes them and
 // saves them back; the file can be edited by hand too. A preset sets the
-// enhancements' defaults and any key after it overrides one. A line that
-// can't be read stops the program, naming the line, rather than being
-// ignored. Up to v0.17.0 the file was settings.ini: it's read once and
-// replaced.
+// enhancements' defaults and any key after it overrides one. A file with a
+// line that can't be read is kept as <name>.bad and the rest of it used, the
+// line named on screen. Up to v0.17.0 the file was settings.ini: it's read
+// once and replaced.
 //
 // Runtime code: no std::format (macOS 10.15).
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -64,10 +65,25 @@ enum class HudPlacement : uint8_t { original, custom };
 // display's refresh rate, or as many as the computer draws. Above the game's
 // own they are pictures drawn between its frames (interp.hpp).
 enum class FrameRate : uint8_t { original, display, unlimited };
+// AMD FSR 3 (docs/enhancements.md, C): the 3D scene smoothed over frames at the internal
+// resolution (native), or drawn 1.5, 1.7 or 2 times smaller and made whole (quality, balanced,
+// performance).
+enum class Fsr3 : uint8_t { off, native, quality, balanced, performance };
+// How many times smaller FSR 3 draws the scene (1: off and native).
+inline float fsr3_ratio(Fsr3 f) {
+    return f == Fsr3::quality ? 1.5f : f == Fsr3::balanced ? 1.7f : f == Fsr3::performance ? 2.0f : 1.0f;
+}
+// The least internal_scale a mode is offered at: what FSR 3 is given (the internal resolution
+// over its ratio) at least twice the console's 640x528 (2x native, 3x quality, 4x balanced and
+// performance). Below it the mode is off, and msaa is the anti-aliasing as ever.
+inline unsigned fsr3_least_scale(Fsr3 f) {
+    return f == Fsr3::off ? 0u : f == Fsr3::native ? 2u : f == Fsr3::quality ? 3u : 4u;
+}
+inline bool fsr3_allowed(Fsr3 f, unsigned scale) { return f != Fsr3::off && scale >= fsr3_least_scale(f); }
 
 struct Settings {
     // [display]
-    std::string preset = "original";  // original, low-end, desktop
+    std::shared_ptr<const Settings> enhanced_display;  // set only during Original comparison
     bool fullscreen = false;          // borderless, at the desktop's mode (F11 or Alt+Enter switch it)
     std::string monitor;              // the display's name (empty: the main one)
     // The picture's shape, width:height (from 4:3 to 4:1): wider than the console's
@@ -89,14 +105,16 @@ struct Settings {
     unsigned scale = 1;               // internal_scale: the EFB at 1-8x the console's 640x528; 0: auto (main.cpp)
     unsigned anisotropy = 1;          // texture filtering: 1 (the console's), 2, 4, 8 or 16
     unsigned msaa = 1;                // multisampling, samples a pixel: 1 (off, the console's), 2, 4 or 8
+    Fsr3 fsr3 = Fsr3::off;            // AMD FSR 3 in place of msaa, where the internal resolution allows (fsr3_allowed)
+    bool fsr3_frame_generation = false;  // with FSR 3 and frame_rate above 60: its made frames are the pictures between
+    unsigned draw_distance = 1;      // perspective far plane multiplier
     int lod_bias = 0;                 // texture_lod_bias in quarters (-8 to 8: -2 to +2), added to each mipmapped texture's own
-    bool true_color = true;           // 24-bit colour; false: the console's 18 bits, dithered (the "original" preset)
+    bool true_color = true;           // 24-bit colour; false: the console's 18 bits, dithered (Original comparison)
     bool vsync = true;                // at the display's refresh (no tearing); off: the lowest latency
     bool low_latency = true;          // with vsync: at most one frame waiting for the display
     FrameRate frame_rate = FrameRate::original;  // above 60: pictures between the game's frames (off by default)
     std::string gpu;                  // the graphics device's name (empty: the best one)
     bool performance_overlay = false; // frame rate, 1% and 0.1% lows and frame times in a corner (F3 switches it)
-    bool match_refresh = true;        // fullscreen: a refresh that's a multiple of 60 Hz when the desktop's isn't
     bool variable_refresh = false;    // a G-Sync/FreeSync/VRR display: no mode switch, no locking to the refresh
     bool texture_dump = false;        // texture packs: every texture the game draws saved to textures/dump in the data folder
     bool texture_load = true;         // ... the replacements in textures/load drawn in their place
@@ -124,11 +142,15 @@ struct Settings {
     unsigned language = 1;   // 1 English, 2 German, 3 French, 4 Spanish, 5 Italian (SC's codes; a USA disc has 1, 3 and 4)
     bool widescreen = true;  // 16:9 rather than 4:3
     unsigned sound = 1;      // 0 mono, 1 stereo
+    bool eurgb60 = true;     // a European disc: the Wii's EuRGB60 (60 Hz); false, 50 Hz (PAL)
+
+    // Session state, never written to the INI. A failed recovery must not
+    // let a later menu save or autosave discard the original file.
+    bool save_allowed = true;
 };
 
 Settings default_settings();
-// Sets a preset's enhancements (and its name); false for an unknown one.
-bool apply_preset(Settings& s, const std::string& name);
+void set_original_display(Settings& s, bool original);
 // The picture as the display takes it.
 qilin::host::Picture picture_of(const Settings& s);
 // The console's own picture shape: 16:9 with [console] widescreen, else 4:3.
@@ -137,6 +159,9 @@ float console_aspect(const Settings& s);
 // shape `screen`: the aspect setting's, never narrower than the console's own
 // nor wider than 4:1.
 float aspect_ratio(const Settings& s, float screen);
+// The same for a console set to `console` (the shape the game started with: a Widescreen ticked in the
+// menu is the game's only at its next start, and widened its 4:3 picture at once).
+float aspect_ratio(const Settings& s, float screen, float console);
 
 // Read settings from text. On a problem: false, with `error` saying what
 // and where ("line 12: ..."). `legacy`: v0.17.0's settings.ini ([video]

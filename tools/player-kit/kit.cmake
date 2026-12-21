@@ -16,7 +16,7 @@
 #   <game>_kit_link_check  each game's program linked from them with stand-ins
 #                          for the lifted code
 #   install component kit: kit/qilin, kit/lib/lib<NAME>_kit.a, kit/lib/lib<game>.a,
-#                          kit/build-flags.txt, kit/plans/<ID>.tsv (data/<ID>/plan.tsv),
+#                          kit/build-flags.txt, kit/plans/<ID>[_<rev>].tsv (data/*/plan.tsv),
 #                          kit/include/qilin/rt/*.hpp (and kit/lib/icon.o on Windows)
 # build-flags.txt is one for the three games: its `libs` names the game's own
 # archive as lib$game.a, which the launcher fills in for each game
@@ -121,9 +121,21 @@ function(qilin_player_kit)
             install(FILES "$<TARGET_FILE:${library}>" DESTINATION kit/lib RENAME "lib${game}.a" COMPONENT kit)
         endforeach()
     endif()
-    # Each game's library plan, by its disc ID: the game's step.1 names it.
-    foreach(id IN LISTS kit_IDS)
-        install(FILES "${CMAKE_SOURCE_DIR}/data/${id}/plan.tsv" DESTINATION kit/plans RENAME "${id}.tsv" COMPONENT kit)
+    # Each build's library plan, named as its folder under data/: a supported build's by its disc ID
+    # (RSPE01.tsv), another region's or revision's as <ID>_<revision> (RSPP01_00.tsv), for the games of
+    # this kit (the disc ID's first three letters). The games' step.1, qilin lift --plans {kit}/plans,
+    # takes main.dol's own; identify refuses a build that has none.
+    file(GLOB kit_plans RELATIVE "${CMAKE_SOURCE_DIR}/data" CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/data/*/plan.tsv")
+    foreach(plan IN LISTS kit_plans)
+        get_filename_component(folder "${plan}" DIRECTORY)
+        string(SUBSTRING "${folder}" 0 3 family)
+        foreach(id IN LISTS kit_IDS)
+            string(SUBSTRING "${id}" 0 3 id_family)
+            if(family STREQUAL id_family)
+                install(FILES "${CMAKE_SOURCE_DIR}/data/${plan}" DESTINATION kit/plans RENAME "${folder}.tsv" COMPONENT kit)
+                break()
+            endif()
+        endforeach()
     endforeach()
     file(GLOB kit_headers ${CMAKE_SOURCE_DIR}/runtime/include/qilin/rt/*.hpp)
     install(FILES ${kit_headers} DESTINATION kit/include/qilin/rt COMPONENT kit)

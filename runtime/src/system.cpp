@@ -32,7 +32,8 @@ std::atomic<std::FILE*> g_log_file{nullptr};
 thread_local Cpu* tl_cpu = nullptr;
 thread_local const char* tl_role = nullptr;  // set_thread_role
 std::string g_log_path;
-std::atomic<const char*> g_build{nullptr};  // set_build
+std::atomic<const char*> g_build{nullptr};  // set_build: g_build_text, once written
+char g_build_text[256];
 // The log file stops taking ordinary lines at 64 MiB (said there once), so that a message repeated
 // without end can't fill the disk; a fatal error or a crash is still written (tl_last_words).
 constexpr uint64_t kLogMost = uint64_t{64} << 20;
@@ -86,16 +87,36 @@ struct Registered {
     Replacement fn;
 };
 
+constexpr unsigned kFunctionPageShift = 12;  // 4 KiB guest code pages
+
+void index_code_pages(const auto& entries, uint32_t& first_page, std::vector<size_t>& offsets) {
+    if (entries.empty()) return;
+    first_page = entries.front().address >> kFunctionPageShift;
+    const uint32_t last_page = entries.back().address >> kFunctionPageShift;
+    offsets.resize(size_t(last_page - first_page) + 2);
+    size_t at = 0;
+    for (size_t i = 0; i < offsets.size(); ++i) {
+        const auto page = first_page + i;
+        while (at < entries.size() && (entries[at].address >> kFunctionPageShift) < page) ++at;
+        offsets[i] = at;
+    }
+}
+
 struct State {
+    std::vector<size_t> function_page_offsets;
+    uint32_t first_function_page = 0;
     GuestMemory memory;
     Program program;
     std::vector<Registered> registered;  // sorted by address
+    std::vector<size_t> replacement_page_offsets;
+    uint32_t first_replacement_page = 0;
     bool trace = false;  // RP_TRACE=1: log every call into a replacement
     MmioRead mmio_read = nullptr;
     MmioWrite mmio_write = nullptr;
 };
 State* g = nullptr;
-const FunctionEntry* g_function_table = nullptr;  // g->program.functions' data (call's cached hits: one load fewer)
+const FunctionEntry* g_function_table = nullptr;
+const std::byte* g_function_bytes = nullptr;  // the same table, addressed by the call cache
 
 void vreport(Cpu* c, const char* format, va_list args);
 
@@ -103,9 +124,11 @@ void vreport(Cpu* c, const char* format, va_list args);
 // cache is 16 KB of memory of its own; hardware registers go to the MMIO
 // handlers; anything else stops the runtime.
 uint8_t* slow_ptr(Cpu& c, uint32_t a, unsigned size) {
-    if ((a >= 0xC0000000u && a + size <= 0xC0000000u + kMem1Size) || (a >= 0xD0000000u && a + size <= 0xD0000000u + kMem2Size))
+    const uint64_t end = uint64_t{a} + size;
+    if ((a >= 0xC0000000u && end <= 0xC0000000u + kMem1Size) ||
+        (a >= 0xD0000000u && end <= 0xD0000000u + kMem2Size))
         return c.mem + (a - 0x40000000u);
-    if (a >= kLockedCache && a + size <= kLockedCache + kLockedCacheSize) return c.mem + a;
+    if (a >= kLockedCache && end <= kLockedCache + kLockedCacheSize) return c.mem + a;
     return nullptr;
 }
 bool is_hardware(uint32_t a) { return a >= 0xCC000000u && a < 0xCD010000u; }
@@ -137,9 +160,16 @@ void on_replaced(Cpu& c, uint32_t f) {
     std::atomic<uint64_t>& slot = g_replaced_cache[(f >> 2) & 1023];
     const uint64_t cached = slot.load(std::memory_order_relaxed);
     if (uint32_t(cached >> 32) == f && uint32_t(cached) != 0) [[likely]] return g_replacement_fns[uint32_t(cached) - 1](c);
-    const auto it = std::lower_bound(g->registered.begin(), g->registered.end(), f,
-                                     [](const Registered& r, uint32_t a) { return r.address < a; });
-    if (it != g->registered.end() && it->address == f) [[likely]] {
+    const auto& offsets = g->replacement_page_offsets;
+    const auto page = uint64_t{(f >> kFunctionPageShift) - g->first_replacement_page};
+    auto it = g->registered.end();
+    if (page + 1 < offsets.size()) {
+        const auto first = g->registered.begin() + offsets[page];
+        const auto last = g->registered.begin() + offsets[page + 1];
+        const auto found = std::lower_bound(first, last, f, [](const Registered& r, uint32_t a) { return r.address < a; });
+        if (found != last && found->address == f) it = found;
+    }
+    if (it != g->registered.end()) [[likely]] {
         if (g->trace) [[unlikely]]
             emit("trace: %s (r3=%08X r4=%08X) from %08X\n", it->name, c.r[3], c.r[4], c.lr);
         else  // (traced calls stay off the cache: each is logged)
@@ -203,6 +233,7 @@ void init(const Program& program) {
     g = new State;
     g->program = program;
     g_function_table = g->program.functions.data();
+    g_function_bytes = std::as_bytes(g->program.functions).data();
     const char* t = std::getenv("RP_TRACE");
     g->trace = t && *t && *t != '0';
     if (!g->memory.reserve()) fatal(nullptr, "cannot reserve 4 GB of address space for the guest");
@@ -211,6 +242,8 @@ void init(const Program& program) {
         fatal(nullptr, "cannot commit the guest's MEM1, MEM2 and locked cache");
     for (size_t i = 1; i < program.functions.size(); ++i)
         if (program.functions[i - 1].address >= program.functions[i].address) fatal(nullptr, "function table isn't sorted");
+
+    index_code_pages(program.functions, g->first_function_page, g->function_page_offsets);
 }
 
 void provide(std::span<const Provided> replacements) {
@@ -230,6 +263,7 @@ void provide(std::span<const Provided> replacements) {
     for (size_t i = 1; i < g->registered.size(); ++i)
         if (g->registered[i - 1].address == g->registered[i].address)
             fatal(nullptr, "%08X is replaced twice (%s, %s)", g->registered[i].address, g->registered[i - 1].name, g->registered[i].name);
+    index_code_pages(g->registered, g->first_replacement_page, g->replacement_page_offsets);
 }
 
 void set_idle(IdleHook hook) { g_idle = hook; }
@@ -251,22 +285,38 @@ uint8_t* guest_base() { return g->memory.base(); }
 // Indirect calls (virtual functions, callbacks) go through a direct-mapped
 // cache of recent targets in front of the binary search over every function:
 // one compare for a target called before. An entry is one 64-bit word (the
-// address, and the function's index in the table), read and written whole, so
+// address and the function's byte offset in the table), read and written whole, so
 // it's never seen half-updated whichever thread calls.
 namespace {
-std::atomic<uint64_t> g_call_cache[4096];  // address << 32 | (index + 1); 0: empty
+std::atomic<uint64_t> g_call_cache[4096];  // address << 32 | (offset + sizeof(FunctionEntry)); 0: empty
+
+// On a cache miss, only search the sorted entries from the target's code page.
+QILIN_COLD_OUTLINE void call_uncached(Cpu& c, uint32_t address) {
+    const auto& offsets = g->function_page_offsets;
+    const auto page = uint64_t{(address >> kFunctionPageShift) - g->first_function_page};
+    if (page + 1 < offsets.size()) {
+        const auto* first = g_function_table + offsets[page];
+        const auto* last = g_function_table + offsets[page + 1];
+        const auto* it = std::lower_bound(first, last, address, [](const FunctionEntry& x, uint32_t a) { return x.address < a; });
+        if (it != last && it->address == address) {
+            auto& slot = g_call_cache[(address >> 2) & 4095];
+            const size_t index = size_t(it - g_function_table) + 1;
+            if (index <= UINT32_MAX / sizeof(FunctionEntry))
+                slot.store(uint64_t{address} << 32 | uint32_t(index * sizeof(FunctionEntry)), std::memory_order_relaxed);
+            it->fn(c);
+            return;
+        }
+    }
+    fatal(&c, "call to %08X, which isn't the start of a function (from %08X)", address, c.lr);
+}
 }  // namespace
 
 void call(Cpu& c, uint32_t address) {
-    const auto& f = g->program.functions;
-    std::atomic<uint64_t>& slot = g_call_cache[(address >> 2) & 4095];
-    const uint64_t e = slot.load(std::memory_order_relaxed);
-    if (uint32_t(e >> 32) == address && uint32_t(e) != 0) [[likely]] return g_function_table[uint32_t(e) - 1].fn(c);
-    const auto it = std::lower_bound(f.begin(), f.end(), address, [](const FunctionEntry& x, uint32_t a) { return x.address < a; });
-    if (it == f.end() || it->address != address) [[unlikely]]
-        fatal(&c, "call to %08X, which isn't the start of a function (from %08X)", address, c.lr);
-    slot.store(uint64_t{address} << 32 | uint32_t(it - f.begin() + 1), std::memory_order_relaxed);
-    it->fn(c);
+    const uint64_t e = g_call_cache[(address >> 2) & 4095].load(std::memory_order_relaxed);
+    const uint32_t offset = uint32_t(e);
+    if (uint32_t(e >> 32) == address && offset != 0) [[likely]]
+        return reinterpret_cast<const FunctionEntry*>(g_function_bytes + offset - sizeof(FunctionEntry))->fn(c);
+    call_uncached(c, address);
 }
 
 uint32_t function_containing(uint32_t address) {
@@ -283,7 +333,11 @@ void set_log_file(std::FILE* file) {
 void set_thread_cpu(Cpu* c) { tl_cpu = c; }
 Cpu* thread_cpu() { return tl_cpu; }
 void set_log_path(const char* path) { g_log_path = path ? path : ""; }
-void set_build(const char* text) { g_build.store(text, std::memory_order_release); }
+void set_build(const char* text) {
+    std::snprintf(g_build_text, sizeof g_build_text, "%s (%s)", text, platform());
+    g_build.store(g_build_text, std::memory_order_release);
+}
+const char* build() { return g_build.load(std::memory_order_acquire); }
 
 void set_thread_role(const char* role) {
     tl_role = role;
@@ -344,7 +398,21 @@ void fatal(Cpu* c, const char* format, ...) {
 void log(const char* format, ...) {
     va_list args;
     va_start(args, format);
-    vreport(nullptr, format, args);
+    // Ordinary reports usually fit without allocating their prefixed format.
+    char line[512];
+    const char* name = g_program_name;
+    const size_t name_length = std::strlen(name);
+    const size_t format_length = std::strlen(format);
+    if (!tl_last_words && name_length < sizeof line - 3 && format_length < sizeof line - 3 - name_length) {
+        std::memcpy(line, name, name_length);
+        std::memcpy(line + name_length, ": ", 2);
+        std::memcpy(line + name_length + 2, format, format_length);
+        std::memcpy(line + name_length + 2 + format_length, "\n", 2);
+        vemit(line, args);
+        flush_all();
+    } else {
+        vreport(nullptr, format, args);
+    }
     va_end(args);
 }
 

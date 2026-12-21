@@ -27,6 +27,11 @@ is 0 in the table.
 
 Variables come from the code that uses them (see VARIABLES below).
 
+The table is the supported builds'. Any build is found again at lift time by
+the shapes tools/analysis/sdk_fingerprints.py makes from it
+(recomp/src/sdk_fingerprints.inc): run that after changing the table
+(qilin_sdk_match_test fails until it is).
+
   python tools/analysis/sdk_symbols.py --ogws third_party/ogws/RSPE01_01 \\
       --sports <disc>/sys/main.dol --play <disc>/sys/main.dol --resort <disc>/sys/main.dol \\
       --resort-cfg <qilin cfg --json of Resort's main.dol> [-o rp/src/sdk_symbols.inc]
