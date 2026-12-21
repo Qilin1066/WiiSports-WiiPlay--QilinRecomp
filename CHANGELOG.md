@@ -11,6 +11,12 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-21
+
+- Expand Wii disc inputs and graphics controls for the supported games.
+- Improve ARM64 and sanitizer build reliability.
+- Redact local profile paths in crash reports and GPU captures.
+
 ## [0.3.4] - 2026-12-19
 
 - Fix a Vulkan descriptor initialization error that could crash the game the first time MSAA was used.
