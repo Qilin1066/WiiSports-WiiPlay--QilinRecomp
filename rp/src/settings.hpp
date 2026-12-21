@@ -107,6 +107,7 @@ struct Settings {
     unsigned msaa = 1;                // multisampling, samples a pixel: 1 (off, the console's), 2, 4 or 8
     Fsr3 fsr3 = Fsr3::off;            // AMD FSR 3 in place of msaa, where the internal resolution allows (fsr3_allowed)
     bool fsr3_frame_generation = false;  // with FSR 3 and frame_rate above 60: its made frames are the pictures between
+    unsigned draw_distance = 1;      // perspective far plane multiplier
     int lod_bias = 0;                 // texture_lod_bias in quarters (-8 to 8: -2 to +2), added to each mipmapped texture's own
     bool true_color = true;           // 24-bit colour; false: the console's 18 bits, dithered (Original comparison)
     bool vsync = true;                // at the display's refresh (no tearing); off: the lowest latency

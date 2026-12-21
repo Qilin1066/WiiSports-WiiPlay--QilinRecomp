@@ -2,6 +2,10 @@
 
 Ported from the two GameCube siblings, Mario Kart: Double Dash (`mkdd/src/hud.cpp`, `enhance.cpp`, `interp.cpp`; its `docs/enhancements.md`) and Billy Hatcher (`billyhatcher/src/hud.cpp`, `interp.cpp`). The mechanisms are the shared runtime's; what is particular to a game (hooks, matrix-load sites) is in its description (`rp/games/<id>.cpp`, `docs/runtime.md`).
 
+## Draw distance
+
+The **Draw distance** option under **Display** scales the camera's far clip plane from 1× to 16× in the USA builds of Wii Play, Wii Sports and Wii Sports Resort.
+
 ## A. The wider picture
 
 ### What the games do themselves

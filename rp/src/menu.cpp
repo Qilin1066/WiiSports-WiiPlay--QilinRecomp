@@ -17,6 +17,7 @@
 #include <system_error>
 #include <vector>
 
+#include "enhance.hpp"
 #include "game.hpp"
 #include "input.hpp"
 #include "interp.hpp"
@@ -925,6 +926,16 @@ void Menu::display_page() {
 #endif
 
     ImGui::SeparatorText("Picture");
+    if (enhance::draw_distance_supported()) {
+        const std::string label = std::to_string(s_.draw_distance) + "x";
+        if (ImGui::BeginCombo("Draw distance", label.c_str())) {
+            for (const unsigned multiplier : {1u, 2u, 4u, 8u, 16u}) {
+                const std::string choice = std::to_string(multiplier) + "x";
+                if (ImGui::Selectable(choice.c_str(), s_.draw_distance == multiplier)) s_.draw_distance = multiplier;
+            }
+            ImGui::EndCombo();
+        }
+    }
     {
         // The picture's shape: a 3D scene widened to it (enhance.hpp), as Mario Kart's menu has it.
         struct Shape {

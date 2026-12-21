@@ -7,7 +7,7 @@
     {
       "id": "wiisports",
       "label": "Wii Sports (RSPE01, revision 1)",
-      "help": "Your disc image (.wbfs, .iso, .rvz, .wia, .gcz or .ciso), or the folder you extracted the disc into (the one holding sys and files). Read on this computer, nothing uploaded: .rvz and .wia by this setup itself, the others by Dolphin's disc tool, which setup downloads once from dolphin-emu.org. Keep it for updates.",
+      "help": "Your disc image (.wbfs, .iso, .rvz, .wia, .gcz or .ciso), or the folder you extracted the disc into (the one holding sys and files), or sys/main.dol inside that folder. Read on this computer, nothing uploaded: .rvz and .wia by this setup itself, the others by Dolphin's disc tool, which setup downloads once from dolphin-emu.org. Keep it for updates.",
       "role": "disc",
       "formats": [
         {
@@ -26,19 +26,17 @@
           "requires": [
             "dolphin"
           ]
+        },
+        {
+          "type": "file",
+          "extensions": ["dol"]
         }
-      ],
-      "check": {
-        "ids": [
-          "RSPE01",
-          "RSPP01"
-        ]
-      }
+      ]
     },
     {
       "id": "wiiplay",
       "label": "Wii Play (RHAE01, revision 1)",
-      "help": "Your disc image (.wbfs, .iso, .rvz, .wia, .gcz or .ciso), or the folder you extracted the disc into (the one holding sys and files). Read on this computer, nothing uploaded: .rvz and .wia by this setup itself, the others by Dolphin's disc tool, which setup downloads once from dolphin-emu.org. Keep it for updates.",
+      "help": "Your disc image (.wbfs, .iso, .rvz, .wia, .gcz or .ciso), or the folder you extracted the disc into (the one holding sys and files), or sys/main.dol inside that folder. Read on this computer, nothing uploaded: .rvz and .wia by this setup itself, the others by Dolphin's disc tool, which setup downloads once from dolphin-emu.org. Keep it for updates.",
       "role": "disc",
       "formats": [
         {
@@ -57,18 +55,17 @@
           "requires": [
             "dolphin"
           ]
+        },
+        {
+          "type": "file",
+          "extensions": ["dol"]
         }
-      ],
-      "check": {
-        "ids": [
-          "RHAE01"
-        ]
-      }
+      ]
     },
     {
       "id": "wiisportsresort",
       "label": "Wii Sports Resort (RZTE01, revision 1)",
-      "help": "Your disc image (.wbfs, .iso, .rvz, .wia, .gcz or .ciso), or the folder you extracted the disc into (the one holding sys and files). Read on this computer, nothing uploaded: .rvz and .wia by this setup itself, the others by Dolphin's disc tool, which setup downloads once from dolphin-emu.org. Keep it for updates.",
+      "help": "Your disc image (.wbfs, .iso, .rvz, .wia, .gcz or .ciso), or the folder you extracted the disc into (the one holding sys and files), or sys/main.dol inside that folder. Read on this computer, nothing uploaded: .rvz and .wia by this setup itself, the others by Dolphin's disc tool, which setup downloads once from dolphin-emu.org. Keep it for updates.",
       "role": "disc",
       "formats": [
         {
@@ -87,13 +84,12 @@
           "requires": [
             "dolphin"
           ]
+        },
+        {
+          "type": "file",
+          "extensions": ["dol"]
         }
-      ],
-      "check": {
-        "ids": [
-          "RZTE01"
-        ]
-      }
+      ]
     },
     {
       "id": "dolphin",

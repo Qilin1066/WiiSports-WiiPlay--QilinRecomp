@@ -256,10 +256,6 @@ Extracted extract_image(const fs::path& image, const fs::path& given_out) {
         auto opened = compressed::Image::open([&file](uint64_t offset, std::span<uint8_t> bytes) { return file.read(offset, bytes); },
                                               file.size());
         if (!opened) {
-            // A WIA image compressed with bzip2 is one Dolphin's disc tool reads: 4, as for an encrypted
-            // image, so the launcher hands it over rather than call it damaged.
-            if (opened.error().find("bzip2") != std::string::npos)
-                return done(4, name + " is a " + kind + " image compressed with bzip2, which this doesn't read: Dolphin's disc tool unpacks it.");
             return done(2, "Can't read " + name + ", " + (kind == "RVZ" ? "an " : "a ") + kind + " image: " + opened.error() + ".");
         }
         compressed.emplace(std::move(*opened));

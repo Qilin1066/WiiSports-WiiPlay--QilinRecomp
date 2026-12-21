@@ -108,6 +108,7 @@ struct Program {
     // Replacements particular to this program (widescreen and other
     // enhancements, fixes), beside the shared SDK ones: for rt::provide.
     std::span<const qilin::rt::Provided> hooks{};
+    uint32_t camera_set_perspective = 0;  // NW4R camera setter in this build's lift plan
     // Pictures between frames: GXLoadPosMtxImm's address and the call sites
     // tagged. Without the address or any site, they aren't offered.
     uint32_t gx_load_pos_mtx_imm = 0;

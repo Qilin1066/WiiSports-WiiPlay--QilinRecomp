@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 
 #include "hud.hpp"
 
@@ -20,6 +21,31 @@ namespace rp::enhance {
 
 namespace {
 std::atomic<float> g_widening{1.0f};
+std::atomic<unsigned> g_draw_distance{1};
+bool g_perspective_installed = false;
+
+void set_perspective(qilin::rt::Cpu& c) {
+    using namespace qilin::rt;
+    const Mem m{c.mem, c};
+    const uint32_t camera = read32(m, c.r[3]);
+    c.r[3] = camera;
+    c.cr = (c.cr & 0x0FFFFFFFu) | (compare_signed(static_cast<int32_t>(camera), 0, c.xer_so) << 28);
+    if (!camera) return;
+    const unsigned scale = g_draw_distance.load(std::memory_order_relaxed);
+    const double clip_far = c.ps0[4];
+    const double extended = scale > 1 && clip_far > c.ps0[3] && c.ps0[3] > 0.0 ? clip_far * scale : clip_far;
+
+    // Keep the camera's native perspective mode and dirty flags. Its
+    // frustum and projection share the parameters in this camera record.
+    write32(m, camera + 0xA8, 0);
+    write32(m, camera + 0xAC, fp::store_single(c.ps0[1]));
+    write32(m, camera + 0xB0, fp::store_single(c.ps0[2]));
+    write32(m, camera + 0xB4, fp::store_single(c.ps0[3]));
+    write32(m, camera + 0xB8, fp::store_single(std::isfinite(static_cast<float>(extended)) ? extended : clip_far));
+    c.r[0] = (read32(m, camera + 0x70) & 0xFFFFFF0Fu) | 0x20u;
+    write32(m, camera + 0x70, c.r[0]);
+}
+
 float wanted() { return g_widening.load(std::memory_order_relaxed); }
 }  // namespace
 
@@ -30,6 +56,20 @@ void set_aspect(float aspect, float console, Hud hud) {
 }
 
 float widening() { return wanted(); }
+
+void install_draw_distance(uint32_t address, std::span<const qilin::rt::ReplacedEntry> plan) {
+    if (!address || std::ranges::none_of(plan, [address](const auto& entry) { return entry.address == address && !entry.dropped; }))
+        return;
+    const qilin::rt::Provided replacement{address, "Camera::SetPerspective", set_perspective};
+    qilin::rt::provide(std::span(&replacement, 1));
+    g_perspective_installed = true;
+}
+
+bool draw_distance_supported() { return g_perspective_installed; }
+
+void set_draw_distance(unsigned multiplier) {
+    g_draw_distance.store(multiplier, std::memory_order_relaxed);
+}
 
 void set_hud_insets(const Settings& s) {
     const bool custom = s.hud_placement == HudPlacement::custom;

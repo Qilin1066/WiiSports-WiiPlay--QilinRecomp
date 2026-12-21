@@ -46,6 +46,8 @@ import bisect
 import collections
 import difflib
 import json
+import hashlib
+from pathlib import Path
 import os
 import re
 import struct
@@ -467,11 +469,39 @@ def segment(funcs, seeds, source, edges, calls, first_text):
 
 # ---------------------------------------------------------------- main
 
-def analyse(qilin, dol_path, game, refs=(), like_dol=None):
+def alternate_game(g, dol_path, dol):
+    """Read the identity that the lifter will use for an extracted release."""
+    sys_dir = Path(dol_path).parent
+    boot = (sys_dir / "boot.bin").read_bytes()[:8]
+    if len(boot) != 8 or not re.fullmatch(rb"[A-Z0-9]{6}", boot[:6]):
+        raise SystemExit("sys/boot.bin has no disc ID")
+    disc_id = boot[:6].decode("ascii")
+    if disc_id[:3] != g["id"][:3] or disc_id[4:] != g["id"][4:]:
+        raise SystemExit(f"{disc_id} is not a region or revision of {g['title']}")
+    revision = boot[7]
+    disc_header = sys_dir.parent / "disc" / "header.bin"
+    if disc_header.is_file():
+        with disc_header.open("rb") as source:
+            header = source.read(8)
+        if len(header) == 8 and header[:6] == boot[:6]:
+            revision = header[7]
+
+    variant = dict(g, id=disc_id, revision=revision)
+    if dol.sha256 != g["sha256"]:
+        # Maps for the reference executable cannot name addresses in this executable.
+        variant.update(sha256=dol.sha256, decomp=None, like=None)
+        if disc_id == "RSPE01" and revision == 0 and hashlib.sha1(dol.data).hexdigest() == "affe3e260e4ebf99f13ef291c9504de1bd0bb7ec":
+            variant["decomp"] = os.path.join(games.ROOT, "third_party", "ogws", "RSPE01_00")
+    return variant
+
+
+def analyse(qilin, dol_path, game, refs=(), like_dol=None, *, alternate=False):
     """Everything the library table is built from, for this script and the others in tools/analysis."""
     g = games.game(game)
     dol = Dol(dol_path)
-    if dol.sha256 != g["sha256"]:
+    if alternate:
+        g = alternate_game(g, dol_path, dol)
+    elif dol.sha256 != g["sha256"]:
         sys.exit(f"{dol_path} isn't {g['title']} ({g['id']} revision {g['revision']}): SHA-256 {dol.sha256}")
     with tempfile.TemporaryDirectory() as tmp:
         cfg_path = os.path.join(tmp, "cfg.json")
@@ -743,28 +773,18 @@ def main():
     ap.add_argument("--like-dol", help="main.dol of the build a game without its own decomp is aligned with (games.py's like)")
     ap.add_argument("--names-out", help="write the symbol list: ADDRESS SIZE NAME LIBRARY (derived from the game: keep out of git)")
     ap.add_argument("--plan-out", help="write the library plan for qilin lift --plan (start, end, plan, library; tab-separated)")
+    ap.add_argument("--alternate", action="store_true", help="analyse a different extracted region or revision of this game")
     args = ap.parse_args()
-    r = analyse(args.qilin, args.dol, args.game, args.ref, args.like_dol)
+    r = analyse(args.qilin, args.dol, args.game, args.ref, args.like_dol, alternate=args.alternate)
     g = r["game"]
     segs, funcs, names, seeds, unknown, boundaries = r["segs"], r["funcs"], r["names"], r["seeds"], r["unknown"], r["boundaries"]
 
     problems = 0
     if args.plan_out:
-        os.makedirs(os.path.dirname(os.path.abspath(args.plan_out)), exist_ok=True)
-        with open(args.plan_out, "w", newline="\n") as f:
-            f.write(f"# The library plan for {g['title']} ({g['id']} revision {g['revision']}): which code is lifted,\n"
-                    "# replaced or dropped (docs/code-analysis.md).\n"
-                    f"# Written by tools/analysis/identify_libraries.py --game {g['key']} --plan-out; read by qilin lift --plan.\n"
-                    "# start\tend\tplan\tlibrary\n")
-            for seg in segs:
-                f.write(f"{seg['start']:08X}\t{seg['end']:08X}\t{LIBS.get(seg['lib'], ('?',))[0]}\t{describe(seg['lib'])}\n")
-            f.write("# Exceptions: narrower ranges that override the library they sit in.\n")
-            for lo, hi, plan, note in r["exceptions"]:
-                if lo is None:
-                    print(f"CHECK: exception not placed: {note}")
-                    problems += 1
-                    continue
-                f.write(f"{lo:08X}\t{hi:08X}\t{plan}\t{note}\n")
+        for lo, _, _, note in r["exceptions"]:
+            if lo is None:
+                print(f"CHECK: exception not placed: {note}")
+                problems += 1
 
     plan_words = collections.Counter()
     print(f"{g['title']}: {len(funcs)} functions; names: " + ", ".join(f"{k} {v}" for k, v in r["how"].items()))
@@ -803,6 +823,21 @@ def main():
         if n > 1 and not lib.startswith(".init") and LIBS.get(lib, ("?",))[0] != "lift":
             print(f"note: {lib} is in {n} pieces")
     print("checks: " + ("all passed" if not problems else f"{problems} problems"))
+
+    if args.plan_out and (not args.alternate or not problems):
+        os.makedirs(os.path.dirname(os.path.abspath(args.plan_out)), exist_ok=True)
+        with open(args.plan_out, "w", newline="\n") as f:
+            f.write(f"# The library plan for {g['title']} ({g['id']} revision {g['revision']}): which code is lifted,\n"
+                    "# replaced or dropped (docs/code-analysis.md).\n"
+                    f"# Written by tools/analysis/identify_libraries.py --game {g['key']} --plan-out; read by qilin lift --plan.\n"
+                    f"# main.dol SHA-256: {g['sha256']}\n"
+                    "# start\tend\tplan\tlibrary\n")
+            for seg in segs:
+                f.write(f"{seg['start']:08X}\t{seg['end']:08X}\t{LIBS.get(seg['lib'], ('?',))[0]}\t{describe(seg['lib'])}\n")
+            f.write("# Exceptions: narrower ranges that override the library they sit in.\n")
+            for lo, hi, plan, note in r["exceptions"]:
+                if lo is not None:
+                    f.write(f"{lo:08X}\t{hi:08X}\t{plan}\t{note}\n")
 
     if args.names_out:
         with open(args.names_out, "w", newline="\n") as f:

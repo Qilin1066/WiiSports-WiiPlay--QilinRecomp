@@ -31,6 +31,7 @@
 #endif
 
 #include "boot.hpp"
+#include "qilin/disc_assets.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 #include "os.hpp"
@@ -155,13 +156,13 @@ void load_fst() {
         }
     }
     g_fst_folder = game_folder();
-    g_files_folder = g_fst_folder / "files";
+    g_files_folder = qilin::disc_assets(g_fst_folder);
 }
 
 std::filesystem::path disc_file(const std::filesystem::path& child) {
     const auto& folder = game_folder();
     if (folder.native() == g_fst_folder.native()) return g_files_folder / child;
-    return folder / "files" / child;
+    return qilin::disc_assets(folder) / child;
 }
 
 bool same_name(const std::string& a, std::string_view b) {

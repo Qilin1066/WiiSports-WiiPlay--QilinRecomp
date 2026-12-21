@@ -337,7 +337,8 @@ struct Disc {
 };
 Disc disc_of(const Args& a) {
     Disc d;
-    const auto boot = native_path(a.input).parent_path() / "boot.bin";
+    const auto sys = native_path(a.input).parent_path();
+    const auto boot = sys / "boot.bin";
     std::ifstream f(boot, std::ios::binary);
     char header[8] = {};
     std::error_code ec;
@@ -351,6 +352,10 @@ Disc disc_of(const Args& a) {
         for (const char c : d.id)
             if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z')))
                 throw Failure{std::format("{} isn't a disc header (its game ID is unreadable)", utf8_path(boot))};
+        std::ifstream outer(sys.parent_path() / "disc" / "header.bin", std::ios::binary);
+        char disc_header[8]{};
+        if (outer.read(disc_header, sizeof disc_header) && d.id == std::string_view(disc_header, 6))
+            d.revision = static_cast<unsigned char>(disc_header[7]);
     }
     if (a.game) {
         if (a.game->size() < 3) throw Failure{std::format("--game {}: a disc's game ID, as RSPE01", *a.game)};
@@ -566,12 +571,22 @@ bool take_plan(Args& a, const Dol& dol, const Disc& disc) {
                                       disc.id, dol.sha256)};
         name = std::format("{}_{:02}", disc.id, disc.revision);
     }
-    const std::filesystem::path file = std::filesystem::path(native_path(*a.plans)) / (name + ".tsv");
+    const auto root = native_path(*a.plans);
+    auto file = root / (name + ".tsv");
     std::error_code ec;
+    if (!std::filesystem::is_regular_file(file, ec)) file = root / name / "plan.tsv";
     if (!std::filesystem::is_regular_file(file, ec))
         throw Failure{std::format("{} revision {} (main.dol SHA-256 {}): no library plan of its own in {} ({}.tsv). It needs one "
                                   "(data/{}/plan.tsv, made from this main.dol with tools/analysis/identify_libraries.py --plan-out)",
                                   disc.id.empty() ? name : disc.id, revision_text(disc.revision), dol.sha256, *a.plans, name, name)};
+    std::ifstream plan(file);
+    constexpr std::string_view digest_prefix = "# main.dol SHA-256: ";
+    for (std::string line; std::getline(plan, line) && (line.empty() || line.front() == '#');) {
+        if (!line.starts_with(digest_prefix)) continue;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (std::string_view(line).substr(digest_prefix.size()) != dol.sha256)
+            throw Failure{std::format("{} is for a different main.dol (this one has SHA-256 {})", utf8_path(file), dol.sha256)};
+    }
     a.plan = utf8_path(file);
     a.plans.reset();
     return true;

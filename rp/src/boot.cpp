@@ -15,6 +15,7 @@
 #include "os.hpp"
 #include "sc.hpp"
 #include "threads.hpp"
+#include "qilin/disc_assets.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 #include "qilin/rt/system.hpp"
@@ -113,7 +114,7 @@ std::filesystem::path disc_folder(const std::filesystem::path& given) {
     };
     for (const char* part : {"sys/boot.bin", "sys/fst.bin"})
         if (!file(folder / part)) lacks(part);
-    if (!fs::is_directory(folder / "files", ec)) lacks("files");
+    if (!fs::is_directory(qilin::disc_assets(folder), ec)) lacks("files");
     if (!missing.empty())
         rt::fatal(nullptr, "%s has the game's main.dol but not the rest of the disc (no %s): extract the whole disc again "
                            "(Dolphin: Extract Entire Disc) and choose that folder.",
@@ -149,8 +150,10 @@ void load_game(const std::filesystem::path& given) {
     std::memcpy(rt::guest_ptr(dol->base()), dol->image().data(), dol->image().size());
 
     const std::vector<uint8_t> boot = read_file(folder / "sys" / "boot.bin");
-    if (boot.size() < 0x20 || std::memcmp(boot.data(), g.id, 6) != 0 || static_cast<uint8_t>(boot[7]) != g.revision)
+    if (boot.size() < 0x20 || std::memcmp(boot.data(), g.id, 6) != 0)
         rt::fatal(nullptr, "%s isn't %s's disc header (%s)", qilin::utf8_path(folder / "sys" / "boot.bin").c_str(), g.title, g.id);
+    if (boot[7] != g.revision)
+        rt::log("disc: partition revision %u has the same main.dol as this build", unsigned(boot[7]));
     write_boot_info(std::span(boot).first(0x20));
 }
 

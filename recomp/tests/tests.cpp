@@ -768,6 +768,13 @@ void test_identify() {
     CHECK(right.message == "This is Fixture!! (Europe, Australia), disc R7PP01 revision 1: the right disc.");
     CHECK(identify(disc.dir, "Fixture!! (Europe, Australia)", ours).code == 0);
     CHECK(identify(disc.dir, "No Such Build", ours).code == 2);
+    {
+        FakeDisc reissue("reissue");
+        reissue.header("disc/header.bin", "R7PP01", 99, "Fixture");
+        const Identity alternate = identify(reissue.dir, "", ours);
+        CHECK(alternate.ok && alternate.id == "R7PP01" && alternate.version == "99" && !alternate.checked && alternate.plan == "R7PP01");
+        CHECK(alternate.message.find("Its main.dol matches revision ") != std::string::npos);
+    }
     CHECK(identify(disc.dir, "", known_builds()).code == 3);  // the real list: the fixture is no build of it
 
     // A recognised executable cannot be used with another game's files.
@@ -958,8 +965,7 @@ void test_identify() {
                   "This is Fixture!! (Europe, Australia), disc R7PP01 revision 0, a WBFS image: a build this project has never checked (this "
                   "project supports Fixture!! (Europe, Australia), disc R7PP01 revision 1). Dolphin's disc tool unpacks it (fetched "
                   "automatically), then its main.dol is checked: whether the SDK the game needs is found in it, and whether there is a "
-                  "library plan for it. There is no plan for it yet (data/R7PP01_00/plan.tsv), so it can't be built yet, but unpacking it "
-                  "names its main.dol's SHA-256: please report it.");
+                  "library plan for it. After extraction, this revision can build if its main.dol exactly matches a supported revision.");
         disc.write("game.rvz", image("rvz", "R7PE01", 0));
         const Identity region = identify(disc.dir / "game.rvz", "", ours);
         CHECK(region.code == 0 && region.id == "R7PE01" && region.title == "Fixture!! (North America)" &&
@@ -2530,16 +2536,21 @@ void test_extract() {
     const auto part = [&](uint64_t at, uint64_t n) { return std::vector<uint8_t>(wii.data.begin() + std::ptrdiff_t(at), wii.data.begin() + std::ptrdiff_t(at + n)); };
     const auto disc = [&](uint64_t at, uint64_t n) { return std::vector<uint8_t>(wii.iso.begin() + std::ptrdiff_t(at), wii.iso.begin() + std::ptrdiff_t(at + n)); };
     const uint64_t p = wii.partition;
-    for (const t::Spec& spec : {t::Spec{true, t::kZstd, 0x8000}, t::Spec{false, t::kLzma2, 0x200000}}) {
-        const fs::path image = write(spec.rvz ? "game.rvz" : "game.wia", t::write_wia(wii, spec));
-        const fs::path out = root / (spec.rvz ? "rvz" : "wia");
+    const t::Spec specs[] = {{true, t::kZstd, 0x8000}, {false, t::kLzma2, 0x200000},
+                             {true, t::kBzip2, 0x8000}, {false, t::kBzip2, 0x200000}};
+    for (const t::Spec& spec : specs) {
+        const std::string extension = spec.rvz ? "rvz" : "wia";
+        const bool bzip2 = spec.method == t::kBzip2;
+        const std::string filename = (bzip2 ? "bzip2." : "game.") + extension;
+        const fs::path image = write(filename, t::write_wia(wii, spec));
+        const fs::path out = root / (bzip2 ? "bzip2-" + extension : extension);
         const Extracted e = extract_image(image, out);
         CHECK(e.code == 0);
         if (e.code != 0) {
             std::println(stderr, "extract: {}", e.message);
             continue;
         }
-        CHECK(e.message.starts_with(std::format("Extracted game.{} ({}, disc RQLE01 revision 1): 4 files", spec.rvz ? "rvz" : "wia",
+        CHECK(e.message.starts_with(std::format("Extracted {} ({}, disc RQLE01 revision 1): 4 files", filename,
                                                 spec.rvz ? "RVZ" : "WIA")));
         CHECK(slurp(out / "sys/boot.bin") == part(0, 0x440));
         CHECK(slurp(out / "sys/bi2.bin") == part(0x440, 0x2000));
@@ -2573,13 +2584,6 @@ void test_extract() {
         const Extracted e = extract_image(image, root / "encrypted");
         CHECK(e.code == 4 && e.message.find("Dolphin's disc tool unpacks it") != std::string::npos);
         CHECK(!fs::exists(root / "encrypted"));
-    }
-    // A bzip2 WIA image: Dolphin's disc tool reads it, so exit 4 (the launcher hands it over), not "damaged".
-    {
-        std::vector<uint8_t> bzip2 = t::write_wia(wii, {false, t::kNone, 0x200000});
-        t::put32(bzip2, 0x48 + 4, t::kBzip2);
-        const Extracted e = extract_image(write("bzip2.wia", bzip2), root / "bzip2");
-        CHECK(e.code == 4 && e.message.find("Dolphin's disc tool unpacks it") != std::string::npos && !fs::exists(root / "bzip2"));
     }
     // The folder given with a trailing separator (a shell's completion): extracted into it, not failed at the end.
     {

@@ -317,6 +317,11 @@ struct Display::Impl {
     // a few, then it is used as it is (a surface that stays suboptimal would
     // otherwise cost a rebuild, with a wait for the GPU, every frame).
     unsigned suboptimal_rebuilds = 0;
+#if defined(QILIN_ANDROID)
+    bool surface_suboptimal = false;
+    VkSurfaceTransformFlagBitsKHR surface_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    std::chrono::steady_clock::time_point next_surface_check{};
+#endif
     unsigned surfaces_lost = 0;  // in a row, without a present between
     std::chrono::steady_clock::time_point hidden_next{};  // minimised: the next present's time
     bool acquire_stuck = false;  // the last acquire got no image in time (show)
@@ -862,6 +867,34 @@ struct Display::Impl {
         return true;
     }
 
+    VkExtent2D surface_extent(const VkSurfaceCapabilitiesKHR& caps) const {
+        int w = 0, h = 0;
+        if (!SDL_GetWindowSizeInPixels(window, &w, &h) || w <= 0 || h <= 0) return {};
+        if (caps.currentExtent.width != UINT32_MAX) return caps.currentExtent;
+        const auto within = [](int v, uint32_t least, uint32_t most) { return std::clamp(static_cast<uint32_t>(v), least, most); };
+        return {within(w, caps.minImageExtent.width, caps.maxImageExtent.width),
+                within(h, caps.minImageExtent.height, caps.maxImageExtent.height)};
+    }
+
+#if defined(QILIN_ANDROID)
+    bool check_suboptimal_surface() {
+        // Android can keep reporting SUBOPTIMAL while its compositor handles rotation.
+        // Recheck the surface at a bounded rate in case its size or transform settled
+        // after the last build and SDL has no further window event for it.
+        const auto now = std::chrono::steady_clock::now();
+        if (now < next_surface_check) return true;
+        next_surface_check = now + std::chrono::milliseconds(250);
+
+        VkSurfaceCapabilitiesKHR caps;
+        if (!surface_ready(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu.physical, surface, &caps),
+                           "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")) return false;
+        const VkExtent2D current = surface_extent(caps);
+        need_rebuild = caps.currentTransform != surface_transform ||
+                       current.width != extent.width || current.height != extent.height;
+        return true;
+    }
+#endif
+
     bool build_swapchain() {
         need_rebuild = true;
         VkSurfaceCapabilitiesKHR caps;
@@ -885,13 +918,7 @@ struct Display::Impl {
         }
         swap_format = chosen.format;
         need_format(gpu, swap_format, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT, "the window's pixel format");
-        int w = 0, h = 0;
-        if (!SDL_GetWindowSizeInPixels(window, &w, &h) || w <= 0 || h <= 0) return false;
-        const auto within = [](int v, uint32_t least, uint32_t most) { return std::clamp(static_cast<uint32_t>(v), least, most); };
-        extent = caps.currentExtent.width != UINT32_MAX
-                     ? caps.currentExtent
-                     : VkExtent2D{within(w, caps.minImageExtent.width, caps.maxImageExtent.width),
-                                  within(h, caps.minImageExtent.height, caps.maxImageExtent.height)};
+        extent = surface_extent(caps);
         if (!extent.width || !extent.height) return false;  // minimised
         // vsync: FIFO (every driver has it). Off: mailbox, else immediate, else FIFO after all.
         uint32_t mn = 0;
@@ -922,10 +949,6 @@ struct Display::Impl {
         // it was shown sideways and stretched. The desktops' is identity.
         sci.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
                                                                                                : caps.currentTransform;
-        // A pre-transform other than the surface's own makes Android answer every acquire and
-        // present with VK_SUBOPTIMAL_KHR: it is what is wanted, so that answer asks for no
-        // rebuild (each one waits for the GPU: three hitches after every rotation or resume).
-        if (sci.preTransform != caps.currentTransform) suboptimal_rebuilds = 3;
         // Opaque, where the surface has it (not every one does: some Android ones only inherit).
         sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
         if (!(caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR))
@@ -973,6 +996,13 @@ struct Display::Impl {
         make_pipelines(swap_format);
         acquire_stuck = false;
         need_rebuild = false;
+#if defined(QILIN_ANDROID)
+        surface_transform = caps.currentTransform;
+        surface_suboptimal = sci.preTransform != caps.currentTransform;
+        next_surface_check = {};
+#else
+        if (sci.preTransform != caps.currentTransform) suboptimal_rebuilds = 3;
+#endif
         return true;
     }
 
@@ -1955,6 +1985,12 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
             if (!d.background) d.wait_hidden();
             return false;
         }
+#if defined(QILIN_ANDROID)
+        if (!d.need_rebuild && d.surface_suboptimal && !d.check_suboptimal_surface()) {
+            d.wait_hidden();
+            return false;
+        }
+#endif
         if ((d.need_rebuild || d.vsync_built != d.picture.vsync || !d.swapchain) && !d.build_swapchain()) {
             d.wait_hidden();
             return false;
@@ -2073,15 +2109,23 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
         const VkResult r = vkQueuePresentKHR(d.gpu.queue, &pi);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) d.need_rebuild = true;
         else if (r == VK_SUBOPTIMAL_KHR || (r == VK_SUCCESS && acquire_suboptimal)) {
+#if defined(QILIN_ANDROID)
+            d.surface_suboptimal = true;
+#else
             if (d.suboptimal_rebuilds < 3) {
                 ++d.suboptimal_rebuilds;
                 d.need_rebuild = true;
             }
+#endif
         }
         else if (r == VK_ERROR_SURFACE_LOST_KHR) d.recreate_surface();
         else {
             check(r, "vkQueuePresentKHR");
+#if defined(QILIN_ANDROID)
+            d.surface_suboptimal = false;
+#else
             d.suboptimal_rebuilds = 0;
+#endif
         }
         if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return false;
         d.waitable_id = id;

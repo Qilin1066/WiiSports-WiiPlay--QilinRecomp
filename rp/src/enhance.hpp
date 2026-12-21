@@ -8,6 +8,7 @@
 #pragma once
 
 #include "settings.hpp"
+#include "qilin/rt/system.hpp"
 
 namespace rp::enhance {
 
@@ -24,5 +25,9 @@ float widening();
 // The HUD moved in from the screen's edges as the settings ask (hud_placement custom: hud_inset_x
 // and hud_inset_y; original: where the game puts it). Main thread, whenever the settings change.
 void set_hud_insets(const Settings& s);
+
+void install_draw_distance(uint32_t address, std::span<const qilin::rt::ReplacedEntry> plan);
+bool draw_distance_supported();
+void set_draw_distance(unsigned multiplier);
 
 }  // namespace rp::enhance

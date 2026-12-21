@@ -523,6 +523,9 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 else return fail("fsr3 is off, native, quality, balanced or performance");
             } else if (name == "fsr3_frame_generation") {
                 if (!boolean(s.fsr3_frame_generation)) return false;
+            } else if (name == "draw_distance") {
+                if (!number(s.draw_distance, 1, 16)) return false;
+                if (s.draw_distance & (s.draw_distance - 1)) return fail("draw_distance is 1, 2, 4, 8 or 16");
             } else if (name == "texture_lod_bias") {
                 // A decimal in quarters, -2 to +2: "-0.5", "1", "0.25" (as Billy Hatcher's).
                 std::istringstream input(v);
@@ -560,7 +563,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!boolean(s.texture_load)) return false;
             } else {
                 return fail("[display] has no '" + name +
-                            "' (fullscreen monitor aspect hud hud_placement hud_inset_x hud_inset_y scaling smooth smaa fsr sharpness look scanlines mask internal_scale anisotropy msaa fsr3 fsr3_frame_generation texture_lod_bias true_color vsync low_latency frame_rate gpu "
+                            "' (fullscreen monitor aspect hud hud_placement hud_inset_x hud_inset_y scaling smooth smaa fsr sharpness look scanlines mask internal_scale anisotropy msaa fsr3 fsr3_frame_generation draw_distance texture_lod_bias true_color vsync low_latency frame_rate gpu "
                             "performance_overlay variable_refresh texture_dump texture_load)");
             }
             return true;
@@ -758,6 +761,8 @@ std::string settings_text(const Settings& s) {
         "# the game's are the pictures between them.\n"
         "fsr3 = " + fsr3_name(s.fsr3) + "\n"
         "fsr3_frame_generation = " + b(s.fsr3_frame_generation) + "\n"
+        "# Draw distance: 1 (original), 2, 4, 8 or 16.\n"
+        "draw_distance = " + std::to_string(s.draw_distance) + "\n"
         "# Texture LOD bias, added to each mipmapped texture's own: -2 to 2 in quarters (0, the game's; below 0,\n"
         "# sharper in the distance and maybe shimmering; above, blurrier).\n"
         "texture_lod_bias = " + lod_text(s.lod_bias) + "\n"
