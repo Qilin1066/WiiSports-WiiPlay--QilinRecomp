@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <random>
 #include <string>
@@ -73,8 +74,27 @@ const Rgb* swatch(FieldId f, unsigned v) {
 }
 ImVec4 colour(const Rgb& c) { return ImVec4(c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, 1.0f); }
 
+// The PC's local wall time, counted as if it were UTC: the console's clock (OSGetTime) is local
+// time with no time zone, and a Mii's create ID holds its creation time on that clock, so a Mii made
+// here showed a creation date off by the time zone's offset.
 int64_t now_seconds() {
-    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+#if defined(_WIN32)
+    const bool converted = now != std::time_t(-1) && localtime_s(&local, &now) == 0;
+#else
+    const bool converted = now != std::time_t(-1) && localtime_r(&now, &local) != nullptr;
+#endif
+    if (!converted)
+        return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    // Days from 1970-01-01 to the local date (the civil calendar's days-from-civil).
+    const int y = local.tm_year + 1900 - (local.tm_mon < 2);
+    const int era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = unsigned(y - era * 400), m = unsigned(local.tm_mon + 1);
+    const unsigned doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + unsigned(local.tm_mday) - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    const int64_t days = int64_t(era) * 146097 + int64_t(doe) - 719468;
+    return days * 86400 + local.tm_hour * 3600 + local.tm_min * 60 + std::min(local.tm_sec, 59);
 }
 
 struct Editor {
@@ -135,8 +155,19 @@ struct Editor {
 Editor g_editor;
 
 // A line of text kept to RFL's ten characters (UTF-16), written back if it was cut.
+// Cut inside the field as it is typed in (ImGui's callback): the field keeps its own copy of the text
+// while it is being edited, so a cut written to the buffer after it wasn't shown, and the next key
+// brought the rest back; the field showed more than the ten characters the Mii keeps.
+int keep_name_length(ImGuiInputTextCallbackData* data) {
+    const std::u16string text = mii::from_utf8(std::string(data->Buf, size_t(data->BufTextLen)));
+    if (text.size() <= mii::kNameLength) return 0;
+    const int keep = int(mii::to_utf8(text.substr(0, mii::kNameLength)).size());
+    if (keep < data->BufTextLen) data->DeleteChars(keep, data->BufTextLen - keep);
+    return 0;
+}
+
 bool text_field(const char* label, char (&buffer)[64], std::u16string& out) {
-    if (!ImGui::InputText(label, buffer, sizeof buffer)) return false;
+    if (!ImGui::InputText(label, buffer, sizeof buffer, ImGuiInputTextFlags_CallbackEdit, keep_name_length)) return false;
     out = mii::from_utf8(buffer);
     if (out.size() > mii::kNameLength) {
         out.resize(mii::kNameLength);
@@ -343,12 +374,22 @@ void mii_page() {
 
     // Import and export.
     ImGui::SeparatorText("Bring Miis, or take them along");
-    if (ImGui::Button("Import now")) {
+    // (Unsaved changes here: the import replaces these Miis, and they were dropped without a word. The
+    // button waits for them to be saved, or put back.)
+    ImGui::BeginDisabled(e.dirty);
+    const bool import_now = ImGui::Button("Import now");
+    ImGui::EndDisabled();
+    if (e.dirty) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("(save or undo your changes first)");
+    }
+    if (import_now) {
         std::string said;
         const unsigned n = mii::import_drops(qilin::host::user_folder(), e.dir, [&](const std::string& line) { said += line + "\n"; });
         if (n) e.load();
         e.note = said.empty() ? "No RFL_DB.dat to import: put one (from a Wii's NAND backup, or Dolphin's Wii/shared2/menu/FaceLib) in " +
-                                    qilin::utf8_path(e.dir) + ". It replaces these Miis (they stay in the save history)."
+                                    qilin::utf8_path(e.dir) + ". It replaces these Miis (a copy of them is kept in " +
+                                    qilin::utf8_path(e.dir / "save-backups") + ")."
                               : said;
     }
     ImGui::SameLine();

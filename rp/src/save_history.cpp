@@ -70,6 +70,21 @@ bool backup_name(const fs::path& path, int64_t* saved_at = nullptr) {
     return true;
 }
 
+// Older first, for two backup names (backup_name's): by the ticks and sequence, then the collision
+// suffix as a number (none, -2, ..., -10). Plain string order put "-000000-2.bak" before
+// "-000000.bak" ('-' before '.'), so a merged history's suffixed copy counted as the older and was
+// pruned first.
+bool backup_older(const fs::path& a, const fs::path& b) {
+    const fs::path fa = a.filename(), fb = b.filename();
+    const auto& x = fa.native();
+    const auto& y = fb.native();
+    const int head = x.compare(0, 27, y, 0, 27);
+    if (head != 0) return head < 0;
+    const size_t xs = x.size() - 31, ys = y.size() - 31;  // the suffixes' lengths (".bak" and the 27 before)
+    if (xs != ys) return xs < ys;
+    return x.compare(27, xs, y, 27, ys) < 0;
+}
+
 bool is_backup_entry(const fs::directory_entry& entry, int64_t* saved_at = nullptr) {
     std::error_code ec;
     return backup_name(entry.path(), saved_at) && fs::is_regular_file(entry.symlink_status(ec));
@@ -201,9 +216,7 @@ bool prune(const fs::path& folder, const fs::path& dir, std::string& error) {
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
         if (is_backup_entry(*it)) backups.push_back(it->path());
     // The directory prefix is shared and validated backup names are ASCII.
-    std::sort(backups.begin(), backups.end(), [](const fs::path& a, const fs::path& b) {
-        return a.native() < b.native();
-    });
+    std::sort(backups.begin(), backups.end(), backup_older);
     if (backups.size() > kKeep) {
         // A save can rotate history between selection and the next startup.
         // Keep both requests while they wait to be consumed.
@@ -344,8 +357,7 @@ bool make_snapshot(const fs::path& nand, const fs::path& file, Snapshot& snapsho
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
         int64_t stamp = 0;
         if (!is_backup_entry(*it, &stamp)) continue;
-        // Both entries have the same directory prefix, so compare without allocating filenames.
-        if (latest.empty() || it->path().native() > latest.native()) latest = it->path();
+        if (latest.empty() || backup_older(latest, it->path())) latest = it->path();
         if (stamp < std::numeric_limits<int64_t>::max())
             ticks = std::max(ticks, static_cast<long long>(stamp + 1));
     }

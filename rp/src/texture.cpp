@@ -1381,7 +1381,16 @@ void dump_texture(const Texture& t, const PackId& id, unsigned format, uint32_t 
 bool pack_texture(Texture& t, PackId& id, unsigned format, uint32_t address, const uint8_t* data, size_t bytes, const uint8_t* palette,
                   size_t palette_bytes, unsigned palette_format) {
     const uint64_t t0 = now_ns();
-    id = pack_id(format, t.width, t.height, t.levels, data, bytes, palette, palette_bytes, palette_format);
+    // The texture's own identity: its first level, whatever the sampler reaches. The levels it
+    // reaches come from the draw's filter and LOD clamp, and hashed in they made one texture two
+    // (mipmapped in one draw, not in another): dumped twice, and a replacement made from one dump
+    // missing the other's draws. A pack named the old way for a mipmapped texture still matches.
+    const size_t first_level = std::min<size_t>(bytes, texture_bytes(format, t.width, t.height));
+    id = pack_id(format, t.width, t.height, 1, data, first_level, palette, palette_bytes, palette_format);
+    if (g_packs.files && t.levels > 1 && !g_packs.files->contains(id)) {
+        const PackId old_id = pack_id(format, t.width, t.height, t.levels, data, bytes, palette, palette_bytes, palette_format);
+        if (g_packs.files->contains(old_id)) id = old_id;
+    }
     g_pack_hashed.fetch_add(1, std::memory_order_relaxed);
     g_pack_hash_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
     if (!g_packs.dump.empty() && kFormatNames[format]) dump_texture(t, id, format, address);
@@ -1489,6 +1498,8 @@ void set_texture_packs(const std::filesystem::path& load, const std::filesystem:
 }
 
 void set_largest_texture(uint32_t pixels) { g_largest_texture.store(pixels, std::memory_order_relaxed); }
+
+std::span<const uint8_t> tmem() { return {g_tmem, sizeof g_tmem}; }
 
 void wait_texture_packs() {
     if (PackWorker* w = g_worker.load(std::memory_order_acquire)) w->wait_idle();
@@ -1793,6 +1804,10 @@ void bound_cache(Frame& frame) {
 
 void textures_end_frame(Frame& frame) {
     packs_end_frame(frame);
+    // Dump places not seen for kQuick frames count as new when seen again: kept, they grew by one for
+    // every place ever dumped from (a long dumping session's slow leak). Forgotten every ten seconds.
+    if (g_frame % 600 == 0 && !g_packs.places.empty())
+        std::erase_if(g_packs.places, [](const auto& e) { return g_frame - e.second.frame >= Packs::kQuick; });
     ++g_frame;
     if (!watching()) {
         g_hashed.clear();

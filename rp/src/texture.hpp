@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -142,6 +143,8 @@ void set_texture_packs(const std::filesystem::path& load, const std::filesystem:
 void set_largest_texture(uint32_t pixels);
 // Until the packs' thread has nothing left to do (tests).
 void wait_texture_packs();
+// TMEM as it stands (the palettes loaded so far): a frame capture's starting TMEM.
+std::span<const uint8_t> tmem();
 // Since start-up, for the log.
 struct PackStats {
     uint64_t files = 0;     // replacements in the load folder now

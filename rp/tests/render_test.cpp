@@ -1006,7 +1006,10 @@ int pack_test() {
     std::sort(dumped.begin(), dumped.end());
     const gx::PackStats after_dump = gx::texture_pack_stats();
     check(dumped.size() == 3 && after_dump.dumped == 3, "packs: three textures, three files dumped (" + std::to_string(dumped.size()) + ")");
-    const gx::PackId id_i8_pack = gx::pack_id(1, 16, 16, 5, rt::guest_ptr(0x80000000u | kI8), i8_bytes, nullptr, 0, 0);
+    // (Named by its first level alone, whatever the sampler reaches: mipmapped or not, one texture, one file.)
+    const gx::PackId id_i8_pack = gx::pack_id(1, 16, 16, 1, rt::guest_ptr(0x80000000u | kI8), gx::texture_bytes(1, 16, 16), nullptr, 0, 0);
+    check(gx::pack_id(1, 16, 16, 5, rt::guest_ptr(0x80000000u | kI8), i8_bytes, nullptr, 0, 0).texture != id_i8_pack.texture,
+          "packs: (the old name of a mipmapped texture differs, and is still matched)");
     const fs::path i8_file = root / "dump" / gx::pack_name(id_i8_pack, 1, 16, 16);
     check(host::load_png(i8_file, w, h, back, error) && w == 16 && h == 16 && back == original,
           "packs: the I8 texture's file is its first level as decoded (" + i8_file.filename().string() + ")");
