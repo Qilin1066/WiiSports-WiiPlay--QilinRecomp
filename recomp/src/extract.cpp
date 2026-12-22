@@ -100,9 +100,14 @@ private:
 
 // Whether an FST name can be a file's name on every host: printable ASCII,
 // none of / \ : * ? " < > |, no trailing space or full stop, no device name.
+// Bytes past ASCII are the disc's Windows-1252 (host_name below), except its five undefined ones and DEL.
 bool host_safe(std::string_view name) {
     if (name.empty() || name == "." || name == ".." || name.back() == ' ' || name.back() == '.') return false;
-    if (std::ranges::any_of(name, [](char c) { return c < 0x20 || c > 0x7E || std::string_view("/\\:*?\"<>|").contains(c); }))
+    if (std::ranges::any_of(name, [](char c) {
+            const auto b = static_cast<unsigned char>(c);
+            return b < 0x20 || b == 0x7F || b == 0x81 || b == 0x8D || b == 0x8F || b == 0x90 || b == 0x9D ||
+                   std::string_view("/\\:*?\"<>|").contains(c);
+        }))
         return false;
     std::string stem(name.substr(0, name.find('.')));
     for (char& c : stem)
@@ -110,6 +115,23 @@ bool host_safe(std::string_view name) {
     while (!stem.empty() && stem.back() == ' ') stem.pop_back();
     if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" || stem == "conin$" || stem == "conout$") return false;
     return !(stem.size() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem.back() >= '0' && stem.back() <= '9');
+}
+
+// An FST name as a host file's: its Windows-1252 bytes as Unicode, as Dolphin writes them and the
+// runtime looks for them (rp/src/dvd.cpp's host_name). Such a name was refused, so a disc with one
+// (an accented letter in a European game's file) couldn't be extracted at all.
+fs::path host_name(const std::string& name) {
+    if (std::ranges::all_of(name, [](char ch) { return static_cast<unsigned char>(ch) < 0x80; })) return fs::path(name);
+    static constexpr char16_t kHigh[32] = {u'\u20AC', 0x81, u'\u201A', u'\u0192', u'\u201E', u'\u2026', u'\u2020', u'\u2021',
+                                           u'\u02C6', u'\u2030', u'\u0160', u'\u2039', u'\u0152', 0x8D, u'\u017D', 0x8F,
+                                           0x90, u'\u2018', u'\u2019', u'\u201C', u'\u201D', u'\u2022', u'\u2013', u'\u2014',
+                                           u'\u02DC', u'\u2122', u'\u0161', u'\u203A', u'\u0153', 0x9D, u'\u017E', u'\u0178'};
+    std::u16string wide;
+    for (const char ch : name) {
+        const auto b = static_cast<unsigned char>(ch);
+        wide += b >= 0x80 && b < 0xA0 ? kHigh[b - 0x80] : static_cast<char16_t>(b);
+    }
+    return fs::path(wide);
 }
 
 std::string lower(std::string_view text) {
@@ -151,7 +173,7 @@ Result<std::vector<Item>> parse_fst(std::span<const uint8_t> fst, unsigned shift
             return fail(std::format("its file system table has two entries called \"{}\" in one folder", name));
         Item item;
         item.directory = e[0] == 1;
-        item.path = open.back().second / name;
+        item.path = open.back().second / host_name(name);
         if (item.directory) {
             const uint32_t next = be32(e + 8);
             if (next <= i || next > open.back().first || open.size() > 64)

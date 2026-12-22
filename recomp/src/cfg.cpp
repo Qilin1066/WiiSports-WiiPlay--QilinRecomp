@@ -501,6 +501,8 @@ bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t fend, uint32_t 
         p -= 4;
         const Insn in = insn(p);
         if (!in.valid() || ends_straight_line(in)) break;
+        // A call between: CTR is the callee's to change (volatile), so a mtctr before it isn't the table's.
+        if ((in.op == Op::b || in.op == Op::bc || in.op == Op::bclr || in.op == Op::bcctr) && in.lk()) break;
         if (in.op == Op::mtspr && in.spr() == kCtr) mt = p;
         else if (in.op == Op::bc || in.op == Op::bcctr || in.op == Op::bclr) {
             if (!(in.rd() & 4)) break;  // decrements CTR

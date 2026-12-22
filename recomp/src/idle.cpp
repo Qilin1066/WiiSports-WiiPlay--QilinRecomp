@@ -55,6 +55,8 @@ bool simple_effects(const Insn& in, RegEffects& e) {
         }
         first = false;
     }
+    // rlwimi merges into rA: it reads it as well as writing it (a value carried between passes in it was missed).
+    if (in.op == Op::rlwimi) e.reads |= bit(in.ra());
     if ((s.flags & ppc::kLoad) && (n.ends_with("u") || n.ends_with("ux"))) {  // update forms write the base
         e.reads |= bit(in.ra());
         e.writes |= bit(in.ra());
@@ -67,17 +69,24 @@ bool pure_function(uint32_t start, const FunctionInsns& insns, RegEffects& e, in
     const auto code = insns(start);
     if (code.empty()) return false;
     const uint32_t lo = code.front().first, hi = code.back().first;
-    uint32_t written = 0;
+    // `written`: registers written on every path so far, whose later reads are the function's own. Only
+    // up to its first branch within itself: past it a write may be skipped (bc skip; li r3,0; skip: use r3
+    // reads the caller's r3), so later writes no longer hide reads.
+    uint32_t written = 0, all_written = 0;
+    bool branched = false;
     for (const auto& [a, in] : code) {
         RegEffects x;
         switch (in.op) {
             case Op::bclr:
                 if (in.lk()) return false;
-                continue;
+                continue;  // (a return: what follows runs only where it wasn't taken, after the same writes)
             case Op::b: case Op::bc: {
                 if (in.lk() || (in.op == Op::bc && decrements_ctr(in))) return false;
                 const uint32_t t = in.branch_target(a);
-                if (t >= lo && t <= hi) continue;
+                if (t >= lo && t <= hi) {
+                    branched = true;
+                    continue;
+                }
                 if (in.op == Op::bc) return false;
                 if (!pure_function(t, insns, x, depth + 1)) return false;  // a tail call
                 break;
@@ -86,9 +95,10 @@ bool pure_function(uint32_t start, const FunctionInsns& insns, RegEffects& e, in
                 if (!simple_effects(in, x)) return false;
         }
         e.reads |= x.reads & ~written;
-        written |= x.writes;
+        all_written |= x.writes;
+        if (!branched) written |= x.writes;
     }
-    e.writes |= written;
+    e.writes |= all_written;
     return true;
 }
 

@@ -397,6 +397,8 @@ struct Image::Impl {
     // A table (raw data, groups), compressed as the chunks are.
     Result<std::vector<uint8_t>> table(uint64_t offset, uint64_t stored, uint64_t size) const {
         if (size > kMaxTable) return fail("its tables are too large (" + num(size) + " bytes)");
+        // (Its stored size too, before it is read: a damaged header's could ask for gigabytes.)
+        if (stored > kMaxTable + kMaxTable / 8 + 4096) return fail("its tables are too large (" + num(stored) + " bytes stored)");
         auto bytes = file(offset, stored);
         if (!bytes) return bytes;
         if (method == kNone) {
@@ -501,6 +503,12 @@ struct Image::Impl {
         auto loaded = format == Format::gcz ? load_block(index) : load_group(index);
         if (!loaded) return loaded;
         const std::lock_guard lock(mutex);
+        // Another thread may have put the same one in meanwhile: that one is used, never a second copy.
+        for (Cached& c : cache)
+            if (c.key == index) {
+                c.used = ++tick;
+                return c.data;
+            }
         uint64_t bytes = (*loaded)->size();
         for (const Cached& c : cache) bytes += c.data->size();
         while (!cache.empty() && (cache.size() >= kCacheEntries || bytes > kCacheBytes)) {
