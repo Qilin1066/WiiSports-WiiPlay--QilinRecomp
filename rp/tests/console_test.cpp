@@ -101,8 +101,10 @@ int main() {
     check(logged().find("can't mark it seen") == std::string::npos, "nothing said when it's marked");
     folder = root / "missing" / "folder";
     rp::set_mpls_movie_seen();
-    check(!rp::mpls_movie_seen() && logged().find("MotionPlus movie: can't mark it seen") != std::string::npos,
-          "a mark that can't be written is said in the log");
+    check(logged().find("MotionPlus movie: can't mark it seen") != std::string::npos, "a mark that can't be written is said in the log");
+    // (Still seen for this run and the restart it is marked for: the game asked for the movie again
+    // after its restart, and restarted again, for ever.)
+    check(rp::mpls_movie_seen() && call("SCGetMplsMoviePlay") == 1, "and seen all the same until the program ends");
     folder = root;
 
     // ---- WiiConnect24 ----

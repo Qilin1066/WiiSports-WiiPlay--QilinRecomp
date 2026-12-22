@@ -3,6 +3,7 @@
 // the Wii Remote's settings from the settings file. Nothing is read from a
 // SYSCONF file; SCInit's load of it finishes at once.
 #include <cstdio>
+#include <cstdlib>
 #include <iterator>
 #include <system_error>
 
@@ -81,8 +82,17 @@ void SCGetMplsMoviePlay(Cpu& c) { c.r[3] = mpls_movie_seen() ? 1 : 0; }
 void SCGetEULA(Cpu& c) { c.r[3] = 0; }
 void SCGetSimpleAddressRegionIdHi(Cpu& c) { c.r[3] = 0; }  // (u8* id) -> BOOL
 
+// (SCIdleMode*: WiiConnect24 on in standby, the slot's light) -> TRUE: both off, as on a console never set up for them.
+void SCGetIdleMode(Cpu& c) {
+    if (c.r[3]) rt::poke8(c.r[3], 0), rt::poke8(c.r[3] + 1, 0);
+    c.r[3] = 1;
+}
+void SCGetScreenSaverMode(Cpu& c) { c.r[3] = 1; }  // the console's dimming: on, as it comes
+
 const Hle kReplacements[] = {
     {"SCInit", SCInit},
+    {"SCGetIdleMode", SCGetIdleMode},
+    {"SCGetScreenSaverMode", SCGetScreenSaverMode},
     {"SCCheckStatus", SCCheckStatus},
     {"SCGetAspectRatio", SCGetAspectRatio},
     {"SCGetEuRgb60Mode", SCGetEuRgb60Mode},
@@ -131,11 +141,21 @@ std::span<const rt::Provided> sc_replacements() {
 namespace {
 std::filesystem::path mpls_movie_mark() { return qilin::host::user_folder() / "mpls_movie_seen"; }
 }  // namespace
+// Also marked for the program the game's restart starts (its environment): with the mark not written
+// (a read-only folder, a full disk), the restarted game asked for the movie again, and restarted
+// again, for ever.
+constexpr const char* kMovieSeenVariable = "RP_MPLS_MOVIE_SEEN";
 bool mpls_movie_seen() {
+    if (const char* v = std::getenv(kMovieSeenVariable); v && *v == '1') return true;
     std::error_code ec;
     return std::filesystem::exists(mpls_movie_mark(), ec);
 }
 void set_mpls_movie_seen() {
+#if defined(_WIN32)
+    _putenv_s(kMovieSeenVariable, "1");
+#else
+    setenv(kMovieSeenVariable, "1", 1);
+#endif
     // Not kept: the movie plays again at every start. Said, with why.
     FILE* f = rt::open_file(mpls_movie_mark(), "wb");
     if (!f || std::fclose(f) != 0)

@@ -12,6 +12,7 @@
 #include <random>
 #include <string>
 #include <vector>
+#include <utility>
 #include <chrono>
 #if !defined(_WIN32)
 #include <sys/resource.h>
@@ -93,8 +94,33 @@ int main() {
         std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(buffer)), odd);
         check(call("NANDCreate", buffer) == -8 && call("NANDOpen", buffer, info, 1) == -8, odd);
     }
+    // Characters a host can't take in a name, and a path past IOS's 63: INVALID, as on the console, never
+    // a host error reported as a save that couldn't be written.
+    for (const char* odd : {"sa*ve.dat", "what?.dat", "a<b>.dat", "pipe|.dat", "q\"uote.dat",
+                            "/title/00010000/52484145/data/a/very/long/path/past/sixty-three/x.dat"}) {
+        std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(buffer)), odd);
+        check(call("NANDCreate", buffer) == -8 && call("NANDGetType", buffer, result) == -8, odd);
+    }
+    std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(buffer)), "thirteenchars");
+    check(call("NANDCreateDir", buffer) == -8, "a folder's name past 12 characters is refused, as a file's is");
     std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(buffer)), "console.dat");
     check(call("NANDCreate", buffer) == 0 && call("NANDDelete", buffer) == 0, "a name merely starting like a device is fine");
+    {
+        // The Mii library's asynchronous type and status questions: answered here, not by the SDK's IOS calls.
+        rt::poke8(result, 0xEE);
+        const unsigned before = callbacks;
+        check(call("NANDPrivateGetTypeAsync", path, result, 123, block) == 0 && *static_cast<const uint8_t*>(rt::guest_ptr(result)) == 1, "a file's type, asked asynchronously");
+        for (auto& fn : std::exchange(pending, {})) fn(cpu);
+        check(callbacks == before + 1 && last_callback_result == 0, "and its callback told OK");
+        constexpr uint32_t status = path + 0x500;
+        check(call("NANDGetStatus", path, status) == 0 && *static_cast<const uint8_t*>(rt::guest_ptr(status + 7)) == 0x3F && rt::peek16(status + 4) != 0,
+              "a file's status: the game's own, read and write for everyone");
+        std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(buffer)), "none.dat");
+        check(call("NANDGetStatus", buffer, status) == -12 && call("NANDPrivateGetStatusAsync", buffer, status, 123, block) == 0,
+              "a missing file's status is NOEXISTS");
+        for (auto& fn : std::exchange(pending, {})) fn(cpu);
+        check(last_callback_result == uint32_t(-12), "asynchronously too");
+    }
     check(call("NANDOpen", path, info, 3) == 0, "read-write open");
     rt::poke32(result, 0xEEEEEEEE);
     check(call("NANDGetLength", info, result) == 0 && rt::peek32(result) == 0, "the open descriptor is usable");
@@ -163,7 +189,8 @@ int main() {
     const auto saved = folder / "nand/title/00010000/52484145/data/save.dat";
     const auto content = [&] { std::ifstream file(saved, std::ios::binary); return std::string(std::istreambuf_iterator<char>(file), {}); };
     check(content() == "old-save", "failed write leaves save intact");
-    check(call("NANDPrivateSafeOpenAsync", path, info, 3, buffer, 32, 123, block) == 0 && callbacks == 0 && pending.size() == 1,
+    const unsigned told = callbacks;
+    check(call("NANDPrivateSafeOpenAsync", path, info, 3, buffer, 32, 123, block) == 0 && callbacks == told && pending.size() == 1,
           "safe open queues rather than invokes callback");
     for (auto& fn : pending) fn(cpu);
     pending.clear();

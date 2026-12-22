@@ -783,6 +783,30 @@ void prepare(const fs::path& nand, const fs::path& data_folder, const fs::path& 
     shared = whole(std::move(shared));
     std::vector<uint8_t> own;
     const bool have = fs::is_regular_file(target, ec) && read_all(target, own);
+    {
+        // The game's own hidden Miis (the ones it met, RFLiWriteCtrlToHiddenDB) newer than the shared
+        // copy's: a change that game_wrote couldn't share (the shared folder locked, or the game closed
+        // before it could) is taken into the shared copy here, not written over and lost.
+        std::string why;
+        const auto hidden_end = std::ptrdiff_t{kDatabaseSize} - 2;  // (to the CRC, which covers the Miis too)
+        if (have && valid_database(own, why) && own.size() == shared.size() && own.size() >= kDatabaseSize &&
+            !std::equal(own.begin() + kHiddenAt, own.begin() + hidden_end, shared.begin() + kHiddenAt)) {
+            std::error_code t1, t2;
+            const auto own_time = fs::last_write_time(target, t1), shared_time = fs::last_write_time(file, t2);
+            if (!t1 && !t2 && own_time > shared_time) {
+                std::vector<uint8_t> merged = shared;
+                std::copy(own.begin() + kHiddenAt, own.begin() + hidden_end, merged.begin() + kHiddenAt);
+                seal(merged);
+                std::string error;
+                if (replace_shared(shared_dir, merged, error)) {
+                    shared = std::move(merged);
+                    log("Miis: the game's newer hidden Miis were taken into the shared database");
+                } else {
+                    log("Miis: the game's newer hidden Miis couldn't be shared: " + error);
+                }
+            }
+        }
+    }
     if (!have || own != shared) {
         std::string error;
         if (have && count_miis(own) > 0 && !std::equal(own.data(), own.data() + std::min<size_t>(own.size(), kHiddenAt), shared.data()) &&

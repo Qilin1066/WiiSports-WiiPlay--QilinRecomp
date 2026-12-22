@@ -168,6 +168,12 @@ fs::path host_path(const std::string& guest) { return g_root / one_home(absolute
 // names are none of these.
 bool odd_path(const std::string& guest) {
     if (guest.find_first_of("\\:") != std::string::npos) return true;
+    // IOS's own limits: a path of at most 63 characters (NAND_MAX_PATH with its end), and characters a
+    // host's file can take (Windows refuses * ? " < > | and controls: such a save failed as ACCESS,
+    // with a "couldn't be written" notice, where the console's answer is INVALID).
+    if (guest.size() > 63) return true;
+    if (std::any_of(guest.begin(), guest.end(), [](char ch) { return static_cast<unsigned char>(ch) < 0x20 || std::string_view("*?\"<>|").find(ch) != std::string_view::npos; }))
+        return true;
     for (size_t at = 0; at <= guest.size();) {
         const size_t end = std::min(guest.find('/', at), guest.size());
         const std::string_view part = std::string_view(guest).substr(at, end - at);
@@ -283,6 +289,17 @@ void init_root() {
         std::error_code removed;
         fs::remove_all(leftover, removed);
     }
+    // A whole-file write's own copy left by a crash or a power cut part way through it (the runtime's
+    // .qilin.tmp.write.<process>.<n>, beside the save it was to replace: the save itself is whole):
+    // removed, as nothing else ever does (one game at a time has this folder: its lock).
+    std::vector<fs::path> partial;
+    for (fs::recursive_directory_iterator it(g_root, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec))
+        if (it->path().filename().u8string().starts_with(u8".qilin.tmp.write.")) partial.push_back(it->path());
+    ec.clear();
+    for (const fs::path& leftover : partial) {
+        std::error_code removed;
+        if (fs::remove(leftover, removed)) rt::log("saves: removed %s, a write cut short last time", qilin::utf8_path(leftover.lexically_relative(g_root)).c_str());
+    }
     rt::log("saves: %s", qilin::utf8_path(g_root).c_str());
     mii::prepare(g_root, qilin::host::user_folder(), mii::shared_folder(), [](const std::string& line) { rt::log("%s", line.c_str()); });
 }
@@ -320,6 +337,8 @@ int32_t do_create(const std::string& path) {
 }
 int32_t do_create_dir(const std::string& path) {
     if (odd_path(path)) return kInvalid;
+    const std::string guest = absolute(path);
+    if (guest.size() - guest.rfind('/') - 1 > kNameMax) return kInvalid;  // (12 characters, as a file's: IOS's limit for both)
     const fs::path p = host_path(path);
     std::error_code ec;
     if (fs::exists(p, ec)) return kExists;
@@ -594,7 +613,12 @@ int32_t do_move(const std::string& path, const std::string& dir) {
     // synced elsewhere: swap_in, as the safe close's), so a power cut just after a save made in /tmp
     // and moved home can't leave it in /tmp, where the game doesn't look for it.
     swap_in(from, to, ec);
-    return ec ? kAccess : kOk;
+    if (ec) return kAccess;
+    // The Mii database put in place by a move (made in /tmp, moved home): shared as a written one is,
+    // else the next start's shared copy went over it.
+    if (to.lexically_normal() == (g_root / mii::kDatabasePath).lexically_normal())
+        mii::game_wrote([](const std::string& line) { rt::log("%s", line.c_str()); });
+    return kOk;
 }
 int32_t do_change_dir(const std::string& path) {
     if (odd_path(path)) return kInvalid;
@@ -654,14 +678,33 @@ void NANDGetCurrentDir(Cpu& c) {
 }
 void NANDChangeDir(Cpu& c) { reply(c, do_change_dir(guest_string(c.r[3]))); }
 void NANDChangeDirAsync(Cpu& c) { reply_async(c, do_change_dir(guest_string(c.r[3])), c.r[4], c.r[5]); }  // (path, cb, block)
-void NANDGetType(Cpu& c) {  // (path, u8* type): 1 file, 2 directory
-    if (odd_path(guest_string(c.r[3]))) return reply(c, kInvalid);
-    const fs::path p = host_path(guest_string(c.r[3]));
+int32_t do_get_type(const std::string& path, uint32_t type) {  // 1 file, 2 directory
+    if (odd_path(path)) return kInvalid;
+    const fs::path p = host_path(path);
     std::error_code ec;
-    if (!fs::exists(p, ec)) return reply(c, kNoExists);
-    rt::poke8(c.r[4], fs::is_directory(p, ec) ? 2 : 1);
-    reply(c, kOk);
+    if (!fs::exists(p, ec)) return kNoExists;
+    rt::poke8(type, fs::is_directory(p, ec) ? 2 : 1);
+    return kOk;
 }
+void NANDGetType(Cpu& c) { reply(c, do_get_type(guest_string(c.r[3]), c.r[4])); }  // (path, u8* type)
+// (path, u8* type, cb, block): the Mii library asks this way when it makes its folder. Not replaced,
+// it went on to the SDK's own, which talks to an IOS that isn't here.
+void NANDPrivateGetTypeAsync(Cpu& c) { reply_async(c, do_get_type(guest_string(c.r[3]), c.r[4]), c.r[5], c.r[6]); }
+// NANDStatus: owner ID (u32), group ID (u16), attribute (u8), permission (u8). Everything here is
+// the game's own: read and write for everyone, the group the disc's maker's.
+int32_t do_get_status(const std::string& path, uint32_t status) {
+    if (odd_path(path)) return kInvalid;
+    std::error_code ec;
+    if (!fs::exists(host_path(path), ec)) return kNoExists;
+    const char* id = game().id;
+    rt::poke32(status, 0x1000);
+    rt::poke16(status + 4, static_cast<uint16_t>((uint8_t(id[4]) << 8) | uint8_t(id[5])));
+    rt::poke8(status + 6, 0);
+    rt::poke8(status + 7, 0x3F);
+    return kOk;
+}
+void NANDGetStatus(Cpu& c) { reply(c, do_get_status(guest_string(c.r[3]), c.r[4])); }  // (path, NANDStatus*)
+void NANDPrivateGetStatusAsync(Cpu& c) { reply_async(c, do_get_status(guest_string(c.r[3]), c.r[4]), c.r[5], c.r[6]); }
 // (NANDBanner*, flags, title, subtitle): a save's banner, blank, with its two
 // lines (UTF-16, 32 characters each; an empty one becomes a space).
 void NANDInitBanner(Cpu& c) {
@@ -705,6 +748,14 @@ void NANDCheckAsync(Cpu& c) {
     reply_async(c, kOk, c.r[6], c.r[7]);
 }
 
+// The console's settings written back to SYSCONF on the flash (SCFlushAsync(cb): the HOME Button
+// Menu, after it sets the speaker's volume). Kept for the session here (sc.cpp), so the write is done
+// at once, SC_STATUS_OK (0) to its callback. Not replaced, it went to the SDK's own, which writes
+// through an IOS that isn't here.
+void SCFlushAsync(Cpu& c) {
+    if (const uint32_t cb = c.r[3]) post_interrupt([cb](Cpu& cc) { guest_callback(cc, cb, 0, 0); });
+}
+
 // With no IOS ES content service open, both calls return the SDK's ES error.
 void esp_content_unavailable(Cpu& c) { reply(c, -1017); }
 
@@ -746,9 +797,13 @@ const Hle kReplacements[] = {
     {"NANDGetCurrentDir", NANDGetCurrentDir},
     {"NANDGetHomeDir", NANDGetHomeDir},
     {"NANDGetType", NANDGetType},
+    {"NANDPrivateGetTypeAsync", NANDPrivateGetTypeAsync},
+    {"NANDGetStatus", NANDGetStatus},
+    {"NANDPrivateGetStatusAsync", NANDPrivateGetStatusAsync},
     {"NANDInitBanner", NANDInitBanner},
     {"NANDCheck", NANDCheck},
     {"NANDCheckAsync", NANDCheckAsync},
+    {"SCFlushAsync", SCFlushAsync},
     {"ESP_ReadContentFile", esp_content_unavailable},
     {"ESP_SeekContentFile", esp_content_unavailable},
 };

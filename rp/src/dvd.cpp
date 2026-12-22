@@ -248,7 +248,10 @@ int32_t read_file(Cpu& c, uint32_t start, uint32_t addr, uint32_t length, uint32
     if (it == g_by_start.end()) rt::fatal(&c, "DVD read from %09llX, which starts no file",
                                              static_cast<unsigned long long>(uint64_t{start} << 2));  // (past 4 GB on a Wii disc)
     const Entry& e = g_fst[it->second];
-    if (uint64_t{offset} + length > ((uint64_t{e.size} + 31) & ~uint64_t{31}))
+    // The SDK's own bound (DVDReadPrio's check: the end before the file's size plus 32), not the size
+    // rounded up to 32: a read at a 4-byte offset near the end runs into the next 32 bytes on the
+    // console, the drive returning what follows the file, where this stopped the game.
+    if (uint64_t{offset} + length >= uint64_t{e.size} + 32)
         rt::fatal(&c, "DVD read past the end of %s (%u bytes at %u)", e.path.c_str(), length, offset);
     if (length == 0) return 0;
     const auto host = disc_file(e.host);
