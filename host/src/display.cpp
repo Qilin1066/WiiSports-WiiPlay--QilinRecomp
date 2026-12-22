@@ -1702,12 +1702,13 @@ bool Display::poll() {
         pad.analog_held = analog;
         pad.state.stick_buttons = analog & (kPadLeft | kPadRight | kPadUp | kPadDown) & ~held;
         held |= analog;
-        pad.state.left_x = pointer_axis(x, d.pointer_deadzone);
-        pad.state.left_y = -pointer_axis(y, d.pointer_deadzone);
+        stick_axes(x, y, d.pointer_deadzone, pad.state.left_x, pad.state.left_y);
+        pad.state.left_y = -pad.state.left_y;
         pad.state.left_trigger = std::clamp(trigger_l / 32767.0f, 0.0f, 1.0f);
         pad.state.right_trigger = std::clamp(trigger_r / 32767.0f, 0.0f, 1.0f);
-        pad.stick_x = pointer_axis(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTX), d.pointer_deadzone);
-        pad.stick_y = -pointer_axis(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTY), d.pointer_deadzone);
+        stick_axes(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTX), SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTY), d.pointer_deadzone,
+                   pad.stick_x, pad.stick_y);
+        pad.stick_y = -pad.stick_y;
         // The right stick is whichever controller's is pushed furthest.
         if (pad.stick_x * pad.stick_x + pad.stick_y * pad.stick_y > d.stick_x * d.stick_x + d.stick_y * d.stick_y)
             d.stick_x = pad.stick_x, d.stick_y = pad.stick_y;
@@ -1726,8 +1727,10 @@ bool Display::poll() {
                 if (SDL_GetJoystickButton(joystick, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)) pad.wii.buttons |= 0x4000;
                 if (SDL_GetJoystickAxis(joystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 0) pad.wii.buttons |= 0x2000;
             }
-            pad.wii.stick_x = pointer_axis(SDL_GetJoystickAxis(joystick, SDL_GAMEPAD_AXIS_LEFTX), d.pointer_deadzone);
-            pad.wii.stick_y = -pointer_axis(SDL_GetJoystickAxis(joystick, SDL_GAMEPAD_AXIS_LEFTY), d.pointer_deadzone);
+            // (A real Nunchuk's stick: only a small round zone for its rest's noise; KPAD clamps its own as on the console.)
+            stick_axes(SDL_GetJoystickAxis(joystick, SDL_GAMEPAD_AXIS_LEFTX), SDL_GetJoystickAxis(joystick, SDL_GAMEPAD_AXIS_LEFTY),
+                       std::min(d.pointer_deadzone, 8u), pad.wii.stick_x, pad.wii.stick_y);
+            pad.wii.stick_y = -pad.wii.stick_y;
             for (int finger = 0; finger < 4; ++finger) {
                 bool down = false;
                 float tx = 0, ty = 0, pressure = 0;

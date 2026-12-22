@@ -344,7 +344,8 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         r.battery = real.present ? real.battery : -1;
         r.native_idle = real.present && !wii.present;
         r.motion_plus = real.motion_plus;
-        r.nunchuk = real.present ? real.nunchuk : nunchuk;
+        // (A real remote lying idle while another controller plays: the Nunchuk is the virtual one, as its data is.)
+        r.nunchuk = real.present && !r.native_idle ? real.nunchuk : nunchuk;
         uint32_t pad = wii.present && at >= 0 ? 0 : ps.buttons;  // (-1: the others' buttons as well as the remote's)
         // (The left stick is the Nunchuk's; with none, held sideways, it turns and tilts the remote.)
         const bool stick_holds = !nunchuk && pl.sideways;
@@ -616,8 +617,11 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
             pl.golf_addressing = false;
             pl.golf_until = 0;
         }
-        if (!assisted_golf && !assisted_bowling && (pressed & bit(kCtlFlick))) ++pl.strike_seq[0], pl.strike[0] = {motion::Gesture::flick, 0, 0, 1};
-        if (!assisted_golf && !assisted_bowling && (pressed & bit(kCtlShake))) ++pl.strike_seq[0], pl.strike[0] = {motion::Gesture::shake, 0, 0, 1};
+        // A flick or a shake shares the remote's stroke with swings: not while one is drawn back or let go this
+        // poll (it would take its place, the drawn-back swing dropped and never struck).
+        const bool stroke_busy = pl.wind[0].kind != motion::Gesture::none || wind[0].kind != motion::Gesture::none;
+        if (!assisted_golf && !assisted_bowling && !stroke_busy && (pressed & bit(kCtlFlick))) ++pl.strike_seq[0], pl.strike[0] = {motion::Gesture::flick, 0, 0, 1};
+        else if (!assisted_golf && !assisted_bowling && !stroke_busy && (pressed & bit(kCtlShake))) ++pl.strike_seq[0], pl.strike[0] = {motion::Gesture::shake, 0, 0, 1};
         for (size_t hand = 0; hand < 2; ++hand) {
             const motion::GestureCommand& was = pl.wind[hand];
             const bool same = was.kind == wind[hand].kind && was.dir_x == wind[hand].dir_x && was.dir_y == wind[hand].dir_y;

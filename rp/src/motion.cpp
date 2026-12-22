@@ -361,16 +361,43 @@ Offset gesture_at(const GestureCommand& g, Vec3 f, double t) {
 
 void Body::wind(const GestureCommand& g, double held) {
     if (gesture_.kind != Gesture::none || (g.kind != Gesture::swing && g.kind != Gesture::thrust)) return;
+    if (wind_.kind != Gesture::none && wind_.kind != g.kind && wind_.wound > 0) {
+        unwind();  // (another stroke's draw: this one eases back first)
+        return;
+    }
+    const double wind_time = g.wind_time > 0 ? g.wind_time : kWindSeconds;
+    // A new draw starts from where the last one is (at rest, or easing back), never from
+    // `held` alone: held keeps counting while a stroke recovers, and taken at once it would
+    // jump the remote back by its whole backswing in one report.
+    const double wound = wind_.kind == g.kind ? wind_.wound : 0;
     wind_ = g;
-    wind_.wound = std::min(held / (g.wind_time > 0 ? g.wind_time : kWindSeconds), 1.0);
+    wind_.wound = wound;
+    wind_target_ = std::min(held / wind_time, 1.0);
+    unwinding_ = false;
 }
 
 void Body::strike(GestureCommand g) {
-    if (g.kind == Gesture::none || gesture_.kind != Gesture::none) return;
+    if (g.kind == Gesture::none) return;
+    if (gesture_.kind != Gesture::none) {
+        // During another stroke: struck as soon as it is through (a quick combination of
+        // punches or a volley isn't lost); during its return to rest, at once, from where
+        // the remote is.
+        if (gesture_t_ < stroke_seconds(gesture_)) {
+            pending_ = g;
+            return;
+        }
+        from_ = prev_off_;
+        from_left_ = 0.06;
+    } else if (wind_.kind != Gesture::none && wind_.kind != g.kind) {
+        from_ = prev_off_;  // (a flick while a swing is drawn back: from the drawn-back pose)
+        from_left_ = 0.06;
+    }
     g.wound = wind_.kind == g.kind ? wind_.wound : 0;
     if (g.by_wound) g.strength *= g.wound;
     if (wind_.kind == g.kind) g.dir_x = wind_.dir_x, g.dir_y = wind_.dir_y;  // (the arc it was drawn back along)
     wind_ = {};
+    wind_target_ = 0;
+    unwinding_ = false;
     gesture_ = g;
     gesture_t_ = 0;
 }
@@ -381,8 +408,12 @@ void Body::reset(const Pose& p) {
     prev_q_ = p.q;
     primed_ = true;
     history_ = 0;
-    gesture_ = wind_ = {};
-    prev_off_ = {};
+    gesture_ = wind_ = pending_ = {};
+    wind_target_ = 0;
+    unwinding_ = false;
+    unwind_from_ = unwind_left_ = 0;
+    from_ = prev_off_ = {};
+    from_left_ = 0;
     force_ = {dot(Vec3{0, 0, 1}, p.right()), dot(Vec3{0, 0, 1}, p.forward()), dot(Vec3{0, 0, 1}, p.up())};
     rate_ = {};
 }
@@ -390,21 +421,57 @@ void Body::reset(const Pose& p) {
 const Pose& Body::step(const Pose& target, const Real& real) {
     constexpr double dt = 1 / kSampleHz;
     if (!primed_) reset(target);
-    // A hand follows in about 12 ms.
+    // A hand follows in about 12 ms, no faster than a quick wrist turns (1500 degrees a
+    // second, inside MotionPlus's fast range, so KMPLS's sum of it stays true after a big
+    // jump: a tilt or twist key, the sideways hold, a recentre) and a hand moves (3 m/s).
     const double k = 1 - std::exp(-dt / 0.012);
     Quat to = target.q;
     if (base_.q.w * to.w + base_.q.x * to.x + base_.q.y * to.y + base_.q.z * to.z < 0) to = {-to.w, -to.x, -to.y, -to.z};
-    base_.q = (base_.q * Quat::exp((base_.q.conj() * to).log() * k)).normalized();
-    base_.pos = base_.pos + (target.pos - base_.pos) * k;
+    Vec3 turn = (base_.q.conj() * to).log() * k;
+    constexpr double kMaxTurn = 1500 * kPi / 180 * dt, kMaxMove = 3.0 * dt;
+    if (turn.length() > kMaxTurn) turn = turn * (kMaxTurn / turn.length());
+    base_.q = (base_.q * Quat::exp(turn)).normalized();
+    Vec3 move = (target.pos - base_.pos) * k;
+    if (move.length() > kMaxMove) move = move * (kMaxMove / move.length());
+    base_.pos = base_.pos + move;
 
     Offset off;
     if (gesture_.kind != Gesture::none) {
         const double length = gesture_length(gesture_);
         gesture_t_ += dt;
         off = gesture_at(gesture_, base_.forward(), std::min(gesture_t_, length));
+        if (from_left_ > 0) {
+            // Blended in from where an interrupted return had the remote.
+            const double w = smooth(1 - from_left_ / 0.06);
+            Quat a = from_.turn, b = off.turn;
+            if (a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z < 0) b = {-b.w, -b.x, -b.y, -b.z};
+            off.turn = (a * Quat::exp((a.conj() * b).log() * w)).normalized();
+            off.move = from_.move + (off.move - from_.move) * w;
+            from_left_ -= dt;
+        }
         if (gesture_t_ >= length) gesture_ = {};
+        if (pending_.kind != Gesture::none && gesture_.kind != Gesture::none && gesture_t_ >= stroke_seconds(gesture_)) {
+            prev_off_ = off;
+            const GestureCommand next = pending_;
+            pending_ = {};
+            strike(next);
+        } else if (pending_.kind != Gesture::none && gesture_.kind == Gesture::none) {
+            const GestureCommand next = pending_;
+            pending_ = {};
+            strike(next);
+        }
     } else if (wind_.kind != Gesture::none) {
+        // Drawn back as fast as the control asks, and eased back (a third of a second) when let go.
+        const double wind_time = wind_.wind_time > 0 ? wind_.wind_time : kWindSeconds;
+        // (Over 0.4 s however far it was drawn, a little slower than the draw itself, wound_at easing it
+        // in and out: let go at a third of a second it came back hard enough to read as a weak swing.)
+        if (unwinding_) {
+            unwind_left_ = std::max(0.0, unwind_left_ - dt / 0.4);
+            wind_.wound = unwind_from_ * unwind_left_;
+        }
+        else wind_.wound = std::min(wind_target_, wind_.wound + dt / wind_time);
         off = wound_at(wind_, base_.forward(), wind_.wound);
+        if (unwinding_ && unwind_left_ <= 0) wind_ = {}, unwinding_ = false;
     }
     pose_.q = (off.turn * base_.q).normalized();
     pose_.pos = base_.pos + off.move;

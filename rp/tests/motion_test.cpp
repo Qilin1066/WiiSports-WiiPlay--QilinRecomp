@@ -363,12 +363,82 @@ void test_packing() {
 
 }  // namespace
 
+// Strokes kept and let go without false ones: a drawn-back stroke let go eases back (no snap the
+// game reads as a swing), a draw held through a stroke's return starts from rest, a stroke asked
+// for during another is struck after it, and a big jump of the hold turns no faster than MotionPlus reads.
+void test_strokes_kept() {
+    const Pose rest = aim(0, 0, 0, 0.2);
+    const GestureCommand swing{Gesture::swing, -1, 0, 1};
+    Body b;
+    b.reset(rest);
+    for (int i = 0; i < 80; ++i) {
+        b.wind(swing, (i + 1) / kSampleHz);
+        b.step(rest, {});
+    }
+    b.unwind();
+    double peak = 0, rate = 0;
+    int steps = 0;
+    while (b.busy() && steps < 400) {
+        b.step(rest, {});
+        ++steps;
+        peak = std::max(peak, b.force_g().length());
+        rate = std::max(rate, b.rate().length() * 180 / kPi);
+    }
+    std::printf("  let go: %d reports back, peak %.2f g, %.0f degrees a second\n", steps, peak, rate);
+    check(steps > 20 && steps < 120, "a drawn-back stroke let go eases back to rest in a fraction of a second");
+    check(peak < 2.2 && rate < 400, "and its return is unhurried: no swing for the game to read");
+
+    // A swing's control held again while the last swing returns: drawn back from rest once it's done.
+    b.reset(rest);
+    b.strike({Gesture::swing, 1, 0, 1});
+    const int stroke = int(gesture_length({Gesture::swing, 1, 0, 1}) * kSampleHz);  // (its stroke and return)
+    double held = 0, after = 0;
+    for (int i = 0; i < 400; ++i) {
+        held += 1 / kSampleHz;
+        b.wind(swing, held);
+        b.step(rest, {});
+        if (i >= stroke - 2) after = std::max(after, b.rate().length() * 180 / kPi);
+    }
+    check(after < 400, "a draw held through a stroke's return starts from rest, not a jump back");
+
+    // Two punches a moment apart: both thrown.
+    b.reset(rest);
+    const GestureCommand punch{Gesture::thrust, 0, 0, 1};
+    b.strike(punch);
+    int punches = 0;
+    bool forward = false;
+    for (int i = 0; i < 400; ++i) {
+        if (i == 20) b.strike(punch);
+        b.step(rest, {});
+        const bool now = b.force_g().y > 3;
+        if (now && !forward) ++punches;
+        forward = now;
+    }
+    std::printf("  two punches asked for: %d thrown\n", punches);
+    check(punches == 2, "a punch asked for during another is thrown after it, not lost");
+
+    // The hold turned 85 degrees at once (a tilt key): MotionPlus's fast range isn't passed.
+    b.reset(rest);
+    const Pose tipped = tilted(rest, 85 * kPi / 180);
+    double fastest = 0;
+    for (int i = 0; i < 200; ++i) {
+        b.step(tipped, {});
+        uint16_t g[3];
+        bool sl[3];
+        gyroscope(b.rate(), g, sl);
+        for (int k = 0; k < 3; ++k) fastest = std::max(fastest, std::fabs(Kmpls::rate(g[k], sl[k])));
+    }
+    std::printf("  a tilt of 85 degrees: %.0f degrees a second at most\n", fastest);
+    check(fastest < 1600, "a big jump of the hold turns within MotionPlus's fast range (its sum stays true)");
+}
+
 int main() {
     test_rest();
     test_pointer();
     test_sideways();
     test_gyroscope();
     test_gestures();
+    test_strokes_kept();
     test_real();
     test_packing();
     std::printf(failures ? "%d failed\n" : "all passed\n", failures);

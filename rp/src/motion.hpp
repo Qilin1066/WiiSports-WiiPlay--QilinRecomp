@@ -229,8 +229,13 @@ public:
     void wind(const GestureCommand& g, double held);
     // Strike now: from as far as it was wound for that gesture, else from rest.
     void strike(GestureCommand g);
-    // Let a drawn-back stroke go without striking (back to rest at once).
-    void unwind() { wind_ = {}; }
+    // Let a drawn-back stroke go without striking: eased back to rest over
+    // about a third of a second, so the return reads as no stroke.
+    void unwind() {
+        wind_target_ = 0;
+        if (!unwinding_) unwind_from_ = wind_.wound, unwind_left_ = 1;
+        unwinding_ = true;
+    }
     bool busy() const { return gesture_.kind != Gesture::none || wind_.kind != Gesture::none; }
     // Advance by one report (1/200 s) towards `target`; the pose it has now.
     const Pose& step(const Pose& target, const Real& real);
@@ -249,6 +254,12 @@ private:
     int history_ = 0;
     GestureCommand gesture_, wind_;
     double gesture_t_ = 0;
+    double wind_target_ = 0;   // how far the control held asks it to be drawn back (wind_ follows)
+    bool unwinding_ = false;   // let go without a stroke: easing back to rest
+    double unwind_from_ = 0, unwind_left_ = 0;  // how far drawn back when let go; the ease's part still to go (1 to 0)
+    GestureCommand pending_;   // a stroke asked for during another's stroke: struck when that one is through
+    Offset from_;              // where a stroke that interrupted another's return started from
+    double from_left_ = 0;     // seconds left of blending from `from_`
     Offset prev_off_;
     Vec3 force_{0, 0, 1}, rate_;
 };
