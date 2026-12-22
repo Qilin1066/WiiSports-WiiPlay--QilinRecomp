@@ -12,6 +12,7 @@
 #if defined(QILIN_IOS)
 #include "qilin/host/ios.hpp"
 #endif
+#include "qilin/host/paths.hpp"
 
 #include "qilin/program_name.hpp"
 
@@ -132,7 +133,7 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
 
     Gpu g;
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    app.pApplicationName = "Wii Play (WiiSports-WiiPlay--QilinRecomp)";
+    app.pApplicationName = app_title();  // (the running game's, for drivers' per-game profiles and capture tools: was "Wii Play" for all three)
     app.apiVersion = VK_API_VERSION_1_3;
     std::vector<const char*> ext(instance_extensions.begin(), instance_extensions.end());
     // What the instance offers: a missing extension is named, not a bare
@@ -507,6 +508,18 @@ std::vector<uint8_t> read_image(const Gpu& gpu, const Image& image, VkImageLayou
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {image.width, image.height, 1};
     vkCmdCopyImageToBuffer(cmd, image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out.buffer, 1, &region);
+    {
+        // The copy made visible to the host's reads after the fence (a fence alone doesn't).
+        VkMemoryBarrier2 host{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        host.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        host.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        host.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+        host.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+        VkDependencyInfo hd{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        hd.memoryBarrierCount = 1;
+        hd.pMemoryBarriers = &host;
+        vkCmdPipelineBarrier2(cmd, &hd);
+    }
     if (source_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
         transition(cmd, image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, source_layout);
     check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");

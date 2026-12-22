@@ -1076,7 +1076,7 @@ void build_xf_regs(const uint32_t* xf, State& s) {
     s.xf[0][3] = xf[0x1010];
     s.xf[1][0] = xf[0x1011];
     s.xf[1][1] = xf[0x1012] & 1;
-    s.xf[1][2] = xf[0x103F] & 15;
+    s.xf[1][2] = std::min(xf[0x103F] & 15, 8u);  // (eight texgens at most: more read past the shader's arrays)
     for (int i = 0; i < 8; ++i) s.xf[2 + i / 4][i % 4] = xf[0x1040 + i];
     for (int i = 0; i < 8; ++i) s.xf[4 + i / 4][i % 4] = xf[0x1050 + i];
 }
@@ -1147,7 +1147,8 @@ PipelineKey pipeline_key(const uint32_t* bp, bool& alpha_target) {
     const bool alpha_update = ((blend >> 4) & 1) && alpha_target;
     const bool constant_alpha = ((dst_alpha >> 8) & 1) && alpha_update;
     uint8_t src = 1, dst = 0, src_a = 1, dst_a = 0;
-    if (blend & 1) {
+    // Subtract (bit 11) blends whether or not blending is on (bit 0): it comes first on the hardware.
+    if ((blend & 1) || ((blend >> 11) & 1)) {
         k.blend = 1;
         if ((blend >> 11) & 1) {  // subtract: dst - src, factors one
             k.op = k.op_alpha = 2;  // VK_BLEND_OP_REVERSE_SUBTRACT

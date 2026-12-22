@@ -46,6 +46,7 @@
 #include <cstddef>
 #include <cstring>
 #include <numeric>
+#include <utility>
 #include <vector>
 
 namespace rp::hud {
@@ -252,8 +253,31 @@ void widen(gx::Frame& f, float w) {
     thread_local std::vector<Made> made;
     made.clear();
     const float k = 1.0f / w;
-    for (gx::Draw& d : f.draws) {
+    // A part of the frame a later texture copy takes (a Mii's head drawn in 3D and copied to a
+    // texture for a portrait or a face, a menu's model): drawn for that texture, at its own shape,
+    // not for the screen. A camera whose view lies inside such a copy's rectangle, smaller than the
+    // frame, isn't widened (it came out squeezed: a narrowed head). As squeeze() spares the flat parts.
+    thread_local std::vector<std::pair<uint32_t, const gx::Copy*>> later_copies;
+    later_copies.clear();
+    for (uint32_t pi = 0; pi < f.packets.size(); ++pi)
+        if (f.packets[pi].kind == gx::Packet::kCopy) {
+            const gx::Copy& c = f.copies[f.packets[pi].index];
+            if (!c.to_xfb && (float(c.src[2]) < 0.9f * width || float(c.src[3]) < 0.9f * height)) later_copies.push_back({pi, &c});
+        }
+    const auto for_a_texture = [&](uint32_t pi, const gx::Draw& d) {
+        const float x0 = std::min(d.viewport[0], d.viewport[0] + d.viewport[2]), x1 = std::max(d.viewport[0], d.viewport[0] + d.viewport[2]);
+        const float y0 = std::min(d.viewport[1], d.viewport[1] + d.viewport[3]), y1 = std::max(d.viewport[1], d.viewport[1] + d.viewport[3]);
+        for (const auto& [at, c] : later_copies)
+            if (at > pi && float(c->src[0]) <= x0 + 1 && float(c->src[0] + c->src[2]) >= x1 - 1 && float(c->src[1]) <= y0 + 1 &&
+                float(c->src[1] + c->src[3]) >= y1 - 1)
+                return true;
+        return false;
+    };
+    for (uint32_t pi = 0; pi < f.packets.size(); ++pi) {
+        if (f.packets[pi].kind != gx::Packet::kDraw) continue;
+        gx::Draw& d = f.draws[f.packets[pi].index];
         if (!scene_view(d, width, height) || flat(f, d.state) || screen_effect(f, d)) continue;
+        if (!later_copies.empty() && for_a_texture(pi, d)) continue;
         const auto same = std::find_if(made.begin(), made.end(), [&](const Made& m) { return m.from == d.state; });
         if (same != made.end()) {
             d.state = same->to;

@@ -50,6 +50,8 @@
 #include "qilin/rt/report.hpp"
 #include "gx.hpp"
 #include "recorder.hpp"
+#include "sc.hpp"
+#include "texture.hpp"
 #include "video.hpp"
 
 namespace rp {
@@ -266,12 +268,16 @@ Cpu* reported(Cpu& c) { return tl_gpu_thread ? nullptr : &c; }
 void on_bp(Cpu& c, uint32_t reg, uint32_t value) {
     // A BP write is masked by the mask register (0xFE), which then resets.
     const uint32_t before = g_bp[reg];
+    // (A mask written as 0 writes no bits: it was taken for no mask at all, and wrote every one.)
+    static bool masked = false;
     if (reg != 0xFE) {
-        const uint32_t mask = g_bp[0xFE] ? g_bp[0xFE] : 0xFFFFFFu;
+        const uint32_t mask = masked ? g_bp[0xFE] & 0xFFFFFFu : 0xFFFFFFu;
         g_bp[reg] = (g_bp[reg] & ~mask) | (value & mask);
         g_bp[0xFE] = 0;
+        masked = false;
     } else {
         g_bp[0xFE] = value;
+        masked = true;
         return;
     }
     gx::bp_written(reg, g_bp[reg], g_bp[reg] != before);
@@ -434,6 +440,7 @@ struct DffCapture {
     std::array<uint32_t, 256> bp{}, cp{};
     std::vector<uint32_t> xf;
     std::vector<uint8_t> mem1, mem2;  // MEM1 and MEM2 as the frame starts
+    std::vector<uint8_t> tmem;  // TMEM then: palettes loaded in an earlier frame (they were written as zeros)
     std::vector<uint8_t> seen1, seen2;  // as the GPU last read them (the updates applied)
     struct Update {
         uint32_t at, address;  // where in the commands; physical
@@ -636,7 +643,8 @@ void dff_write(const DffCapture& d) {
     for (uint32_t v : d.cp) u32le(v);
     for (int i = 0; i < 4096; ++i) u32le(d.xf[size_t(i)]);
     for (int i = 0; i < 88; ++i) u32le(d.xf[0x1000 + size_t(i)]);
-    u8s(0, int(kTex));
+    if (d.tmem.size() == kTex) std::fwrite(d.tmem.data(), 1, kTex, f);
+    else u8s(0, int(kTex));
     std::fwrite(d.bytes.data(), 1, d.bytes.size(), f);
     u32le(0), u32le(0x00000000u), u64le(mem1_at), u32le(kMem1), std::fputc(4, f), u8s(0, 3);  // MEM1, at the first command
     u32le(0), u32le(0x10000000u), u64le(mem2_at), u32le(kMem2), std::fputc(4, f), u8s(0, 3);  // MEM2
@@ -677,12 +685,14 @@ void dff_after(const uint8_t* p, size_t n) {
         d.primitives = 0;
         d.state = 0;
     }
-    if (d.state == 0 && frame_count() / 60.0 >= d.at) {
+    if (d.state == 0 && frame_count() / double(retrace_hz()) >= d.at) {  // (the game's frames a second: 50 on a 50 Hz console)
         d.bp = g_bp, d.cp = g_cpmem, d.xf = g_xf;
         const auto* m1 = static_cast<const uint8_t*>(rt::guest_ptr(0x80000000u));
         const auto* m2 = static_cast<const uint8_t*>(rt::guest_ptr(0x90000000u));
         d.mem1.assign(m1, m1 + 0x01800000u), d.mem2.assign(m2, m2 + 0x04000000u);
         d.seen1 = d.mem1, d.seen2 = d.mem2;
+        const std::span<const uint8_t> t = gx::tmem();
+        d.tmem.assign(t.begin(), t.end());
         // The commands begin with the TEV colour registers and konstants, both kinds (BP memory
         // holds one per address): a replay then has every one the frame's draws may read.
         uint32_t tev[16];
@@ -1155,8 +1165,24 @@ uint32_t peek_z_read(Cpu& c, uint32_t a, unsigned size) {
     if (!said) said = true, rt::log("gpu: the game reads the EFB's depth (first at %u,%u): far", (a >> 2) & 0x3FFu, (a >> 12) & 0x3FFu);
     return 0x00FFFFFFu;
 }
-void peek_z_write(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
-    rt::fatal(&c, "a %u-byte write (%08X) to the EFB's depth at %08X: pokes aren't modelled", size, v, a);
+// A poke (GXPokeZ, GXPokeARGB) changes the renderer's EFB, which isn't the CPU's to reach: left
+// undone and said once, where it stopped the game.
+void peek_z_write(Cpu&, uint32_t a, uint32_t v, unsigned size) {
+    static bool said = false;
+    if (!said) said = true, rt::log("gpu: the game writes the EFB's depth (%u bytes, %08X at %08X): not modelled, left as drawn", size, v, a);
+}
+// CPU reads of the EFB's colour (GXPeekARGB: 0xC8000000 | y << 12 | x << 2): as the depth's, the
+// renderer's EFB is a frame or two behind, so the answer is opaque black (logged once). It stopped
+// the game ("nothing is there").
+uint32_t peek_color_read(Cpu& c, uint32_t a, unsigned size) {
+    if (size != 4) rt::fatal(&c, "a %u-byte read of the EFB's colour at %08X", size, a);
+    static bool said = false;
+    if (!said) said = true, rt::log("gpu: the game reads the EFB's colour (first at %u,%u): black", (a >> 2) & 0x3FFu, (a >> 12) & 0x3FFu);
+    return 0xFF000000u;
+}
+void peek_color_write(Cpu&, uint32_t a, uint32_t v, unsigned size) {
+    static bool said = false;
+    if (!said) said = true, rt::log("gpu: the game writes the EFB's colour (%u bytes, %08X at %08X): not modelled, left as drawn", size, v, a);
 }
 }  // namespace
 
@@ -1169,6 +1195,7 @@ void init_gpu() {
     map_mmio({0xCC001000u, 0xCC001080u, "the pixel engine", read_reg, write_reg});
     map_mmio({0xCC003000u, 0xCC003100u, "the processor interface", read_reg, write_reg});
     map_mmio({0xCC008000u, 0xCC008020u, "the write-gather pipe", read_reg, write_reg});
+    map_mmio({0xC8000000u, 0xC8400000u, "the EFB's colour (GXPeekARGB)", peek_color_read, peek_color_write});
     map_mmio({0xC8400000u, 0xC8800000u, "the EFB's depth (GXPeekZ)", peek_z_read, peek_z_write});
     rt::g_pipe_write = pipe_write;  // the stores' direct route (cpu.hpp)
     add_timer_source(poll_pe, pe_deadline);
