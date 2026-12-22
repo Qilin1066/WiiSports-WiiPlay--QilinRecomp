@@ -54,6 +54,7 @@
 #include <vector>
 
 #include "qilin/rt/system.hpp"
+#include "sc.hpp"
 #include "video.hpp"
 
 namespace rp {
@@ -120,7 +121,8 @@ void on_sample(int, siginfo_t*, void* context) {
 void start_profiler() {
     const auto path = qilin::rt::environment_path("RP_PROFILE");
     if (path.empty()) return;
-    const double from = qilin::rt::env_finite_real("RP_PROFILE_FROM").value_or(0.0);
+    // (In the game's frames: its seconds times its retrace rate, 50 on a 50 Hz console, not always 60.)
+    const double from = qilin::rt::env_finite_real("RP_PROFILE_FROM").value_or(0.0) * double(retrace_hz()) / 60.0;
     g_capture_from.store(from, std::memory_order_relaxed);
     struct sigaction sa = {};
     sa.sa_sigaction = on_sample;
@@ -203,6 +205,7 @@ void start_profiler() {
 #include <vector>
 
 #include "qilin/rt/system.hpp"
+#include "sc.hpp"
 #include "video.hpp"
 
 namespace rp {
@@ -410,7 +413,7 @@ void sampler(std::filesystem::path out, double from, bool wall) {
 void start_profiler() {
     const auto path = qilin::rt::environment_path("RP_PROFILE");
     if (path.empty()) return;
-    const double from = qilin::rt::env_finite_real("RP_PROFILE_FROM").value_or(0.0);
+    const double from = qilin::rt::env_finite_real("RP_PROFILE_FROM").value_or(0.0) * double(retrace_hz()) / 60.0;  // (see above)
     const char* wall_text = std::getenv("RP_PROFILE_WALL");
     const bool wall = wall_text && *wall_text && *wall_text != '0';
     std::thread(sampler, path, from, wall).detach();

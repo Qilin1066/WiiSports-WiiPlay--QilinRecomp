@@ -58,7 +58,8 @@ constexpr const char* kHint = "F1 or Esc (controller: Back + Start): settings";
 constexpr const char* kCloseLabel = "Close (Esc or Start)";
 constexpr uint64_t kBannerMs = 6000;    // how long a capture's file name shows
 constexpr unsigned kCaptureFrames = 4;  // F9: this many pictures in a row
-constexpr const char* kLanguages[] = {"", "English", "German", "French", "Spanish", "Italian"};
+// SC's codes: a disc of any region (a Japanese, Korean or Dutch-speaking European one too) shows its own.
+constexpr const char* kLanguages[] = {"Japanese", "English", "German", "French", "Spanish", "Italian", "Dutch", "Chinese (simplified)", "Chinese (traditional)", "Korean"};
 
 // ImGui's Vulkan backend loads its functions through volk's loader.
 VkInstance g_instance = VK_NULL_HANDLE;
@@ -473,7 +474,13 @@ void Menu::tick() {
         if (!peek_) draw_menu();
         ImGui::Render();
         drawn_ = true;
-        display_.set_picture(picture_of(s_));  // shown at once, under the menu
+        {
+            // Shown at once, under the menu; "unlimited" keeps the vsync the main loop turned off for it
+            // (put back here, the swapchain was rebuilt as the menu opened and again as it closed).
+            host::Picture p = picture_of(s_);
+            if (s_.frame_rate == FrameRate::unlimited) p.vsync = display_.picture().vsync;
+            display_.set_picture(p);
+        }
         if (close_asked_ || quit_) {
             close_asked_ = false;
             if (quit_) save();
@@ -894,7 +901,7 @@ void Menu::display_page() {
         // (Its 1x internal resolution is read at the next start: the comparison until then is drawn
         // at the resolution running now, which the menu said nothing of.)
         if (running_scale_ > 1)
-            ImGui::TextDisabled("The internal resolution stays at %ux until the next start: Original's 1x is used from then.", running_scale_);
+            ImGui::TextDisabled("The comparison is drawn at the internal resolution running now (%ux); Original isn't kept for the next start.", running_scale_);
         return;
     }
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // iPadOS and Android: the whole screen, always
@@ -1016,19 +1023,25 @@ void Menu::display_page() {
     ImGui::Checkbox("Vsync", &s_.vsync);
     {
         // Pictures between the game's frames (interp.hpp), as Mario Kart's menu has them.
-        static constexpr const char* kRates[] = {"60 (original)", "The display's refresh rate", "Unlimited"};
+        // (The game's own rate: 50 on a 50 Hz console, where these said 60 and 17 ms.)
+        const unsigned hz = retrace_hz();
+        char original_rate[32];
+        std::snprintf(original_rate, sizeof original_rate, "%u (original)", hz);
+        const char* rates[] = {original_rate, "The display's refresh rate", "Unlimited"};
         const bool can = interp::supported();
         int rate = int(s_.frame_rate);
         ImGui::BeginDisabled(!can);
-        if (ImGui::Combo("Frame rate", &rate, kRates, 3)) s_.frame_rate = FrameRate(rate);
+        if (ImGui::Combo("Frame rate", &rate, rates, 3)) s_.frame_rate = FrameRate(rate);
         ImGui::EndDisabled();
-        // The game draws 60 frames a second whatever is chosen; more are pictures drawn between them.
-        ImGui::TextDisabled("%s", !can ? "(not in this build: it needs the tagged matrix loader)"
-                                  : s_.frame_rate == FrameRate::display
-                                      ? "(pictures drawn between the game's 60 frames, one for each refresh of a faster display; one frame, 17 ms, later)"
-                                  : s_.frame_rate == FrameRate::unlimited
-                                      ? "(pictures between the game's 60 frames as fast as they draw, without vsync; one frame, 17 ms, later)"
-                                      : "(each of the game's frames as it comes, as on the console)");
+        // The game draws its 60 (or 50) frames a second whatever is chosen; more are pictures drawn between them.
+        const unsigned frame_ms = (1000 + hz / 2) / hz;
+        if (!can) ImGui::TextDisabled("(not in this build: it needs the tagged matrix loader)");
+        else if (s_.frame_rate == FrameRate::display)
+            ImGui::TextDisabled("(pictures drawn between the game's %u frames, one for each refresh of a faster display; one frame, %u ms, later)", hz, frame_ms);
+        else if (s_.frame_rate == FrameRate::unlimited)
+            ImGui::TextDisabled("(pictures between the game's %u frames as fast as they draw, without vsync; one frame, %u ms, later)", hz, frame_ms);
+        else
+            ImGui::TextDisabled("(each of the game's frames as it comes, as on the console)");
     }
     // (Billy Hatcher's: with vsync the display keeps at most one frame queued behind the one shown.)
     ImGui::BeginDisabled(!display_.gpu().present_wait);
@@ -1109,8 +1122,13 @@ void Menu::display_page() {
         else
             ImGui::TextDisabled("The 3D scene smoothed over frames, the HUD drawn after it; in MSAA's place. Quality and below draw it smaller.");
         if (s_.fsr3 != Fsr3::off) {
+            // (Only with pictures between frames: at the game's own rate it made nothing, and its box said nothing of it.)
+            ImGui::BeginDisabled(s_.frame_rate == FrameRate::original);
             ImGui::Checkbox("FSR 3 frame generation", &s_.fsr3_frame_generation);
-            ImGui::TextDisabled("With a frame rate above 60: FSR 3's frames made between the game's are the pictures between.");
+            ImGui::EndDisabled();
+            ImGui::TextDisabled(s_.frame_rate == FrameRate::original
+                                    ? "Choose a frame rate above the game's own (Frame rate, above) for FSR 3's frames between the game's."
+                                    : "With a frame rate above the game's: FSR 3's frames made between the game's are the pictures between.");
         }
     }
     // In quarters, as the file keeps it: a controller's or the keyboard's step on a float slider
@@ -1185,10 +1203,10 @@ void Menu::game_page() {
     int lang = game().languages.empty() ? 1 : game().languages[0];
     for (const uint8_t i : game().languages)
         if (i == s_.language) lang = i;
-    lang = std::clamp(lang, 1, 5);
+    lang = std::clamp(lang, 0, 9);
     if (ImGui::BeginCombo("Language", kLanguages[lang])) {
         for (const uint8_t i : game().languages)
-            if (i >= 1 && i <= 5 && ImGui::Selectable(kLanguages[i], i == lang)) s_.language = i;
+            if (i <= 9 && ImGui::Selectable(kLanguages[i], i == lang)) s_.language = i;
         ImGui::EndCombo();
     }
     ImGui::Checkbox("Widescreen (16:9; off: 4:3)", &s_.widescreen);

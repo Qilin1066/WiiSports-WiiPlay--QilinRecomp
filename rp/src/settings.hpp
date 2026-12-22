@@ -139,7 +139,7 @@ struct Settings {
     bool speaker = true;  // the Wii Remote speaker's sounds, from the PC's speakers
     std::vector<Binding> controls[kControlCount];
     // [console]: what the game reads as the Wii's own settings
-    unsigned language = 1;   // 1 English, 2 German, 3 French, 4 Spanish, 5 Italian (SC's codes; a USA disc has 1, 3 and 4)
+    unsigned language = 1;   // 0 Japanese, 1 English, 2 German, 3 French, 4 Spanish, 5 Italian, 6 Dutch, 9 Korean (SC's codes; a USA disc has 1, 3 and 4)
     bool widescreen = true;  // 16:9 rather than 4:3
     unsigned sound = 1;      // 0 mono, 1 stereo
     bool eurgb60 = true;     // a European disc: the Wii's EuRGB60 (60 Hz); false, 50 Hz (PAL)

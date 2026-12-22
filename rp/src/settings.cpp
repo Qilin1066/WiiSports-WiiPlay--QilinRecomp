@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <locale>
+#include <sstream>
 #include <system_error>
 
 #include "game.hpp"
@@ -232,6 +233,7 @@ void set_original_display(Settings& s, bool original) {
         s.aspect_h = 0;
         s.aspect_auto = false;
         s.hud_placement = Settings{}.hud_placement;
+        s.draw_distance = 1;  // (the console's far plane too)
         return;
     }
     const auto enhanced = std::move(s.enhanced_display);
@@ -253,6 +255,7 @@ void set_original_display(Settings& s, bool original) {
     s.aspect_h = enhanced->aspect_h;
     s.aspect_auto = enhanced->aspect_auto;
     s.hud_placement = enhanced->hud_placement;
+    s.draw_distance = enhanced->draw_distance;
 }
 
 // Expand preset keys from older settings files.
@@ -570,9 +573,9 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         }
         if (section == "console") {
             if (name == "language") {
-                if (!number(s.language, 1, 5)) {
+                if (!number(s.language, 0, 9)) {
                     errors.pop_back();  // (number's own sentence: this one says what the numbers are)
-                    return fail("language is 1 (English), 2 (German), 3 (French), 4 (Spanish) or 5 (Italian)");
+                    return fail("language is 1 (English), 2 (German), 3 (French), 4 (Spanish), 5 (Italian), 6 (Dutch), 0 (Japanese) or 9 (Korean), as the disc has them");
                 }
             } else if (name == "widescreen") {
                 if (!boolean(s.widescreen)) return false;
@@ -695,6 +698,19 @@ std::string settings_text(const Settings& s) {
         Settings saved = s;
         set_original_display(saved, false);
         return settings_text(saved);
+    }
+    {
+        // Controller places the second-player mode uses never name the same controller (the menu
+        // greys out only those the current mode uses, so a change of mode could leave two; the file
+        // would then be refused at the next start): the later one is written automatic.
+        Settings fixed = s;
+        std::string* chosen[4] = {&fixed.controller1, &fixed.controller2, &fixed.controller3, &fixed.controller4};
+        const auto used = [&](int player) { return fixed.second_player == 1 || (fixed.second_player == 2 ? player > 0 : player == 0); };
+        bool changed = false;
+        for (int i = 1; i < 4; ++i)
+            for (int j = 0; j < i; ++j)
+                if (used(i) && used(j) && !chosen[i]->empty() && *chosen[i] == *chosen[j]) chosen[i]->clear(), changed = true;
+        if (changed) return settings_text(fixed);
     }
     const auto b = [](bool v) { return v ? "true" : "false"; };
     // A value as the file holds it: in quotes where it has a # (else a comment), opens with a

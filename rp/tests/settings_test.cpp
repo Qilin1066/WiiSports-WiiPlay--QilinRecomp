@@ -71,6 +71,21 @@ int main() {
         rp::set_original_display(display, false);
         check(display.scaling == qilin::host::Scaling::stretch, "leaving Original restores stretch scaling");
         check(display.scale == 3 && display.anisotropy == 8, "leaving Original restores the enhanced settings");
+        display.draw_distance = 4;
+        rp::set_original_display(display, true);
+        check(display.draw_distance == 1, "Original draws as far as the console (the far plane wasn't reset)");
+        rp::set_original_display(display, false);
+        check(display.draw_distance == 4, "leaving Original restores the draw distance");
+    }
+    {
+        // The menu's places: picked under one second-player mode, written under another that uses both.
+        rp::Settings two;
+        two.second_player = 1;
+        two.controller1 = "pad", two.controller2 = "pad";
+        rp::Settings back;
+        std::string e;
+        check(rp::parse_settings(rp::settings_text(two), back, e) && back.controller1 == "pad" && back.controller2.empty(),
+              "two used places naming one controller are written with the later automatic, so the next start reads the file");
     }
     test_cross_game_settings();
     {
@@ -334,7 +349,14 @@ int main() {
     }
     check(error_of("[display]\nlook = vhs\n").find("look is plain or crt") != std::string::npos, "an unknown look");
     check(error_of("[display]\nscanlines = 101\n").find("from 0 to 100") != std::string::npos, "scanlines out of range");
-    check(error_of("[console]\nlanguage = 0\n").find("language is 1 (English)") != std::string::npos, "a language not on the disc");
+    check(error_of("[console]\nlanguage = 10\n").find("language is 1 (English)") != std::string::npos, "a language not on the disc");
+    {
+        rp::Settings l;
+        std::string e;
+        check(rp::parse_settings("[console]\nlanguage = 0\n", l, e) && l.language == 0 && rp::parse_settings("[console]\nlanguage = 9\n", l, e) &&
+                  l.language == 9 && rp::parse_settings("[console]\nlanguage = 6\n", l, e) && l.language == 6,
+              "Japanese, Dutch and Korean (a Japanese, European or Korean disc's) can be asked for");
+    }
     {
         rp::Settings t;
         std::string e;
@@ -506,7 +528,7 @@ int main() {
                   kept.controller1 == "same" && kept.controller2.empty(),
               "past its mistakes, every line that reads is kept; the others (and a whole unknown section) are the defaults");
         check(errors.size() == 5 && errors[0].rfind("line 3: vsync is true or false", 0) == 0, "and each mistake is told with its line: five of them");
-        check(error_of("[console]\nlanguage = 9\n").rfind("line 2: language is 1 (English)", 0) == 0, "one sentence for one mistake");
+        check(error_of("[console]\nlanguage = 12\n").rfind("line 2: language is 1 (English)", 0) == 0, "one sentence for one mistake");
     }
     {
         // The file with mistakes: the game starts, the file as it was is kept beside it, and a clean one written.
