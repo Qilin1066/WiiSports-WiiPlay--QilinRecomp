@@ -83,12 +83,18 @@ final class TouchLayout {
     private boolean free(Button area) { return pointers.values().stream().noneMatch(p -> p.button == area); }
     boolean down(int id, float x, float y) {
         Button found = null;
+        boolean onHeldPad = false;
         if (enabled && !menu) {
-            for (Button area : new Button[] { stick, swing, tilt }) if (area.contains(x,y) && free(area)) found = area;
+            for (Button area : new Button[] { stick, swing, tilt }) {
+                if (area.contains(x,y) && free(area)) found = area;
+                else if (area.contains(x,y)) onHeldPad = true;
+            }
             if (tap.contains(x,y)) found = tap;
             for (Button b : buttons) if (shown(b) && b.contains(x,y)) found = b;
         }
-        if (found == null) return false;
+        // A second finger on a pad another finger holds: taken and ignored (passed on, it pointed and,
+        // with Tap: A, pressed A).
+        if (found == null) return onHeldPad;
         if (found == tap) tapA = !tapA;
         pointers.put(id,new Pointer(found,x,y)); sample(); return true;
     }

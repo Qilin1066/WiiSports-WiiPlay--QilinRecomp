@@ -24,7 +24,11 @@ final class TouchControls extends View {
     private void pass(MotionEvent event, int i, int action) {
         float p = Math.min(event.getPressure(i), 1f);
         float x = getWidth() > 1 ? event.getX(i) / (getWidth() - 1) : .5f, y = getHeight() > 1 ? event.getY(i) / (getHeight() - 1) : .5f;
-        org.libsdl.app.SDLActivity.onNativeTouch(event.getDeviceId(), event.getPointerId(i), action, x, y, p);
+        // (A negative device, an emulator's or injected input, moved past -1 as SDL's own surface does: -1 is
+        // SDL's id for touches it makes from the mouse, and those fingers were merged with them.)
+        int device = event.getDeviceId();
+        if (device < 0) device -= 1;
+        org.libsdl.app.SDLActivity.onNativeTouch(device, event.getPointerId(i), action, x, y, p);
     }
     TouchControls(Context context, boolean enabled, boolean tapA) {
         super(context); this.enabled=enabled; this.tapA=tapA;

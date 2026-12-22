@@ -31,6 +31,12 @@ trap {   # any failure: say what in one red line, and end with an error code
     Write-Host "Stopped: $_" -ForegroundColor Red
     exit 1
 }
+# A drive's root dropped on a Play .bat ("E:\") arrives as E:" (the batch file's %* and the quote after a
+# backslash): its stray quote taken off, and a bare drive given its root again.
+if ($Disc) {
+    $Disc = $Disc.Trim().TrimEnd('"')
+    if ($Disc -match '^[A-Za-z]:$') { $Disc += '\' }
+}
 $root = Split-Path -Parent $PSScriptRoot
 $build = Join-Path $root "build-game"
 $onWindows = ($PSVersionTable.PSEdition -eq "Desktop") -or $IsWindows   # Windows PowerShell 5.1 has no $IsWindows
@@ -85,7 +91,7 @@ $discFile = Get-DiscFile $Game
 if ($Play -and -not $All -and -not $Disc -and -not $ChooseDisc -and -not $Pull) {
     $built = Find-Program $Game
     if ($built -and (Test-Path -LiteralPath $discFile -PathType Leaf)) {
-        $last = (Get-Content -LiteralPath $discFile -Raw).Trim()
+        $last = ([string](Get-Content -LiteralPath $discFile -Raw)).Trim()
         if (Test-Disc $last) {
             Start-Process -FilePath $built -ArgumentList (Format-Argument $last) -WorkingDirectory (Split-Path -Parent $built)
             exit 0
@@ -140,7 +146,11 @@ if ($onWindows) {
 
 if ($Pull) {
     Write-Host "== Getting the latest code" -ForegroundColor Cyan
-    & git -C $root rev-parse --git-dir 2>$null | Out-Null
+    # (git's own error on stderr is a terminating error under Stop in Windows PowerShell: the message below was never shown.)
+    $was = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & git -C $root rev-parse --git-dir 2>&1 | Out-Null
+    $ErrorActionPreference = $was
     if ($LASTEXITCODE -ne 0) { throw "this folder isn't a git clone (a downloaded source zip?), so it can't update itself: download the new source, or clone it with git" }
     & git -C $root pull --ff-only
     if ($LASTEXITCODE -ne 0) { throw "git pull failed (exit code $LASTEXITCODE). If you changed files in the project folder, that's why." }
@@ -152,14 +162,14 @@ if ($All) {
     foreach ($name in $games.Keys) {
         $file = Get-DiscFile $name
         if (Test-Path -LiteralPath $file -PathType Leaf) {
-            $last = (Get-Content -LiteralPath $file -Raw).Trim()
+            $last = ([string](Get-Content -LiteralPath $file -Raw)).Trim()
             if (Test-Disc $last) { $discs[$name] = $last }
             else { Write-Host "$($games[$name].Title): the remembered disc $last is incomplete or moved: skipped." -ForegroundColor Yellow }
         }
     }
     if ($discs.Count -eq 0) { throw "no game has been built here yet: double-click one of the Play .bat files first" }
 } else {
-    if (-not $Disc -and -not $ChooseDisc -and (Test-Path -LiteralPath $discFile -PathType Leaf)) { $Disc = (Get-Content -LiteralPath $discFile -Raw).Trim() }
+    if (-not $Disc -and -not $ChooseDisc -and (Test-Path -LiteralPath $discFile -PathType Leaf)) { $Disc = ([string](Get-Content -LiteralPath $discFile -Raw)).Trim() }
     $id = $games[$Game].Id
     while ($true) {
         if (Test-Disc $Disc) {
@@ -188,7 +198,7 @@ if ($All) {
         if ($dialog.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { throw "no disc folder chosen" }
         $Disc = $dialog.SelectedPath
     }
-    $discs[$Game] = (Resolve-Path -LiteralPath $Disc).Path
+    $discs[$Game] = (Resolve-Path -LiteralPath $Disc).ProviderPath  # (a network folder's own path, not PowerShell's FileSystem::\\server form)
 }
 
 # Built for this PC's own processor (QILIN_NATIVE: AVX2 and FMA where it has them).

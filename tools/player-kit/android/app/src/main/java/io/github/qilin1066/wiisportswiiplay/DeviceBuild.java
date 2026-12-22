@@ -551,6 +551,13 @@ final class DeviceBuild {
         File disc = DeviceRecipe.input(context, game);
         progress.accept("Checking your game image…");
         DeviceRecipe.checkDisc(context, game, root(context), disc);
+        // Room for the compiler's files and the build (the desktop downloads' build_space_mb, 2 GB, and the
+        // kit's half a gigabyte), checked first: a full phone stopped the build deep into it, as ENOSPC.
+        long free = root(context).toFile().getUsableSpace(), need = 5L << 29;
+        if (free > 0 && free < need)
+            throw new IOException(String.format(java.util.Locale.ROOT,
+                "This phone is out of free space: the build needs about %.1f GB free and there is %.1f GB. Free some, then try again.",
+                need / 1e9, free / 1e9));
         progress.accept("Preparing compiler files…");
         unpack(context, kit);
         try (BuildJob job = new BuildJob(work.resolve("job"))) {

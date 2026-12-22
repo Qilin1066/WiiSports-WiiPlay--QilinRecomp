@@ -16,7 +16,7 @@
 # Pi 4 runs two), so a first build takes 10 to 20 minutes on a desktop and
 # about an hour on a Pi 4.
 set -eu
-root=$(cd "$(dirname "$0")" && pwd)
+root=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 build="$root/build-game"
 mode=play
 disc=""
@@ -46,7 +46,7 @@ disc_file="$build/disc-$exe_name.txt"
 if [ -z "$disc" ] && [ -f "$disc_file" ]; then disc=$(cat "$disc_file"); fi
 [ -n "$disc" ] || stop "which disc? Run ./rp.sh $exe_name --disc <the extracted disc's folder> (the one with sys/ and files/)"
 given=$disc
-disc=$(cd "$given" 2>/dev/null && pwd) || stop "the disc folder $given isn't there (moved, or on a drive that isn't connected?)"
+disc=$(CDPATH= cd -- "$given" 2>/dev/null && pwd) || stop "the disc folder $given isn't there (moved, or on a drive that isn't connected?)"
 # As the game takes it: the disc's sys folder stands for the disc around it, and Dolphin's Extract
 # Entire Disc puts the game's partition in DATA/ (the launcher takes either).
 if [ "$(basename "$disc")" = sys ] && [ -f "$disc/main.dol" ]; then disc=$(dirname "$disc"); fi

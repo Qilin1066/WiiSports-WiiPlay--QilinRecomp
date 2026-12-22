@@ -34,6 +34,12 @@ public final class LauncherActivity extends Activity {
     // Each game's Build or Play button (DeviceRecipe.games), shown once its disc is copied in.
     private final List<Button> games = new ArrayList<>();
     private boolean copying;
+    // The start-up's own work under way (the earlier install's copy taken over), and a disc or log
+    // chosen meanwhile: the picker's answer can reach a recreated activity before that work is done
+    // (its process ended while the picker was open), and it was dropped without a word.
+    private boolean starting;
+    private int pendingRequest;
+    private Intent pendingData;
     private TextView status;
     private static File discs(Context c) {
         File dir = c.getExternalFilesDir(null);
@@ -125,6 +131,7 @@ public final class LauncherActivity extends Activity {
         // interrupted earlier build's files (hundreds of MB) are deleted with it, and Android ends an app
         // whose screen doesn't answer for five seconds.
         copying = true;
+        starting = true;
         update();
         status.setText("Getting ready…");
         boolean fresh = state == null;
@@ -138,8 +145,13 @@ public final class LauncherActivity extends Activity {
                 new File(discs(this), "disc"));
             runOnUiThread(() -> {
                 copying = false;
+                starting = false;
                 update();
-                if (selfTest) selfTest();
+                if (pendingData != null) {
+                    Intent chosen = pendingData;
+                    pendingData = null;
+                    handleResult(pendingRequest, chosen);
+                } else if (selfTest) selfTest();
             });
         }, "earlier-install").start();
     }
@@ -251,7 +263,16 @@ public final class LauncherActivity extends Activity {
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         if (result != RESULT_OK || data == null || data.getData() == null) return;
-        if (copying) return;
+        if (copying) {
+            if (starting) {  // (taken up when the start-up's work is done)
+                pendingRequest = request;
+                pendingData = data;
+            }
+            return;
+        }
+        handleResult(request, data);
+    }
+    private void handleResult(int request, Intent data) {
         Uri uri = data.getData();
         copying = true; update();
         status.setText(request == IMPORT ? "Copying the game…" : "Exporting log…");
@@ -267,6 +288,14 @@ public final class LauncherActivity extends Activity {
                         java.util.Set<String> later = new java.util.HashSet<>();
                         if (files != null) later.add(files.id);
                         if (dataFiles != null) later.add(dataFiles.id);
+                        // Dolphin's Extract Entire Disc writes the disc's other partitions beside DATA (the system
+                        // update's IOS files, a channel): never the game's, and hundreds of MB copied unasked, before
+                        // the space check. Not copied.
+                        if (dataFolder != null)
+                            for (String other : new String[] {"UPDATE", "CHANNEL", "INSTALL"}) {
+                                DocumentTree.Entry partition = DocumentTree.folder(getContentResolver(), uri, top, other);
+                                if (partition != null) later.add(partition.id);
+                            }
                         long copied = copyTree(uri, top, temporary, 0, later);
                         File discFolder = new File(temporary, "sys").isDirectory() || dataFolder == null ? temporary : new File(temporary, "DATA");
                         DocumentTree.Entry discFiles = discFolder == temporary ? files : dataFiles;
