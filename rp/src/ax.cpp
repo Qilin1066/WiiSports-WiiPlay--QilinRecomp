@@ -541,18 +541,32 @@ void process_list(Cpu& c, uint32_t a) {
             const uint8_t* p = dsp::physical(&c, hilo(pb.updates.data_hi, pb.updates.data_lo), sizeof upd);
             for (unsigned i = 0; i < 64; ++i) upd[i] = u16((p[2 * i] << 8) | p[2 * i + 1]);
             const u16 counts[3] = {pb.updates.count[0], pb.updates.count[1], pb.updates.count[2]};
+            // An update's offset is a word of the guest's block, which lacks some of the struct's (this
+            // layout's gap before the biquad): mapped through the layout's runs, so one aimed past the
+            // gap (the remote's volumes and the rest) reaches its own field, not the one 6 words on.
+            size_t run_count = 0;
+            const auto layout_runs = runs(g_version->layout, run_count);
+            const auto struct_word = [&](size_t guest) -> size_t {
+                for (size_t r = 0; r < run_count; ++r) {
+                    const size_t length = layout_runs[r].end - layout_runs[r].begin;
+                    if (guest < length) return layout_runs[r].begin + guest;
+                    guest -= length;
+                }
+                return kPbWords;  // past the guest's block
+            };
             unsigned first = 0;
             for (unsigned ms = 0; ms < 3; ++ms) {
-                const unsigned n = counts[ms];
-                if (first < 32 && n <= 32 - first)
-                    for (unsigned i = first; i < first + n; ++i) {
-                        const u16 off = upd[2 * i], value = upd[2 * i + 1];
-                        if (off < kPbWords) {
-                            // Apply a native-endian word to the PB image without staging the whole block.
-                            std::memcpy(reinterpret_cast<unsigned char*>(&pb) + size_t(off) * sizeof(value), &value, sizeof(value));
-                        }
+                // (A count past the 32 pairs: what fits is applied, where the whole millisecond was skipped.)
+                const unsigned n = first < 32 ? std::min<unsigned>(counts[ms], 32 - first) : 0;
+                for (unsigned i = first; i < first + n; ++i) {
+                    const u16 value = upd[2 * i + 1];
+                    const size_t off = struct_word(upd[2 * i]);
+                    if (off < kPbWords) {
+                        // Apply a native-endian word to the PB image without staging the whole block.
+                        std::memcpy(reinterpret_cast<unsigned char*>(&pb) + off * sizeof(value), &value, sizeof(value));
                     }
-                first += n;
+                }
+                first += counts[ms];
                 process_voice(c, pb, out, 32);
                 for (auto& r : out.regular) r += 32;
                 for (auto& r : out.remote) r += 6;
