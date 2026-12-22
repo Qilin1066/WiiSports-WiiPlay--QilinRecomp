@@ -12,6 +12,8 @@ Each is turned into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Window
 
 ## Your disc
 
+**Expanded disc inputs.** RVZ and WIA support bzip2 compression. You can choose the extracted game's `DATA` folder or its `sys/main.dol`. Another revision of a supported disc ID can reuse its build when `main.dol` matches exactly. A different executable needs its own library plan.
+
 WIA and RVZ images support bzip2 compression.
 
 Point the launcher at the extracted folder with `sys/` and either `files/` or `root/`, or its enclosing folder if the data is in `DATA/`.
@@ -25,7 +27,7 @@ Another revision of a supported disc ID can use the existing build if its `main.
 | Wii Sports Resort | USA | `RZTE01` | 1 | SHA-256 `95d273a31ebe1ef50fd1a1b847f75082525db970195126305dc967c119d8890e` | supported |
 | Wii Sports | Europe, Australia | `RSPP01` | 1 | SHA-256 `8c07719eda7765dafbd04c0a289b46e01eb89ca1abf0b7b88ee611ebfc9fc15b` (SHA-1 `0328a87d999995f95592f91c8d948d9995bb06bd`) | supported: played here (in all five languages), its own plan (`data/RSPP01`) |
 | Wii Sports | USA | `RSPE01` | 0 | SHA-1 `affe3e260e4ebf99f13ef291c9504de1bd0bb7ec` | described from the [ogws](https://github.com/kiwi515/ogws) decompilation, never played here; not buildable yet: it needs a library plan of its own |
-| any other | Europe, Japan, Korea (`RHAP01`, `RZTP01`, `RSPJ01`, ...) | | any | | unchecked: not buildable yet, each needs a library plan of its own; please report yours with its SHA-256 |
+| Other builds with different executables | Europe, Japan, Korea (`RHAP01`, `RZTP01`, `RSPJ01`, ...) | | any | | unchecked: not buildable yet, each needs a library plan of its own; please report yours with its SHA-256 |
 
 The supported releases are the ones played and checked here. Another region or revision of the same game is not refused from its image's header: it is unpacked, and `qilin identify` then names it with its `main.dol`'s SHA-256 and says whether every SDK function the game needs was found in it by its shape. It can't be built until it has a library plan of its own (`data/RSPE01_00/plan.tsv` for Wii Sports revision 0, `data/RHAP01_01/plan.tsv` for a European Wii Play revision 1); with one it would be built **unchecked**: the game's description with that build's own addresses, and what is known only of the supported build (control and engine addresses found by hand) off until found. Please report such a disc, with the SHA-256 identify gives, in an issue. Once a plan for it is in `data/<ID>_<revision>/`, `qilin identify` accepts that disc (`"checked": false`), and the downloads lift it with it: their lift step takes the plan of `main.dol`'s own build from the kit's plans (`qilin lift --plans`), and `qilin lift` refuses the supported build's plan for any other build.
 
