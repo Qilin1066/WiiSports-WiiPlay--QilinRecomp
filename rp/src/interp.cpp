@@ -622,11 +622,31 @@ bool between_frames() {
     return supported() && (r == FrameRate::display || r == FrameRate::unlimited);
 }
 bool unlimited() { return supported() && FrameRate(g_rate.load(std::memory_order_relaxed)) == FrameRate::unlimited; }
+namespace {
+std::atomic<uint64_t> g_last_arrival{0};
+std::atomic<unsigned> g_spacing[2] = {1, 1};
+std::atomic<unsigned> g_ticks{1};
+}  // namespace
+void frame_arrived(uint64_t ns) {
+    const uint64_t last = g_last_arrival.exchange(ns, std::memory_order_relaxed);
+    if (ns == 0 || last == 0 || ns <= last) {
+        g_spacing[0] = g_spacing[1] = 1;
+        g_ticks.store(1, std::memory_order_relaxed);
+        return;
+    }
+    const double ticks = double(ns - last) / tick_ns();
+    if (ticks > 4.5) return;  // a stall, not the scene's pace: the spacing before it stays
+    const unsigned now = unsigned(std::clamp(std::lround(ticks), 1l, 4l));
+    const unsigned before = g_spacing[1].exchange(now, std::memory_order_relaxed);
+    g_spacing[0].store(before, std::memory_order_relaxed);
+    g_ticks.store(std::min(before, now), std::memory_order_relaxed);
+}
 double phase(uint64_t arrived_ns, uint64_t now_ns) {
-    double p = now_ns > arrived_ns ? double(now_ns - arrived_ns) / tick_ns() : 0.0;
+    const double frame_ns = tick_ns() * double(g_ticks.load(std::memory_order_relaxed));
+    double p = now_ns > arrived_ns ? double(now_ns - arrived_ns) / frame_ns : 0.0;
     if (FrameRate(g_rate.load(std::memory_order_relaxed)) == FrameRate::display) {
-        // A display at n times the game's rate (within half a percent): n even steps.
-        const double per_tick = g_display_hz.load(std::memory_order_relaxed) * tick_ns() / 1e9, n = std::round(per_tick);
+        // A display at n times the game's frame rate (within half a percent): n even steps.
+        const double per_tick = g_display_hz.load(std::memory_order_relaxed) * frame_ns / 1e9, n = std::round(per_tick);
         if (n >= 1 && std::fabs(per_tick - n) < 0.005 * n) p = std::ceil(p * n - 0.5) / n;
     }
     return std::clamp(p, 1.0 / 64.0, 1.0);

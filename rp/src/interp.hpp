@@ -63,6 +63,11 @@ bool unlimited();
 // reached one tick after it came. Where the display's rate is a whole multiple
 // n of the game's, phases are the n even steps k/n.
 double phase(uint64_t arrived_ns, uint64_t now_ns);
+// A frame came at `ns` (the main loop, as it takes each): the game's frames' spacing in ticks, the
+// smaller of the last two (1 at the game's full rate, 2 in a scene it draws at 30 a second), which
+// phase() reaches 1 over, so such a scene's pictures between are spread over both retraces instead of
+// reaching the newest halfway and holding it. 0 forgets the spacing (frames stopped, or restarted).
+void frame_arrived(uint64_t ns);
 
 // ---- blending (renderer.cpp)
 

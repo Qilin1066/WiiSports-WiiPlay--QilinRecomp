@@ -356,6 +356,23 @@ void callback_handoff() {
     hud::set_widening_source(nullptr);
     hud::set_follows_world(nullptr);
 }
+// A scene the game draws at 30 a second: the phase reaches the newest frame over both retraces,
+// not halfway (where it then held, the pictures between juddering at 30); back at 60, at once.
+void thirty_a_second() {
+    interp::set_tick_rate(60);
+    const uint64_t tick = 1'000'000'000ull / 60, t0 = 5'000'000'000ull;
+    interp::frame_arrived(0);
+    interp::frame_arrived(t0);
+    interp::frame_arrived(t0 + 2 * tick);
+    interp::frame_arrived(t0 + 4 * tick);
+    const double half = interp::phase(t0 + 4 * tick, t0 + 5 * tick);
+    check(std::fabs(half - 0.5) < 0.02, "at 30 frames a second, a retrace after a frame is half way to it");
+    interp::frame_arrived(t0 + 5 * tick);
+    check(std::fabs(interp::phase(t0 + 5 * tick, t0 + 5 * tick + tick / 2) - 0.5) < 0.02, "back at 60, a frame's spacing is one retrace at once");
+    interp::frame_arrived(t0 + 5 * tick + 3'000'000'000ull);  // a stall: the spacing before it stays
+    check(std::fabs(interp::phase(0, tick) - 1.0) < 1e-6, "a stall isn't taken for the scene's pace");
+    interp::frame_arrived(0);
+}
 }  // namespace
 
 int main() {
@@ -369,6 +386,7 @@ int main() {
     blend_maths();
     items_by_order();
     callback_handoff();
+    thirty_a_second();
     std::printf("interp_test: %d failures\n", failures);
     return failures ? 1 : 0;
 }

@@ -802,6 +802,9 @@ int main(int argc, char** argv) {
                 SDL_free(ids);
             }
             saving->save_now();
+            // Texture dumps still queued (up to 64 MB of them) written before the program ends or the
+            // game restarts itself; they were dropped.
+            rp::gx::wait_texture_packs();
         };
         rp::gx::set_rendering(true);
         rt::log("drawing with %s, the EFB at %ux%s%s", display->device_name().c_str(), scale,
@@ -1008,6 +1011,7 @@ int main(int argc, char** argv) {
             if (menu->is_open()) {  // the game is parked: the last picture, with the menu over it
                 controls.release_all(display.get());
                 display->present_again();
+                report_timing(display.get(), menu.get(), audio.get(), std::chrono::steady_clock::now());  // (F3's lines, live under the menu too)
                 if (!settings.vsync) SDL_Delay(8);  // without vsync the menu needn't spin
                 continue;
             }
@@ -1071,6 +1075,7 @@ int main(int argc, char** argv) {
         if (between != was_between) {
             renderer->discard_held();
             arrived_ns = next_present_ns = 0;
+            rp::interp::frame_arrived(0);
             rt::log(between ? "frame rate: pictures between the game's frames (%s)" : "frame rate: the game's own%s",
                     !between ? "" : unlimited ? "unlimited, no vsync" : "the display's refresh rate");
             was_between = between;
@@ -1096,6 +1101,7 @@ int main(int argc, char** argv) {
                     held_last_xfb = last == f->copies.rend() ? std::nullopt : std::optional{last->dest};
                     renderer->render_held(std::move(f));
                     arrived_ns = clock_ns(), frame_came = true;
+                    rp::interp::frame_arrived(arrived_ns);
                     continue;
                 }
                 renderer->render(*f);
@@ -1175,7 +1181,10 @@ int main(int argc, char** argv) {
                 // again, the present still at its time).
                 if (now + 1'000'000 < next_present_ns && (waiting_frame = rp::gx::next_frame(unsigned((next_present_ns - now) / 1'000'000)))) continue;
                 now = clock_ns();
-                if (now < next_present_ns) std::this_thread::sleep_for(std::chrono::nanoseconds(next_present_ns - now));
+                // Slept to within a millisecond and a half of it (the system's sleeps overshoot by up to a
+                // millisecond), then yielded to it: at 144 Hz and up a plain sleep made the pictures uneven.
+                if (now + 1'500'000 < next_present_ns) std::this_thread::sleep_for(std::chrono::nanoseconds(next_present_ns - now - 1'500'000));
+                while (clock_ns() < next_present_ns) std::this_thread::yield();
                 seen = next_present_ns;
                 next_present_ns += period;
             }
