@@ -11,6 +11,15 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+- Make swings, throws and punches on a standard controller smoother: a stroke asked for during another is thrown after it, the wind-up eases back instead of snapping, and sticks use a round dead zone.
+- Fix Mii faces stretched by widescreen, Mii creation dates off by the time zone, and the Mii editor's name limit not showing while typing.
+- Keep the Mii database the game wrote when the shared one is older, and stop Wii Sports Resort restarting forever when its MotionPlus movie mark can't be written.
+- Allow every disc language in the settings (Japanese, Dutch and Korean were refused), and keep vsync with the unlimited frame rate.
+- Improve frame pacing for 30-frame-a-second games and 50 Hz discs.
+- Add NAND file type and status calls and the screen-saver and idle-mode settings some titles ask for.
+- Read disc file names with accented characters.
+- Android: keep a disc chosen while the app was restarting, check for free space before building, and stop a second finger on a held pad from pressing A.
+
 ## [0.3.5] - 2026-12-21
 
 - Expand Wii disc inputs and graphics controls for the supported games.
