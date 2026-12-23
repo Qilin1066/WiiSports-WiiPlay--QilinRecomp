@@ -65,6 +65,19 @@ bool sports_nunchuk() {
     return rt::peek32(chosen + 4) == 3;
 }
 
+// Wii Sports Resort's sport chosen in its menu (game.hpp's chosen_sport: the scene table's sport number), -1
+// where it isn't known. The menu (scene 3) asks for the Nunchuk at the player select of the three sports that
+// want it, before their own scenes, and for it to be out at the others': so in the menu it is plugged in as one
+// of those is chosen (and stays in through its scene), and taken out again as another one is.
+int resort_sport() {
+    if (!engine().chosen_sport) return -1;
+    const uint32_t info = rt::peek32(engine().chosen_sport);
+    if (!guest_pointer(info)) return -1;
+    const uint32_t sport = rt::peek32(info + 0x14);
+    return sport < 32 ? static_cast<int>(sport) : -1;
+}
+constexpr bool resort_sport_nunchuk(int sport) { return sport == 1 || sport == 2 || sport == 12; }  // Power Cruising, Archery, Cycling
+
 // Wii Sports Golf (scene 5). Its recogniser (revision 1: 0x802B4794, per sample) follows the club from the remote's
 // gravity: pointing down, a club swings about the remote's right-left axis and the putter about the
 // axis out of its face (so the hold is twisted a quarter for the clubs and square for the putter, and
@@ -74,13 +87,14 @@ bool sports_nunchuk() {
 // backswing (15 degrees), 0.15 to full for 0.6 down to 0.3 s. A held 8 frames still before the club
 // moves (else it starts again), and over 20 frames by the strike (else it is a practice swing).
 bool in_golf() { return is(Family::wii_sports) && scene() == 5; }
-// The RP engine's HOME Button Menu open, from the game's own manager (game.hpp's home_menu: its +0xB
-// taking input, +0xC drawn): 1 or 0; -1 where the build's description doesn't know where it is.
+// The RP engine's HOME Button Menu open, from the game's own manager (game.hpp's home_menu: its bytes that say
+// it is taking input or drawn): 1 or 0; -1 where the build's description doesn't know where it is.
 int home_menu_open() {
     if (!engine().home_menu) return -1;
     const uint32_t mgr = rt::peek32(engine().home_menu);
     if (!guest_pointer(mgr)) return 0;
-    return (rt::peek32(mgr + 8) & 0xFFu) != 0 || (rt::peek32(mgr + 12) >> 24) != 0;
+    const auto byte = [mgr](uint32_t at) { return (rt::peek32(mgr + (at & ~3u)) >> (24 - 8 * (at & 3u))) & 0xFFu; };
+    return byte(engine().home_open_at) != 0 || byte(engine().home_drawn_at) != 0;
 }
 constexpr double kGolfDown = 80 * kDeg;  // addressing the ball: pointing down
 constexpr double kGolfAddress = 0.2;     // A held still before the backswing
@@ -121,7 +135,10 @@ motion::GestureCommand golf_club() {
 // game's reading of it is of a remote held some other way. `depth`: its swings go to and from the
 // screen (Canoeing's stroke, the paddle pulled from front to back) rather than across it. `draw`: the
 // Nunchuk drawn back towards the player while Z is held (Archery: "pull the Nunchuk back at the same
-// time to draw faster"), let go without a stroke.
+// time to draw faster"), let go without a stroke. `pedal`: the right stick pushed forward pedals (Cycling:
+// "alternate swinging the Wii Remote and Nunchuk to pedal"), the remote and the Nunchuk swung down in turn, as
+// quickly as it is pushed; there was no way to pedal on a pad (the swing keys are only on the keyboard, and
+// only the remote's), so the bike never moved.
 enum class Stick : uint8_t { pad, aim, bars };
 enum class Grip : uint8_t { none, bowling, frisbee };
 struct Preset {
@@ -133,7 +150,7 @@ struct Preset {
     float twist = 0, tilt = 0;  // degrees at full stick: right side down (pushed right), the nose up (pushed forward; negative: down)
     bool strokes = false;
     Grip grip = Grip::none;
-    bool upright = false, depth = false, draw = false;
+    bool upright = false, depth = false, draw = false, pedal = false;
 };
 constexpr Preset kPresets[] = {
     {Family::wii_sports, 3, "Wii Sports Baseball", false, false, Stick::pad, 0, 0, true},  // (the bat, and the pitch)
@@ -181,7 +198,9 @@ constexpr Preset kPresets[] = {
     {Family::wii_sports_resort, 13, "Air Sports", false, false, Stick::aim, 75, -45},  // (pushed forward, the nose dives)
     {Family::wii_sports_resort, 14, "Wii Sports Resort Golf"},
     {Family::wii_sports_resort, 15, "Frisbee Golf", false, false, Stick::aim, 60, 0, true, Grip::frisbee},
-    {Family::wii_sports_resort, 16, "Cycling", true, false, Stick::bars, 45, 0, false, Grip::none, true},
+    {Family::wii_sports_resort, 16, "Cycling", true, false, Stick::bars, 45, 0, false, Grip::none, true, false, false, true},
+    // (The first start's skydive to the island, steered as Air Sports' Skydiving is: the remote's tilt.)
+    {Family::wii_sports_resort, 17, "Wii Sports Resort opening skydive", false, false, Stick::aim, 75, -45},
 };
 const Preset* preset_for(int scene) {
     if (scene < 0) return nullptr;
@@ -195,6 +214,10 @@ const Preset* preset_for(int scene) {
 // go and strikes, as hard as it was pushed; pushed through past the middle to the other side, it
 // strikes and draws back again from there (a forehand straight into a backhand).
 constexpr float kStrokeOut = 0.5f, kStrokeBack = 0.25f;
+// Cycling's pedals on the right stick (Preset::pedal): pushed forward past this, strokes a second from the
+// slowest to the fastest as it is pushed further.
+constexpr float kPedalFrom = 0.3f;
+constexpr double kPedalSlowest = 1.5, kPedalFastest = 4.0;
 // Two swing keys pressed together for a diagonal (Swordplay's Speed Slice) are never at quite the same
 // moment: a change of direction this soon after the draw began turns it rather than striking.
 constexpr double kSwingRedirect = 0.1;
@@ -251,9 +274,14 @@ Controls::Controls() {
             Press p{timing->start, timing->duration, 0, 0};
             for (const auto& n : kNames)
                 if (name == n.name) p.button = n.bit;
+            // (A stick pushed all the way: the sports steered, aimed or pedalled with one could not be scripted.)
+            static constexpr const char* kSticks[] = {"LeftStickUp",  "LeftStickDown",  "LeftStickLeft",  "LeftStickRight",
+                                                      "RightStickUp", "RightStickDown", "RightStickLeft", "RightStickRight"};
+            for (size_t k = 0; k < std::size(kSticks); ++k)
+                if (name == kSticks[k]) p.stick = static_cast<uint8_t>(k + 1);
             for (unsigned c = 0; c < kControlCount; ++c)
                 if (name == control_name(static_cast<Control>(c))) p.controls = bit(static_cast<Control>(c));
-            if (!p.button && !p.controls) rt::fatal(nullptr, "%s: no pad button or control called \"%s\"", variable, name.c_str());
+            if (!p.button && !p.controls && !p.stick) rt::fatal(nullptr, "%s: no pad button, stick or control called \"%s\"", variable, name.c_str());
             out.push_back(p);
             at = end + 1;
         }
@@ -452,15 +480,26 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
 
     // As the game has it: Wii Sports plugs it in for Boxing; Wii Play never. Wii Sports Resort runs its MotionPlus
     // as a pass-through for a Nunchuk the whole time (KPADEnableMpls mode 5, revision 1: 0x80284D2C) and asks for
-    // the Nunchuk only in Archery, Cycling and Power Cruising: everywhere else, from its first MotionPlus check
+    // the Nunchuk only in Archery, Cycling and Power Cruising (and at their player select in the menu, scene 3: by
+    // the sport chosen there, resort_sport): everywhere else, from its first MotionPlus check
     // after the save is made, it stops at "Disconnect the extension controller" until it is out. So it is plugged
     // in for those three scenes (the scene manager's, kPresets) and out everywhere else; the settings menu's
     // Nunchuk box still plugs it in (always) or keeps it out (never). Before, it was out in all three, which then
     // stopped at "Connect the Nunchuk" until the box was changed by hand (and changed back after).
     // Wii Play's Tanks! drives with the Nunchuk's stick: plugged in for its scene. (It was never plugged in
     // for Wii Play, so the tank couldn't move on a pad without the settings' Nunchuk box.)
-    const bool game_nunchuk = is(Family::wii_sports) ? sports_nunchuk() : preset && preset->nunchuk;
+    const int chosen = is(Family::wii_sports_resort) ? resort_sport() : -1;
+    if (chosen != chosen_sport_) {
+        if (chosen >= 0) rt::log("menu: sport %d chosen%s", chosen, resort_sport_nunchuk(chosen) ? " (with the Nunchuk)" : "");
+        chosen_sport_ = chosen;
+    }
+    const bool game_nunchuk = is(Family::wii_sports) ? sports_nunchuk()
+                              : (preset && preset->nunchuk) || (is(Family::wii_sports_resort) && scene_ == 3 && resort_sport_nunchuk(chosen));
     const bool nunchuk = s.nunchuk == 1 || (s.nunchuk == 0 && game_nunchuk);
+    if (nunchuk != nunchuk_) {
+        rt::log("Nunchuk %s", nunchuk ? "plugged in" : "taken out");
+        nunchuk_ = nunchuk;
+    }
     const uint32_t all = display ? display->buttons() : 0;
     const uint32_t mouse = all & (host::kPadClick | host::kPadMouseRight | host::kPadMouseMiddle);
     float mx = 0, my = 0;
@@ -523,7 +562,19 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         uint32_t scripted = 0;
         if (i < 2)
             for (const Press& p : presses_[i])
-                if (seconds >= p.at && seconds < p.at + p.length) pad |= p.button, scripted |= p.controls;
+                if (seconds >= p.at && seconds < p.at + p.length) {
+                    pad |= p.button, scripted |= p.controls;
+                    if (p.stick) {
+                        float& x = p.stick <= 4 ? ps.left_x : ps.right_x;
+                        float& y = p.stick <= 4 ? ps.left_y : ps.right_y;
+                        switch ((p.stick - 1) % 4) {
+                            case 0: y = 1; break;
+                            case 1: y = -1; break;
+                            case 2: x = -1; break;
+                            default: x = 1; break;
+                        }
+                    }
+                }
 #if defined(QILIN_ANDROID)
         // The touch controls (android_touch.hpp): player one's, as the keyboard's keys. A touch on
         // the picture is the mouse (SDL's), aiming, and clicking unless the overlay's Tap says aim only.
@@ -777,7 +828,8 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         r.sideways = pl.sideways && !pointing_home;
         r.upright = upright;
         const bool stick_flicks = sideways_scene && r.sideways && !pl.real && !wii.present;
-        if (!pl.real && !wait_release_ && !player_strokes && !stick_flicks) r.turn = {ps.right_y * motion::kPi, 0, -ps.right_x * motion::kPi};
+        const bool stick_pedals = preset && preset->pedal && !pl.real && !wii.present && !pointing_home;
+        if (!pl.real && !wait_release_ && !player_strokes && !stick_flicks && !stick_pedals) r.turn = {ps.right_y * motion::kPi, 0, -ps.right_x * motion::kPi};
         if (pressed & bit(kCtlRecentre)) {
             pl.point_x = pl.point_y = 0;
             pl.wheel_twist = 0;
@@ -995,6 +1047,21 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
             }
         } else {
             pl.flick_out = false;
+        }
+        // Cycling's pedals (Preset::pedal): the right stick forward strikes the remote and the Nunchuk down in
+        // turn, from 1.5 strokes a second just past the dead zone to 4 pushed all the way.
+        if (stick_pedals && !wait_release_ && ps.right_y > kPedalFrom) {
+            const double push = std::min(1.0, double(ps.right_y - kPedalFrom) / (1 - kPedalFrom));
+            if (seconds >= pl.pedal_next) {
+                const size_t hand = pl.pedal_hand;
+                if (pl.wind[hand].kind == motion::Gesture::none && wind[hand].kind == motion::Gesture::none) {
+                    ++pl.strike_seq[hand], pl.strike[hand] = {motion::Gesture::swing, 0, -1, 0.5 + 0.5 * push};
+                    pl.pedal_hand ^= 1u;
+                }
+                pl.pedal_next = seconds + 1 / (kPedalSlowest + (kPedalFastest - kPedalSlowest) * push);
+            }
+        } else {
+            pl.pedal_next = 0;
         }
         for (size_t hand = 0; hand < 2; ++hand) {
             const motion::GestureCommand was = pl.wind[hand];

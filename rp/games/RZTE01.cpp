@@ -102,8 +102,14 @@ constexpr Program kPrograms[] = {
         .matrix_sites = kMatrixSites,
         .gx_load_pos_mtx_indx = 0x80039B30u,  // GXLoadPosMtxIndx
         // RPSysSceneMgr's instance (small data, r13 - 0x3488: the scene table's lookup at 0x8022EB78 reads its
-        // current scene's ID at +0x18, as Wii Sports' does) and KPAD's channels (read in its code).
-        .engine = {.scene_manager = 0x806F4C98u},
+        // current scene's ID at +0x18, as Wii Sports' does) and KPAD's channels (read in its code). The sport
+        // chosen: r13 - 0x3288's object, whose +0x14 the menu's mode pick sets (0x802C855C, from the sport and
+        // mode table at 0x80673B20, through the setter at 0x8026A334) and which 0x802C389C hands to the
+        // sport-to-scene lookup (0x8022EB2C).
+        // The HOME Button Menu's manager: r13 - 0x33C8 (made at 0x8024367C); its +0x4E is set as the menu opens
+        // (0x802431C8) and cleared once it has closed (0x80243074).
+        .engine = {.scene_manager = 0x806F4C98u, .home_menu = 0x806F4D58u, .home_open_at = 0x4E, .home_drawn_at = 0x4E,
+                   .chosen_sport = 0x806F4E98u},
         .kpad = {.base = 0x8076A018u, .stride = 1640, .height = 296},
     },
     {

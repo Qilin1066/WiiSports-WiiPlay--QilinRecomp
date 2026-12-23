@@ -49,6 +49,13 @@ struct EngineAddresses {
     uint32_t sport_choice = 0;   // Wii Sports: the object whose +4 is the sport chosen, +8 2 from the main menu
     uint32_t golf_manager = 0;   // Wii Sports Golf: the object whose +28 is the club in hand
     uint32_t home_menu = 0;      // RPSysHomeMenuMgr::spInstance (+0xB the menu taking input, +0xC drawn)
+    // The two bytes of that manager that say the menu is open (either set): Wii Sports' and Wii Play's +0xB and
+    // +0xC; Wii Sports Resort's later manager has one, +0x4E (set as it opens, cleared once it has closed).
+    uint8_t home_open_at = 0x0B, home_drawn_at = 0x0C;
+    // Wii Sports Resort: the pointer to the object whose +0x14 is the sport chosen (the scene table's sport
+    // number: 0 Swordplay, 1 Power Cruising, 2 Archery, ... 12 Cycling) and +0x18 its mode, set as the menu's
+    // sport and mode are picked, before its player select (and so before the sport's scene).
+    uint32_t chosen_sport = 0;
 };
 
 // KPAD's channels (inside_kpads), for the aiming height KPADSetSensorHeight

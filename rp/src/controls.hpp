@@ -51,6 +51,7 @@ private:
         double at, length;
         uint32_t button;    // a pad button
         uint32_t controls;  // or a Wii Remote control (bit(Control))
+        uint8_t stick = 0;  // or a pad's stick pushed all the way: 1 to 8, the left's up, down, left, right, then the right's
     };
     struct Point {
         double at;
@@ -82,6 +83,8 @@ private:
         // right stick turning it, until HOME again or a new scene. (HOME held at the last update.)
         bool home_pointer = false, home_before = false;
         double centre_since = -1;  // game time Canoeing's recentre (the cross pad's down) began; -1: none
+        double pedal_next = 0;     // game time of Cycling's next pedal stroke on the right stick (0: not pedalling)
+        size_t pedal_hand = 0;     // ... and the hand that strokes it (0 the remote, 1 the Nunchuk)
         bool flick_out = false;    // the right stick pushed up to flick (held sideways), not yet back
         // A motion controller: its readings turned to 200 a second, the pointer's turning, and
         // its tilt (from gravity) for the twist.
@@ -114,6 +117,8 @@ private:
     bool focused_ = true;  // the window had the input focus at the last update
     bool sideways_scene_ = false;  // the scene's preset holds the remote sideways (Charge!, Wakeboarding)
     int scene_ = -1;       // the game's scene at the last update (logged as it changes)
+    bool nunchuk_ = false;   // the Nunchuk plugged in at the last update (logged as it changes)
+    int chosen_sport_ = -1;  // Wii Sports Resort's sport chosen in its menu at the last update (logged as it changes)
     int home_open_ = -2;   // the HOME Button Menu open at the last update (controls.cpp's home_menu_open; logged)
     // The sticks' style (settings.hpp's Sticks): the settings' at the start and whenever the menu changes it,
     // stepped on by the stick_style control meanwhile.
