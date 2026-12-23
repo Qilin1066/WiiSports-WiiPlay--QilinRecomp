@@ -28,8 +28,8 @@ import java.util.List;
 // is told which game it is (DeviceRecipe.gameOf) and kept as that game's, with
 // its own build and saves, beside the other games'.
 public final class LauncherActivity extends Activity {
-    private static final int IMPORT = 1, EXPORT_LOG = 2, NOTIFY = 3;
-    private Button choose, log, cancel;
+    private static final int IMPORT = 1, EXPORT_LOG = 2, NOTIFY = 3, IMAGE = 4;
+    private Button choose, image, log, cancel;
     // Each game's Build or Play button (DeviceRecipe.games), shown once its disc is copied in.
     private final List<Button> games = new ArrayList<>();
     // The screen's own short work under way (the start-up's, a game starting, the log's export); a build
@@ -55,6 +55,14 @@ public final class LauncherActivity extends Activity {
     static File importDestination(Context c, String game) { return new File(discs(c), game + "/disc"); }
     // A chosen disc's copy, until it is told which game it is (DeviceBuild.importDisc).
     static File incoming(Context c) { return new File(discs(c), "disc.incoming"); }
+    // A chosen disc image's copy, while it is unpacked into incoming (BuildService.importImage), and the
+    // folder the unpacking writes before it is renamed to incoming (qilin extract's): both cleared at the
+    // app's start if the app was closed in the middle (DeviceBuild.clearInterruptedImports).
+    static File incomingImage(Context c) { return new File(discs(c), "disc.image"); }
+    private static File incomingPartial(Context c) { return new File(discs(c), ".disc.incoming.partial"); }
+    // Touch controls are on by default where there is a touchscreen: on a TV box or a console-like
+    // device without one (a controller's only), the overlay covered the picture until it was switched off.
+    private boolean touchDefault() { return getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN); }
     static File gameFolder(Context c, String game) {
         File data = new File(discRoot(c, game), "DATA");
         return complete(data) ? data : discRoot(c, game);
@@ -85,7 +93,7 @@ public final class LauncherActivity extends Activity {
         status.setTypeface(null, android.graphics.Typeface.BOLD); view.addView(status);
         TextView instruction = new TextView(this);
         instruction.setText(DeviceBuild.installed(this)
-            ? "Choose your own extracted disc folder: " + DeviceRecipe.names() + ". The app tells which game it is "
+            ? "Choose your own extracted disc folder, or your .rvz or .wia disc image: " + DeviceRecipe.names() + ". The app tells which game it is "
               + "and copies it in; then build that game on this device. With several discs, add each: every game keeps "
               + "its own copy, build and saves."
             : "Choose the folder of your extracted disc: the same one you built this app from on your PC, "
@@ -93,6 +101,13 @@ public final class LauncherActivity extends Activity {
         instruction.setPadding(0, 8, 0, 12); view.addView(instruction);
         choose = new Button(this); choose.setAllCaps(false); view.addView(choose);
         choose.setOnClickListener(v -> pick(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), IMPORT));
+        // A disc image, unpacked on the phone by the app's own reader (qilin extract, as the desktop setup
+        // reads them): RVZ and WIA, which keep the game's partition decrypted. The app with the compiler
+        // only (a personal APK has no qilin): it took an extracted folder alone, made on a computer.
+        image = new Button(this); image.setAllCaps(false); image.setText("Choose a disc image (.rvz, .wia)");
+        if (DeviceBuild.installed(this)) view.addView(image);
+        image.setOnClickListener(v -> pick(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("*/*"), IMAGE));
         for (String game : DeviceRecipe.games(this)) {
             Button play = new Button(this); play.setAllCaps(false); view.addView(play); games.add(play);
             play.setOnClickListener(v -> {
@@ -102,15 +117,20 @@ public final class LauncherActivity extends Activity {
         }
         android.content.SharedPreferences preferences = getSharedPreferences("controls", MODE_PRIVATE);
         CheckBox touch = new CheckBox(this); touch.setText("Use touch controls");
-        touch.setChecked(preferences.getBoolean("touch", true)); view.addView(touch);
+        touch.setChecked(preferences.getBoolean("touch", touchDefault())); view.addView(touch);
         touch.setOnCheckedChangeListener((button, checked) -> preferences.edit().putBoolean("touch", checked).apply());
         Button help = new Button(this); help.setText("Controls & setup help"); help.setAllCaps(false); view.addView(help);
         help.setOnClickListener(v -> message("Playing " + title(),
             "Game folder: extract your own disc (USA, revision 1) with Dolphin on your PC (right-click the game, Properties, "
-            + "Filesystem, right-click the disc, Extract Entire Disc), copy that folder to this phone and choose it here.\n\n"
+            + "Filesystem, right-click the disc, Extract Entire Disc), copy that folder to this phone and choose it here. "
+            + (DeviceBuild.installed(this) ? "A .rvz or .wia image of the disc can be chosen as it is (Choose a disc image): "
+              + "the app unpacks it. An .iso or .wbfs image can't be read on the phone: convert it to RVZ with Dolphin "
+              + "(right-click the game, Convert File) or extract it.\n\n" : "\n\n")
             + "Touch controls: a touch on the picture points the Wii Remote there and presses A (Tap: aim points only, for "
             + "aiming while you press B or another button). A, B, 1, 2, −, Home and + are the remote's buttons. The stick is "
-            + "the Nunchuk's when the game has one plugged in (with C, Z and its thrust), and the remote's cross pad otherwise.\n\n"
+            + "the Nunchuk's when the game has one plugged in (with C, Z and its thrust); without one, where the game is played "
+            + "by turning the remote itself it is labelled Steer or Angle and does that, and elsewhere it is the remote's "
+            + "cross pad. Playing with a controller hides the touch controls; touch the screen to bring them back.\n\n"
             + "Motion: drag on Swing the way to swing and let go to strike, as the desktop's swing keys do. Hold Tilt to "
             + "twist (left, right) or tilt (up, down). Thrust, Flick, Shake, Sideways (held like a NES pad, for Charge!) and "
             + "Recentre are the desktop's motion keys.\n\n"
@@ -147,11 +167,12 @@ public final class LauncherActivity extends Activity {
                 android.util.Log.w("QilinImport", "Cannot take over the earlier app's game copy", e);
             }
             if (fresh) DeviceBuild.clearInterruptedImports(this, incoming(this), "disc.importing", game -> importDestination(this, game),
-                new File(discs(this), "disc"));
+                new File(discs(this), "disc"), incomingImage(this), incomingPartial(this));
             runOnUiThread(() -> {
                 copying = false;
                 starting = false;
                 if (gone()) return;
+                BuildService.noteStoppedJob(this);
                 refresh();
                 if (pendingData != null) {
                     Intent chosen = pendingData;
@@ -225,7 +246,7 @@ public final class LauncherActivity extends Activity {
     }
     private void update() {
         boolean busy = busy();
-        choose.setEnabled(!busy); log.setEnabled(!copying);
+        choose.setEnabled(!busy); image.setEnabled(!busy); log.setEnabled(!copying);
         cancel.setVisibility(BuildService.running() ? android.view.View.VISIBLE : android.view.View.GONE);
         if (busy) { for (Button play : games) play.setEnabled(false); return; }
         boolean supported = hasVulkan13();
@@ -265,7 +286,7 @@ public final class LauncherActivity extends Activity {
     }
     private void buildGame(String game) {
         askNotifications();
-        BuildService.start(this, game, null);
+        BuildService.start(this, game, null, false);
         refresh();
     }
     // The game in a new :game process: the last game's, should it still be ending, ends first
@@ -288,10 +309,22 @@ public final class LauncherActivity extends Activity {
                 refresh();
                 // The touch switch goes with the game: the game's process never reads this one's settings.
                 if (start) startActivity(new Intent(this, GameActivity.class).putExtra(GameActivity.GAME, game)
-                    .putExtra(GameActivity.TOUCH, getSharedPreferences("controls", MODE_PRIVATE).getBoolean("touch", true)));
+                    .putExtra(GameActivity.TOUCH, getSharedPreferences("controls", MODE_PRIVATE).getBoolean("touch", touchDefault())));
                 else message("Could not start the game", "The last game is still closing. Try again in a moment.");
             });
         }, "game-start").start();
+    }
+    // A new document (the picker's CREATE_DOCUMENT), opened to write: "wt" first, and "w" where the
+    // provider refuses that mode (some cloud and network providers take "w" alone), where the log
+    // couldn't be saved at all. The document is new and empty, so "w" leaves nothing of an old one.
+    private OutputStream openNew(Uri uri) throws IOException {
+        try {
+            OutputStream out = getContentResolver().openOutputStream(uri, "wt");
+            if (out != null) return out;
+        } catch (IOException | IllegalArgumentException | UnsupportedOperationException e) {
+            android.util.Log.w("QilinLog", "The chosen place refuses mode wt: writing with w", e);
+        }
+        return getContentResolver().openOutputStream(uri, "w");
     }
     private void message(String title, String text) {
         if (gone()) return;
@@ -306,7 +339,7 @@ public final class LauncherActivity extends Activity {
             return;
         }
         if (busy()) {  // (a folder chosen while a build runs: nothing was said)
-            message(request == IMPORT ? "Could not use this folder" : "Could not save the log",
+            message(request == IMPORT ? "Could not use this folder" : request == IMAGE ? "Could not use this image" : "Could not save the log",
                 "The app is busy with a build or a copy. When it is done, try again.");
             return;
         }
@@ -314,10 +347,10 @@ public final class LauncherActivity extends Activity {
     }
     private void handleResult(int request, Intent data) {
         Uri uri = data.getData();
-        if (request == IMPORT) {
+        if (request == IMPORT || request == IMAGE) {
             // The copy is BuildService's: it carries on with the app in the background.
             askNotifications();
-            BuildService.start(this, null, uri);
+            BuildService.start(this, null, uri, request == IMAGE);
             refresh();
             return;
         }
@@ -328,7 +361,7 @@ public final class LauncherActivity extends Activity {
         new Thread(() -> {
             try {
                 try (InputStream in = new FileInputStream(source);
-                     OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+                     OutputStream out = openNew(uri)) {
                     if (out == null) throw new IOException("Cannot write the log.");
                     byte[] buffer = new byte[65536]; int n;
                     while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);

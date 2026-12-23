@@ -62,6 +62,17 @@ public final class TouchLayoutTest {
         l.nunchuk(true);
         check(l.down(7,c.x,c.y) && l.held == TouchLayout.C,"with a Nunchuk, C is a button");
         l.nunchuk(false); check(l.held == 0,"a Nunchuk unplugged lets C go");
+        // The stick's label follows what it does: the cross pad, the remote's angle or its steering, the Nunchuk's.
+        check(l.stickLabel().equals("D-pad"),"without a Nunchuk the stick is the cross pad by default");
+        l.stickMode(true,false); check(l.stickLabel().equals("Angle"),"a stick angling the remote is labelled Angle, not D-pad");
+        l.stickMode(true,true); check(l.stickLabel().equals("Steer"),"a stick steering the remote held sideways is labelled Steer");
+        l.stickMode(false,true); check(l.stickLabel().equals("D-pad"),"steering without the analogue stick is still the cross pad");
+        l.stickMode(true,true); l.nunchuk(true); check(l.stickLabel().isEmpty(),"with a Nunchuk the stick is the Nunchuk's, unlabelled");
+        l.nunchuk(false); l.stickMode(false,false);
+        // Whether a finger is on the overlay at all (a controller then doesn't hide it), one in a pad's middle too.
+        check(!l.holding(),"no finger, nothing held");
+        l.down(12,l.swing.x,l.swing.y); check(l.holding() && l.held == 0,"a finger resting in Swing's middle is still holding the overlay");
+        l.up(12); check(!l.holding(),"lifted, the overlay is free");
         // Tap: the overlay's own setting, never the game's input.
         boolean before=l.tapA;
         check(l.down(8,l.tap.x,l.tap.y) && l.tapA != before && l.held == 0,"Tap switches between A and aim, holding nothing");

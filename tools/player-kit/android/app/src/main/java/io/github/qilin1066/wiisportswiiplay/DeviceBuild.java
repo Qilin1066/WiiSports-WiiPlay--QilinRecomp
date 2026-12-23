@@ -321,6 +321,22 @@ final class DeviceBuild {
         if (installed(context)) DeviceRecipe.gameOf(context, root(context), disc);
     }
 
+    // A .rvz or .wia disc image unpacked into `out` (a new folder: sys and files) by the recompiler's own
+    // reader, `qilin extract`, as the desktop setup reads them: no Dolphin and no computer needed. Its
+    // message (what the image is, or why it can't be read) is the error's. Called inside importDisc's
+    // copy (its lock held); a Cancel ends the extraction (start kills it).
+    static void extract(Context context, File image, File out) throws IOException, InterruptedException {
+        Path root = root(context);
+        Path answer = root.resolve("extract.txt");
+        int code = start(context, root, "Disc image", List.of(tool(context, "qilin_lift").getPath(), "extract",
+            image.getPath(), "--out", out.getPath()), answer.toFile());
+        String text = Files.exists(answer) ? readText(answer).trim() : "";
+        Files.deleteIfExists(answer);
+        appendLog(context, text + "\n");
+        if (code != 0)
+            throw new IOException(text.isEmpty() ? "The disc image couldn't be unpacked (" + code + "). See the troubleshooting log." : text);
+    }
+
     // An earlier version of this app kept one disc copy and one build at the top of these folders:
     // 0.3.0's Wii Sports app (its application id is this app's, app/build.gradle), or this app when
     // it held one game at a time, which wrote the copy's game in it (DeviceRecipe.recordedGame). The
@@ -333,10 +349,12 @@ final class DeviceBuild {
     // (beside oldOriginal, which no import uses now: they stayed for good), with an alternate folder
     // left empty.
     static void clearInterruptedImports(Context context, File incoming, String stagingName, Destination destination,
-                                        File oldOriginal) {
+                                        File oldOriginal, File... leftovers) {
         try {
             withBuildLock(root(context), () -> {
                 clearTree(incoming.toPath());
+                // (A disc image's copy and its half-unpacked folder, LauncherActivity.incomingImage's.)
+                for (File leftover : leftovers) clearTree(leftover.toPath());
                 clearStaleBuilds(context);
                 List<File> originals = new ArrayList<>();
                 originals.add(oldOriginal);

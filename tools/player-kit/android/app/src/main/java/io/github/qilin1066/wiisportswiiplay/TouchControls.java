@@ -16,7 +16,11 @@ final class TouchControls extends View {
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private Insets safe = Insets.NONE;
     private TouchLayout layout;
-    private boolean menu, nunchuk, tapA;
+    private boolean menu, nunchuk, analog, steer, tapA;
+    // Out of the picture while a controller is played (GameActivity: its buttons, its sticks pushed),
+    // back at the next touch: the overlay covered the corners of the picture for a player who wasn't
+    // using it, until touch controls were switched off in the launcher and the game started again.
+    private boolean idle;
     // Fingers that landed on the picture while another held a control: Android gives them to this
     // full-screen layer (it already has the gesture), so they are passed on to SDL here, as its surface
     // would (they were swallowed: no pointing or Tap-A while holding A, B or the stick).
@@ -58,6 +62,13 @@ final class TouchControls extends View {
         layout.tapA = tapA;
         layout.mode(enabled,menu);
         layout.nunchuk(nunchuk);
+        layout.stickMode(analog,steer);
+    }
+    // A controller in use: the overlay steps aside, unless a finger is on it (or passed through it) now.
+    void controllerUsed() {
+        if (idle || !enabled || !passed.isEmpty() || (layout != null && layout.holding())) return;
+        idle = true;
+        invalidate();
     }
     @Override public WindowInsets onApplyWindowInsets(WindowInsets insets) {
         safe=insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
@@ -73,15 +84,15 @@ final class TouchControls extends View {
         passed.clear();
         GameActivity.nativeTouch(0,0,0); invalidate();
     }
-    void setState(boolean open, boolean withNunchuk) {
-        boolean changed=menu != open || nunchuk != withNunchuk;
+    void setState(boolean open, boolean withNunchuk, boolean stickAnalog, boolean stickSteers) {
+        boolean changed=menu != open || nunchuk != withNunchuk || analog != stickAnalog || steer != stickSteers;
         if (menu != open) { menu=open; release(); }
-        nunchuk=withNunchuk;
+        nunchuk=withNunchuk; analog=stickAnalog; steer=stickSteers;
         // The Settings button stays visible. Making this layer invisible also
         // lets new fingers reach SDL's menu surface even if another finger
         // was holding the stick.
         setVisibility(enabled && !open ? VISIBLE : INVISIBLE);
-        if (layout != null) { layout.mode(enabled,open); layout.nunchuk(withNunchuk); }
+        if (layout != null) { layout.mode(enabled,open); layout.nunchuk(withNunchuk); layout.stickMode(stickAnalog,stickSteers); }
         if (changed) { send(); invalidate(); }
     }
     private void send() { if (layout != null) GameActivity.nativeTouch(layout.held,layout.stickX,layout.stickY); }
@@ -89,6 +100,7 @@ final class TouchControls extends View {
         if (layout == null) return false;
         layout.mode(enabled,menu);
         int action=event.getActionMasked(), at=event.getActionIndex();
+        if (idle && action == MotionEvent.ACTION_DOWN) { idle=false; invalidate(); }  // (and the touch is taken as ever)
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
             if (action == MotionEvent.ACTION_DOWN) passed.clear();
             if (!layout.down(event.getPointerId(at),event.getX(at),event.getY(at))) {
@@ -139,8 +151,8 @@ final class TouchControls extends View {
     }
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
-        if (layout == null || !enabled || layout.menu) return;
-        button(canvas,layout.stick,layout.nunchuk ? "" : "D-pad",false);
+        if (layout == null || !enabled || layout.menu || idle) return;
+        button(canvas,layout.stick,layout.stickLabel(),false);
         paint.setColor(Color.argb(200,220,225,235));
         canvas.drawCircle(layout.stick.x+layout.stickX/100f*layout.stick.radius*.6f,
                           layout.stick.y-layout.stickY/100f*layout.stick.radius*.6f,25*layout.scale,paint);

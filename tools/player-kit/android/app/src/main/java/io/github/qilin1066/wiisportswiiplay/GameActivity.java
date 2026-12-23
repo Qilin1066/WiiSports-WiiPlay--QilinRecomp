@@ -9,6 +9,7 @@ import android.graphics.Color;
 import android.content.res.ColorStateList;
 import android.view.InputDevice;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.widget.Button;
@@ -42,7 +43,8 @@ public final class GameActivity extends SDLActivity {
             if (controls == null || isFinishing()) return;
             int state=nativeUiState();
             boolean open = (state & 1) != 0;
-            controls.setState(open,(state & 2) != 0);
+            // (4: the stick turns or angles the remote without a Nunchuk; 8: it steers, held sideways.)
+            controls.setState(open,(state & 2) != 0,(state & 4) != 0,(state & 8) != 0);
             String caption=open ? "Close" : "Settings";
             if (!caption.contentEquals(settings.getText())) settings.setText(caption);
             handler.postDelayed(this,33);
@@ -83,6 +85,7 @@ public final class GameActivity extends SDLActivity {
     // took it as a key the game doesn't use, so Back did nothing at all. A controller's own Back (its
     // Select) is still the controller's, and a mouse's back button SDL's.
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (controls != null && event.getAction() == KeyEvent.ACTION_DOWN && fromController(event.getSource())) controls.controllerUsed();
         if (controls != null && event.getKeyCode() == KeyEvent.KEYCODE_BACK
                 && !org.libsdl.app.SDLControllerManager.isDeviceSDLJoystick(event.getDeviceId())
                 && (event.getSource() & InputDevice.SOURCE_MOUSE) != InputDevice.SOURCE_MOUSE) {
@@ -90,6 +93,21 @@ public final class GameActivity extends SDLActivity {
             return true;
         }
         return super.dispatchKeyEvent(event);
+    }
+    // A controller's left stick or cross pad pushed well over (a resting stick's drift, a few hundredths,
+    // isn't play): the touch controls step aside until the next touch (TouchControls.controllerUsed).
+    // (Not its triggers or right stick: on some controllers those rest at an end, not in the middle.)
+    private static final int[] CONTROLLER_AXES = { MotionEvent.AXIS_X, MotionEvent.AXIS_Y, MotionEvent.AXIS_HAT_X, MotionEvent.AXIS_HAT_Y };
+    @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        if (controls != null && event.getActionMasked() == MotionEvent.ACTION_MOVE && fromController(event.getSource()))
+            for (int axis : CONTROLLER_AXES)
+                if (Math.abs(event.getAxisValue(axis)) > 0.5f) { controls.controllerUsed(); break; }
+        return super.dispatchGenericMotionEvent(event);
+    }
+    // A gamepad or a joystick (not a keyboard: a phone's own volume keys are one).
+    private static boolean fromController(int source) {
+        return (source & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+            || (source & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
     }
     // The overlay's Tap: whether a touch on the picture presses A, kept for the next start.
     void tapChanged(boolean tapA) {

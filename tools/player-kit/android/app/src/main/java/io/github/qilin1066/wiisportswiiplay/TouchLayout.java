@@ -6,7 +6,8 @@ import java.util.Map;
 // Geometry and multi-pointer input without Android dependencies: the same
 // implementation is exercised by the desktop JVM tests (tools/tests/android).
 // The overlay is the Wii Remote as the desktop game plays it: its buttons,
-// the Nunchuk's stick (the cross pad without a Nunchuk), C and Z, and the
+// the Nunchuk's stick (without a Nunchuk, the remote's own steering or angle
+// where the game is played that way, else its cross pad), C and Z, and the
 // desktop's motion controls: the Swing pad (drag the way to swing, let go to
 // strike), the Tilt pad (twist and tilt while held), and thrust, flick,
 // shake, sideways and recentre. A touch anywhere else is the pointer (SDL's
@@ -41,7 +42,7 @@ final class TouchLayout {
     final Button stick, swing, tilt, tap;
     final Button[] buttons;
     private final Map<Integer, Pointer> pointers = new HashMap<>();
-    boolean menu, enabled, nunchuk, tapA = true;
+    boolean menu, enabled, nunchuk, analog, steer, tapA = true;
     int held, stickX, stickY;
     TouchLayout(float width, float height, float density, float left, float top, float right, float bottom) {
         float w = width-left-right, h = height-top-bottom, edge = height-bottom, end = width-right, middle = left+w/2;
@@ -80,6 +81,14 @@ final class TouchLayout {
         if (!on) pointers.entrySet().removeIf(e -> e.getValue().button.nunchuk);
         sample();
     }
+    // What the stick does without a Nunchuk, as the game says (rp/src/android_touch.cpp's ui_state: 4, the
+    // stick turns or angles the remote itself; 8, it steers, the remote held sideways as in Charge!).
+    void stickMode(boolean analog, boolean steer) { this.analog = analog; this.steer = analog && steer; }
+    // The stick's label: none with a Nunchuk (it is the Nunchuk's stick), Steer or Angle where it moves
+    // the remote itself (it was drawn as the cross pad there, which it no longer is), else D-pad.
+    String stickLabel() { return nunchuk ? "" : analog ? (steer ? "Steer" : "Angle") : "D-pad"; }
+    // Whether a finger holds any control (one in a pad's middle holds nothing yet, but is still there).
+    boolean holding() { return !pointers.isEmpty(); }
     private boolean free(Button area) { return pointers.values().stream().noneMatch(p -> p.button == area); }
     boolean down(int id, float x, float y) {
         Button found = null;

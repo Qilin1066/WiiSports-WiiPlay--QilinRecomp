@@ -15,7 +15,7 @@ foreach ($relative in @("tools/build-rp.ps1", "tools/player-kit/android-builder/
 # build-rp.ps1's own helpers, taken from its parsed text and run here (without starting a build).
 $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $root "tools/build-rp.ps1"), [ref]$null, [ref]$null)
-foreach ($name in @("Test-Disc", "Get-DiscId", "Get-DiscPlan", "Format-Argument", "Get-VsGenerator")) {
+foreach ($name in @("Test-Disc", "Get-DiscId", "Get-DiscPlan", "Format-Argument", "Get-VsGenerator", "Test-DiscFor", "Get-FreeBytes")) {
     $definition = $ast.Find({ param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
     if (-not $definition) { throw "build-rp.ps1 has no function $name" }
@@ -48,6 +48,15 @@ try {
     if (-not (Get-DiscPlan $disc "RSPP01")) { throw "Get-DiscPlan found no plan for the European Wii Sports (data/RSPP01)" }
     [System.IO.File]::WriteAllBytes((Join-Path $disc "sys/boot.bin"), [byte[]](0x52, 0x53, 0x50, 0x4A, 0x30, 0x31, 0, 1))
     if (Get-DiscPlan $disc "RSPJ01") { throw "Get-DiscPlan found a plan for a Japanese Wii Sports, which has none" }
+    # Update.bat's remembered discs: a folder holding another game's disc now, or a region without a plan, is
+    # not that game's; its own disc, or another region's with a plan, is.
+    if (Test-DiscFor $disc "RSPJ01" "RSPE01") { throw "Test-DiscFor took a Japanese Wii Sports disc, which has no plan, as Wii Sports" }
+    if (Test-DiscFor $disc "RHAE01" "RSPE01") { throw "Test-DiscFor took Wii Play's disc as Wii Sports" }
+    if (-not (Test-DiscFor $disc "RSPE01" "RSPE01")) { throw "Test-DiscFor refused Wii Sports' own disc" }
+    [System.IO.File]::WriteAllBytes((Join-Path $disc "sys/boot.bin"), [byte[]](0x52, 0x53, 0x50, 0x50, 0x30, 0x31, 0, 1))
+    if (-not (Test-DiscFor $disc "RSPP01" "RSPE01")) { throw "Test-DiscFor refused the European Wii Sports, which has a plan" }
+    # The free space before a build: the scratch folder's drive has some.
+    if ((Get-FreeBytes $scratch) -le 0) { throw "Get-FreeBytes found no free space on the drive holding $scratch" }
     # Visual Studio's generator as the CMake found names it, or none: a CMake that doesn't know it (an older
     # one on the PATH, without Visual Studio 2026's) is passed over for the next.
     if (($PSVersionTable.PSEdition -eq "Desktop") -or $IsWindows) {

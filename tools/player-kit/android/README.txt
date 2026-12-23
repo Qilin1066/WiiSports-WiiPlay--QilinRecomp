@@ -50,8 +50,10 @@ Use touch controls or connect a controller. A touch on the picture points
 the Wii Remote there and presses A (switch Tap to aim to point only, while
 another finger holds B, for example). The buttons are the remote's A, B, 1,
 2, -, Home and +. The stick is the Nunchuk's when the game has one plugged
-in (Wii Sports Resort; C, Z and its thrust then appear too) and the
-remote's cross pad otherwise. Motion, as the desktop's keys: drag on Swing
+in (Wii Sports Resort; C, Z and its thrust then appear too); without
+one it is labelled Steer or Angle where it turns the remote itself, and is
+the remote's cross pad elsewhere. Playing with a controller hides the touch
+controls until the screen is touched again. Motion, as the desktop's keys: drag on Swing
 the way to swing and let go to strike; hold Tilt to twist or tilt the
 remote; Thrust, Flick, Shake, Sideways (held like a NES pad) and Recentre.
 Tap Settings in-game for the touch-operated settings menu. Controls & setup

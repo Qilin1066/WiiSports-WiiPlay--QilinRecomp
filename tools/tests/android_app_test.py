@@ -93,11 +93,37 @@ def main() -> int:
     # Back in the game opens the settings menu (SDL's surface took it as a key the game ignores).
     check(re.search(r"KEYCODE_BACK.*?nativeSettings\(\)", game, re.S) is not None, "Back doesn't open the game's settings menu")
 
+    # A disc image (.rvz, .wia) unpacked on the phone by the app's own qilin, in BuildService (never on the
+    # screen's thread), its first bytes checked before gigabytes are copied, its copy and half-unpacked
+    # folder cleared at the next start.
+    device = code(JAVA / "DeviceBuild.java")
+    check("IMPORT_IMAGE" in service and "importImage(" in service, "BuildService has no disc image import")
+    check(re.search(r'"extract",\s*image\.getPath\(\), "--out"', device) is not None, "DeviceBuild doesn't unpack images with qilin extract")
+    check("imageProblem(" in service and "RVZ" in service, "a disc image isn't checked before it is copied")
+    check("ACTION_OPEN_DOCUMENT)" in launcher and "IMAGE" in launcher, "LauncherActivity can't choose a disc image")
+    check("incomingImage(this), incomingPartial(this)" in launcher, "an interrupted image import's files aren't cleared")
+    # A folder that can't be a disc (no sys, nor DATA/sys) is refused before anything is copied.
+    folder = re.search(r"private static String importFolder\(.*?\n    \}", service, re.S)
+    check(folder is not None and folder.group(0).find('"sys") == null') != -1
+          and folder.group(0).find('"sys") == null') < folder.group(0).find("long copied = copy("),
+          "a folder without sys is copied before it is refused")
+    # A job ended with the app's process is said at the next start; Android's time limit isn't called a Cancel.
+    check("noteStoppedJob(this)" in launcher and 'marker(this)' in service, "a job ended with the process goes unsaid")
+    timeout = re.search(r"void onTimeout\(int.*?\n    \}", service, re.S)
+    check(timeout is not None and "timedOut = true" in timeout.group(0), "Android's time limit is reported as a Cancel")
+    # The log saved where a provider refuses "wt"; touch controls off by default without a touchscreen.
+    check('openOutputStream(uri, "w")' in launcher, "the log export has no fallback for providers refusing wt")
+    check('getBoolean("touch", true)' not in launcher and "FEATURE_TOUCHSCREEN" in launcher,
+          "touch controls default on without a touchscreen")
+    # The stick's label from ui_state (4: analogue, 8: steering), and a controller hiding the overlay.
+    check("(state & 4) != 0" in game and "(state & 8) != 0" in game, "GameActivity ignores the stick's analogue state")
+    check("dispatchGenericMotionEvent" in game and "controllerUsed()" in game, "a controller doesn't hide the touch controls")
+
     if failures:
         for failure in failures:
             print("android app:", failure, file=sys.stderr)
         return 1
-    print("android app: Tap the game's own, touch passed with the game, one :game process ended in every APK, its ending waited for, builds in a foreground service")
+    print("android app: Tap the game's own, touch passed with the game, one :game process ended in every APK, its ending waited for, builds in a foreground service, disc images unpacked on the phone")
     return 0
 
 
