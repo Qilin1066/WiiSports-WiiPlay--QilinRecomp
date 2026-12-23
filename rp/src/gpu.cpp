@@ -909,6 +909,22 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
             ++g_stats.draws;
             g_stats.vertices += count;
             n = 3 + bytes;
+        } else if (in_display_list) {
+            // A display list whose bytes are not commands here (Resort's Swordplay: one in the heap rewritten
+            // while the GPU thread was a few draws behind the call, zeros by the time it was looked at): the
+            // rest of the list is passed over, said once, and the FIFO's commands go on after the call. The
+            // console's GPU goes on to the list's end and back as well; this stopped the game.
+            static bool said = false;
+            if (!said) {
+                said = true;
+                char bytes[3 * 8 + 1] = {};
+                for (size_t i = 0; i < left && i < 8; ++i) std::snprintf(bytes + 3 * i, 4, "%02X ", p[i]);
+                rt::log("GX: unknown command %02X at offset %zu of the display list at %08X (%u bytes; from it: %s): the rest of "
+                        "the list passed over",
+                        op, used, g_dl_address, g_dl_size, bytes);
+            }
+            used = size;
+            return;
         } else {
             bad_command(c, data, used, left, in_display_list);
         }
