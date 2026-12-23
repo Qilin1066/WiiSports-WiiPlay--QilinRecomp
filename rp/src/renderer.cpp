@@ -645,6 +645,12 @@ struct Renderer::Impl {
 
     std::unordered_map<int32_t, Spare> textures;  // by id, with the usage they were made for
     std::vector<Spare> spares;
+    // Copies made and given up within one frame (plan_copy_reuse): the packet after which each is
+    // done with, in order, and the images free again before the frame ends.
+    std::vector<std::pair<size_t, int32_t>> done_after;
+    size_t done_next = 0;
+    std::vector<int32_t> released_early;  // (sorted)
+    std::vector<Image> free_in_frame;
     uint64_t spare_age_checked = 0;
     uint64_t spare_age_wait = kSpareFrames + 1;
     VkImage overdue_shown_spare = VK_NULL_HANDLE;
@@ -706,11 +712,16 @@ struct Renderer::Impl {
         // Compare the adjacent dimensions together without an alignment requirement.
         static_assert(offsetof(Image, height) == offsetof(Image, width) + sizeof(uint32_t));
         const uint64_t wanted_size = std::bit_cast<uint64_t>(std::array{w, h});
+        bool other_size = false;
         for (size_t i = 0; i < spares.size(); ++i) {
             const Image& im = spares[i].image;
             uint64_t size;
             std::memcpy(&size, reinterpret_cast<const char*>(&im) + offsetof(Image, width), sizeof size);
-            if (spares[i].usage == usage && size == wanted_size && im.levels == levels && im.image != shown && (shared || !im.pool_block)) {
+            if (spares[i].usage == usage && im.levels == levels && im.image != shown && (shared || !im.pool_block)) {
+                if (size != wanted_size) {
+                    other_size = true;
+                    continue;
+                }
                 Image found = im;
                 spares[i] = spares.back();
                 spares.pop_back();
@@ -719,6 +730,7 @@ struct Renderer::Impl {
         }
         auto& stats = gx::recorder_stats();
         stats.images_made.fetch_add(1, std::memory_order_relaxed);
+        if (other_size) stats.images_other_size.fetch_add(1, std::memory_order_relaxed);
         if (usage == kUploaded) stats.textures_made.fetch_add(1, std::memory_order_relaxed);
         const uint64_t began = gx::now_ns();
         Image made = Image::create(gpu, w, h, kColor, usage, levels, VK_SAMPLE_COUNT_1_BIT, shared);
@@ -1930,7 +1942,15 @@ struct Renderer::Impl {
         } else {
             auto [entry, inserted] = textures.try_emplace(c.texture);
             if (!inserted) s.garbage.push_back(entry->second);
-            entry->second = {obtain(w, h, 1, kCopied, true), kCopied, 0};
+            Image im;
+            for (size_t i = 0; i < free_in_frame.size(); ++i)
+                if (free_in_frame[i].width == w && free_in_frame[i].height == h) {
+                    im = free_in_frame[i];
+                    free_in_frame[i] = free_in_frame.back();
+                    free_in_frame.pop_back();
+                    break;
+                }
+            entry->second = {im.image ? im : obtain(w, h, 1, kCopied, true), kCopied, 0};
             target = &entry->second.image;
         }
         host::transition(cmd, target->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -2006,7 +2026,10 @@ struct Renderer::Impl {
         // (Its levels as uploaded: a texture pack's replacement is never composited.)
         const uint32_t levels = std::clamp(std::min(c.levels, from.levels), 1u, uint32_t(std::bit_width(std::max(c.width, c.height) * scale)));
         const uint32_t w = std::max(1u, c.width * scale), h = std::max(1u, c.height * scale);
+        const uint64_t made0 = gx::recorder_stats().images_made.load(std::memory_order_relaxed);
         Image im = obtain(w, h, levels, kCopied, true);
+        if (gx::recorder_stats().images_made.load(std::memory_order_relaxed) != made0)
+            gx::recorder_stats().composites_made.fetch_add(1, std::memory_order_relaxed);
         host::transition(cmd, im.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         VkImageView palette = VK_NULL_HANDLE;
         if (c.palette >= 0)
@@ -2315,6 +2338,64 @@ struct Renderer::Impl {
         }
     }
 
+    // A scene's start can copy the EFB to over a thousand small textures in one frame (Resort's
+    // Swordplay: 1,374, three in four drawn by nothing and all given up as the frame ends; at most
+    // two in use at once), each a new image: making them, mostly binding their memory, took 0.2 s.
+    // A copy the frame gives up (Frame::released) is done with after its last draw; its image then
+    // takes a later copy of its size in the same frame (the copy's barrier orders it after those
+    // draws). Not one a composite reads, nor, when the frame is kept for pictures between frames
+    // (which draw it again with the same descriptor sets), one any draw samples.
+    // RP_COPY_REUSE=0: each copy its own image, as before.
+    void plan_copy_reuse(const gx::Frame& f) {
+        static const bool wanted = [] {
+            const char* e = std::getenv("RP_COPY_REUSE");
+            return !(e && std::strcmp(e, "0") == 0);
+        }();
+        done_after.clear();
+        done_next = 0;
+        released_early.clear();
+        if (!wanted || f.released.empty()) return;
+        std::unordered_map<int32_t, size_t> made, last;
+        for (size_t pi = 0; pi < f.packets.size(); ++pi) {
+            const gx::Packet& pk = f.packets[pi];
+            if (pk.kind == gx::Packet::kCopy) {
+                if (!f.copies[pk.index].to_xfb) made[f.copies[pk.index].texture] = pi;
+            } else if (pk.kind == gx::Packet::kDraw) {
+                for (const int32_t t : f.draws[pk.index].textures)
+                    if (t >= 0) last[t] = pi;
+            }
+        }
+        if (made.empty()) return;
+        for (const gx::Composite& c : f.composites) {  // (never early: a composite reads them)
+            made.erase(c.texture), made.erase(c.palette);
+            for (uint32_t i = 0; i < c.count; ++i) made.erase(f.patches[c.first + i].copy);
+        }
+        for (const int32_t id : f.released) {
+            const auto m = made.find(id);
+            if (m == made.end()) continue;
+            size_t end = m->second;
+            if (const auto l = last.find(id); l != last.end()) {
+                if (keep_replay) continue;
+                end = std::max(end, l->second);
+            }
+            done_after.emplace_back(end, id);
+            made.erase(m);  // (once, should it be given up twice)
+        }
+        std::sort(done_after.begin(), done_after.end());
+    }
+    // Before packet `pi`: the copies done with by then, their images free for this frame's later copies.
+    void release_done(Slot& s, size_t pi) {
+        while (done_next < done_after.size() && done_after[done_next].first < pi) {
+            const int32_t id = done_after[done_next++].second;
+            const auto it = textures.find(id);
+            if (it == textures.end()) continue;
+            if (it->second.usage == kCopied && it->second.image.levels == 1) free_in_frame.push_back(it->second.image);
+            else s.garbage.push_back(it->second);
+            textures.erase(it);
+            released_early.insert(std::upper_bound(released_early.begin(), released_early.end(), id), id);
+        }
+    }
+
     void render(gx::Frame& f) {
         apply_msaa();
         if (!keep_replay) discard_held();  // returning to frames as they come ends the history
@@ -2476,8 +2557,10 @@ struct Renderer::Impl {
             bound_textures = VK_NULL_HANDLE;
             need_bind = true;
         };
+        plan_copy_reuse(f);
         for (size_t pi = 0; pi < f.packets.size(); ++pi) {
             const gx::Packet& pk = f.packets[pi];
+            if (done_next < done_after.size()) release_done(s, pi);
             if (probing && probe_i > 0) probe(probe_i);
             if (probing) ++probe_i;
             if (scene.on && pi == scene.begin) start_scene(cmd, s);
@@ -2665,7 +2748,10 @@ struct Renderer::Impl {
         // What the frame released, after drawing it: a texture can be made and
         // released in the same frame (two copies to one address), and draws
         // before the release still use it. Spare once this frame's fence passes.
+        for (Image& im : free_in_frame) s.garbage.push_back({im, kCopied, 0});
+        free_in_frame.clear();
         for (int32_t id : f.released) {
+            if (!released_early.empty() && std::binary_search(released_early.begin(), released_early.end(), id)) continue;
             auto it = textures.find(id);
             if (it == textures.end()) rt::fatal(nullptr, "render: texture %d released but never made", id);
             s.garbage.push_back(it->second);

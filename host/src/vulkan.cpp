@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -400,6 +401,11 @@ struct ImagePool {
 std::mutex& g_pools_lock = *new std::mutex;
 std::map<VkDevice, std::unique_ptr<ImagePool>>& g_pools = *new std::map<VkDevice, std::unique_ptr<ImagePool>>;
 
+std::atomic<uint64_t> g_image_ns{0}, g_memory_ns{0}, g_view_ns{0}, g_image_bytes{0}, g_own_images{0}, g_blocks_made{0}, g_destroyed{0}, g_destroy_ns{0};
+uint64_t steady_ns() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
 bool pool_wanted() {
     static const bool on = [] {
         const char* v = std::getenv("QILIN_NO_IMAGE_POOL");
@@ -522,8 +528,15 @@ bool is_depth(VkFormat f) {
            f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D32_SFLOAT_S8_UINT;
 }
 
+ImageCreateTimes image_create_times() {
+    return {g_image_ns.load(std::memory_order_relaxed), g_memory_ns.load(std::memory_order_relaxed), g_view_ns.load(std::memory_order_relaxed),
+            g_image_bytes.load(std::memory_order_relaxed), g_own_images.load(std::memory_order_relaxed), g_blocks_made.load(std::memory_order_relaxed),
+            g_destroyed.load(std::memory_order_relaxed), g_destroy_ns.load(std::memory_order_relaxed)};
+}
+
 Image Image::create(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage, uint32_t levels,
                     VkSampleCountFlagBits samples, bool shared) {
+    const uint64_t t0 = steady_ns();
     Image im;
     im.format = format;
     im.width = width;
@@ -547,6 +560,9 @@ Image Image::create(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat fo
     rqi.image = im.image;
     vkGetImageMemoryRequirements2(gpu.device, &rqi, &req2);
     const VkMemoryRequirements& req = req2.memoryRequirements;
+    const uint64_t t1 = steady_ns();
+    g_image_ns.fetch_add(t1 - t0, std::memory_order_relaxed);
+    g_image_bytes.fetch_add(req.size, std::memory_order_relaxed);
     const uint32_t type = gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     // (One the driver wants alone, or would rather have alone, gets memory of its own.)
     const bool alone = dedicated.requiresDedicatedAllocation || dedicated.prefersDedicatedAllocation;
@@ -564,6 +580,7 @@ Image Image::create(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat fo
                 in = b.get();
                 break;
             }
+
         if (!in) {
             VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
             mai.allocationSize = kBlockSize;
@@ -572,6 +589,7 @@ Image Image::create(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat fo
             b->type = type;
             // (A device short of memory for a whole block: the image gets its own below.)
             if (vkAllocateMemory(gpu.device, &mai, nullptr, &b->memory) == VK_SUCCESS) {
+                g_blocks_made.fetch_add(1, std::memory_order_relaxed);
                 b->free.emplace(0, kBlockSize);
                 if (take(*b, req.size, req.alignment, at)) in = b.get();
                 pool.blocks.push_back(std::move(b));
@@ -586,6 +604,7 @@ Image Image::create(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat fo
         }
     }
     if (!im.pool_block) {
+        g_own_images.fetch_add(1, std::memory_order_relaxed);
         VkMemoryDedicatedAllocateInfo dai{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
         dai.image = im.image;
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -595,16 +614,20 @@ Image Image::create(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat fo
         check(vkAllocateMemory(gpu.device, &mai, nullptr, &im.memory), "vkAllocateMemory");
         check(vkBindImageMemory(gpu.device, im.image, im.memory, 0), "vkBindImageMemory");
     }
+    const uint64_t t2 = steady_ns();
+    g_memory_ns.fetch_add(t2 - t1, std::memory_order_relaxed);
     VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vci.image = im.image;
     vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
     vci.format = format;
     vci.subresourceRange = {is_depth(format) ? VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT) : VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT), 0, levels, 0, 1};
     check(vkCreateImageView(gpu.device, &vci, nullptr, &im.view), "vkCreateImageView");
+    g_view_ns.fetch_add(steady_ns() - t2, std::memory_order_relaxed);
     return im;
 }
 
 void Image::destroy(const Gpu& gpu) {
+    const uint64_t t0 = image ? steady_ns() : 0;
     if (view) vkDestroyImageView(gpu.device, view, nullptr);
     if (image) vkDestroyImage(gpu.device, image, nullptr);
     if (pool_block) {
@@ -624,6 +647,10 @@ void Image::destroy(const Gpu& gpu) {
         }
     } else if (memory) {
         vkFreeMemory(gpu.device, memory, nullptr);
+    }
+    if (t0) {
+        g_destroyed.fetch_add(1, std::memory_order_relaxed);
+        g_destroy_ns.fetch_add(steady_ns() - t0, std::memory_order_relaxed);
     }
     *this = {};
 }

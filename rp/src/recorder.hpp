@@ -58,6 +58,8 @@ struct RecorderStats {
     std::atomic<uint64_t> images_made{0};             // images created since boot (the rest are reused)
     std::atomic<uint64_t> images_ns{0};               // ... the time creating them took
     std::atomic<uint64_t> textures_made{0}, textures_ns{0};  // ... of them textures (uploaded, never drawn into), and their time
+    std::atomic<uint64_t> composites_made{0};         // ... of them textures with EFB copies drawn over them (compose)
+    std::atomic<uint64_t> images_other_size{0};       // ... made while a spare of the same use and levels was there at another size
 };
 RecorderStats& recorder_stats();
 

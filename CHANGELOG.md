@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+- Faster scene starts again: an EFB copy the frame gives up gives its image to a later copy of its size in the same frame, once the draws that read it are done. Wii Sports Resort's Swordplay copies over 1,300 small Mii pictures as it begins, most drawn by nothing, and made an image for each: its first frame took 0.23 to 0.37 s, now under 0.09 s.
+- The log's slow-frame line splits image making into the driver's image, its memory and its view, and counts the memory, spares of another size, and images destroyed.
 - Saves: NANDCheck (whether a save would fit) asks the disk on the NAND thread, after the writes queued before it, instead of on the game's thread; and a NAND call that has to be made on the game's thread during play (from an interrupt, or with interrupts or the scheduler off) is logged with its time and caller.
 - Faster scene starts: textures and the game's EFB copies now take their memory from shared blocks instead of an allocation each. Wii Sports Resort's Swordplay made about 1,950 images as it began, and its first frame took 1.2 s to draw, then 0.6 to 0.7 s more giving the memory back; now 0.24 s and 0.1 s. `QILIN_NO_IMAGE_POOL=1` turns it off.
 - The log's slow-frame line says how long making images took, and how many of them were textures.

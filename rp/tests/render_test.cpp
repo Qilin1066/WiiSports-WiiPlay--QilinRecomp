@@ -780,6 +780,40 @@ void rg8_gb8(Target& t, Gx& g) {
     }
 }
 
+// Two copies to one address in a frame, each drawn from after it is made: the first is given up
+// with the frame (released), so its image takes the second (renderer.cpp's plan_copy_reuse). Each
+// draw still shows its own copy, and the frame makes one image for both, not two. (48x40: a size
+// no spare from the cases before has.)
+void copies_reused_in_frame(Target& t, Gx& g) {
+    const auto copy_rg8 = [&](uint32_t src_x) {
+        g.BP(0x49, src_x), g.BP(0x4A, 47u | (39u << 10));
+        g.BP(0x4B, kCopyTex >> 5), g.BP(0x4D, 48 * 32 / 4 / 32);
+        const uint32_t cmd = 7u << 3;                     // RG8
+        g.BP(0x52, cmd);
+        gx::record_copy(g.regs(), cmd);
+    };
+    const auto sampled = [&](float x0, float x1, float z) {
+        g.texture(kCopyTex, 48, 40, 3);                   // sampled as IA8: intensity from red
+        g.color_from(8, 4);
+        quad(g, x0, 0, x1, 528, z, 255, 255, 255, true);
+        g.no_texture();
+        g.color_from(10, 5);
+    };
+    const uint64_t made0 = gx::recorder_stats().images_made.load();
+    quad(g, 0, 0, 640, 528, -0.5f, 0x40, 0x80, 0xC0);
+    copy_rg8(0);
+    sampled(0, 320, -0.4f);
+    quad(g, 320, 0, 640, 528, -0.3f, 0xA0, 0x80, 0xC0);
+    copy_rg8(400);
+    sampled(320, 640, -0.2f);
+    const auto px = t.finish(g);
+    const uint64_t made = gx::recorder_stats().images_made.load() - made0;
+    const uint8_t *left = at(px, 160, 264), *right = at(px, 480, 264);
+    check(near(left, 0x40, 0x40, 0x40) && near(right, 0xA0, 0xA0, 0xA0),
+          "two copies to one address in a frame: each draw shows its own (0x40 | 0xA0): " + rgb(left) + " | " + rgb(right));
+    check(made == 1, "... and the frame made one image for both: " + std::to_string(made));
+}
+
 // ---- pictures between frames (interp.hpp; Mario Kart's render_test cases)
 
 // A perspective projection for the scenes below: x and y of a point ten units ahead reach the
@@ -1425,6 +1459,7 @@ int main(int argc, char** argv) {
         depth_copy(t, g);
         copy_memory_rewritten(t, g);
         rg8_gb8(t, g);
+        copies_reused_in_frame(t, g);
         g.setup();
         between_frames(t, g, true);
         between_frames(t, g, false);

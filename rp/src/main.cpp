@@ -1280,17 +1280,32 @@ int main(int argc, char** argv) {
                                    images0 = rs.images_made.load(std::memory_order_relaxed),
                                    images_ns0 = rs.images_ns.load(std::memory_order_relaxed),
                                    textures0 = rs.textures_made.load(std::memory_order_relaxed),
-                                   textures_ns0 = rs.textures_ns.load(std::memory_order_relaxed);
+                                   textures_ns0 = rs.textures_ns.load(std::memory_order_relaxed),
+                                   composites0 = rs.composites_made.load(std::memory_order_relaxed),
+                                   other_size0 = rs.images_other_size.load(std::memory_order_relaxed),
+                                   spares0 = rs.gpu_spares.load(std::memory_order_relaxed);
+                    const qilin::host::ImageCreateTimes parts0 = qilin::host::image_create_times();
                     renderer->render(*f);
-                    if (const uint64_t took = clock_ns() - t0; took >= 100'000'000u)
+                    if (const uint64_t took = clock_ns() - t0; took >= 100'000'000u) {
+                        const qilin::host::ImageCreateTimes parts = qilin::host::image_create_times();
+                        const auto ms = [](uint64_t ns) { return static_cast<unsigned long long>(ns / 1000000); };
                         rt::log("renderer: a frame took %llu ms to draw (%llu of them waiting for the GPU; %llu images made, "
-                                "in %llu ms; %llu of them textures, in %llu ms)",
-                                static_cast<unsigned long long>(took / 1000000),
-                                static_cast<unsigned long long>((rs.gpu_wait_ns.load(std::memory_order_relaxed) - gpu0) / 1000000),
+                                "in %llu ms; %llu of them textures, in %llu ms; %llu textures with copies drawn over them; "
+                                "%llu made with a spare of another size there, of %llu spares; the driver's images %llu ms, "
+                                "their memory %llu ms (%llu MB; %llu with memory of their own, %llu shared blocks made), their views %llu ms; %llu images destroyed, in %llu ms)",
+                                ms(took), ms(rs.gpu_wait_ns.load(std::memory_order_relaxed) - gpu0),
                                 static_cast<unsigned long long>(rs.images_made.load(std::memory_order_relaxed) - images0),
-                                static_cast<unsigned long long>((rs.images_ns.load(std::memory_order_relaxed) - images_ns0) / 1000000),
+                                ms(rs.images_ns.load(std::memory_order_relaxed) - images_ns0),
                                 static_cast<unsigned long long>(rs.textures_made.load(std::memory_order_relaxed) - textures0),
-                                static_cast<unsigned long long>((rs.textures_ns.load(std::memory_order_relaxed) - textures_ns0) / 1000000));
+                                ms(rs.textures_ns.load(std::memory_order_relaxed) - textures_ns0),
+                                static_cast<unsigned long long>(rs.composites_made.load(std::memory_order_relaxed) - composites0),
+                                static_cast<unsigned long long>(rs.images_other_size.load(std::memory_order_relaxed) - other_size0),
+                                static_cast<unsigned long long>(spares0), ms(parts.image_ns - parts0.image_ns),
+                                ms(parts.memory_ns - parts0.memory_ns), static_cast<unsigned long long>((parts.bytes - parts0.bytes) >> 20),
+                                static_cast<unsigned long long>(parts.own - parts0.own), static_cast<unsigned long long>(parts.blocks - parts0.blocks),
+                                ms(parts.view_ns - parts0.view_ns), static_cast<unsigned long long>(parts.destroyed - parts0.destroyed),
+                                ms(parts.destroy_ns - parts0.destroy_ns));
+                    }
                 }
                 if (hashes && display) {  // RP_PICTURE_HASHES: each frame's own picture (its last copy to an XFB)
                     const rp::gx::Copy* last = nullptr;

@@ -148,6 +148,18 @@ struct Image {
     void destroy(const Gpu& gpu);
 };
 
+// Image::create's time since the program began, in nanoseconds, by part: the driver making the image
+// (and saying what memory it needs), its memory (room found in a shared block, or allocated, and
+// bound), and its view. For the renderer's slow-frame line.
+struct ImageCreateTimes {
+    uint64_t image_ns = 0, memory_ns = 0, view_ns = 0;
+    uint64_t bytes = 0;       // the memory the images needed
+    uint64_t own = 0;         // images given memory of their own (not shared, too large, or wanted alone)
+    uint64_t blocks = 0;      // shared blocks allocated
+    uint64_t destroyed = 0, destroy_ns = 0;  // Image::destroy's count and time
+};
+ImageCreateTimes image_create_times();
+
 // One layout transition with synchronization2, for everything the image needs
 // (and an execution and memory dependency on all earlier work on the queue).
 void transition(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to,
