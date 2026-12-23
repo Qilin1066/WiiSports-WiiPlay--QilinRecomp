@@ -19,6 +19,8 @@ void wait_on(qilin::rt::Cpu& c, uint32_t queue);
 // Whether the running thread may sleep now: not from an interrupt's work, with interrupts or the
 // scheduler off, nor before the threads are set up (io_wait's rule).
 bool can_wait();
+// Why it may not (for a log line), or null if it may.
+const char* why_no_wait();
 void wake_all(qilin::rt::Cpu& c, uint32_t queue);
 
 // A synchronous call into IOS (a NAND write) that the runtime has already done: the running

@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+- Saves: NANDCheck (whether a save would fit) asks the disk on the NAND thread, after the writes queued before it, instead of on the game's thread; and a NAND call that has to be made on the game's thread during play (from an interrupt, or with interrupts or the scheduler off) is logged with its time and caller.
 - Faster scene starts: textures and the game's EFB copies now take their memory from shared blocks instead of an allocation each. Wii Sports Resort's Swordplay made about 1,950 images as it began, and its first frame took 1.2 s to draw, then 0.6 to 0.7 s more giving the memory back; now 0.24 s and 0.1 s. `QILIN_NO_IMAGE_POOL=1` turns it off.
 - The log's slow-frame line says how long making images took, and how many of them were textures.
 - Saves no longer make the sound skip: the files' work (opening, writing, flushing, keeping the copy before, renaming) runs on a thread of its own, in the order the game asked, while the game and its sound go on. A save's close held the game for 110 to 183 ms on a busy drive, and the sound skipped ahead (Wii Sports Resort, from the Mii select into Swordplay). A save is still on the disk before the game is told it is closed, and the program waits for any save in progress before it ends.

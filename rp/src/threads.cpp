@@ -963,6 +963,13 @@ void io_wait(Cpu& c, uint64_t ticks) {
 
 void wait_on(Cpu& c, uint32_t queue) { sleep_on(c, queue); }
 bool can_wait() { return g_current && !in_interrupt() && interrupts_enabled() && g_scheduler_off == 0; }
+const char* why_no_wait() {
+    if (!g_current) return "before the threads are set up";
+    if (in_interrupt()) return "from an interrupt's work";
+    if (!interrupts_enabled()) return "with interrupts off";
+    if (g_scheduler_off != 0) return "with the scheduler off";
+    return nullptr;
+}
 
 void run_on_host_thread(void (*fn)(void*), void* arg) {
     struct Start {

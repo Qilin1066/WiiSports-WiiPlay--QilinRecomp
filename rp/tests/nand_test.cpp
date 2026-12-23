@@ -48,6 +48,7 @@ unsigned slept = 0;
 bool woken = false;
 bool replay() { return replay_mode; }
 bool can_wait() { return waits; }
+const char* why_no_wait() { return waits ? nullptr : "the test's"; }
 void add_timer_source(std::function<void()> poll, std::function<uint64_t()>, bool) { timer_poll = std::move(poll); }
 uint64_t time_base() { return 0; }
 void wake_idle() {}
@@ -531,6 +532,15 @@ int main() {
         rt::poke32(result, 0);
         check(call("NANDGetLength", beside, result) == 0 && rt::peek32(result) == 11 && call("NANDClose", beside) == 0,
               "beside: a length given back, and a close");
+        // The free-space question goes through the queue too: it sleeps, and its answer comes back.
+        rp::slept = 0;
+        rt::poke32(result, 0xEEEEEEEEu);
+        check(call("NANDCheck", 0xFFFFFFFFu, 1, result) == 0 && rp::slept == 1 && rt::peek32(result) == 4,
+              "beside: NANDCheck sleeps its thread and wakes with the answer");
+        rt::poke32(result, 0xEEEEEEEEu);
+        const unsigned told_check = callbacks;
+        check(call("NANDCheckAsync", 1, 1, result, 123, block) == 0 && settle(told_check + 1) && rt::peek32(result) == 0,
+              "beside: NANDCheckAsync's answer is written before its callback");
         // The program's end waits for what is queued.
         rp::waits = false;
         const unsigned told_now = callbacks;

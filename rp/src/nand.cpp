@@ -25,6 +25,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -325,12 +326,6 @@ void init_root() {
 }
 
 void reply(Cpu& c, int32_t result) { c.r[3] = static_cast<uint32_t>(result); }
-// An asynchronous call: the result goes to cb(result, block), as an interrupt.
-void reply_async(Cpu& c, int32_t result, uint32_t cb, uint32_t block) {
-    rt::poke32(block + 4, cb);
-    post_interrupt([result, cb, block](Cpu& cc) { guest_callback(cc, cb, static_cast<uint32_t>(result), block); });
-    c.r[3] = static_cast<uint32_t>(kOk);
-}
 
 // The descriptor a NANDFileInfo holds, read on the game's thread as the call is made (as the SDK
 // reads it to pass to IOS); none for a null info.
@@ -814,13 +809,30 @@ void run_in_place(Cpu& c, NandJob& job) {
 }
 using Work = std::function<int32_t(NandJob&)>;
 using Give = std::function<void(Cpu&, const NandJob&)>;
+uint64_t steady_ns() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+// A synchronous call made in place though the work could go beside the game (its thread may not
+// sleep): said with its cost and caller, the first few times each and whenever it took 10 ms or more,
+// so a game that saves that way during play shows in the log.
+void say_in_place(const Cpu& c, const char* name, const char* why, uint64_t took_ns) {
+    static std::atomic<unsigned> said{0};
+    const uint64_t ms = took_ns / 1000000;
+    const unsigned n = said.fetch_add(1, std::memory_order_relaxed);
+    if (n < 8 || ms >= 10)
+        rt::log("nand: %s made in place (%s), %llu.%llu ms, called from %08x", name, why, static_cast<unsigned long long>(ms),
+                static_cast<unsigned long long>(took_ns / 100000 % 10), c.lr);
+}
 // A synchronous call: its result in r3.
-void call(Cpu& c, Work work, Give give = {}) {
+void call(Cpu& c, const char* name, Work work, Give give = {}) {
     auto job = std::make_shared<NandJob>();
     job->work = std::move(work);
     job->give = std::move(give);
     if (!beside() || !can_wait()) {
+        const char* const why = beside() ? why_no_wait() : nullptr;
+        const uint64_t t0 = why ? steady_ns() : 0;
         run_in_place(c, *job);
+        if (why) say_in_place(c, name, why, steady_ns() - t0);
         reply(c, job->result);
         return;
     }
@@ -913,14 +925,14 @@ void NANDInit(Cpu& c) {
     init_root();
     reply(c, kOk);
 }
-void NANDCreate(Cpu& c) { call(c, create_work(guest_string(c.r[3]))); }                        // (path, perm, attr)
+void NANDCreate(Cpu& c) { call(c, "NANDCreate", create_work(guest_string(c.r[3]))); }                        // (path, perm, attr)
 void NANDCreateAsync(Cpu& c) { call_async(c, c.r[6], c.r[7], create_work(guest_string(c.r[3]))); }  // (path, perm, attr, cb, block)
 // (path, perm, attr), and with (cb, block) for the asynchronous one
-void NANDCreateDir(Cpu& c) { call(c, create_dir_work(guest_string(c.r[3]))); }
+void NANDCreateDir(Cpu& c) { call(c, "NANDCreateDir", create_dir_work(guest_string(c.r[3]))); }
 void NANDCreateDirAsync(Cpu& c) { call_async(c, c.r[6], c.r[7], create_dir_work(guest_string(c.r[3]))); }
-void NANDDelete(Cpu& c) { call(c, delete_work(guest_string(c.r[3]))); }
+void NANDDelete(Cpu& c) { call(c, "NANDDelete", delete_work(guest_string(c.r[3]))); }
 void NANDDeleteAsync(Cpu& c) { call_async(c, c.r[4], c.r[5], delete_work(guest_string(c.r[3]))); }  // (path, cb, block)
-void NANDRead(Cpu& c) { call(c, read_work(c.r[3], c.r[5]), read_give(c.r[4])); }                 // (info, buf, len)
+void NANDRead(Cpu& c) { call(c, "NANDRead", read_work(c.r[3], c.r[5]), read_give(c.r[4])); }                 // (info, buf, len)
 void NANDReadAsync(Cpu& c) { call_async(c, c.r[6], c.r[7], read_work(c.r[3], c.r[5]), read_give(c.r[4])); }
 // The console's flash takes its time to write (about 2 MB a second, and a millisecond's round trip
 // to IOS): the calling thread waits that long (io_wait), as the game's save code expects.
@@ -928,24 +940,24 @@ uint64_t write_ticks(int32_t written) {
     return written <= 0 ? 0 : kTimerHz / 1000 + uint64_t(uint32_t(written)) * kTimerHz / (2u << 20);
 }
 void NANDWrite(Cpu& c) {
-    call(c, write_work(c.r[3], c.r[4], c.r[5]));
+    call(c, "NANDWrite", write_work(c.r[3], c.r[4], c.r[5]));
     const uint32_t result = c.r[3];
     io_wait(c, write_ticks(static_cast<int32_t>(result)));
     c.r[3] = result;
 }
 void NANDWriteAsync(Cpu& c) { call_async(c, c.r[6], c.r[7], write_work(c.r[3], c.r[4], c.r[5])); }
-void NANDSeek(Cpu& c) { call(c, seek_work(c.r[3], static_cast<int32_t>(c.r[4]), c.r[5])); }       // (info, offset, whence)
+void NANDSeek(Cpu& c) { call(c, "NANDSeek", seek_work(c.r[3], static_cast<int32_t>(c.r[4]), c.r[5])); }       // (info, offset, whence)
 void NANDSeekAsync(Cpu& c) { call_async(c, c.r[6], c.r[7], seek_work(c.r[3], static_cast<int32_t>(c.r[4]), c.r[5])); }
 void NANDMove(Cpu& c) {  // (path, destDir)
-    call(c, [path = guest_string(c.r[3]), dir = guest_string(c.r[4])](NandJob&) { return do_move(path, dir); });
+    call(c, "NANDMove", [path = guest_string(c.r[3]), dir = guest_string(c.r[4])](NandJob&) { return do_move(path, dir); });
 }
-void NANDGetLength(Cpu& c) { call(c, length_work(c.r[3]), value32_give(c.r[4])); }               // (info, u32*)
+void NANDGetLength(Cpu& c) { call(c, "NANDGetLength", length_work(c.r[3]), value32_give(c.r[4])); }               // (info, u32*)
 void NANDGetLengthAsync(Cpu& c) { call_async(c, c.r[5], c.r[6], length_work(c.r[3]), value32_give(c.r[4])); }
 void NANDSetUserData(Cpu& c) { rt::poke32(c.r[3], c.r[4]); }
 void NANDGetUserData(Cpu& c) { c.r[3] = rt::peek32(c.r[3]); }
-void NANDOpen(Cpu& c) { call(c, open_work(guest_string(c.r[3]), c.r[4], c.r[5], false), value32_give(c.r[4])); }  // (path, info, mode)
+void NANDOpen(Cpu& c) { call(c, "NANDOpen", open_work(guest_string(c.r[3]), c.r[4], c.r[5], false), value32_give(c.r[4])); }  // (path, info, mode)
 void NANDOpenAsync(Cpu& c) { call_async(c, c.r[6], c.r[7], open_work(guest_string(c.r[3]), c.r[4], c.r[5], false), value32_give(c.r[4])); }
-void NANDClose(Cpu& c) { call(c, close_work(c.r[3]), close_give(c.r[3])); }
+void NANDClose(Cpu& c) { call(c, "NANDClose", close_work(c.r[3]), close_give(c.r[3])); }
 void NANDCloseAsync(Cpu& c) { call_async(c, c.r[4], c.r[5], close_work(c.r[3]), close_give(c.r[3])); }  // (info, cb, block)
 // (path, info, mode, buf, len, cb, block): see the note at the top on "safe".
 void NANDPrivateSafeOpenAsync(Cpu& c) {
@@ -961,13 +973,13 @@ void NANDGetCurrentDir(Cpu& c) {
     std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(c.r[3])), current_dir().c_str());
     reply(c, kOk);
 }
-void NANDChangeDir(Cpu& c) { call(c, change_dir_work(guest_string(c.r[3]))); }
+void NANDChangeDir(Cpu& c) { call(c, "NANDChangeDir", change_dir_work(guest_string(c.r[3]))); }
 void NANDChangeDirAsync(Cpu& c) { call_async(c, c.r[4], c.r[5], change_dir_work(guest_string(c.r[3]))); }  // (path, cb, block)
-void NANDGetType(Cpu& c) { call(c, type_work(guest_string(c.r[3])), type_give(c.r[4])); }  // (path, u8* type)
+void NANDGetType(Cpu& c) { call(c, "NANDGetType", type_work(guest_string(c.r[3])), type_give(c.r[4])); }  // (path, u8* type)
 // (path, u8* type, cb, block): the Mii library asks this way when it makes its folder. Not replaced,
 // it went on to the SDK's own, which talks to an IOS that isn't here.
 void NANDPrivateGetTypeAsync(Cpu& c) { call_async(c, c.r[5], c.r[6], type_work(guest_string(c.r[3])), type_give(c.r[4])); }
-void NANDGetStatus(Cpu& c) { call(c, status_work(guest_string(c.r[3])), status_give(c.r[4])); }  // (path, NANDStatus*)
+void NANDGetStatus(Cpu& c) { call(c, "NANDGetStatus", status_work(guest_string(c.r[3])), status_give(c.r[4])); }  // (path, NANDStatus*)
 void NANDPrivateGetStatusAsync(Cpu& c) { call_async(c, c.r[5], c.r[6], status_work(guest_string(c.r[3])), status_give(c.r[4])); }
 // (NANDBanner*, flags, title, subtitle): a save's banner, blank, with its two
 // lines (UTF-16, 32 characters each; an empty one becomes a space).
@@ -1003,14 +1015,16 @@ uint32_t check_answer(uint32_t blocks) {
     const fs::space_info room = fs::space(g_root, ec);
     return !ec && room.available / kBlockBytes < blocks ? kSystemFull : 0;
 }
-void NANDCheck(Cpu& c) {
-    rt::poke32(c.r[5], check_answer(c.r[3]));
-    reply(c, kOk);
+// (Asked of the disk on the NAND thread, after the writes queued before it, as the other calls are:
+// a free-space query can take as long as a write on a busy or network drive.)
+Work check_work(uint32_t blocks) {
+    return [blocks](NandJob& j) {
+        j.value = check_answer(blocks);
+        return kOk;
+    };
 }
-void NANDCheckAsync(Cpu& c) {
-    rt::poke32(c.r[5], check_answer(c.r[3]));
-    reply_async(c, kOk, c.r[6], c.r[7]);
-}
+void NANDCheck(Cpu& c) { call(c, "NANDCheck", check_work(c.r[3]), value32_give(c.r[5])); }
+void NANDCheckAsync(Cpu& c) { call_async(c, c.r[6], c.r[7], check_work(c.r[3]), value32_give(c.r[5])); }
 
 // The console's settings written back to SYSCONF on the flash (SCFlushAsync(cb): the HOME Button
 // Menu, after it sets the speaker's volume). Kept in wii-remote.txt here (sc.cpp), so the write is done
