@@ -369,6 +369,7 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
         float& last_step = is_camera ? last_step_[camera++] : combined_step_;
         if (view_match_[v] == gx::kNoView) {  // new in this frame: not blended
             last_step = -1.0f;
+            stirred = true;
             counts_.cuts += is_camera;
             continue;
         }
@@ -503,7 +504,9 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
     // Nothing moved (a paused scene, a still menu over a 3D backdrop, a held results screen): every
     // camera, projection and paired matrix as the frame before had them and no texture scrolling.
     // Each picture between would be the frame drawn again, bit for bit, at a whole frame's GPU cost.
-    if (!stirred && tex_.empty()) {  // (a load that jumped is drawn where the newer frame has it)
+    // Anything new, gone or jumping since (a view, a load) is a change too.
+    stirred |= counts_.alone || counts_.jumped || counts_.cuts || prev.views.size() != cur.views.size() || prev.loads.size() != cur.loads.size();
+    if (!stirred && tex_.empty()) {
         counts_.still = true;
         return false;
     }

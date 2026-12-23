@@ -134,7 +134,8 @@ void test_matrix_sites() {
         const Program& p = t.game->main_program();
         CHECK(p.gx_load_pos_mtx_imm >= t.text && p.gx_load_pos_mtx_imm < t.text_end && !p.matrix_sites.empty());
         unsigned g3d = 0;
-        CHECK(p.gx_load_pos_mtx_indx == 0);  // (not replaced by any plan yet)
+        // GXLoadPosMtxIndx, replaced by every plan (the skinned shapes' loads): in the text, after GXLoadPosMtxImm.
+        CHECK(p.gx_load_pos_mtx_indx > p.gx_load_pos_mtx_imm && p.gx_load_pos_mtx_indx < t.text_end && p.gx_load_pos_mtx_indx % 4 == 0);
         for (size_t i = 0; i < p.matrix_sites.size(); ++i) {
             const MatrixSite& s = p.matrix_sites[i];
             CHECK(s.lr >= t.text + 4 && s.lr < t.text_end && s.lr % 4 == 0 && s.reg < 32);
@@ -154,7 +155,7 @@ void test_matrix_sites() {
             CHECK(s.view_index + 0x32 == s.view_at && s.view_stride == 0x30 && s.view_count == 32 && s.reg == 3);
             CHECK(s.view_at + 0x30u * 31u + 48u <= t.bss_end);
         }
-        CHECK(g3d == 3);  // the shapes and the Miis' two passes
+        CHECK(g3d == 4);  // the shapes, the skinned shapes' indexed loads and the Miis' two passes
         // No return address twice but for one caller each.
         for (size_t i = 0; i < p.matrix_sites.size(); ++i)
             for (size_t j = i + 1; j < p.matrix_sites.size(); ++j)
