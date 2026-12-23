@@ -115,7 +115,7 @@ motion::GestureCommand golf_club() {
 // The scenes are the scene manager's IDs, each game's RPSysSceneCreator table (its scenes'
 // resource folders, read in its code): Wii Sports 3 Baseball, 4 Bowling, 5 Golf, 6 Tennis, 7 Boxing
 // (its getSceneID gives the sports 0-4 those); Wii Play 0x10 to 0x18 its nine games; Wii Sports
-// Resort 4 to 16 its sports (its scene table at 0x80665470, revision 1).
+// Resort 4 to 17 its sports, 17 Skydiving (its scene table at 0x80665470, revision 1).
 // What a preset can say: its name (logged as the scene changes); that the game wants the Nunchuk
 // there (nunchuk = game); that the remote is held sideways there; and, with no Nunchuk, that the
 // left stick (or the touch stick) twists and tilts the remote as far as it is pushed rather than
@@ -199,8 +199,9 @@ constexpr Preset kPresets[] = {
     {Family::wii_sports_resort, 14, "Wii Sports Resort Golf"},
     {Family::wii_sports_resort, 15, "Frisbee Golf", false, false, Stick::aim, 60, 0, true, Grip::frisbee},
     {Family::wii_sports_resort, 16, "Cycling", true, false, Stick::bars, 45, 0, false, Grip::none, true, false, false, true},
-    // (The first start's skydive to the island, steered as Air Sports' Skydiving is: the remote's tilt.)
-    {Family::wii_sports_resort, 17, "Wii Sports Resort opening skydive", false, false, Stick::aim, 75, -45},
+    // (Air Sports' Skydiving, which is also the first start's skydive to the island: steered by the remote's tilt,
+    // as the plane is. It was the one sport without a preset, so a pad's left stick was the cross pad there.)
+    {Family::wii_sports_resort, 17, "Skydiving", false, false, Stick::aim, 75, -45},
 };
 const Preset* preset_for(int scene) {
     if (scene < 0) return nullptr;

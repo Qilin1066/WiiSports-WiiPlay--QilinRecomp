@@ -15,7 +15,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 - Wii Sports Resort Cycling can be pedalled on a pad: the right stick pushed forward swings the remote and the Nunchuk down in turn, faster the further it is pushed. Before, the bike never moved without the keyboard's swing keys.
 - Wii Sports Resort's HOME Button Menu is followed from the game's own manager, as in Wii Sports and Wii Play: closed with its own Close or B, the sticks are the game's again at once.
 - Wii Sports Resort's Swordplay no longer stops as it starts with "GX command stream: unknown command": a display list whose bytes stop being commands part way is passed over from there, said once in the log.
-- The first start's skydive to the island is steered with the left stick on a pad, as Air Sports' Skydiving is.
+- Wii Sports Resort's Skydiving (and the first start's skydive to the island) is steered with the left stick on a pad, as the plane is; it was the one sport without a preset.
 - Wii Play's Tanks! gets the Nunchuk on a pad, as the game wants, so the left stick drives the tank; before, the Nunchuk was never plugged in for Wii Play unless the settings forced it.
 - On a pad, the HOME Button Menu's pointer now follows the menu itself in Wii Sports and Wii Play (read from the game): closing it with its own Close or B, or a HOME the game refuses, gives the sticks back at once, where before they stayed pointing until HOME was pressed again.
 - Pictures between frames: skinned models (Miis' bodies, players and animals drawn from a matrix array) are blended under their scene's camera, each bone paired with itself, in Wii Sports, Wii Play and Resort.
