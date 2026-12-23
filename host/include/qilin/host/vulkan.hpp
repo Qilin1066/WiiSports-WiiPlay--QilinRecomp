@@ -120,7 +120,7 @@ struct SaveFailures {
     }
 };
 
-// A buffer or image with its own memory (the renderer will pool these).
+// A buffer with its own memory; an image with its own or a range of a shared block.
 struct Buffer {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -135,10 +135,16 @@ struct Image {
     VkImageView view = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_UNDEFINED;
     uint32_t width = 0, height = 0, levels = 1;
+    // Where its memory is part of a shared block (vulkan.cpp's image pool): the block, and the range in
+    // it; `memory` is then the block's, not to be freed with the image.
+    void* pool_block = nullptr;
+    VkDeviceSize pool_offset = 0, pool_size = 0;
     // Depth formats get a depth view; others a colour view of every level. `samples`: a
     // multisampled image's, for drawing into (one level).
+    // `shared`: its memory may be a range of a block shared with other images (a texture, an EFB
+    // copy's); otherwise, and for an image the driver wants alone, memory of its own.
     static Image create(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
-                        uint32_t levels = 1, VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT);
+                        uint32_t levels = 1, VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT, bool shared = false);
     void destroy(const Gpu& gpu);
 };
 

@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+- Faster scene starts: textures and the game's EFB copies now take their memory from shared blocks instead of an allocation each. Wii Sports Resort's Swordplay made about 1,950 images as it began, and its first frame took 1.2 s to draw, then 0.6 to 0.7 s more giving the memory back; now 0.24 s and 0.1 s. `QILIN_NO_IMAGE_POOL=1` turns it off.
+- The log's slow-frame line says how long making images took, and how many of them were textures.
 - Saves no longer make the sound skip: the files' work (opening, writing, flushing, keeping the copy before, renaming) runs on a thread of its own, in the order the game asked, while the game and its sound go on. A save's close held the game for 110 to 183 ms on a busy drive, and the sound skipped ahead (Wii Sports Resort, from the Mii select into Swordplay). A save is still on the disk before the game is told it is closed, and the program waits for any save in progress before it ends.
 - Graphics: a vertex format or attribute table set through one of the command processor's other addresses for it (0x58 for 0x50, 0x7B for 0x73, as the hardware reads them) is no longer lost. The draws after it were read with the old format, and the decoder lost its place in the commands.
 - Graphics: each display list is copied as the game sends the call to it, and the GPU thread draws the copy. The GPU thread can be a frame behind the game, and a list the game had freed or cleared by then was read as whatever its memory held, which stopped Wii Fit's Step Class with "unknown command" and could do the same here. `RP_GPU_COPY_LISTS=0` reads lists from memory as before.

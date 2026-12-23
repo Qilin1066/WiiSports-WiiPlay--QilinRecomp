@@ -699,8 +699,10 @@ struct Renderer::Impl {
     host::Fsr3UpscaleInput fsr3_last{};  // what this frame's scene was upscaled with
     bool fsr3_did = false;               // this frame's scene was upscaled
 
-    // An image of this size and use: a spare one if there is one.
-    Image obtain(uint32_t w, uint32_t h, uint32_t levels, VkImageUsageFlags usage) {
+    // An image of this size and use: a spare one if there is one. `shared`: its memory may be part of
+    // a block shared with others (textures, EFB copies: Image::create); a spare that is never goes to
+    // an image that may not (an XFB copy, a picture between frames).
+    Image obtain(uint32_t w, uint32_t h, uint32_t levels, VkImageUsageFlags usage, bool shared = false) {
         // Compare the adjacent dimensions together without an alignment requirement.
         static_assert(offsetof(Image, height) == offsetof(Image, width) + sizeof(uint32_t));
         const uint64_t wanted_size = std::bit_cast<uint64_t>(std::array{w, h});
@@ -708,15 +710,22 @@ struct Renderer::Impl {
             const Image& im = spares[i].image;
             uint64_t size;
             std::memcpy(&size, reinterpret_cast<const char*>(&im) + offsetof(Image, width), sizeof size);
-            if (spares[i].usage == usage && size == wanted_size && im.levels == levels && im.image != shown) {
+            if (spares[i].usage == usage && size == wanted_size && im.levels == levels && im.image != shown && (shared || !im.pool_block)) {
                 Image found = im;
                 spares[i] = spares.back();
                 spares.pop_back();
                 return found;
             }
         }
-        gx::recorder_stats().images_made.fetch_add(1, std::memory_order_relaxed);
-        return Image::create(gpu, w, h, kColor, usage, levels);
+        auto& stats = gx::recorder_stats();
+        stats.images_made.fetch_add(1, std::memory_order_relaxed);
+        if (usage == kUploaded) stats.textures_made.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t began = gx::now_ns();
+        Image made = Image::create(gpu, w, h, kColor, usage, levels, VK_SAMPLE_COUNT_1_BIT, shared);
+        const uint64_t took = gx::now_ns() - began;
+        stats.images_ns.fetch_add(took, std::memory_order_relaxed);
+        if (usage == kUploaded) stats.textures_ns.fetch_add(took, std::memory_order_relaxed);
+        return made;
     }
     // A frame's garbage, its fence passed: spare now. Old spares go.
     void recycle(Slot& s) {
@@ -1734,7 +1743,7 @@ struct Renderer::Impl {
         barriers.clear();
         barriers.reserve(list.size());
         for (const auto& t : list) {
-            Image im = obtain(t.width, t.height, t.levels, kUploaded);
+            Image im = obtain(t.width, t.height, t.levels, kUploaded, true);
             VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
             b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
             b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
@@ -1921,7 +1930,7 @@ struct Renderer::Impl {
         } else {
             auto [entry, inserted] = textures.try_emplace(c.texture);
             if (!inserted) s.garbage.push_back(entry->second);
-            entry->second = {obtain(w, h, 1, kCopied), kCopied, 0};
+            entry->second = {obtain(w, h, 1, kCopied, true), kCopied, 0};
             target = &entry->second.image;
         }
         host::transition(cmd, target->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -1997,7 +2006,7 @@ struct Renderer::Impl {
         // (Its levels as uploaded: a texture pack's replacement is never composited.)
         const uint32_t levels = std::clamp(std::min(c.levels, from.levels), 1u, uint32_t(std::bit_width(std::max(c.width, c.height) * scale)));
         const uint32_t w = std::max(1u, c.width * scale), h = std::max(1u, c.height * scale);
-        Image im = obtain(w, h, levels, kCopied);
+        Image im = obtain(w, h, levels, kCopied, true);
         host::transition(cmd, im.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         VkImageView palette = VK_NULL_HANDLE;
         if (c.palette >= 0)

@@ -1277,13 +1277,20 @@ int main(int argc, char** argv) {
                     // it a game waiting for that thread to catch up, and the game's sound: said, with the GPU's share.
                     const auto& rs = rp::gx::recorder_stats();
                     const uint64_t t0 = clock_ns(), gpu0 = rs.gpu_wait_ns.load(std::memory_order_relaxed),
-                                   images0 = rs.images_made.load(std::memory_order_relaxed);
+                                   images0 = rs.images_made.load(std::memory_order_relaxed),
+                                   images_ns0 = rs.images_ns.load(std::memory_order_relaxed),
+                                   textures0 = rs.textures_made.load(std::memory_order_relaxed),
+                                   textures_ns0 = rs.textures_ns.load(std::memory_order_relaxed);
                     renderer->render(*f);
                     if (const uint64_t took = clock_ns() - t0; took >= 100'000'000u)
-                        rt::log("renderer: a frame took %llu ms to draw (%llu of them waiting for the GPU; %llu images made)",
+                        rt::log("renderer: a frame took %llu ms to draw (%llu of them waiting for the GPU; %llu images made, "
+                                "in %llu ms; %llu of them textures, in %llu ms)",
                                 static_cast<unsigned long long>(took / 1000000),
                                 static_cast<unsigned long long>((rs.gpu_wait_ns.load(std::memory_order_relaxed) - gpu0) / 1000000),
-                                static_cast<unsigned long long>(rs.images_made.load(std::memory_order_relaxed) - images0));
+                                static_cast<unsigned long long>(rs.images_made.load(std::memory_order_relaxed) - images0),
+                                static_cast<unsigned long long>((rs.images_ns.load(std::memory_order_relaxed) - images_ns0) / 1000000),
+                                static_cast<unsigned long long>(rs.textures_made.load(std::memory_order_relaxed) - textures0),
+                                static_cast<unsigned long long>((rs.textures_ns.load(std::memory_order_relaxed) - textures_ns0) / 1000000));
                 }
                 if (hashes && display) {  // RP_PICTURE_HASHES: each frame's own picture (its last copy to an XFB)
                     const rp::gx::Copy* last = nullptr;

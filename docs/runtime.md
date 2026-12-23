@@ -226,6 +226,8 @@ Two threads share the work. The game's thread records what the command stream as
   - the textures held on the GPU, the spares, and the images made.
 
   It shows which side holds the game back on a given machine.
+- **A slow frame's line** ("a frame took N ms to draw", 100 ms or more) gives the wait for the GPU, the images made and the time making them took, and how many of them were textures and their time.
+- **Image memory** (`host/src/vulkan.cpp`): textures and EFB copies up to 8 MB share blocks of 64 MB of device memory, each at an aligned range of one, instead of an allocation each (about half a millisecond each here). The EFBs, depth buffers, XFB copies and pictures between frames keep memory of their own: in a shared block, several programs drawing on one GPU at once lost draws into the EFB. `QILIN_NO_IMAGE_POOL=1` gives every image its own memory.
 - **An audio skip's line** ("N ms behind, skipping ahead") says what held the game's thread from its last safe point: the host time since then, the waits for the GPU thread (and how much of that was a catch-up), disc reads made in place, the NAND's file work, idle sleeps, and what is left (the game's own code with interrupts off, or a host call not counted).
 - **Testing without a screen:**
   - `--offscreen` draws with no window, for example on llvmpipe.

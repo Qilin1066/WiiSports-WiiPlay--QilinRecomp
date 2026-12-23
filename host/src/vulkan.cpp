@@ -8,6 +8,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <mutex>
 
 #if defined(QILIN_IOS)
 #include "qilin/host/ios.hpp"
@@ -372,7 +376,93 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     return g;
 }
 
+// ---- device memory for images, in blocks
+// Every image had a vkAllocateMemory of its own. A scene's start makes 110 to 390 images (its
+// textures, its EFB copies), and an allocation costs the driver about a millisecond here, all on
+// the main thread: 0.1 to 0.4 s of a new scene's first frame went on them, and drivers allow as few
+// as 4,096 allocations at once. Images the caller lets share (textures, EFB copies) up to kPooledMost
+// now share blocks of kBlockSize, each at an aligned offset in one (first fit, freed ranges joined);
+// larger ones, those the driver wants alone (dedicated) and the rest have their own.
+// QILIN_NO_IMAGE_POOL=1: every image its own again.
+namespace {
+constexpr VkDeviceSize kBlockSize = VkDeviceSize(64) << 20, kPooledMost = VkDeviceSize(8) << 20;
+struct ImageBlock {
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    uint32_t type = 0;
+    VkDeviceSize used = 0;
+    std::map<VkDeviceSize, VkDeviceSize> free;  // offset -> length, none adjacent
+};
+struct ImagePool {
+    std::mutex lock;
+    std::vector<std::unique_ptr<ImageBlock>> blocks;
+};
+// (Never destroyed: a renderer thread may give an image back as the process exits.)
+std::mutex& g_pools_lock = *new std::mutex;
+std::map<VkDevice, std::unique_ptr<ImagePool>>& g_pools = *new std::map<VkDevice, std::unique_ptr<ImagePool>>;
+
+bool pool_wanted() {
+    static const bool on = [] {
+        const char* v = std::getenv("QILIN_NO_IMAGE_POOL");
+        return !(v && *v && std::strcmp(v, "0") != 0);
+    }();
+    return on;
+}
+
+ImagePool& pool_for(VkDevice device) {
+    const std::lock_guard l(g_pools_lock);
+    auto& p = g_pools[device];
+    if (!p) p = std::make_unique<ImagePool>();
+    return *p;
+}
+
+// `size` bytes at a multiple of `align` (a power of two, as Vulkan's are) from the block's free ranges.
+bool take(ImageBlock& b, VkDeviceSize size, VkDeviceSize align, VkDeviceSize& at) {
+    for (auto it = b.free.begin(); it != b.free.end(); ++it) {
+        const VkDeviceSize from = it->first, end = it->first + it->second;
+        const VkDeviceSize start = (from + align - 1) & ~(align - 1);
+        if (start < from || start > end || end - start < size) continue;
+        b.free.erase(it);
+        if (start > from) b.free.emplace(from, start - from);
+        if (start + size < end) b.free.emplace(start + size, end - start - size);
+        b.used += size;
+        at = start;
+        return true;
+    }
+    return false;
+}
+
+void give_back(ImageBlock& b, VkDeviceSize at, VkDeviceSize size) {
+    VkDeviceSize start = at, end = at + size;
+    auto next = b.free.lower_bound(at);
+    if (next != b.free.begin()) {
+        const auto prev = std::prev(next);
+        if (prev->first + prev->second == start) {
+            start = prev->first;
+            b.free.erase(prev);
+        }
+    }
+    if (next != b.free.end() && next->first == end) {
+        end = next->first + next->second;
+        b.free.erase(next);
+    }
+    b.free.emplace(start, end - start);
+    b.used -= size;
+}
+}  // namespace
+
 void Gpu::destroy() {
+    if (device) {
+        std::unique_ptr<ImagePool> pool;
+        {
+            const std::lock_guard l(g_pools_lock);
+            if (const auto it = g_pools.find(device); it != g_pools.end()) {
+                pool = std::move(it->second);
+                g_pools.erase(it);
+            }
+        }
+        if (pool)
+            for (const auto& b : pool->blocks) vkFreeMemory(device, b->memory, nullptr);
+    }
     if (device) vkDestroyDevice(device, nullptr);
     if (instance) vkDestroyInstance(instance, nullptr);
     device = VK_NULL_HANDLE;
@@ -433,7 +523,7 @@ bool is_depth(VkFormat f) {
 }
 
 Image Image::create(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage, uint32_t levels,
-                    VkSampleCountFlagBits samples) {
+                    VkSampleCountFlagBits samples, bool shared) {
     Image im;
     im.format = format;
     im.width = width;
@@ -450,13 +540,61 @@ Image Image::create(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat fo
     ici.usage = usage;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     check(vkCreateImage(gpu.device, &ici, nullptr, &im.image), "vkCreateImage");
-    VkMemoryRequirements req;
-    vkGetImageMemoryRequirements(gpu.device, im.image, &req);
-    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    mai.allocationSize = req.size;
-    mai.memoryTypeIndex = gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    check(vkAllocateMemory(gpu.device, &mai, nullptr, &im.memory), "vkAllocateMemory");
-    check(vkBindImageMemory(gpu.device, im.image, im.memory, 0), "vkBindImageMemory");
+    VkMemoryDedicatedRequirements dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
+    VkMemoryRequirements2 req2{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+    req2.pNext = &dedicated;
+    VkImageMemoryRequirementsInfo2 rqi{VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2};
+    rqi.image = im.image;
+    vkGetImageMemoryRequirements2(gpu.device, &rqi, &req2);
+    const VkMemoryRequirements& req = req2.memoryRequirements;
+    const uint32_t type = gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    // (One the driver wants alone, or would rather have alone, gets memory of its own.)
+    const bool alone = dedicated.requiresDedicatedAllocation || dedicated.prefersDedicatedAllocation;
+    // Only the images the caller says may share a block do (`shared`): the renderer's textures and
+    // EFB copies. Its EFBs, depth buffers and pictures keep memory of their own: with them in a block,
+    // several programs drawing on one GPU at once lost draws into the EFB (the render test's pictures
+    // between frames, 4 to 11 runs in 16 failing; none with those images alone).
+    if (shared && !alone && samples == VK_SAMPLE_COUNT_1_BIT && pool_wanted() && req.size <= kPooledMost && req.alignment != 0 && std::has_single_bit(req.alignment)) {
+        ImagePool& pool = pool_for(gpu.device);
+        const std::lock_guard l(pool.lock);
+        ImageBlock* in = nullptr;
+        VkDeviceSize at = 0;
+        for (const auto& b : pool.blocks)
+            if (b->type == type && take(*b, req.size, req.alignment, at)) {
+                in = b.get();
+                break;
+            }
+        if (!in) {
+            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            mai.allocationSize = kBlockSize;
+            mai.memoryTypeIndex = type;
+            auto b = std::make_unique<ImageBlock>();
+            b->type = type;
+            // (A device short of memory for a whole block: the image gets its own below.)
+            if (vkAllocateMemory(gpu.device, &mai, nullptr, &b->memory) == VK_SUCCESS) {
+                b->free.emplace(0, kBlockSize);
+                if (take(*b, req.size, req.alignment, at)) in = b.get();
+                pool.blocks.push_back(std::move(b));
+            }
+        }
+        if (in) {
+            im.memory = in->memory;
+            im.pool_block = in;
+            im.pool_offset = at;
+            im.pool_size = req.size;
+            check(vkBindImageMemory(gpu.device, im.image, im.memory, at), "vkBindImageMemory");
+        }
+    }
+    if (!im.pool_block) {
+        VkMemoryDedicatedAllocateInfo dai{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+        dai.image = im.image;
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        if (alone) mai.pNext = &dai;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = type;
+        check(vkAllocateMemory(gpu.device, &mai, nullptr, &im.memory), "vkAllocateMemory");
+        check(vkBindImageMemory(gpu.device, im.image, im.memory, 0), "vkBindImageMemory");
+    }
     VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vci.image = im.image;
     vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -469,7 +607,24 @@ Image Image::create(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat fo
 void Image::destroy(const Gpu& gpu) {
     if (view) vkDestroyImageView(gpu.device, view, nullptr);
     if (image) vkDestroyImage(gpu.device, image, nullptr);
-    if (memory) vkFreeMemory(gpu.device, memory, nullptr);
+    if (pool_block) {
+        // Its range given back; a block left empty is freed while another empty one is kept.
+        ImagePool& pool = pool_for(gpu.device);
+        const std::lock_guard l(pool.lock);
+        auto* const block = static_cast<ImageBlock*>(pool_block);
+        give_back(*block, pool_offset, pool_size);
+        if (block->used == 0) {
+            const bool another_empty = std::any_of(pool.blocks.begin(), pool.blocks.end(), [block](const auto& b) {
+                return b.get() != block && b->used == 0 && b->type == block->type;
+            });
+            if (another_empty) {
+                vkFreeMemory(gpu.device, block->memory, nullptr);
+                std::erase_if(pool.blocks, [block](const auto& b) { return b.get() == block; });
+            }
+        }
+    } else if (memory) {
+        vkFreeMemory(gpu.device, memory, nullptr);
+    }
     *this = {};
 }
 
