@@ -122,6 +122,7 @@ GameChoice choose_game(const Game& supported, const LiftedBuildView& lifted) {
         p.hooks = {};
         p.gx_load_pos_mtx_imm = 0;
         p.matrix_sites = {};
+        p.gx_load_pos_mtx_indx = 0;
         p.wenc_get_encode_data = 0;
         p.engine = {};
         p.kpad = {};

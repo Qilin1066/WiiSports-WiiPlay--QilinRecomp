@@ -47,6 +47,11 @@ void set_perspective(qilin::rt::Cpu& c) {
 }
 
 float wanted() { return g_widening.load(std::memory_order_relaxed); }
+// Pictures between frames weigh movement against the far plane: tell them how far it is stretched
+// (only where the camera setter is replaced: elsewhere the game's far planes are its own).
+void tell_far_scale() {
+    hud::set_far_scale(g_perspective_installed ? float(std::max(g_draw_distance.load(std::memory_order_relaxed), 1u)) : 1.0f);
+}
 }  // namespace
 
 void set_aspect(float aspect, float console, Hud hud) {
@@ -63,12 +68,14 @@ void install_draw_distance(uint32_t address, std::span<const qilin::rt::Replaced
     const qilin::rt::Provided replacement{address, "Camera::SetPerspective", set_perspective};
     qilin::rt::provide(std::span(&replacement, 1));
     g_perspective_installed = true;
+    tell_far_scale();
 }
 
 bool draw_distance_supported() { return g_perspective_installed; }
 
 void set_draw_distance(unsigned multiplier) {
     g_draw_distance.store(multiplier, std::memory_order_relaxed);
+    tell_far_scale();
 }
 
 void set_hud_insets(const Settings& s) {

@@ -48,6 +48,13 @@ void set_follows_world(bool (*source)(const gx::Frame&, const gx::Draw&));
 // are read; at most four remotes.
 void set_aim(unsigned remote, float x, float y, bool on);
 
+// How many times farther than the game asks its cameras' far planes are set (enhance.cpp's draw
+// distance, where it is installed; 1: as the game sets them). Pictures between frames weigh a
+// camera's and a model's movement against the far distance (interp.cpp): against the stretched
+// one, every cut and jump rule was that many times looser. Any thread.
+void set_far_scale(float scale);
+float far_scale();
+
 // ---- the picture shown now, for the pointer
 
 // The main loop, at each present: the widening of the frame now on screen (1:

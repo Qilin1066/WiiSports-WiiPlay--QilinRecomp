@@ -5,8 +5,8 @@
 // (rp/games/select.cpp, -DRP_GAME=<name>), as CMake's rp_game() does.
 //
 // An address of 0 is one not known yet: what needs it says so and stops, or
-// leaves its feature off (pictures between frames without matrix sites, the
-// speaker check without the encoder).
+// leaves its feature off (pictures between frames without GXLoadPosMtxImm's
+// address, the speaker check without the encoder).
 //
 // Runtime code: no std::format (macOS 10.15).
 #pragma once
@@ -85,13 +85,76 @@ struct MatrixSite {
         k4x4At,         // a 4x4 with rows as vectors at view_at (an engine's current camera), transposed to GX's 3x4
         k3x4At,         // GX's 3x4 at view_at
         kCallerStack,   // GX's 3x4 at the caller's r1 + view_at
+        // GX's 3x4 at view_at + view_stride * the halfword at view_index, that below view_count: one
+        // camera of a table, the current one's number beside it (nw4r g3d's G3DState: g3d_site below).
+        // A number past the table's end: the load is tagged by its call site alone.
+        k3x4Indexed,
+        // GX's 3x4 at register view_reg (the caller's, at the call) plus view_at: a camera handed to
+        // the drawing function (nw4r ef's DrawInfo: ef_site below). Not in memory: by call site alone.
+        kRegister,
     };
     uint32_t lr;         // the return address
-    uint8_t reg = 0;     // the register that tells which thing (0: none; loads pair by their order)
+    // The register that tells which thing (0: none; loads pair by their order). r1 with a field:
+    // the word in the caller's frame there, such as the return address its own caller left (one
+    // drawing helper called from many places: each place is its own thing).
+    uint8_t reg = 0;
     int16_t field = -1;  // the thing is the word at that register plus this (-1: the register itself)
     View view = View::k4x4At;
     uint32_t view_at = 0;
+    uint32_t view_index = 0;   // k3x4Indexed: the halfword that numbers the current camera
+    uint16_t view_stride = 0;  // ... the distance between two cameras' matrices
+    uint16_t view_count = 0;   // ... and how many the table has
+    uint8_t view_reg = 0;      // kRegister: the register
+    // Only where the caller was called from here (0: from anywhere): the word at the caller's r1 +
+    // caller_at, its saved return address. A shared drawer's call site whose callers draw under
+    // different cameras; the first site that matches is taken, so these come before a site for the
+    // same return address without one.
+    uint32_t caller = 0;
+    int16_t caller_at = 0;
 };
+
+// nw4r g3d's draws, the same in the three games (both g3d builds): the camera a model is drawn
+// under is G3DState's current one, which ScnRoot's DrawOpa and DrawXlu (SetGlbSettings ->
+// SetCameraProjMtx) copy from the ScnRoot's cameras before drawing: a table of 32 camera matrices
+// at +0x34, 0x30 apart, the current one's number the halfword at +2 (GetCameraMtxPtr reads
+// exactly that). `camera_state` is that object's address (G3DState's sCameraMtxState). The
+// matrix loaded is the model's view matrix (camera times world: CalcView's work, or for a Mii's
+// head ScnRfl's GetMtx(MTX_VIEW) handed to RFLSetMtx), each at its own place in its model's
+// buffer frame after frame: its address (r3) tells one thing drawn from another.
+constexpr MatrixSite g3d_site(uint32_t lr, uint32_t camera_state) {
+    return {.lr = lr, .reg = 3, .field = -1, .view = MatrixSite::View::k3x4Indexed, .view_at = camera_state + 0x34,
+            .view_index = camera_state + 2, .view_stride = 0x30, .view_count = 32};
+}
+// The same load inside LoadResShpPrimitive (`lr`, its frame `frame` bytes) when the game's own code
+// draws a shape with a view matrix it made from a camera of its own (`camera`, GX's 3x4), outside
+// the ScnRoot's traversal: G3DState's current camera is then whatever the last traversal left.
+// `from`: the return address of the game's call. The matrix is the game's (often one on its stack
+// for every instance): loads pair by their order.
+constexpr MatrixSite g3d_site_from(uint32_t lr, int16_t frame, uint32_t from, uint32_t camera) {
+    return {.lr = lr, .view = MatrixSite::View::k3x4At, .view_at = camera, .caller = from, .caller_at = int16_t(frame + 4)};
+}
+
+// nw4r ef's particle draws, the same in Wii Sports and Wii Play (Resort's later ef: its description)
+// (DrawDirectional, the Free, Line,
+// Point, Stripe and SmoothStripe strategies' Draw): each concatenates the DrawInfo's view matrix
+// (its first member, the camera the effects are drawn under) with the emitter's or a particle's
+// matrix and loads that. `draw_info` and `manager` are the registers holding the DrawInfo and the
+// ParticleManager at the load (from the function's arguments; read in each function's code): one
+// manager's particles pair by their order. The billboards (InitGraphics, DrawDirectionalBillboard)
+// load a fixed matrix and place their vertices in view space: no camera of their own to take.
+constexpr MatrixSite ef_site(uint32_t lr, uint8_t draw_info, uint8_t manager) {
+    return {.lr = lr, .reg = manager, .field = -1, .view = MatrixSite::View::kRegister, .view_reg = draw_info};
+}
+
+// EGG::DrawGX's helpers, under its camera (s_cameraMtx, GX's 3x4, which the RP renderer copies
+// each view's camera to before drawing it): DrawLine, DrawLineStrip and BeginDrawPolygon load the
+// camera itself (their vertices are in the world), DrawDL a matrix its caller made from it (the
+// sports' and Wii Play's games' own models: an aiming line, a puck, a tank's shell). Many callers
+// share each helper, each drawing its own thing: told apart by the caller's return address, saved
+// at the helper's r1 + `saved_lr` (its frame size plus 4).
+constexpr MatrixSite drawgx_site(uint32_t lr, uint32_t camera, int16_t saved_lr) {
+    return {.lr = lr, .reg = 1, .field = saved_lr, .view = MatrixSite::View::k3x4At, .view_at = camera};
+}
 
 // One lifted program. main.dol is every game's first; Wii Sports Resort hands
 // over to a second (files/sys/mpls_movie/player.dol and its RELs, the
@@ -110,9 +173,15 @@ struct Program {
     std::span<const qilin::rt::Provided> hooks{};
     uint32_t camera_set_perspective = 0;  // NW4R camera setter in this build's lift plan
     // Pictures between frames: GXLoadPosMtxImm's address and the call sites
-    // tagged. Without the address or any site, they aren't offered.
+    // tagged under a camera of their own; every other call site is tagged by
+    // itself, the camera inside each matrix (mtxtag.cpp). Without the address,
+    // they aren't offered.
     uint32_t gx_load_pos_mtx_imm = 0;
     std::span<const MatrixSite> matrix_sites{};
+    // GXLoadPosMtxIndx (a matrix of the array GXSetArray gave, by its index), made native beside the
+    // loader where the plan replaces it too (mtxtag.cpp): its loads under the same sites' cameras.
+    // 0 (every description for now): the decoder tags indexed loads by where they read from.
+    uint32_t gx_load_pos_mtx_indx = 0;
     // The SDK's WENC encoder (state, flag, samples, count, out), for
     // --check-speaker.
     uint32_t wenc_get_encode_data = 0;

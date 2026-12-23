@@ -16,6 +16,29 @@ namespace {
 // English, German, French, Spanish, Italian: the disc's files/EN, GE, FR, SP and IT (no Dutch).
 constexpr uint8_t kLanguages[] = {1, 2, 3, 4, 5};
 
+// Pictures between frames: the USA build's sites (RSPE01.cpp) where this build's code is the USA
+// build's at a known distance, as its plan's ranges show them (data/RSPP01/plan.tsv against
+// data/RSPE01/plan.tsv): NW4R where it was (800076E0 to 800838A8 in both: g3d's LoadResShpPrimitive,
+// ef's strategies), RFL 0x100 on (80167C2C to 801775DC, the same size), the RP engine's range that
+// holds RPUtlShadowDrawer 0x1CC on (801A860C to 801CCD3C), and BSS 0x1A580 on (as the engine's
+// objects and KPAD's channels above). EGG (its range 0x108 longer here) and the game's own code
+// (Tennis) moved by amounts not known site by site: left by call site. The runtime checks each site
+// against main.dol as the loader first runs and leaves out, with a line in the log, any that isn't a
+// call of GXLoadPosMtxImm.
+constexpr uint32_t kG3dCameras = 0x8040A120u, kShadowCamera = 0x804BED80u;  // the USA build's 803EFBA0, 804A4800
+constexpr MatrixSite kMatrixSites[] = {
+    g3d_site(0x80066984u, kG3dCameras),
+    g3d_site(0x8016D77Cu, kG3dCameras),
+    g3d_site(0x8016DC68u, kG3dCameras),
+    {.lr = 0x801BFBD0u, .reg = 31, .view = MatrixSite::View::k3x4At, .view_at = kShadowCamera},
+    ef_site(0x80025974u, 25, 26),
+    ef_site(0x80027738u, 26, 27),
+    ef_site(0x80027D30u, 25, 26),
+    ef_site(0x800281ECu, 30, 31),
+    ef_site(0x8002A440u, 27, 28),
+    ef_site(0x8002E7F8u, 26, 27),
+};
+
 constexpr Program kPrograms[] = {
     {
         .name = "main",
@@ -28,6 +51,7 @@ constexpr Program kPrograms[] = {
                  .rom_copy_info = 0x80006420u, .bss_init_info = 0x800064B0u, .init_user = 0x800F7050u,
                  .main = 0x801840A8u, .exit = 0x800F70B8u, .db_init = 0x80138B18u, .os_init = 0x800EC918u},
         .gx_load_pos_mtx_imm = 0x800E337Cu,  // GXLoadPosMtxImm (the USA build's 800E327C)
+        .matrix_sites = kMatrixSites,
         // The USA build's 804BF4D8, 804BF4F8, 804BF708, 804BF900 (each read by 15 to 88 instructions there; every
         // counterpart reads the one below) and inside_kpads (8040E158; KPAD's code, and so its layout, is the same).
         .engine = {.scene_manager = 0x804D9A58u, .queued_scene = 0x804D9A78u, .sport_choice = 0x804D9C88u,

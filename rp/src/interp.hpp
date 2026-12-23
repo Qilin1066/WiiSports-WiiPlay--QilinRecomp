@@ -35,6 +35,14 @@ namespace rp::mtxtag {
 // what says it is in (installed()).
 std::span<const qilin::rt::Provided> replacements();
 bool installed();
+// The decoder's side of a tagged GXLoadPosMtxIndx (game.hpp's Program::gx_load_pos_mtx_indx): writes
+// the indexed load `command` (the word after 0x20: index, size and XF address) to the pipe, with
+// `tag`, the camera's `view` and `id` given to the decoder at the command's place in the stream, as
+// load_position_matrix does for an immediate load (gpu.hpp). The GPU's front end sets it once its
+// decoder takes tags at indexed loads; until then (null) the native loader writes the command
+// untagged. Any thread.
+using IndexedLoad = void (*)(qilin::rt::Cpu& c, uint32_t command, uint32_t tag, const float view[12], uint32_t id);
+void set_indexed_load(IndexedLoad writer);
 }  // namespace rp::mtxtag
 
 namespace rp::interp {
@@ -96,6 +104,8 @@ public:
 
 private:
     void pair_textures(const gx::Frame& prev, const gx::Frame& cur);
+    // The cameras' pairing when the two frames have different numbers of them (view_match_).
+    void match_cameras(const gx::Frame& prev, const gx::Frame& cur);
     struct Key {
         uint64_t key;  // tag and id
         uint32_t slot, view, index;
@@ -130,9 +140,14 @@ private:
         bool has_projection;
     };
     std::vector<Key> prev_keys_, cur_keys_;
+    std::vector<uint16_t> view_match_;    // each of the newer frame's views: its partner in the older (kNoView: none)
+    std::vector<uint16_t> prev_view_as_;  // each of the older frame's views: its partner's number in the newer
+    std::vector<uint16_t> prev_cameras_, cur_cameras_;  // each frame's views that are cameras, in order
+    std::vector<uint8_t> align_;                        // scratch for match_cameras
+    float combined_step_ = -1.0f;         // (the combined view's step: it never cuts)
     std::vector<Prepared> prepared_;  // one for each of cur's loads
     std::vector<ViewPair> views_;
-    std::vector<float> last_step_;    // each view's eye movement in the pair before (below 0: not known)
+    std::vector<float> last_step_;    // each camera's eye movement in the pair before, by its place among the cameras (below 0: not known)
     uint64_t stepped_serial_ = ~uint64_t{0};  // the newer frame of the pair last_step_ is from (gx::Frame::serial)
     std::vector<float> blended_;      // scratch: twelve floats a load, then a view
     Counts counts_;

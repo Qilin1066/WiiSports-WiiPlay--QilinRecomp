@@ -433,6 +433,146 @@ void thirty_a_second() {
     check(std::fabs(interp::phase(0, tick) - 1.0) < 1e-6, "a stall isn't taken for the scene's pace");
     interp::frame_arrived(0);
 }
+// A game's described sites (a camera of their own) beside its other call sites (the combined view):
+// the cameras pair by their order among the cameras, the combined view with the combined view, in
+// whatever order each frame has them, and a frame without the combined view still blends its cameras.
+void cameras_and_combined() {
+    const auto frame = [](gx::Frame& f, bool combined_first, bool with_combined, float x) {
+        const auto camera = [&] {
+            add_view(f);
+            add_model(f, uint16_t(f.views.size() - 1), x);
+            f.loads.back().tag = 0x80066986u;
+        };
+        const auto combined = [&] {
+            add_view(f);
+            std::memcpy(f.views.back().m, interp::kCombinedView, sizeof interp::kCombinedView);
+            add_model(f, uint16_t(f.views.size() - 1), 5);
+            f.loads.back().tag = 0x8007A10Au;
+        };
+        if (combined_first && with_combined) combined();
+        camera();
+        if (!combined_first && with_combined) combined();
+    };
+    gx::Frame prev, swapped, without;
+    frame(prev, true, true, 0);
+    frame(swapped, false, true, 0.5f);
+    frame(without, false, false, 0.5f);
+    interp::Blender b;
+    check(b.pair(prev, swapped) && b.counts().paired == 2 && b.counts().cuts == 0,
+          "cameras and the combined view pair whatever their order in the frame");
+    std::vector<gx::State> out(swapped.states.size());
+    b.states(swapped, 0.5f, out.data());
+    check(std::fabs(out[0].posmtx[0][3] - 0.25f) < 1e-5f, "the camera's model is half way");
+    check(b.pair(prev, without) && b.counts().paired == 1 && b.counts().cuts == 0,
+          "a frame without the combined view still blends its cameras");
+    check(b.pair(without, swapped) && b.counts().paired == 1 && b.counts().alone == 0,
+          "the combined view new in a frame is drawn as it is, the camera blended");
+    out.resize(swapped.states.size());
+    b.states(swapped, 0.5f, out.data());
+    check(out[1].posmtx[0][3] == 5.0f, "and its loads are as the newer frame has them");
+}
+// The draw distance stretches the far plane the cut and jump rules are shares of: they are weighed
+// against the game's own (a camera stepping 2 in a tick with a far plane of 400 is a cut, stretched
+// sixteen times or not).
+void far_plane_stretched() {
+    const auto cuts_at = [](float stretch) {
+        gx::Frame prev, cur;
+        for (gx::Frame* f : {&prev, &cur}) {
+            add_view(*f);
+            auto& p = f->views[0].projection;
+            const float far = 400.0f * stretch;
+            p[4] = -1.0f / (far - 1.0f), p[5] = -far / (far - 1.0f);
+            add_model(*f, 0, 0);
+        }
+        cur.views[0].m[3] = -2.0f;
+        hud::set_far_scale(stretch);
+        interp::Blender b;
+        b.pair(prev, cur);
+        hud::set_far_scale(1);
+        return b.counts().cuts;
+    };
+    check(cuts_at(1) == 1, "a step of 1/200 of the far distance with none before is a cut");
+    check(cuts_at(16) == 1, "and still with the far plane stretched sixteen times by the draw distance");
+}
+// A view matrix that scales any axis is no camera (its inverse isn't its transpose): a cut.
+void scaled_view() {
+    for (unsigned axis = 0; axis < 3; ++axis) {
+        gx::Frame prev, cur;
+        for (gx::Frame* f : {&prev, &cur}) {
+            add_view(*f);
+            f->views[0].m[5 * axis] = 2.0f;
+            add_model(*f, 0, f == &cur ? 0.1f : 0.0f);
+        }
+        interp::Blender b;
+        b.pair(prev, cur);
+        check(b.counts().cuts == 1 && b.counts().paired == 0, "a view scaling one axis isn't blended as a camera");
+    }
+}
+// 3D drawn straight to the screen in a small viewport (a model on the HUD, under a camera of its own):
+// in a widened frame it is placed as a flat part is, by its viewport (squeezed to the left edge here),
+// not left stretched, and it still moves between frames.
+void small_viewport_3d() {
+    hud::set_widening_source([] { return widening; });
+    hud::set_place(hud::Place::edges);
+    widening = 2;
+    gx::Frame prev, cur;
+    for (gx::Frame* f : {&prev, &cur}) {
+        const float x = f == &cur ? 0.5f : 0.0f;
+        add_view(*f), add_view(*f);
+        add_model(*f, 0, x);
+        add_model(*f, 1, x);
+        gx::Draw& d = f->draws[1];
+        d.viewport[0] = 20, d.viewport[1] = 20, d.viewport[2] = 100, d.viewport[3] = 80;
+        d.scissor[0] = 20, d.scissor[1] = 20, d.scissor[2] = 100, d.scissor[3] = 80;
+        const float xyz[3][3] = {{-1, -1, -5}, {1, -1, -5}, {0, 1, -5}};
+        for (unsigned i = 0; i < 3; ++i) std::memcpy(f->vertices[d.first_index + i].pos, xyz[i], sizeof xyz[i]);
+        hud::place(*f);
+    }
+    const gx::Draw& d = cur.draws[1];
+    check(cur.widening == 2 && std::fabs(d.viewport[0] - 10) < 1e-4f && std::fabs(d.viewport[2] - 50) < 1e-4f && d.viewport[3] == 80,
+          "a small 3D viewport is squeezed to its side, its height kept");
+    check(d.scissor[0] == 10 && d.scissor[2] == 50, "its scissor goes with it");
+    check(cur.views[1].projection[0] == 2.0f, "its camera isn't widened");
+    interp::Blender b;
+    if (b.pair(prev, cur)) {
+        std::vector<gx::State> out(cur.states.size());
+        b.states(cur, 0.5f, out.data());
+        check(std::fabs(out[d.state].posmtx[0][3] - 0.25f) < 1e-5f, "the small viewport's model still moves between frames");
+    } else {
+        check(false, "a frame with a small 3D viewport pairs");
+    }
+    widening = 1;
+    hud::set_widening_source(nullptr);
+}
+// A camera more or fewer in the newer frame (a picture in a picture opening, a camera drawn only while
+// its effects are): the cameras that carry on still blend, each with the one it could have moved from
+// in a tick, the order kept; the new one is drawn as it is. Another count stopped the whole frame.
+void camera_count_changes() {
+    const auto camera = [](gx::Frame& f, float eye, float turn, float x) {
+        add_view(f);
+        float* m = f.views.back().m;
+        const float c = std::cos(turn), s = std::sin(turn);
+        m[0] = c, m[2] = s, m[8] = -s, m[10] = c;
+        m[3] = -eye;
+        add_model(f, uint16_t(f.views.size() - 1), x);
+    };
+    gx::Frame one, two, back;
+    camera(one, 0, 0, 0);
+    camera(two, 0, 1.2f, 3);  // an inset's camera, turned 69 degrees from the scene's: new
+    camera(two, 0.5f, 0, 0.2f);
+    camera(back, 0.75f, 0, 0.3f);
+    interp::Blender b;
+    check(b.pair(one, two) && b.counts().paired == 1 && b.counts().cuts == 1,
+          "a camera more: the one carrying on still blends, after the new one in the order");
+    std::vector<gx::State> out(two.states.size());
+    b.states(two, 0.5f, out.data());
+    check(out[0].posmtx[0][3] == two.states[0].posmtx[0][3], "the new camera's drawing is as the newer frame has it");
+    check(out[1].posmtx[0][3] != two.states[1].posmtx[0][3], "the carrying-on camera's drawing moves between frames");
+    check(b.pair(two, back) && b.counts().paired == 1 && b.counts().cuts == 0, "a camera fewer: the one left pairs with its own");
+    gx::Frame far_off;
+    camera(far_off, 50, 0, 0);
+    check(!b.pair(two, far_off), "a camera that could be neither of the older frame's (a cut) isn't blended");
+}
 }  // namespace
 
 int main() {
@@ -449,6 +589,11 @@ int main() {
     items_by_order();
     callback_handoff();
     thirty_a_second();
+    cameras_and_combined();
+    far_plane_stretched();
+    scaled_view();
+    small_viewport_3d();
+    camera_count_changes();
     std::printf("interp_test: %d failures\n", failures);
     return failures ? 1 : 0;
 }

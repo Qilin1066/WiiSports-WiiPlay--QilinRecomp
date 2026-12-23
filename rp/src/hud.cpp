@@ -38,6 +38,14 @@
 // Draws on one line (most of their height shared, no more than 3% of the
 // view's width apart) are one part and move together, so a line of text or
 // an icon and its number aren't pulled apart.
+//
+// 3D drawn straight to the screen in a small viewport (under two fifths of the
+// frame either way: a picture in a picture, a model shown on the HUD, a 3D
+// icon), not for a later texture copy, is a part of the HUD too: its camera
+// isn't widened, so shown wide it came out stretched w times across. It is
+// placed as a flat part is, by its viewport (the projection is left alone, so
+// it is still blended between frames), its scissor going with it where it
+// clips it.
 #include "hud.hpp"
 
 #include <algorithm>
@@ -64,6 +72,7 @@ std::atomic<bool (*)(const gx::Frame&, const gx::Draw&)> g_follows{nullptr};
 constexpr unsigned kAims = 4;
 std::atomic<uint32_t> g_aims[kAims] = {};
 std::atomic<float> g_shown{1.0f};  // set_shown: the widening of the frame on screen
+std::atomic<float> g_far_scale{1.0f};  // set_far_scale
 uint32_t pack_aim(float x, float y) {
     const auto half = [](float v) { return uint32_t(std::lround(std::clamp(v, -3.9f, 3.9f) * 8000.0f) + 32768) & 0xFFFFu; };
     return half(x) << 16 | half(y);
@@ -123,6 +132,7 @@ struct Flat {
     bool follows;
     bool flipped_y;
     bool clip;             // its scissor clips a pane: squeezed with it
+    bool small_3d;         // perspective in a small viewport: placed by its viewport, not its projection
 };
 
 // The extent of a draw's vertices as the vertex shader places them.
@@ -200,6 +210,10 @@ void set_shown(float widening) {
     g_shown.store(std::isfinite(widening) && widening >= 1.0f ? widening : 1.0f, std::memory_order_relaxed);
 }
 float shown_widening() { return g_shown.load(std::memory_order_relaxed); }
+void set_far_scale(float scale) {
+    g_far_scale.store(std::isfinite(scale) && scale >= 1.0f ? scale : 1.0f, std::memory_order_relaxed);
+}
+float far_scale() { return g_far_scale.load(std::memory_order_relaxed); }
 
 void picture_to_guest(float x, float y, float& gx, float& gy) {
     gx = x * shown_widening();
@@ -396,16 +410,25 @@ void squeeze(gx::Frame& f, float w, Place p, float ix, float iy) {
     const auto follows = g_follows.load(std::memory_order_relaxed);
     thread_local gx::State s;  // the draw's state (the frame keeps them as blocks), resolved once for a run of draws
     uint32_t s_at = ~0u;
+    float frame_w, frame_h;
+    frame_size(f, frame_w, frame_h);
+    thread_local Copies later_copies;  // (small 3D drawn for a texture: the portraits, left to their copy)
+    texture_copies(f, frame_w, frame_h, later_copies);
     for (uint32_t pi = 0; pi < f.packets.size(); ++pi) {
         if (f.packets[pi].kind != gx::Packet::kDraw) continue;
         const gx::Draw& d = f.draws[f.packets[pi].index];
-        if (d.index_count == 0 || !flat(f, d.state)) continue;  // perspective: the cameras' business
+        if (d.index_count == 0) continue;
+        // Perspective is the cameras' business, but for 3D in a small viewport on the screen.
+        const bool small_3d = !flat(f, d.state) && !scene_view(d, frame_w, frame_h);
+        if (!small_3d && !flat(f, d.state)) continue;
+        if (small_3d && !later_copies.empty() && for_a_texture(later_copies, pi, d)) continue;
         if (d.state != s_at) f.states.resolve(d.state, s), s_at = d.state;
         float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
         if (d.pipeline.small_vertices) extent(f, d, s, f.small.data(), lo, hi);
         else extent(f, d, s, f.vertices.data(), lo, hi);
         if (!std::isfinite(lo[0]) || !std::isfinite(hi[0])) continue;
         Flat fl{};
+        fl.small_3d = small_3d;
         fl.draw = f.packets[pi].index;
         fl.sign = s.pixel_center[0] < 0 ? -1.0f : 1.0f;
         const float vx = d.viewport[0], vw = d.viewport[2];
@@ -417,7 +440,25 @@ void squeeze(gx::Frame& f, float w, Place p, float ix, float iy) {
         fl.y0 = std::min(ya, yb), fl.y1 = std::max(ya, yb);
         fl.clip = !is_port(d);
         Box view = cut(viewport_of(d), d);
-        if (fl.clip) {
+        if (small_3d) {
+            // What shows is inside its viewport and scissor; its view is the smallest port larger than
+            // its own viewport holding it (else the frame), and its scissor goes with it if it is smaller.
+            fl.x0 = std::max(fl.x0, view.x0), fl.x1 = std::min(fl.x1, view.x1);
+            fl.y0 = std::max(fl.y0, view.y0), fl.y1 = std::min(fl.y1, view.y1);
+            if (!(fl.x1 > fl.x0) || !(fl.y1 > fl.y0)) continue;
+            const Box own = viewport_of(d);
+            const float own_area = (own.x1 - own.x0) * (own.y1 - own.y0);
+            Box in{0, 0, frame_w, frame_h};
+            float area = frame_w * frame_h;
+            for (const Box& q : ports) {
+                const float q_area = (q.x1 - q.x0) * (q.y1 - q.y0);
+                if (q.x0 <= own.x0 + 1 && q.x1 >= own.x1 - 1 && q.y0 <= own.y0 + 1 && q.y1 >= own.y1 - 1 && q_area > 1.5f * own_area &&
+                    q_area < area)
+                    in = q, area = q_area;
+            }
+            fl.clip = float(d.scissor[2]) < 0.9f * (in.x1 - in.x0);
+            view = in;
+        } else if (fl.clip) {
             // A pane's clip: what shows of the draw is inside it, and its view is the smallest port
             // holding the clip's centre (else its viewport).
             fl.x0 = std::max(fl.x0, view.x0), fl.x1 = std::min(fl.x1, view.x1);
@@ -519,12 +560,19 @@ void squeeze(gx::Frame& f, float w, Place p, float ix, float iy) {
         if (!squeezed && !moved) continue;
         const float k = squeezed ? 1.0f / w : 1.0f;
         gx::Draw& d = f.draws[fl.draw];
+        if (fl.small_3d) {
+            // By its viewport, as the flat parts are by their projection: every pixel x to at + (x - at) k + dx.
+            d.viewport[0] = at + (d.viewport[0] - at) * k + dx;
+            d.viewport[2] *= k;
+            d.viewport[1] += dy;
+        }
         if (fl.clip) {  // the pane's clip goes with it (to whole EFB pixels, the scissor's unit)
             const int sl = int(std::lround(at + (float(d.scissor[0]) - at) * k + dx));
             const int sr = int(std::lround(at + (float(d.scissor[0] + d.scissor[2]) - at) * k + dx));
             d.scissor[0] = sl, d.scissor[2] = std::max(1, sr - sl);
             d.scissor[1] = int(std::lround(float(d.scissor[1]) + dy));
         }
+        if (fl.small_3d) continue;  // (its state, the projection, is its own as drawn)
         // In clip space, before the flips: the anchor, and the move (x as the shader places it:
         // vx + (sign c + 1) vw / 2; y: vy + (1 - flip c) vh / 2).
         const float anchor = squeezed ? fl.sign * ((at - d.viewport[0]) / d.viewport[2] * 2 - 1) : 0.0f;

@@ -15,6 +15,8 @@
 #include <cstring>
 #include <unordered_map>
 
+#include "hud.hpp"
+
 namespace rp::interp {
 
 namespace {
@@ -255,6 +257,54 @@ constexpr float kJump = 1.0f / 128.0f;
 constexpr float kCombinedTurnStep = 0.35f;
 constexpr float kCombinedJump = 1.0f / 5.0f;
 bool combined_view(const float m[12]) { return std::memcmp(m, kCombinedView, sizeof kCombinedView) == 0; }
+// The far distance the rules above are shares of: the projection's own (p5 / p4), over the draw
+// distance the game's cameras are stretched by (hud::far_scale: the setting's far plane is n times
+// the game's, and so was every threshold, letting a camera's cuts through as moves).
+float far_of(const float projection[6]) {
+    if (projection[4] == 0) return 0.0f;
+    return std::fabs(projection[5] / projection[4]) / std::max(hud::far_scale(), 1.0f);
+}
+// A camera's view matrix: a rotation and a translation, nothing scaled or mirrored (its inverse is
+// its transpose, invert_rigid's). All three axes: one scaled up or down (or a view matrix that
+// squashes the scene) was taken for a camera, and its models were placed through a wrong inverse.
+bool camera_like(const PoseParts& p) {
+    return p.rigid && std::fabs(p.s[0] - 1) < 1e-2f && std::fabs(p.s[1] - 1) < 1e-2f && std::fabs(p.s[2] - 1) < 1e-2f;
+}
+
+// Whether camera `b` (the newer frame's) could be camera `a` a tick later: both cameras, turned
+// less than the cut's angle and moved less than its share of the far distance (`far`; 0, not
+// known: the turn alone). The rule a view's pairing cuts by when nothing is known of its last step.
+namespace {
+bool could_follow(const float a[12], const float b[12], float far) {
+    const PoseParts pa = parts_of(a), pb = parts_of(b);
+    if (!camera_like(pa) || !camera_like(pb) || !(pa.s[2] > 0) || !(pb.s[2] > 0)) return false;
+    if (std::fabs(pa.q[0] * pb.q[0] + pa.q[1] * pb.q[1] + pa.q[2] * pb.q[2] + pa.q[3] * pb.q[3]) < kCutTurn) return false;
+    float ea[12], eb[12], step = 0;
+    invert_rigid(a, ea), invert_rigid(b, eb);
+    for (int i = 0; i < 3; ++i) step += (eb[4 * i + 3] - ea[4 * i + 3]) * (eb[4 * i + 3] - ea[4 * i + 3]);
+    return !(far > 0) || std::sqrt(step) <= kCutStep * far;
+}
+}  // namespace
+
+void Blender::match_cameras(const gx::Frame& prev, const gx::Frame& cur) {
+    // The longest run of pairs in order (a common subsequence) over "could follow": n by m, both at
+    // most the recorder's 64 views.
+    const size_t n = cur_cameras_.size(), m = prev_cameras_.size();
+    align_.assign((n + 1) * (m + 1), 0);
+    const auto at = [&](size_t i, size_t j) -> uint8_t& { return align_[i * (m + 1) + j]; };
+    const auto follows = [&](size_t i, size_t j) {
+        const gx::View& b = cur.views[cur_cameras_[i]];
+        return could_follow(prev.views[prev_cameras_[j]].m, b.m, b.has_projection ? far_of(b.projection) : 0.0f);
+    };
+    for (size_t i = n; i-- > 0;)
+        for (size_t j = m; j-- > 0;)
+            at(i, j) = follows(i, j) ? uint8_t(at(i + 1, j + 1) + 1) : std::max(at(i + 1, j), at(i, j + 1));
+    for (size_t i = 0, j = 0; i < n && j < m;) {
+        if (at(i, j) == at(i + 1, j + 1) + 1 && follows(i, j)) view_match_[cur_cameras_[i++]] = prev_cameras_[j++];
+        else if (at(i + 1, j) >= at(i, j + 1)) ++i;
+        else ++j;
+    }
+}
 
 bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
     counts_ = {};
@@ -275,26 +325,54 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
         last_step_.assign(views, -1.0f);
         return false;
     }
-    // Views pair by their order in the frame, which holds while there are as
-    // many: a camera a player, drawn in the same order every frame. Another
-    // count is a change of scene.
-    if (prev.views.size() != views) {
-        last_step_.assign(views, -1.0f);
-        counts_.cuts = uint32_t(views);
-        return false;
+    // Views pair by their order in the frame among the cameras, which holds while there are as
+    // many: a camera a player, drawn in the same order every frame. The view of loads tagged by
+    // their call site alone (kCombinedView, mtxtag.cpp) is no camera: it pairs with the older
+    // frame's wherever either comes in the order, and a frame without it (nothing so tagged drawn)
+    // leaves the cameras' pairing as it is; its loads are then drawn as the newer frame has them.
+    view_match_.assign(views, gx::kNoView);
+    uint16_t prev_combined = gx::kNoView;
+    prev_cameras_.clear(), cur_cameras_.clear();
+    for (size_t v = 0; v < prev.views.size(); ++v) {
+        if (combined_view(prev.views[v].m)) prev_combined = uint16_t(v);
+        else prev_cameras_.push_back(uint16_t(v));
+    }
+    for (size_t v = 0; v < views; ++v) {
+        if (combined_view(cur.views[v].m)) view_match_[v] = prev_combined;
+        else cur_cameras_.push_back(uint16_t(v));
+    }
+    const size_t cameras = cur_cameras_.size();
+    const bool same_cameras = prev_cameras_.size() == cameras;
+    if (same_cameras) {
+        for (size_t i = 0; i < cameras; ++i) view_match_[cur_cameras_[i]] = prev_cameras_[i];
+    } else {
+        // A camera more or fewer (a picture in a picture opening, an inset replay, a site's own
+        // camera drawn only while its effects are): each camera of the newer frame pairs with one of
+        // the older frame's it could have moved from in a tick (no cut by the rules below), the order
+        // kept, as many as can be; the rest aren't blended. Another count stopped every picture
+        // between for the frame, the cameras that carried on as well.
+        match_cameras(prev, cur);
     }
     // A step is known only from the pair just before, ending at this pair's older frame: after a
     // frame that wasn't paired (the renderer had no pictures between for it, or it returned above)
-    // the step before is a frame or more older, and its rule would let a cut through.
-    if (last_step_.size() != views || prev.serial != stepped_serial_) last_step_.assign(views, -1.0f);
+    // the step before is a frame or more older, and its rule would let a cut through. (One a
+    // camera, by its place among the cameras; after a change of count, not known.)
+    if (last_step_.size() != cameras || prev.serial != stepped_serial_ || !same_cameras) last_step_.assign(cameras, -1.0f);
     const auto from_parts = [](const PoseParts& p, Pose& o) {
         std::memcpy(o.q, p.q, sizeof o.q), std::memcpy(o.s, p.s, sizeof o.s), std::memcpy(o.t, p.t, sizeof o.t);
         o.rigid = p.rigid;
     };
     bool any = false;
-    for (size_t v = 0; v < views; ++v) {
+    for (size_t v = 0, camera = 0; v < views; ++v) {
         ViewPair& vp = views_[v];
-        const gx::View& a = prev.views[v], &b = cur.views[v];
+        const bool is_camera = !combined_view(cur.views[v].m);
+        float& last_step = is_camera ? last_step_[camera++] : combined_step_;
+        if (view_match_[v] == gx::kNoView) {  // new in this frame: not blended
+            last_step = -1.0f;
+            counts_.cuts += is_camera;
+            continue;
+        }
+        const gx::View& a = prev.views[view_match_[v]], &b = cur.views[v];
         invert_rigid(b.m, vp.inverse);
         vp.has_projection = a.has_projection && b.has_projection;
         std::memcpy(vp.projection[0], a.projection, 24), std::memcpy(vp.projection[1], b.projection, 24);
@@ -303,23 +381,23 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
         float eye_a[12];
         invert_rigid(a.m, eye_a);
         for (int i = 0; i < 3; ++i) vp.from.t[i] = eye_a[4 * i + 3], vp.to.t[i] = vp.inverse[4 * i + 3];  // the eyes, not the translations
-        // A cut: a turn of more than 60 degrees in a tick, or the eye moving far beyond its last
-        // step and beyond a hundredth of the view's depth. Then this view isn't blended.
-        const float far_z = b.has_projection && b.projection[4] != 0 ? std::fabs(b.projection[5] / b.projection[4]) : 0.0f;
+        // A cut: a turn of more than 20 degrees in a tick, or the eye moving far beyond its last
+        // step and beyond 1/256 of the view's depth. Then this view isn't blended.
+        const float far_z = b.has_projection ? far_of(b.projection) : 0.0f;
         float step = 0;
         for (int i = 0; i < 3; ++i) step += (vp.to.t[i] - vp.from.t[i]) * (vp.to.t[i] - vp.from.t[i]);
         step = std::sqrt(step);
         const float dot = std::fabs(pa.q[0] * pb.q[0] + pa.q[1] * pb.q[1] + pa.q[2] * pb.q[2] + pa.q[3] * pb.q[3]);
-        const bool rigid = pa.rigid && pb.rigid && std::fabs(pa.s[0] - 1) < 1e-2f && std::fabs(pb.s[0] - 1) < 1e-2f && pa.s[2] > 0 && pb.s[2] > 0;
-        const bool cut = !rigid || dot < kCutTurn || (step > kCutStep * far_z && last_step_[v] >= 0 && step > 6.0f * last_step_[v]) ||
-                         (last_step_[v] < 0 && far_z > 0 && step > kCutStep * far_z);
+        const bool rigid = camera_like(pa) && camera_like(pb) && pa.s[2] > 0 && pb.s[2] > 0;
+        const bool cut = !rigid || dot < kCutTurn || (step > kCutStep * far_z && last_step >= 0 && step > 6.0f * last_step) ||
+                         (last_step < 0 && far_z > 0 && step > kCutStep * far_z);
         if (g_probe) {
             g_probe->far_sum += far_z, g_probe->far_max = std::max(g_probe->far_max, far_z), g_probe->step_max = std::max(g_probe->step_max, step);
             ++g_probe->view_step[far_z > 0 ? Probe::bucket(step / far_z) : 0];
             g_probe->turn(dot);
             g_probe->cuts += cut;
         }
-        last_step_[v] = cut ? -1.0f : step;
+        last_step = cut ? -1.0f : step;
         vp.blend = !cut;
         if (cut) ++counts_.cuts;
         any |= !cut;
@@ -329,16 +407,24 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
     if (g_probe) ++g_probe->blendable;
     // Pair within each view: one player's visibility must not change another
     // player's counts or shift its n-th load to a different object.
-    const auto keys_of = [](const gx::Frame& f, std::vector<Key>& keys) {
+    // (The older frame's loads by the newer frame's numbers for their views: a view without a
+    // partner there has none of its loads paired.)
+    prev_view_as_.assign(prev.views.size(), gx::kNoView);
+    for (size_t v = 0; v < views; ++v)
+        if (view_match_[v] != gx::kNoView) prev_view_as_[view_match_[v]] = uint16_t(v);
+    const auto keys_of = [](const gx::Frame& f, const std::vector<uint16_t>* as, std::vector<Key>& keys) {
         keys.clear();
-        for (size_t i = 0; i < f.loads.size(); ++i)
-            if (f.loads[i].tag != 0 && f.loads[i].view != gx::kNoView)
-                keys.push_back({(uint64_t(f.loads[i].tag) << 32) | f.loads[i].id, f.loads[i].slot, f.loads[i].view, uint32_t(i)});
+        for (size_t i = 0; i < f.loads.size(); ++i) {
+            const gx::Load& l = f.loads[i];
+            if (l.tag == 0 || l.view == gx::kNoView) continue;
+            const uint16_t view = as ? (l.view < as->size() ? (*as)[l.view] : gx::kNoView) : l.view;
+            if (view != gx::kNoView) keys.push_back({(uint64_t(l.tag) << 32) | l.id, l.slot, view, uint32_t(i)});
+        }
         std::sort(keys.begin(), keys.end(), [](const Key& a, const Key& b) {
             return a.key != b.key ? a.key < b.key : a.slot != b.slot ? a.slot < b.slot : a.view != b.view ? a.view < b.view : a.index < b.index;
         });
     };
-    keys_of(prev, prev_keys_), keys_of(cur, cur_keys_);
+    keys_of(prev, &prev_view_as_, prev_keys_), keys_of(cur, nullptr, cur_keys_);
     size_t p = 0;
     for (size_t c = 0; c < cur_keys_.size();) {
         const uint64_t key = cur_keys_[c].key;
@@ -368,13 +454,13 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
             std::memcpy(pr.to.m, m1, sizeof m1);
             pr.how = 2;
             const gx::Load* l0 = same ? &prev.loads[prev_keys_[p + (i - c)].index] : nullptr;
-            if (l0 && l0->view == l1.view) {
+            if (l0 && l0->view == view_match_[l1.view]) {
                 float inverse0[12], m0[12];
                 invert_rigid(prev.views[l0->view].m, inverse0);
                 multiply(inverse0, l0->mv, m0);
                 // A jump (a rescue, a cannon, an item changing hands): more than a fiftieth of the
                 // view's depth in a tick. It keeps its new place.
-                const float far_z = vp.has_projection && vp.projection[1][4] != 0 ? std::fabs(vp.projection[1][5] / vp.projection[1][4]) : 0.0f;
+                const float far_z = vp.has_projection ? far_of(vp.projection[1]) : 0.0f;
                 float moved = 0, distance = 0;
                 for (int k = 0; k < 3; ++k) {
                     moved += (m1[4 * k + 3] - m0[4 * k + 3]) * (m1[4 * k + 3] - m0[4 * k + 3]);
@@ -402,7 +488,7 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
                 }
             }
             if (g_probe && pr.how == 1) ++g_probe->paired, ++g_probe->tags[l1.tag].paired;
-            else if (g_probe && l0 && l0->view != l1.view) ++g_probe->other_view;
+            else if (g_probe && l0 && l0->view != view_match_[l1.view]) ++g_probe->other_view;
             if (pr.how == 1) ++counts_.paired;
             else ++counts_.alone;
         }

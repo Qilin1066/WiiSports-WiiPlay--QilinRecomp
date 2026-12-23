@@ -2,8 +2,10 @@
 // main.dol's SHA-256, then its SHA-1, then the disc's ID and revision; any other build of the
 // game unchecked, with its own start-up addresses, its disc's region and that region's
 // languages, and every address only the supported build has left out. And the regions.
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <string_view>
 
 #include "game.hpp"
@@ -113,6 +115,72 @@ void test_regions() {
     CHECK(&game() == &games::wii_play && game_problem().empty());
 }
 
+// Pictures between frames: each supported build describes its matrix sites (Wii Sports, Wii Play,
+// Resort, and Wii Sports' European build from the USA one's), every return address in its program's
+// text and every camera table in its BSS, g3d's laid out as G3DState's (32 cameras 0x30 apart at
+// +0x34, the number at +2).
+void test_matrix_sites() {
+    struct Text {
+        const Game* game;
+        uint32_t text, text_end, bss, bss_end;
+    };
+    const Text builds[] = {
+        {&games::wii_sports, 0x800076E0u, 0x800076E0u + 3463584u, 0x803CAF00u, 0x803CAF00u + 1030940u},
+        {&games::wii_play, 0x80007800u, 0x80007800u + 3024064u, 0x8035F980u, 0x8035F980u + 925868u},
+        {&games::wii_sports_resort, 0x800071C0u, 0x800071C0u + 6606304u, 0x806F3E00u, 0x806F3E00u + 928632u},
+        {&games::wii_sports_eur, 0x800076E0u, 0x800076E0u + 3464064u, 0x803E5480u, 0x803E5480u + 1030940u},
+    };
+    for (const Text& t : builds) {
+        const Program& p = t.game->main_program();
+        CHECK(p.gx_load_pos_mtx_imm >= t.text && p.gx_load_pos_mtx_imm < t.text_end && !p.matrix_sites.empty());
+        unsigned g3d = 0;
+        CHECK(p.gx_load_pos_mtx_indx == 0);  // (not replaced by any plan yet)
+        for (size_t i = 0; i < p.matrix_sites.size(); ++i) {
+            const MatrixSite& s = p.matrix_sites[i];
+            CHECK(s.lr >= t.text + 4 && s.lr < t.text_end && s.lr % 4 == 0 && s.reg < 32);
+            // A register's id read through r1: a word of the caller's frame (a saved return address).
+            if (s.reg == 1) CHECK(s.field > 0 && s.field % 4 == 0);
+            // A camera from a register (nw4r ef's DrawInfo): one the caller keeps across calls.
+            if (s.view == MatrixSite::View::kRegister) CHECK(s.view_reg >= 14 && s.view_reg < 32 && s.view_at == 0);
+            else CHECK(s.view_at >= t.bss && s.view_at + 48 <= t.bss_end);
+            // A site for one caller only: its caller in the text, and before any site for the same
+            // return address that takes every caller (the first match is taken).
+            if (s.caller) {
+                CHECK(s.caller >= t.text + 4 && s.caller < t.text_end && s.caller % 4 == 0 && s.caller_at > 0 && s.caller_at % 4 == 0);
+                for (size_t j = 0; j < i; ++j) CHECK(p.matrix_sites[j].lr != s.lr || p.matrix_sites[j].caller != 0);
+            }
+            if (s.view != MatrixSite::View::k3x4Indexed) continue;
+            ++g3d;
+            CHECK(s.view_index + 0x32 == s.view_at && s.view_stride == 0x30 && s.view_count == 32 && s.reg == 3);
+            CHECK(s.view_at + 0x30u * 31u + 48u <= t.bss_end);
+        }
+        CHECK(g3d == 3);  // the shapes and the Miis' two passes
+        // No return address twice but for one caller each.
+        for (size_t i = 0; i < p.matrix_sites.size(); ++i)
+            for (size_t j = i + 1; j < p.matrix_sites.size(); ++j)
+                CHECK(p.matrix_sites[i].lr != p.matrix_sites[j].lr || p.matrix_sites[i].caller != 0);
+    }
+    // nw4r ef's six particle strategies in Wii Sports and Wii Play, under their DrawInfo, told apart
+    // by their ParticleManager; EGG::DrawGX's helpers under its camera, told apart by their callers.
+    for (const Game* g : {&games::wii_sports, &games::wii_play, &games::wii_sports_eur}) {
+        unsigned ef = 0, drawgx = 0;
+        for (const MatrixSite& s : g->main_program().matrix_sites) {
+            ef += s.view == MatrixSite::View::kRegister && s.reg >= 14 && s.field == -1 && s.reg != s.view_reg;
+            drawgx += s.reg == 1 && s.view == MatrixSite::View::k3x4At;
+        }
+        CHECK(ef == 6 && (drawgx >= 3 || g == &games::wii_sports_eur));
+    }
+    CHECK(games::wii_sports_rev0.main_program().matrix_sites.empty());
+    // Europe's: the USA build's NW4R sites at the same addresses, its camera table 0x1A580 on.
+    CHECK(games::wii_sports_eur.main_program().matrix_sites[0].lr == games::wii_sports.main_program().matrix_sites[0].lr &&
+          games::wii_sports_eur.main_program().matrix_sites[0].view_at == games::wii_sports.main_program().matrix_sites[0].view_at + 0x1A580u);
+    // An unchecked build of a game with sites: left out (another build's addresses).
+    const BootAddresses found{.stack_top = 1, .sda_base = 2, .sda2_base = 3, .rom_copy_info = 4, .bss_init_info = 5, .init_user = 6,
+                              .main = 7, .exit = 8, .db_init = 9, .os_init = 10};
+    const GameChoice c = choose_game(games::wii_sports_resort, lifted("kk", "", "RZTE01", 0, found));
+    CHECK(c.game->standing == Standing::unchecked && c.game->main_program().matrix_sites.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -120,6 +188,7 @@ int main() {
     test_described();
     test_unchecked();
     test_regions();
+    test_matrix_sites();
     if (failures) {
         std::fprintf(stderr, "%d checks failed\n", failures);
         return 1;
