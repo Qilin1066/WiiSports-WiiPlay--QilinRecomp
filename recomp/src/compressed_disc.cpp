@@ -852,7 +852,7 @@ Result<Image> Image::open(ReadFn read, uint64_t file_size) {
     if (!format) return fail("not a GCZ, WIA, RVZ or CISO image");
     impl->format = *format;
     const auto opened = *format == Format::gcz ? impl->open_gcz() : *format == Format::ciso ? impl->open_ciso() : impl->open_wia();
-    if (!opened) return fail(std::move(opened.error()));
+    if (!opened) return fail(opened.error());
     Image image(std::move(impl));
     // A GCZ or CISO image of a Wii disc: its partition table is there, encrypted data and all.
     if (image.impl_->format == Format::gcz && image.disc_type() == DiscType::wii) {
