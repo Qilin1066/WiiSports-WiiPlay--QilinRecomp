@@ -25,7 +25,6 @@
 #include <cstring>
 #include <mutex>
 #include <condition_variable>
-#include <deque>
 #include <string>
 #include <vector>
 
@@ -67,20 +66,58 @@ void OSInit(Cpu&) {  // once: the game's constructors call it again
 void returns_zero(Cpu& c) { c.r[3] = 0; }
 void OSGetConsoleType(Cpu& c) { c.r[3] = rt::peek32(0x8000002Cu); }  // retail Wii
 
-// The debug serial port (EXI's UART), where the C library's console output
-// (OSReport, printf) goes. A retail console has none and the output is lost;
-// here it's the game's own log, kept as lines with a prefix.
-std::string g_console;
-void InitializeUART(Cpu& c) { c.r[3] = 0; }  // (baud) -> 0: ready
-void WriteUARTN(Cpu& c) {                    // (buffer, count) -> 0
-    g_console.append(reinterpret_cast<const char*>(rt::guest_ptr(c.r[3])), c.r[4]);
-    for (size_t nl; (nl = g_console.find('\n')) != std::string::npos; g_console.erase(0, nl + 1))
-        rt::log("game: %s", g_console.substr(0, nl).c_str());
+const uint8_t* guest_bytes(uint32_t a, uint32_t n);  // (below: wholly inside MEM1 or MEM2, else null)
+
+// The C library's console output (printf, puts, and OSReport where a build keeps it). MSL's
+// __write_console sends it to the debug serial port (EXI's UART: InitializeUART, WriteUARTN) on a
+// development console only; on a retail one, which this port's Wii is (OSGetConsoleType), it goes to
+// MetroTRK's __TRK_write_console, the debugger's. That was replaced by a call that dropped it, so
+// nothing the game printed reached the log. Both come here: the game's own log, kept as lines with a
+// prefix, without the CR of a CR LF. A line said again and again (a warning printed every frame,
+// which filled the log) is logged once, then counted: every 1000 more, and the rest when another
+// line comes.
+std::string g_console, g_console_last;
+bool g_console_said = false;  // g_console_last holds a line logged
+uint32_t g_console_repeats = 0, g_console_counted = 0;
+void console_line(std::string line) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (g_console_said && line == g_console_last) {
+        if (++g_console_repeats - g_console_counted >= 1000) {
+            rt::log("game: (the line above %u times more so far)", g_console_repeats);
+            g_console_counted = g_console_repeats;
+        }
+        return;
+    }
+    if (g_console_repeats != g_console_counted)
+        rt::log("game: (the line above %u times more)", g_console_repeats - g_console_counted);
+    rt::log("game: %s", line.c_str());
+    g_console_last = std::move(line);
+    g_console_said = true;
+    g_console_repeats = g_console_counted = 0;
+}
+void console_write(uint32_t buffer, uint32_t count) {
+    count = std::min<uint32_t>(count, 1u << 20);
+    const uint8_t* const p = count ? guest_bytes(buffer, count) : nullptr;
+    if (!p) return;  // (nothing, or a buffer outside memory: not read)
+    g_console.append(reinterpret_cast<const char*>(p), count);
+    size_t start = 0;
+    for (size_t nl; (nl = g_console.find('\n', start)) != std::string::npos; start = nl + 1)
+        console_line(g_console.substr(start, nl - start));
+    g_console.erase(0, start);
     // Output that never ends its line is logged in pieces, rather than kept for the whole run.
     if (g_console.size() > 4096) {
-        rt::log("game: %s", g_console.c_str());
+        console_line(std::move(g_console));
         g_console.clear();
     }
+}
+void InitializeUART(Cpu& c) { c.r[3] = 0; }  // (baud) -> 0: ready
+void WriteUARTN(Cpu& c) {                    // (buffer, count) -> 0
+    console_write(c.r[3], c.r[4]);
+    c.r[3] = 0;
+}
+// (file handle, buffer, size_t* count, idle function) -> 0: all of it written (the count left as it is).
+void TRKWriteConsole(Cpu& c) {
+    if (c.r[5]) console_write(c.r[4], rt::peek32(c.r[5]));
     c.r[3] = 0;
 }
 
@@ -91,17 +128,25 @@ void OSPanic(Cpu& c) {  // OSPanic(file, line, format, ...): the message as the 
     rt::fatal(&c, "OSPanic in %s:%u: %s", file.c_str(), c.r[4], message.c_str());
 }
 
-// ---- the reset and power buttons: the window's close button will be POWER.
-uint32_t g_reset_cb = 0, g_power_cb = 0;
-void OSSetResetCallback(Cpu& c) {
-    const uint32_t was = g_reset_cb;
-    g_reset_cb = c.r[3];
-    c.r[3] = was;
+// ---- the reset and power buttons (press_power_button, os.hpp): the window's close is POWER.
+// Atomic: the host's thread reads whether there is a callback to press for.
+std::atomic<uint32_t> g_reset_cb{0}, g_power_cb{0};
+std::atomic<bool> g_reset_pressed{false}, g_power_pressed{false};
+void OSSetResetCallback(Cpu& c) { c.r[3] = g_reset_cb.exchange(c.r[3]); }
+void OSSetPowerCallback(Cpu& c) { c.r[3] = g_power_cb.exchange(c.r[3]); }
+// At a safe point: a press since the last one becomes the button's interrupt, which calls the
+// callback set then (none, if the game has taken it away meanwhile).
+void post_button(std::atomic<bool>& pressed, std::atomic<uint32_t>& callback) {
+    if (!pressed.load(std::memory_order_relaxed) || !pressed.exchange(false, std::memory_order_acq_rel)) return;
+    post_interrupt([&callback](Cpu& c) {
+        if (const uint32_t fn = callback.load(std::memory_order_relaxed)) guest_callback(c, fn, 0, 0);
+    });
 }
-void OSSetPowerCallback(Cpu& c) {
-    const uint32_t was = g_power_cb;
-    g_power_cb = c.r[3];
-    c.r[3] = was;
+bool press_button(std::atomic<bool>& pressed, const std::atomic<uint32_t>& callback) {
+    if (!callback.load(std::memory_order_relaxed)) return false;
+    pressed.store(true, std::memory_order_release);
+    wake_idle();  // (every thread may be waiting: the idle loop takes it at once; a busy loop at its next back edge)
+    return true;
 }
 
 // ---- memory sizes, as IOS left them in low memory
@@ -134,7 +179,36 @@ void PPCMthid2(Cpu& c) { g_hid2 = c.r[3]; }
 
 // ---- interrupts: one flag, as MSR[EE] is (os.hpp).
 bool g_enabled = false;
-std::deque<std::function<void(Cpu&)>> g_pending;
+// The interrupts posted and not yet taken, in order: a ring that grows and is kept. A std::deque
+// allocated for nearly every one under MSVC (its blocks hold 16 bytes: one std::function each),
+// so every retrace, alarm, DMA and callback was a heap allocation and a free on the game's thread.
+class Pending {
+public:
+    bool empty() const { return count_ == 0; }
+    void push(std::function<void(Cpu&)> work) {
+        if (count_ == slots_.size()) grow();
+        slots_[(head_ + count_) & (slots_.size() - 1)] = std::move(work);
+        ++count_;
+    }
+    std::function<void(Cpu&)> pop() {  // (not empty)
+        std::function<void(Cpu&)> work = std::move(slots_[head_]);
+        slots_[head_] = nullptr;
+        head_ = (head_ + 1) & (slots_.size() - 1);
+        --count_;
+        return work;
+    }
+
+private:
+    void grow() {  // (a power of two, so the ring's index is a mask)
+        std::vector<std::function<void(Cpu&)>> bigger(slots_.empty() ? 64 : slots_.size() * 2);
+        for (size_t i = 0; i < count_; ++i) bigger[i] = std::move(slots_[(head_ + i) & (slots_.size() - 1)]);
+        slots_.swap(bigger);
+        head_ = 0;
+    }
+    std::vector<std::function<void(Cpu&)>> slots_;
+    size_t head_ = 0, count_ = 0;
+};
+Pending g_pending;
 struct Timer {
     std::function<void()> poll;
     std::function<uint64_t()> deadline;
@@ -353,7 +427,7 @@ const Hle kReplacements[] = {
     {"OSGetConsoleType", OSGetConsoleType},
     {"InitializeUART", InitializeUART},
     {"WriteUARTN", WriteUARTN},
-    {"__TRK_write_console", returns_zero},  // no debugger
+    {"__TRK_write_console", TRKWriteConsole},  // (a retail console's console output: no debugger, the log)
     {"OSPanic", OSPanic},
     {"OSSetErrorHandler", OSSetErrorHandler},
     {"PPCSync", PPCSync},
@@ -485,7 +559,10 @@ std::span<const rt::Provided> os_replacements() {
 
 uint32_t os_error_handler(uint32_t error) { return error < 17 ? g_error_handlers[error] : 0; }
 
-void post_interrupt(std::function<void(Cpu&)> work) { g_pending.push_back(std::move(work)); }
+bool press_power_button() { return press_button(g_power_pressed, g_power_cb); }
+bool press_reset_button() { return press_button(g_reset_pressed, g_reset_cb); }
+
+void post_interrupt(std::function<void(Cpu&)> work) { g_pending.push(std::move(work)); }
 
 bool call_interrupt_handler(Cpu& c, uint32_t n) {
     if (g_mask & (0x80000000u >> n)) return false;
@@ -709,6 +786,16 @@ void wake_idle() {
     g_idle_woken.store(true, std::memory_order_release);
     if (const HANDLE e = idle_event()) SetEvent(e);
 }
+void sleep_shortly_before(uint64_t ns) {
+    thread_local IdleTimer timer;  // (the calling thread's own)
+    const uint64_t slack = timer.fine ? 500'000 : 1'500'000;
+    if (ns <= slack) return;
+    LARGE_INTEGER due;
+    due.QuadPart = -std::max<LONGLONG>(1, static_cast<LONGLONG>((ns - slack) / 100));
+    if (timer.h && SetWaitableTimer(timer.h, &due, 0, nullptr, nullptr, FALSE) && WaitForSingleObject(timer.h, INFINITE) == WAIT_OBJECT_0)
+        return;
+    if (ns > 1'500'000) std::this_thread::sleep_for(std::chrono::nanoseconds(ns - 1'500'000));  // (no timer: a plain sleep's lateness)
+}
 #else
 namespace {
 // Never destroyed: a guest thread idling at exit waits on them (see gpu.cpp).
@@ -748,6 +835,10 @@ void wake_idle() {
         g_idle_woken.store(true, std::memory_order_relaxed);
     }
     g_idle_cv.notify_all();
+}
+void sleep_shortly_before(uint64_t ns) {
+    const auto slack = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(kSleepSlack).count());
+    if (ns > slack) std::this_thread::sleep_for(std::chrono::nanoseconds(ns - slack));
 }
 #endif
 
@@ -857,14 +948,15 @@ bool in_interrupt() { return g_in_interrupt; }
 namespace {
 void poll_timers() {
     for (const auto& timer : g_timers) timer.poll();
+    post_button(g_power_pressed, g_power_cb);
+    post_button(g_reset_pressed, g_reset_cb);
 }
 
 bool run_pending(Cpu& c) {
     poll_timers();
     bool ran = false;
     while (!g_pending.empty()) {
-        auto work = std::move(g_pending.front());
-        g_pending.pop_front();
+        auto work = g_pending.pop();
         g_enabled = false;  // handlers run with interrupts off
         g_in_interrupt = true;
         work(c);

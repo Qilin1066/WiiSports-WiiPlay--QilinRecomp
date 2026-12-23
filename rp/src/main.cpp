@@ -35,6 +35,7 @@
 #include <thread>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "boot.hpp"
@@ -108,6 +109,9 @@
 #endif
 #include <windows.h>
 #include <timeapi.h>
+#elif !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+#include <signal.h>
+#include <unistd.h>
 #endif
 
 #ifndef RP_VERSION  // (CMake's project version)
@@ -130,6 +134,39 @@ namespace {
 }  // namespace
 
 namespace {
+// The host asking the program to end other than at the window's close button: Ctrl+C, Ctrl+Break, the
+// console window closed, the session ending (Windows), or SIGINT, SIGTERM or SIGHUP where SDL doesn't
+// turn them into its quit event (elsewhere). They ended the process on the spot: no pipeline cache
+// saved, queued texture dumps lost, a pad left rumbling, and the game's own power-off never run.
+// Counted here, and taken by the main loop as the window's close is (the game's power-off first; a
+// second request: at once). `g_host_quit_soon`: the system ends the process itself in about 5 s.
+std::atomic<int> g_host_quit{0};
+std::atomic<bool> g_host_quit_soon{false};
+#if defined(_WIN32)
+BOOL WINAPI on_console_event(DWORD event) {
+    if (event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT) {
+        g_host_quit.fetch_add(1);
+        return TRUE;  // (handled: the main loop ends the program)
+    }
+    g_host_quit_soon.store(true);
+    g_host_quit.fetch_add(1);
+    // Windows ends the process as soon as this returns: wait for the main loop to end it (it doesn't
+    // return from that), within the 5 s the system gives.
+    Sleep(4800);
+    return TRUE;
+}
+#elif !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+void on_quit_signal(int) {
+    if (g_host_quit.fetch_add(1) >= 2) _exit(130);  // a third: the main loop isn't answering
+}
+void catch_quit_signal(int number) {
+    struct sigaction action {};
+    action.sa_handler = on_quit_signal;
+    sigemptyset(&action.sa_mask);
+    sigaction(number, &action, nullptr);
+}
+#endif
+
 bool g_display_locked = false;  // the retraces run at the display's refresh (or a whole fraction of it)
 
 // Vblank steering (Beat the Beat's, Windows): with the retraces locked to the
@@ -851,8 +888,10 @@ int main(int argc, char** argv) {
     std::unique_ptr<qilin::host::AudioOut> audio;
     // (RP_AUDIO=1: sound without a window too, to test its queue; SDL_AUDIO_DRIVER=dummy plays to nowhere.)
     if ((!headless && !offscreen) || std::getenv("RP_AUDIO")) {
-        // (With no window nothing reads SDL's events, so SDL mustn't turn Ctrl+C or a kill into one.)
-        if (headless) SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+        // (With no window nothing reads SDL's events, so SDL mustn't turn Ctrl+C or a kill into one:
+        // --offscreen has no window either, and with RP_AUDIO its Ctrl+C was swallowed, the program
+        // left running until it was killed outright.)
+        if (headless || offscreen) SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
         audio = std::make_unique<qilin::host::AudioOut>(settings.sound_device, settings.sound_latency_ms);
         rt::log("sound: %.0f ms queued ahead of a %.1f ms device period%s", audio->target_ms(), audio->device_period_ms(),
                 audio->latency_raised() ? " (the latency asked for is less than this device can be kept fed with: raised)" : "");
@@ -888,6 +927,14 @@ int main(int argc, char** argv) {
             }
         };
     if (rp::replay()) rt::log("RP_REPLAY: guest time, as fast as it runs; the scripted input sampled at each retrace");
+    // The host's other ways of asking the program to end (g_host_quit): from now, the main loop takes them.
+#if defined(_WIN32)
+    SetConsoleCtrlHandler(on_console_event, TRUE);
+#elif !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+    // With a window SDL makes SIGINT and SIGTERM its quit event, the window's close; without one, here.
+    if (headless || offscreen) catch_quit_signal(SIGINT), catch_quit_signal(SIGTERM);
+    catch_quit_signal(SIGHUP);  // (the terminal it was started from closing)
+#endif
     rp::run_on_host_thread([](void*) { rp::start_game(); }, nullptr);
 
     const auto dump_root = offscreen ? rt::environment_path("RP_DUMP") : std::filesystem::path{};
@@ -980,18 +1027,46 @@ int main(int argc, char** argv) {
     std::optional<HudSettings> applied_hud_settings;
     // The matrix loader was installed at startup and its tagging support is fixed for this run.
     const bool can_interpolate = rp::interp::supported();
+    // Leaving at the player's or the host's asking (the window's close, the menu's Quit, g_host_quit) is
+    // the console's POWER button: the game's power callback runs (os.hpp), and the game shuts itself
+    // down as on the console: its scene fades out, it waits up to 300 retraces for what it has in hand
+    // (a save being written among it) and calls OSShutdownSystem, which ends the program (os.cpp). The
+    // program had ended at once, cutting off whatever the game was in the middle of. Bounded: with no
+    // callback set (the game still starting) it ends at once, as before; one that hasn't shut down in
+    // 10 s (4 s when the system is about to end the process itself) is closed all the same; asked
+    // again meanwhile, at once. The settings menu, if open, is closed (its changes kept) so the game
+    // runs on to its end.
+    using steady = std::chrono::steady_clock;
+    std::optional<steady::time_point> power_off_since;
+    int host_quits_taken = 0;
+    bool menu_quit_taken = false;
+    const auto close_now = [&](const char* why) {
+        rt::log("%s", why);
+        if (menu) menu->save_if_open();  // (the menu's changes were lost when the window closed over it)
+        if (menu) menu->finish_pending_capture();
+        rp::before_exit();
+        std::fflush(nullptr);
+        std::_Exit(0);  // guest threads are parked on host threads: no static destructors
+    };
+    const auto leave = [&](const char* why) {
+        if (power_off_since) close_now("asked again while the game powers off: closing now");
+        if (!rp::press_power_button()) close_now(why);
+        rt::log("%s: the game powers off first, as at the console's POWER button", why);
+        if (menu && menu->is_active()) menu->request_toggle();
+        power_off_since = steady::now();
+    };
     uint64_t main_passes = 0;
     for (;;) {
         g_main_passes.store(++main_passes, std::memory_order_relaxed);  // this thread is the only writer
         if (audio) audio->set_volume(settings.volume, settings.mute_unfocused && display && display->sdl_window() && !display->focused());
-        if (display && !display->poll()) {
-            rt::log("window closed");
-            if (menu) menu->save_if_open();  // (the menu's changes were lost when the window closed over it)
-            if (menu) menu->finish_pending_capture();
-            rp::before_exit();
-            std::fflush(nullptr);
-            std::_Exit(0);  // guest threads are parked on host threads: no static destructors
+        if (display && !display->poll()) leave("window closed");
+        if (const int asked = g_host_quit.load(); asked != host_quits_taken) {
+            host_quits_taken = asked;
+            leave("the system asked the program to end (Ctrl+C, the console closed, a signal)");
         }
+        if (power_off_since &&
+            steady::now() - *power_off_since >= (g_host_quit_soon.load() ? std::chrono::seconds(4) : std::chrono::seconds(10)))
+            close_now("the game hasn't finished powering off: closing");
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
         // The app in the background (the display saw it at its poll): the
         // game parks at its next retrace with its time stopped (os.hpp), its
@@ -1032,13 +1107,7 @@ int main(int argc, char** argv) {
             // The open menu has every touch: the overlay hides, and holds nothing for the game.
             rp::android_touch::update_ui(menu->is_active(), menu->is_active());
 #endif
-            if (menu->quit_requested()) {
-                rt::log("quit from the settings menu");
-                if (menu) menu->finish_pending_capture();
-                rp::before_exit();
-                std::fflush(nullptr);
-                std::_Exit(0);
-            }
+            if (menu->quit_requested() && !std::exchange(menu_quit_taken, true)) leave("quit from the settings menu");
             if (menu->take_controls_changed()) controls.look_up(settings, display.get());
             if (menu->take_reload_textures()) apply_texture_packs(true);  // (read now; drawn from once the menu closes)
             if (menu->is_open()) {  // the game is parked: the last picture, with the menu over it
@@ -1233,9 +1302,11 @@ int main(int argc, char** argv) {
                 // again, the present still at its time).
                 if (now + 1'000'000 < next_present_ns && (waiting_frame = rp::gx::next_frame(unsigned((next_present_ns - now) / 1'000'000)))) continue;
                 now = clock_ns();
-                // Slept to within a millisecond and a half of it (the system's sleeps overshoot by up to a
-                // millisecond), then yielded to it: at 144 Hz and up a plain sleep made the pictures uneven.
-                if (now + 1'500'000 < next_present_ns) std::this_thread::sleep_for(std::chrono::nanoseconds(next_present_ns - now - 1'500'000));
+                // Slept to shortly before it, then yielded to it: at 144 Hz and up a plain sleep made the
+                // pictures uneven. By a high-resolution timer on Windows, to within half a millisecond
+                // (a quarter elsewhere): the plain sleep's millisecond and a half of yielding at each
+                // picture kept a core busy a fifth of the time at 144 Hz.
+                if (now < next_present_ns) rp::sleep_shortly_before(next_present_ns - now);
                 while (clock_ns() < next_present_ns) std::this_thread::yield();
                 seen = next_present_ns;
                 next_present_ns += period;

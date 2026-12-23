@@ -20,7 +20,6 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
-#include <deque>
 #include <functional>
 #include <map>
 #include <set>
@@ -99,9 +98,17 @@ struct Thread {
 std::mutex& g_lock = *new std::mutex;  // guards the hand-over (go flags, condition variables)
 std::map<uint32_t, std::shared_ptr<Thread>>& g_threads = *new std::map<uint32_t, std::shared_ptr<Thread>>;
 Thread* g_current = nullptr;
-std::deque<Thread*> g_ready[32];
+// The run queues, one per priority, first in line first. Vectors that keep their room: a handful of
+// threads at most in each. (std::deque, under MSVC, allocated a block for every two entries, so
+// nearly every switch, the thread switched from queued and the one switched to taken off, was a
+// heap allocation and a free.)
+std::vector<Thread*> g_ready[32];
 uint32_t g_ready_mask = 0;  // one bit per nonempty queue, lowest priority number first
+// Who sleeps on each queue. A queue's entry, and its room, are kept once emptied, so that the waits
+// that come again and again (each retrace's, a mutex's, a message queue's) allocate nothing; up to
+// kKeptQueues of them, past which an emptied one goes.
 std::map<uint32_t, std::vector<Thread*>> g_waiters;
+constexpr size_t kKeptQueues = 256;
 std::set<uint32_t> g_owned;  // the mutexes that have an owner
 uint32_t g_switch_callback = 0;  // OSSetSwitchThreadCallback's: (from, to) at each switch
 
@@ -133,17 +140,10 @@ void make_ready(Thread* t) {
 }
 void unready(Thread* t) {
     auto& q = g_ready[t->priority];
-    if (!q.empty() && q.front() == t) {
-        q.pop_front();
+    if (const auto it = std::find(q.begin(), q.end(), t); it != q.end()) {
+        q.erase(it);
         if (q.empty()) g_ready_mask &= ~(uint32_t{1} << t->priority);
-        return;
     }
-    for (auto it = q.begin(); it != q.end(); ++it)
-        if (*it == t) {
-            q.erase(it);
-            if (q.empty()) g_ready_mask &= ~(uint32_t{1} << t->priority);
-            return;
-        }
 }
 Thread* best_ready() {
     return g_ready_mask ? g_ready[std::countr_zero(g_ready_mask)].front() : nullptr;
@@ -251,8 +251,10 @@ void host_main(Thread* t) {
 bool wake_waiters(uint32_t queue) {
     const auto it = g_waiters.find(queue);
     if (it == g_waiters.end() || it->second.empty()) return false;
-    auto woken = std::move(it->second);
-    g_waiters.erase(it);
+    static std::vector<Thread*> woken;  // (one guest thread runs this at a time)
+    woken.assign(it->second.begin(), it->second.end());
+    it->second.clear();
+    if (g_waiters.size() > kKeptQueues) g_waiters.erase(it);
     for (Thread* t : woken)
         if (t->state == kWaiting) make_ready(t);
     if (g_owned.contains(queue)) recompute_priorities();

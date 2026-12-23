@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string_view>
 #include <ctime>
 #include <string>
@@ -22,6 +23,8 @@
 #include "os.hpp"
 #include "sdk.hpp"
 #include "threads.hpp"
+#include "qilin/rt/file.hpp"
+#include "qilin/rt/report.hpp"
 
 namespace rt = qilin::rt;
 using rt::Cpu;
@@ -53,6 +56,10 @@ constexpr uint32_t kDetachThread = 0x80208D00u, kIsThreadTerminated = 0x80208D10
 // Thread queues, and the scheduler switch Wii Sports Resort's OS has replaced.
 constexpr uint32_t kSleepThread = 0x80208D40u, kWakeupThread = 0x80208D50u, kDisableScheduler = 0x80208D60u,
                    kEnableScheduler = 0x80208D70u;
+// The console's buttons' callbacks, and the try-lock Wii Sports Resort's OS has replaced.
+constexpr uint32_t kSetPowerCallback = 0x80209610u, kSetResetCallback = 0x80209620u, kTryLockMutex = 0x80209630u;
+// The C library's console output on a retail console: the debugger's write (os.cpp).
+constexpr uint32_t kTrkWriteConsole = 0x80209640u;
 
 uint32_t symbol(std::string_view name) {
     static const struct {
@@ -76,7 +83,9 @@ uint32_t symbol(std::string_view name) {
         {"OSCancelAlarm", kCancelAlarm}, {"__OSSetInterruptHandler", kSetInterruptHandler},
         {"__OSMaskInterrupts", kMaskInterrupts}, {"__OSUnmaskInterrupts", kUnmaskInterrupts},
         {"OSSleepThread", kSleepThread}, {"OSWakeupThread", kWakeupThread}, {"OSDisableScheduler", kDisableScheduler},
-        {"OSEnableScheduler", kEnableScheduler},
+        {"OSEnableScheduler", kEnableScheduler}, {"OSSetPowerCallback", kSetPowerCallback},
+        {"OSSetResetCallback", kSetResetCallback}, {"OSTryLockMutex", kTryLockMutex},
+        {"__TRK_write_console", kTrkWriteConsole},
     };
     for (const auto& s : kTable)
         if (name == s.name) return s.address;
@@ -130,7 +139,8 @@ constexpr uint32_t kFnHigh = 0x80004000u, kFnLowSender = 0x80004010u, kFnMutexTa
 constexpr uint32_t kFnResumeA = 0x800040F0u, kFnLoopingHandler = 0x80004100u, kFnSwitch = 0x80004110u;
 constexpr uint32_t kFnJoiner = 0x80004120u, kFnSelfCancel = 0x80004130u, kFnSleeper = 0x80004140u;
 constexpr uint32_t kFnPeriodic = 0x80004200u, kFnInterrupt = 0x80004210u, kFnWake = 0x80004220u,
-                   kFnWhichAlarm = 0x80004230u;
+                   kFnWhichAlarm = 0x80004230u, kFnPower = 0x80004240u, kFnReset = 0x80004250u, kFnTryLocker = 0x80004260u,
+                   kFnTryExiter = 0x80004270u;
 
 // A lifted loop as qilin lift emits it: each time round its back edge tests
 // the poll flag and, when it's set, calls the poll hook (a safe point).
@@ -192,6 +202,18 @@ void fn_wake(Cpu& c) {  // wakes the sleep queue's threads
 }
 void fn_which_alarm(Cpu& c) {  // an alarm handler that says which alarm fired
     note(c.r[3] == kAlarm ? "alarm A" : "alarm B");
+}
+// The power callback: says how it runs, and hands main a message (main waits for it, every thread
+// waiting meanwhile). The reset callback: says it ran.
+void fn_power(Cpu& c) {
+    note(std::string("power, ") + (rp::in_interrupt() ? "as an interrupt" : "not as an interrupt") +
+         (rp::interrupts_enabled() ? ", interrupts on" : ", interrupts off"));
+    os(c, kSendMessage, kQueue, 5, 0);
+}
+void fn_reset(Cpu&) { note("reset"); }
+void fn_try_locker(Cpu& c) { note("A try " + std::to_string(os(c, kTryLockMutex, kMutex))); }  // main holds it
+void fn_try_exiter(Cpu& c) {  // takes the free mutex by trying, and ends holding it
+    note("B try " + std::to_string(os(c, kTryLockMutex, kMutex)));
 }
 void fn_alarm(Cpu& c) {  // an alarm handler: (alarm, context)
     note("alarm");
@@ -305,7 +327,8 @@ const rt::FunctionEntry kFunctions[] = {  // sorted by address
     {kFnResumeA, fn_resume_a}, {kFnLoopingHandler, fn_looping_handler}, {kFnSwitch, fn_switch},
     {kFnJoiner, fn_joiner}, {kFnSelfCancel, fn_self_cancel}, {kFnSleeper, fn_sleeper},
     {kFnPeriodic, fn_periodic}, {kFnInterrupt, fn_interrupt}, {kFnWake, fn_wake},
-    {kFnWhichAlarm, fn_which_alarm},
+    {kFnWhichAlarm, fn_which_alarm}, {kFnPower, fn_power}, {kFnReset, fn_reset}, {kFnTryLocker, fn_try_locker},
+    {kFnTryExiter, fn_try_exiter},
     STUB(kCreateAlarm),
     STUB(kSetAlarm),
     STUB(kSetPeriodicAlarm),
@@ -348,6 +371,10 @@ const rt::FunctionEntry kFunctions[] = {  // sorted by address
     STUB(kTicksToCalendarTime),
     STUB(kCalendarTimeToTicks),
     STUB(kNetGetCalendar),
+    STUB(kSetPowerCallback),
+    STUB(kSetResetCallback),
+    STUB(kTryLockMutex),
+    STUB(kTrkWriteConsole),
 };
 #undef STUB
 
@@ -448,6 +475,26 @@ void test_yield_and_suspend(Cpu& c) {
     os(c, kResumeThread, kThreadA);
     os(c, kJoinThread, kThreadA, 0);
     expect("suspend counts", {"1", "2", "high 3", "1", "self-suspend", "main", "self-resumed"});
+}
+
+// Resort's OS (OSTryLockMutex replaced): a free mutex is taken, the owner's is counted once more,
+// another's is refused at once; one taken by trying is the thread's like any (released as it ends).
+void test_try_lock(Cpu& c) {
+    os(c, kInitMutex, kMutex);
+    note(std::to_string(os(c, kTryLockMutex, kMutex)));
+    const uint32_t again = os(c, kTryLockMutex, kMutex);  // (before the count is read: the operands of + aren't ordered)
+    note(std::to_string(again) + " count " + std::to_string(rt::peek32(kMutex + 0xC)));
+    create(c, kThreadA, kFnTryLocker, 0, kStackA, 8);
+    os(c, kResumeThread, kThreadA);  // outranks main: runs, and doesn't wait
+    os(c, kUnlockMutex, kMutex);
+    os(c, kUnlockMutex, kMutex);
+    os(c, kJoinThread, kThreadA, 0);
+    create(c, kThreadB, kFnTryExiter, 0, kStackB, 8);
+    os(c, kResumeThread, kThreadB);
+    os(c, kJoinThread, kThreadB, 0);
+    note("owner " + std::to_string(rt::peek32(kMutex + 8)));
+    expect("OSTryLockMutex: free taken, own counted, another's refused; released when its thread ends",
+           {"1", "1 count 2", "A try 0", "B try 1", "owner 0"});
 }
 
 // Resort's OS: with the scheduler off, the running thread keeps the CPU whatever it readies.
@@ -655,6 +702,37 @@ void test_alarm_order(Cpu& c) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
     os(c, kRestoreInterrupts, was);  // both arrive here
     expect("alarms due together fire in their times' order", {"alarm B", "alarm A"});
+}
+
+// The console's POWER and RESET buttons pressed from another host thread (the window's, os.hpp): with
+// no callback set, nothing to press; with one, it runs as an interrupt (interrupts off), here while
+// every thread waits; RESET's likewise, inside a lifted loop.
+void test_buttons(Cpu& c) {
+    note(rp::press_power_button() ? "pressed" : "no callback");
+    note("was " + std::to_string(os(c, kSetPowerCallback, kFnPower)));
+    os(c, kInitMessageQueue, kQueue, kQueueArray, 2);
+    os(c, kCreateAlarm, kAlarm);  // (a deadline, as the retrace always is: every thread waiting isn't a deadlock)
+    c.r[3] = kAlarm, c.r[4] = 0, c.r[5] = 0, c.r[6] = static_cast<uint32_t>(rp::kTimerHz), c.r[7] = kFnAlarm;
+    rt::call(c, kSetAlarm);
+    bool pressed = false;  // (noted here: the log is this thread's)
+    std::thread presser([&pressed] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        pressed = rp::press_power_button();
+    });
+    os(c, kReceiveMessage, kQueue, kOut, 1);  // every thread waits until the press
+    presser.join();
+    note(pressed ? "pressed" : "no callback");
+    note("got " + std::to_string(rt::peek32(kOut)));
+    os(c, kCancelAlarm, kAlarm);
+    os(c, kSetResetCallback, kFnReset);
+    std::thread([&pressed] { pressed = rp::press_reset_button(); }).join();
+    note(pressed ? "reset pressed" : "no reset callback");
+    lifted_loop_until(c, "reset");
+    note("was " + std::to_string(os(c, kSetPowerCallback, 0) == kFnPower) + " " + std::to_string(os(c, kSetResetCallback, 0) == kFnReset));
+    note(rp::press_power_button() || rp::press_reset_button() ? "pressed" : "no callback");
+    expect("the POWER and RESET buttons run the game's callbacks as interrupts",
+           {"no callback", "was 0", "power, as an interrupt, interrupts off", "pressed", "got 5", "reset pressed", "reset", "was 1 1",
+            "no callback"});
 }
 
 void test_alarm_and_sleep(Cpu& c) {
@@ -992,6 +1070,46 @@ void test_guest_format(Cpu& c) {
             "[(null)] [(a string at 00000010, outside memory)] [cou] [    31]"});
 }
 
+// printf on a retail console: MSL's __write_console hands the text to __TRK_write_console (handle,
+// buffer, size_t* count, idle). It comes out as the game's log lines, a line split across writes
+// whole, without its CR, and the same line said again and again once and counted.
+void test_console_output(Cpu& c) {
+    namespace fs = std::filesystem;
+    const fs::path path = fs::temp_directory_path() /
+        ("rp-threads-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".log");
+    std::FILE* file = rt::open_file(path, "w+b");
+    if (!file) {
+        ++g_failures;
+        std::printf("FAIL can't open the console test's log %s\n", path.string().c_str());
+        return;
+    }
+    rt::set_log_file(file);
+    constexpr uint32_t kText = 0x80130800u, kCount = 0x80130A00u;
+    const auto write = [&](const char* text) {
+        std::memcpy(rt::guest_ptr(kText), text, std::strlen(text));
+        rt::poke32(kCount, static_cast<uint32_t>(std::strlen(text)));
+        if (os(c, kTrkWriteConsole, 0, kText, kCount, 0) != 0) note("FAIL the write failed");
+        if (rt::peek32(kCount) != std::strlen(text)) note("FAIL the count changed");
+    };
+    write("hello\r\nwor");
+    write("ld\n");
+    for (int i = 0; i < 5; ++i) write("again\n");
+    write("end\n");
+    rt::set_log_file(nullptr);
+    std::fflush(file);
+    std::fseek(file, 0, SEEK_SET);
+    std::string text;
+    char buf[4096];
+    for (size_t n; (n = std::fread(buf, 1, sizeof buf, file)) > 0;) text.append(buf, n);
+    std::fclose(file);
+    std::error_code ec;
+    fs::remove(path, ec);
+    for (size_t at = 0, nl; (nl = text.find('\n', at)) != std::string::npos; at = nl + 1)
+        if (const size_t game = text.find("game: ", at); game < nl) note(text.substr(game + 6, nl - game - 6));
+    expect("the C library's console output on a retail console reaches the log, repeats counted",
+           {"hello", "world", "again", "(the line above 4 times more)", "end"});
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1035,12 +1153,13 @@ int main(int argc, char** argv) {
     test_mutex_and_condition(c);
     test_priority_inheritance(c);
     test_yield_and_suspend(c);
-    if (rp::game().sdk == rp::Sdk::rvl_2009) test_scheduler_off(c), test_scheduler_off_self(c);
+    if (rp::game().sdk == rp::Sdk::rvl_2009) test_scheduler_off(c), test_scheduler_off_self(c), test_try_lock(c);
     test_exit(c);
     test_join(c);
     test_priority_detach_switch(c);
     test_cancellation(c);
     test_donation_withdrawal(c);
+    test_buttons(c);
     test_alarm_and_sleep(c);
     test_alarm_order(c);
     test_sleep_resumed(c);
@@ -1054,6 +1173,7 @@ int main(int argc, char** argv) {
     test_calendar(c);
     test_memory_map(c);
     test_guest_format(c);
+    test_console_output(c);
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     std::fflush(nullptr);
     std::_Exit(g_failures ? 1 : 0);  // other guest threads are parked on host threads

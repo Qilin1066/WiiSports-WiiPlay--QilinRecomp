@@ -13,7 +13,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <mutex>
 #include <string>
+#include <utility>
 
 #include "qilin/rt/system.hpp"
 
@@ -21,10 +23,28 @@ namespace rp {
 
 // Run just before the program ends without destructors (the game leaving,
 // a reset, the window closing): main.cpp saves the pipeline cache there.
+// Once, however many ways out meet: the window closing while the game left by itself (its own
+// power-off, OSReturnToMenu) ran it on two threads at once, each saving the pipeline cache and
+// draining the texture dumps, and the first to finish ended the process under the other. A second
+// caller waits for the first to finish, then goes on to end the program itself.
 inline void (*g_before_exit)() = nullptr;
 inline void before_exit() {
+    static std::recursive_mutex& lock = *new std::recursive_mutex;  // never destroyed (as the others: see gpu.cpp)
+    static bool done = false;
+    const std::lock_guard l(lock);
+    if (std::exchange(done, true)) return;
     if (g_before_exit) g_before_exit();
 }
+
+// The console's POWER and RESET buttons, pressed from the host (main.cpp: the window closing, the
+// settings menu's Quit, Ctrl+C). The game's callback (OSSetPowerCallback's, OSSetResetCallback's)
+// runs as the console's button interrupt runs it, at the guest's next safe point, with interrupts
+// off. The RP engine's power callback reserves its shut-down: the scene fades out, the game waits
+// (up to 300 retraces) for what it still has in hand, a save among it, and calls OSShutdownSystem;
+// its reset callback goes back to the title, as the console's RESET does. False when the game has
+// set no callback (nothing will come of the press): from any thread.
+bool press_power_button();
+bool press_reset_button();
 
 // The refresh of the display the window is on, in Hz (0 when unknown or
 // without vsync), and whether the retraces are locked to it: for the F3 overlay.
@@ -54,6 +74,11 @@ uint64_t next_timer_deadline(bool& exact);  // and whether the soonest is an exa
 // Otherwise the end is only an upper bound and the OS's timer slack is fine.
 void idle_sleep(uint64_t ns, bool on_time = true);
 void wake_idle();
+// A host thread's own wait for a moment (the main thread pacing its presents without vsync): sleeps
+// until shortly before `ns` from now, leaving the caller to yield the last stretch. Windows: by a
+// high-resolution waitable timer, 0.5 ms before (1.5 ms without one, as a plain sleep can end that
+// late); elsewhere 0.25 ms before. Not idle_sleep, whose wakes are the guest's.
+void sleep_shortly_before(uint64_t ns);
 // The time spent in idle_sleep so far (the guest with nothing to run), for the report: the rest is work.
 uint64_t idle_time_ns();
 // Of that, the time spent yielding just before exact deadlines (a core kept busy), for the report.

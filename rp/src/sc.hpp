@@ -30,6 +30,9 @@ const ConsoleSettings& console_settings();
 // What the game changes (the HOME Button Menu's volume and rumble) is written back to the file as it
 // is set, as a console keeps it in its SYSCONF.
 void load_wii_remote_settings();
+// The Wii Remote settings as they are now (console_settings()) written to wii-remote.txt, said in the
+// log if they can't be (WPADSaveConfig's, for the HOME Button Menu's volume and rumble).
+void save_wii_remote_settings();
 
 // SYSCONF's MPLS.MOVIE (Wii Sports Resort): whether the MotionPlus
 // introduction movie has been shown on this console. The movie's program sets

@@ -58,8 +58,8 @@ int main() {
         std::printf("%s %s\n", ok ? "ok" : "FAIL", what);
         if (!ok) ++failures;
     };
-    const auto call = [&](const char* name, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0) {
-        cpu.r[3] = a, cpu.r[4] = b, cpu.r[5] = c;
+    const auto call = [&](const char* name, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0, uint32_t d = 0) {
+        cpu.r[3] = a, cpu.r[4] = b, cpu.r[5] = c, cpu.r[6] = d;
         for (const auto list : {rp::sc_replacements(), rp::nwc24_replacements()})
             for (const auto& replacement : list)
                 if (std::strcmp(name, replacement.name) == 0) {
@@ -70,7 +70,7 @@ int main() {
         ++failures;
         return 0xDEADDEADu;
     };
-    constexpr uint32_t out = 0x80100000, text = 0x80100100, msg = 0x80100800;
+    constexpr uint32_t out = 0x80100000, text = 0x80100100, msg = 0x80100800, name = 0x80100900, face = 0x80100A00;
 
     // ---- SC ----
     rp::set_console(3, false, 0);
@@ -94,10 +94,12 @@ int main() {
     call("SCSetWpadMotorMode", 1);
     check(call("SCGetWpadMotorMode") == 1, "and on again");
     check(call("SCGetEULA") == 0 && call("SCGetSimpleAddressRegionIdHi", out) == 0, "WiiConnect24's terms and address: none");
-    // MPLS.MOVIE, in the data folder: not seen, then seen. A folder it can't be written to: said.
-    check(call("SCGetMplsMoviePlay") == 0 && !rp::mpls_movie_seen(), "the MotionPlus movie isn't seen yet");
-    rp::set_mpls_movie_seen();
-    check(call("SCGetMplsMoviePlay") == 1 && rp::mpls_movie_seen(), "marked seen, it stays seen");
+    // MPLS.MOVIE, in the data folder: not seen, then seen at the first asking (the movie isn't part of
+    // the port, and the game's start again for it is spared). A folder it can't be written to: said.
+    check(!rp::mpls_movie_seen(), "the MotionPlus movie isn't seen yet");
+    check(call("SCGetMplsMoviePlay") == 1 && rp::mpls_movie_seen(), "asked for, it reads as seen and is marked so");
+    check(logged().find("MotionPlus movie: not part of this port") != std::string::npos, "said once in the log");
+    check(call("SCGetMplsMoviePlay") == 1 && logged().find("MotionPlus movie") == std::string::npos, "and stays seen, said no more");
     check(logged().find("can't mark it seen") == std::string::npos, "nothing said when it's marked");
     folder = root / "missing" / "folder";
     rp::set_mpls_movie_seen();
@@ -120,12 +122,37 @@ int main() {
     // surrogate at the end, then the terminator. Logged on one line in UTF-8.
     const uint16_t letter[] = {'B', 'o', 'n', 'n', 'e', ' ', 'f', 0x00EA, 't', 'e', '\n', 0xD83D, 0xDE00, '!', 0xD800, 0};
     for (size_t i = 0; i < std::size(letter); ++i) rt::poke16(text + static_cast<uint32_t>(i) * 2, letter[i]);
+    // From a Mii called "Ana" (the length counts the terminator), with its face data and the board's date.
+    const uint16_t sender[] = {'A', 'n', 'a', 0};
+    for (size_t i = 0; i < std::size(sender); ++i) rt::poke16(name + static_cast<uint32_t>(i) * 2, sender[i]);
+    for (uint32_t i = 0; i < 74; ++i) rt::poke8(face + i, static_cast<uint8_t>(i * 7 + 1));
     check(call("NWC24InitMsgObj", msg, 1) == 0 && call("NWC24SetMsgText", msg, text, sizeof letter) == 0 &&
-              call("NWC24CommitMsg", msg) == 0, "a letter is accepted");
+              call("NWC24SetMsgAltName", msg, name, 4) == 0 && call("NWC24SetMsgFaceData", msg, face) == 0 &&
+              call("NWC24SetMsgMBRegDate", msg, 2026, 12, 24) == 0 && call("NWC24CommitMsg", msg) == 0,
+          "a letter is accepted");
     const std::string said = logged();
-    check(said.find("isn't kept): Bonne f\xC3\xAAte \xF0\x9F\x98\x80!\xEF\xBF\xBD\n") != std::string::npos ||
-              said.find("isn't kept): Bonne f\xC3\xAAte \xF0\x9F\x98\x80!\xEF\xBF\xBD\r\n") != std::string::npos,
+    check(said.find("Bonne f\xC3\xAAte \xF0\x9F\x98\x80!\xEF\xBF\xBD\n") != std::string::npos ||
+              said.find("Bonne f\xC3\xAAte \xF0\x9F\x98\x80!\xEF\xBF\xBD\r\n") != std::string::npos,
           "the letter's text is logged in UTF-8, on one line");
+    check(said.find("from Ana, kept as ") != std::string::npos, "the log says who it is from and where it is kept");
+    // Kept on the board: message-board/<date and time>.txt, its Mii beside it.
+    std::string kept, mii;
+    for (const auto& entry : fs::directory_iterator(root / "message-board", ec)) {
+        if (entry.path().extension() == ".txt") rt::read_file(entry.path(), kept);
+        if (entry.path().extension() == ".mii") rt::read_file(entry.path(), mii);
+    }
+    check(kept.find("From: Ana\nDate: 2026-12-24\nMii: ") != std::string::npos &&
+              kept.find("\n\nBonne f\xC3\xAAte\n\xF0\x9F\x98\x80!\xEF\xBF\xBD\n") != std::string::npos,
+          "the letter is kept as a text file: sender, date, its Mii's file, and the text with its line break");
+    bool same = mii.size() == 74;
+    for (uint32_t i = 0; same && i < 74; ++i) same = static_cast<uint8_t>(mii[i]) == static_cast<uint8_t>(i * 7 + 1);
+    check(same, "its Mii is kept beside it as a 74-byte .mii file");
+    check(call("NWC24InitMsgObj", msg, 1) == 0 && call("NWC24SetMsgText", msg, text, sizeof letter) == 0 &&
+              call("NWC24CommitMsg", msg) == 0,
+          "a second letter in the same second");
+    unsigned letters = 0;
+    for (const auto& entry : fs::directory_iterator(root / "message-board", ec)) letters += entry.path().extension() == ".txt";
+    check(letters == 2, "is kept beside the first, not over it");
     check(call("NWC24Check", 0) == static_cast<uint32_t>(-39) && call("NWC24GetErrorCode") == 0xFFFE55ADu &&
               call("NWC24_DlTaskInit") == static_cast<uint32_t>(-39),
           "WiiConnect24 is off: the check and the downloads say so, with the error code");

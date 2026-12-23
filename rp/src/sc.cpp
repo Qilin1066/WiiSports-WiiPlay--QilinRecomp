@@ -93,10 +93,18 @@ void SCSetWpadMotorMode(Cpu& c) {  // (mode) -> TRUE
     if (changed) keep_wii_remote_settings();
     c.r[3] = 1;
 }
-// MPLS.MOVIE (Wii Sports Resort): whether the MotionPlus introduction movie has
-// been shown. Not yet, the game hands over to the movie (OSExecl, exec.cpp),
-// which here marks it shown and starts the game again.
-void SCGetMplsMoviePlay(Cpu& c) { c.r[3] = mpls_movie_seen() ? 1 : 0; }
+// MPLS.MOVIE (Wii Sports Resort): whether the MotionPlus introduction movie has been shown. Not yet,
+// the game hands over to the movie (OSExecl, exec.cpp), a program of its own that isn't part of this
+// port: all it would do is mark the setting and start the game again. That start again closed and
+// reopened the game at its first start (on iPad and Android it closed the app, to be opened again by
+// hand), for nothing to see. So it reads as seen from the first asking, marked as the movie marks it.
+void SCGetMplsMoviePlay(Cpu& c) {
+    if (!mpls_movie_seen()) {
+        rt::log("MotionPlus movie: not part of this port; the game starts as after it");
+        set_mpls_movie_seen();
+    }
+    c.r[3] = 1;
+}
 // The WiiConnect24 terms (EULA): not agreed to, as on a console that has never
 // been online. The simple address (the console's region for online services):
 // none set, so the call says it found nothing (FALSE).
@@ -267,6 +275,8 @@ void load_wii_remote_settings() {
         if (!ok) rt::log("console: %s line %u (\"%s\") isn't understood: left as it was", qilin::utf8_path(file).c_str(), line_number, line.c_str());
     }
 }
+
+void save_wii_remote_settings() { keep_wii_remote_settings(); }
 
 namespace {
 void keep_wii_remote_settings() {
