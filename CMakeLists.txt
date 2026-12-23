@@ -1014,6 +1014,10 @@ if(Python3_FOUND)
     if(Java_FOUND)
         add_test(NAME rp_android_touch_layout_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_touch_test.py
                  --java ${Java_JAVA_EXECUTABLE} --javac ${Java_JAVAC_EXECUTABLE})
+        # The whole app's Java against the Android SDK's android.jar (ANDROID_HOME) and SDL's Java.
+        add_test(NAME rp_android_java_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_java_test.py
+                 --javac ${Java_JAVAC_EXECUTABLE} --sdl "${sdl3_SOURCE_DIR}")
+        set_tests_properties(rp_android_java_test PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 endif()
 if(Python3_FOUND AND UNIX)
