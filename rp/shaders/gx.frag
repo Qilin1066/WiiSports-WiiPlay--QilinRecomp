@@ -303,7 +303,9 @@ int konst_alpha(uint sel) {
     return S.konst[(sel - 16u) & 3u][(sel - 16u) >> 2];
 }
 
-ivec4 Reg[4];
+// The four TEV registers (and one never used: an ivec4[4] would be the state block's type, with its
+// ArrayStride, which SPIR-V allows only in blocks: VUID-StandaloneSpirv-None-10684).
+ivec4 Reg[5];
 ivec4 TexColor, RawTexColor;
 int AlphaBump;
 
