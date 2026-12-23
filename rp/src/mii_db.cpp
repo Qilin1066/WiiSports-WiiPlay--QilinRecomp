@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <string>
 #include <system_error>
@@ -302,6 +303,108 @@ CreateId new_create_id(std::span<const uint8_t> db, int64_t unix_seconds) {
                              kConsoleId[0], kConsoleId[1], kConsoleId[2], kConsoleId[3]};
         if (!taken(id)) return id;
     }
+}
+
+std::vector<std::string> repair(Raw& m, std::span<const uint8_t> db, int64_t unix_seconds) {
+    std::vector<std::string> fixes;
+    for (unsigned f = 0; f < kFieldCount; ++f) {
+        const Field& d = kFields[f];
+        const unsigned v = get(m, FieldId(f));
+        if (v >= d.min && v <= d.max) continue;
+        const unsigned to = v < d.min ? d.min : d.max;
+        set(m, FieldId(f), to);
+        fixes.push_back(std::string(d.label) + " " + std::to_string(v) + " made " + std::to_string(to));
+    }
+    if (!valid_birthday(get(m, kBirthMonth), get(m, kBirthDay))) {
+        set(m, kBirthMonth, 0), set(m, kBirthDay, 0);
+        fixes.push_back("its birthday, which isn't a day, cleared");
+    }
+    if (name(m).empty()) {
+        set_name(m, u"Mii");
+        fixes.push_back("named \"Mii\" (it had no name)");
+    }
+    const CreateId id = create_id(m);
+    const bool none = std::all_of(id.begin(), id.end(), [](uint8_t b) { return b == 0; });
+    const bool temporary = id[0] & 0x20, special = !(id[0] & 0x80);
+    if (none || temporary) {
+        set_create_id(m, new_create_id(db, unix_seconds));
+        fixes.push_back(none ? "given a create ID (it had none)" : "given a lasting create ID (its was a temporary one)");
+    } else if (special && !get(m, kLocalOnly)) {
+        set(m, kLocalOnly, 1);
+        fixes.push_back("kept on this console (a special create ID may not leave it)");
+    }
+    return fixes;
+}
+
+int64_t console_seconds() {
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+#if defined(_WIN32)
+    const bool converted = now != std::time_t(-1) && localtime_s(&local, &now) == 0;
+#else
+    const bool converted = now != std::time_t(-1) && localtime_r(&now, &local) != nullptr;
+#endif
+    if (!converted)
+        return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    // Days from 1970-01-01 to the local date (the civil calendar's days-from-civil).
+    const int y = local.tm_year + 1900 - (local.tm_mon < 2);
+    const int era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = unsigned(y - era * 400), mon = unsigned(local.tm_mon + 1);
+    const unsigned doy = (153 * (mon > 2 ? mon - 3 : mon + 9) + 2) / 5 + unsigned(local.tm_mday) - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    const int64_t days = int64_t(era) * 146097 + int64_t(doe) - 719468;
+    return days * 86400 + local.tm_hour * 3600 + local.tm_min * 60 + std::min(local.tm_sec, 59);
+}
+
+bool read_mii_file(std::span<const uint8_t> bytes, Raw& m, std::string& why) {
+    if (bytes.size() == kMiiSize + 2) {
+        const uint16_t stored = uint16_t(bytes[kMiiSize] << 8 | bytes[kMiiSize + 1]);
+        if (crc16(bytes.first(kMiiSize)) != stored) {
+            why = "its checksum is wrong (the file is damaged)";
+            return false;
+        }
+        bytes = bytes.first(kMiiSize);
+    }
+    if (bytes.size() != kMiiSize) {
+        why = bytes.size() == 0x5C || bytes.size() == 0x60 || bytes.size() == 0x48
+                  ? "it is a 3DS, Wii U or Switch Mii (" + std::to_string(bytes.size()) + " bytes), which the Wii's games can't read"
+                  : "it is " + std::to_string(bytes.size()) + " bytes, not a Wii Mii's 74";
+        return false;
+    }
+    std::copy(bytes.begin(), bytes.end(), m.begin());
+    return true;
+}
+
+namespace {
+unsigned be16_at(std::span<const uint8_t> d, size_t at) { return unsigned(d[at]) << 8 | d[at + 1]; }
+}  // namespace
+
+bool hidden_list_sound(std::span<const uint8_t> db, std::string& why) {
+    if (db.size() < kDatabaseSize) return true;
+    const auto end_ok = [](unsigned v) { return v == 0xFFFF || v < kHiddenEntries; };
+    if (!end_ok(be16_at(db, kHiddenAt + 4)) || !end_ok(be16_at(db, kHiddenAt + 6))) {
+        why = "its hidden list's first or last entry lies outside it";
+        return false;
+    }
+    for (unsigned i = 0; i < kHiddenEntries; ++i) {
+        const size_t e = kHiddenAt + 8 + 12 * size_t{i};
+        const unsigned next = be16_at(db, e + 8) & 0x7FFF, prev = be16_at(db, e + 10) & 0x7FFF;
+        if ((next != 0x7FFF && next >= kHiddenEntries) || (prev != 0x7FFF && prev >= kHiddenEntries)) {
+            why = "its hidden entry " + std::to_string(i) + " points outside the list";
+            return false;
+        }
+    }
+    return true;
+}
+
+void clear_hidden(std::span<uint8_t> db) {
+    if (db.size() < kDatabaseSize) return;
+    put32(db, kHiddenAt + 4, 0xFFFFFFFFu);
+    for (uint32_t i = 0; i < kHiddenEntries; ++i) {
+        std::fill_n(db.begin() + kHiddenAt + 8 + 12 * i, 8, uint8_t{0});
+        put32(db, kHiddenAt + 8 + 12 * i + 8, 0x7FFF7FFFu);
+    }
+    std::fill(db.begin() + kDatabaseSize, db.end(), uint8_t{0});
 }
 
 // ---- slots
@@ -651,6 +754,91 @@ bool replace_shared(const fs::path& dir, std::span<const uint8_t> d, std::string
     }
     return true;
 }
+// A Mii's name for the log: "Juniper" (slot 3).
+std::string who(const Raw& m, unsigned slot) {
+    const std::string n = to_utf8(name(m));
+    return (n.empty() ? std::string("a Mii with no name") : "\"" + n + "\"") + " (place " + std::to_string(slot + 1) + ")";
+}
+// Each Mii of an imported database that RFL would skip, repaired (repair), what was done said.
+void repair_all(std::vector<uint8_t>& d, const Log& log) {
+    for (unsigned i = 0; i < kSlots; ++i) {
+        if (!slot_used(d, i)) continue;
+        Raw m = slot(d, i);
+        std::string why;
+        if (rfl_accepts(m, &why)) continue;
+        const std::string before = who(m, i);
+        std::string fixes;
+        for (const std::string& fix : repair(m, d, console_seconds())) fixes += (fixes.empty() ? "" : ", ") + fix;
+        put_slot(d, i, m);
+        log("Miis: " + before + " was one the games skip (" + why + "): repaired, " + fixes);
+    }
+}
+// A file name's extension in lower case: ".mii".
+std::string lower_extension(const fs::path& p) {
+    std::string e = qilin::utf8_path(p.extension());
+    for (char& c : e) c = c >= 'A' && c <= 'Z' ? char(c - 'A' + 'a') : c;
+    return e;
+}
+// The single Miis dropped into either folder (.mii, .miigx), into the shared database.
+unsigned import_single_miis(const fs::path& data_folder, const fs::path& shared_dir, const Log& log) {
+    std::vector<fs::path> drops;
+    for (const fs::path& dir : {data_folder, shared_dir}) {
+        std::error_code ec;
+        for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            const std::string e = lower_extension(it->path());
+            std::error_code type;
+            if ((e == ".mii" || e == ".miigx") && it->is_regular_file(type)) drops.push_back(it->path());
+        }
+    }
+    if (drops.empty()) return 0;
+    std::sort(drops.begin(), drops.end());
+    std::vector<uint8_t> db;
+    if (!read_valid(shared_file(shared_dir), db)) db = starter_database();
+    db = whole(std::move(db));
+    std::vector<fs::path> taken;
+    for (const fs::path& drop : drops) {
+        std::vector<uint8_t> bytes;
+        Raw m{};
+        std::string why;
+        if (!read_all(drop, bytes) || !read_mii_file(bytes, m, why)) {
+            log("Miis: " + qilin::utf8_path(drop) + " isn't imported: " + (why.empty() ? "it can't be read" : why));
+            continue;
+        }
+        std::string fixes;
+        for (const std::string& fix : repair(m, db, console_seconds())) fixes += (fixes.empty() ? "" : ", ") + fix;
+        // The same Mii again (its create ID): an update of it, in its place, keeping its records.
+        int at = -1;
+        for (unsigned i = 0; i < kSlots && at < 0; ++i)
+            if (slot_used(db, i) && create_id(slot(db, i)) == create_id(m)) at = int(i);
+        const bool update = at >= 0;
+        if (!update) at = first_free_slot(db);
+        if (at < 0) {
+            log("Miis: " + qilin::utf8_path(drop) + " isn't imported: all 100 places are taken (delete a Mii on the settings menu's Mii page)");
+            continue;
+        }
+        put_slot(db, unsigned(at), m);
+        taken.push_back(drop);
+        log("Miis: " + who(m, unsigned(at)) + (update ? " updated" : " imported") + " from " + qilin::utf8_path(drop.filename()) +
+            (fixes.empty() ? std::string() : " (repaired: " + fixes + ")"));
+    }
+    if (taken.empty()) return 0;
+    seal(db);
+    std::string error;
+    if (!replace_shared(shared_dir, db, error)) {
+        log("Miis: " + error + ": the dropped Miis aren't imported");
+        return 0;
+    }
+    for (const fs::path& drop : taken) {
+        fs::path done = drop;
+        done += ".imported";
+        std::error_code ec;
+        qilin::rt::rename_file(drop, done, ec);
+        if (ec)
+            log("Miis: " + qilin::utf8_path(drop) + " can't be renamed (" + ec.message() + "): remove it, or the next start imports it again");
+    }
+    return unsigned(taken.size());
+}
+
 unsigned import_drops_locked(const fs::path& data_folder, const fs::path& shared_dir, const Log& log) {
     unsigned imported = 0;
     std::error_code ec;
@@ -661,9 +849,22 @@ unsigned import_drops_locked(const fs::path& data_folder, const fs::path& shared
         if (!read_all(drop, d)) {
             log("Miis: " + qilin::utf8_path(drop) + " can't be read (it is open in another program, not readable, or over "
                 "4 MB, far larger than a Mii database): not imported");
-        } else if (!valid_database(d, why)) {
+            continue;
+        }
+        if (!valid_database(d, why)) {
             log("Miis: " + qilin::utf8_path(drop) + " isn't imported: " + why);
-        } else if (!replace_shared(shared_dir, whole(d), error)) {
+            continue;
+        }
+        d = whole(std::move(d));
+        // A hidden list pointing outside itself (a database a tool made or damaged, its CRC made right
+        // again) sent RFL reading past it: emptied, the Miis themselves kept.
+        if (!hidden_list_sound(d, why)) {
+            clear_hidden(d);
+            log("Miis: " + qilin::utf8_path(drop) + "'s hidden Miis (the ones met on other Wii Remotes) are left out: " + why);
+        }
+        repair_all(d, log);
+        seal(d);
+        if (!replace_shared(shared_dir, d, error)) {
             log("Miis: " + error + ": nothing imported");
         } else {
             fs::path done = drop;
@@ -679,7 +880,7 @@ unsigned import_drops_locked(const fs::path& data_folder, const fs::path& shared
             ++imported;
         }
     }
-    return imported;
+    return imported + import_single_miis(data_folder, shared_dir, log);
 }
 }  // namespace
 
@@ -787,15 +988,21 @@ void prepare(const fs::path& nand, const fs::path& data_folder, const fs::path& 
         // The game's own hidden Miis (the ones it met, RFLiWriteCtrlToHiddenDB) newer than the shared
         // copy's: a change that game_wrote couldn't share (the shared folder locked, or the game closed
         // before it could) is taken into the shared copy here, not written over and lost.
+        // The hidden part is its list (to the CRC, which covers the Miis too) and, after the database,
+        // the hidden Miis' own data, which the list's entries name: the list alone was taken, so the
+        // Miis it named came with the shared copy's data for those places (none, or other Miis).
         std::string why;
-        const auto hidden_end = std::ptrdiff_t{kDatabaseSize} - 2;  // (to the CRC, which covers the Miis too)
+        const auto hidden_end = std::ptrdiff_t{kDatabaseSize} - 2;
+        const auto data_start = std::ptrdiff_t{kDatabaseSize};
         if (have && valid_database(own, why) && own.size() == shared.size() && own.size() >= kDatabaseSize &&
-            !std::equal(own.begin() + kHiddenAt, own.begin() + hidden_end, shared.begin() + kHiddenAt)) {
+            (!std::equal(own.begin() + kHiddenAt, own.begin() + hidden_end, shared.begin() + kHiddenAt) ||
+             !std::equal(own.begin() + data_start, own.end(), shared.begin() + data_start))) {
             std::error_code t1, t2;
             const auto own_time = fs::last_write_time(target, t1), shared_time = fs::last_write_time(file, t2);
             if (!t1 && !t2 && own_time > shared_time) {
                 std::vector<uint8_t> merged = shared;
                 std::copy(own.begin() + kHiddenAt, own.begin() + hidden_end, merged.begin() + kHiddenAt);
+                std::copy(own.begin() + data_start, own.end(), merged.begin() + data_start);
                 seal(merged);
                 std::string error;
                 if (replace_shared(shared_dir, merged, error)) {
@@ -917,9 +1124,35 @@ bool export_shared(const fs::path& shared_dir, fs::path& written, std::string& e
     written = shared_dir / "export" / kDropName;
     std::error_code ec;
     fs::create_directories(written.parent_path(), ec);
-    if (!write_all(written, whole(std::move(d)))) {
+    d = whole(std::move(d));
+    if (!write_all(written, d)) {
         error = qilin::utf8_path(written) + " couldn't be written";
         return false;
+    }
+    // Each Mii on its own too (as Mii tools and other emulators take one), the last export's taken away
+    // first so that a deleted Mii's file doesn't stay. Named by its place and name: "03 Juniper.mii".
+    const fs::path singles = written.parent_path() / "miis";
+    for (fs::directory_iterator it(singles, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code removed;
+        if (lower_extension(it->path()) == ".mii") fs::remove(it->path(), removed);
+    }
+    ec.clear();
+    fs::create_directories(singles, ec);
+    for (unsigned i = 0; i < kSlots; ++i) {
+        if (!slot_used(d, i)) continue;
+        const Raw m = slot(d, i);
+        std::string leaf = to_utf8(name(m));
+        for (char& c : leaf)
+            if (static_cast<unsigned char>(c) < 0x20 || std::string_view("/\\:*?\"<>|").find(c) != std::string_view::npos) c = '_';
+        while (!leaf.empty() && (leaf.back() == '.' || leaf.back() == ' ')) leaf.pop_back();
+        char place[12];
+        std::snprintf(place, sizeof place, "%02u ", i + 1);
+        leaf = place + (leaf.empty() ? std::string("Mii") : leaf) + ".mii";
+        if (!write_all(singles / fs::path(std::u8string(leaf.begin(), leaf.end())), m)) {
+            error = "the database was written, but " + qilin::utf8_path(singles / fs::path(std::u8string(leaf.begin(), leaf.end()))) +
+                    " couldn't be";
+            return false;
+        }
     }
     return true;
 }

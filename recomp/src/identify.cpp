@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <format>
 #include <fstream>
 #include <system_error>
@@ -74,6 +75,17 @@ std::string_view region_name(char c) {
     case 'I': return "Italy";
     case 'U': return "Australia";
     case 'X': case 'Y': case 'Z': return "Europe";
+    // The rarer ones (a disc of one of them was "another region"): imports, language versions, any region.
+    case 'A': return "any region";
+    case 'C': return "China";
+    case 'H': return "the Netherlands";
+    case 'L': return "Europe, a Japanese import";
+    case 'M': return "Europe, an American import";
+    case 'N': return "North America, a Japanese import";
+    case 'Q': return "Korea, in Japanese";
+    case 'T': return "Korea, in English";
+    case 'R': return "Russia";
+    case 'V': return "Scandinavia";
     default: return "";
     }
 }
@@ -199,6 +211,60 @@ std::optional<std::vector<uint8_t>> read_range(const fs::path& file, uint64_t of
 }
 
 std::optional<DiscHeader> parse_disc_header(const std::vector<uint8_t>& bytes);
+
+// An FST name as the file an extractor made (as rp/src/dvd.cpp's host_name): Windows-1252 bytes as
+// Unicode, ASCII names as they are.
+fs::path fst_host_name(const std::string& name) {
+    if (std::ranges::all_of(name, [](char ch) { return static_cast<unsigned char>(ch) < 0x80; })) return fs::path(name);
+    static constexpr char16_t kHigh[32] = {u'\u20AC', 0x81, u'\u201A', u'\u0192', u'\u201E', u'\u2026', u'\u2020', u'\u2021',
+                                           u'\u02C6', u'\u2030', u'\u0160', u'\u2039', u'\u0152', 0x8D, u'\u017D', 0x8F,
+                                           0x90, u'\u2018', u'\u2019', u'\u201C', u'\u201D', u'\u2022', u'\u2013', u'\u2014',
+                                           u'\u02DC', u'\u2122', u'\u0161', u'\u203A', u'\u0153', 0x9D, u'\u017E', u'\u0178'};
+    std::u16string wide;
+    for (const char ch : name) {
+        const auto b = static_cast<unsigned char>(ch);
+        wide += b >= 0x80 && b < 0xA0 ? kHigh[b - 0x80] : static_cast<char16_t>(b);
+    }
+    return fs::path(wide);
+}
+
+// The first file the folder's sys/fst.bin names that isn't in it whole ("files/Scene/x.arc is
+// missing"), or nothing. An extraction cut short (Dolphin's stopped, a copy of the folder that
+// didn't finish) was accepted, and the game stopped part way through play, at the first scene that
+// read a missing file. Not checked with RP_DEV_MISSING_FILES set (a developer's part of a disc).
+std::string incomplete_files(const fs::path& input) {
+    if (const char* dev = std::getenv("RP_DEV_MISSING_FILES"); dev && *dev) return {};
+    const auto fst = read_bytes(input / "sys" / "fst.bin", size_t{88} << 20);
+    if (!fst || fst->size() < 12 || (*fst)[0] != 1) return {};  // (a malformed one is said elsewhere)
+    const uint32_t count = read_be32(fst->data() + 8);
+    if (count == 0 || uint64_t{count} * 12 > fst->size()) return {};
+    const size_t names = size_t{count} * 12;
+    const fs::path files = qilin::disc_assets(input);
+    const std::string top = shown(files.filename());
+    std::vector<std::pair<uint32_t, fs::path>> open{{count, fs::path()}};  // the folders being walked: their end, their path
+    for (uint32_t i = 1; i < count; ++i) {
+        while (open.size() > 1 && open.back().first <= i) open.pop_back();
+        const uint8_t* e = fst->data() + size_t{i} * 12;
+        const size_t name_at = names + (read_be32(e) & 0xFFFFFFu);
+        if (e[0] > 1 || name_at >= fst->size()) return {};
+        const auto first = fst->begin() + static_cast<std::ptrdiff_t>(name_at);
+        const auto end = std::find(first, fst->end(), uint8_t{0});
+        if (end == fst->end()) return {};
+        const fs::path path = open.back().second / fst_host_name(std::string(first, end));
+        if (e[0] == 1) {
+            const uint32_t next = read_be32(e + 8);
+            if (next <= i || next > open.back().first || open.size() > 128) return {};
+            open.emplace_back(next, path);
+            continue;
+        }
+        const uint32_t size = read_be32(e + 8);
+        std::error_code ec;
+        const uintmax_t have = fs::file_size(files / path, ec);
+        if (ec) return top + "/" + shown(path.generic_u8string()) + " is missing";
+        if (have < size) return std::format("{}/{} is {} bytes of the disc's {}", top, shown(path.generic_u8string()), have, size);
+    }
+    return {};
+}
 
 // A disc image's own disc header (its first bytes: ID, revision, name),
 // where the format keeps it plain: an ISO (or GCM) at its start, a WBFS file
@@ -488,6 +554,11 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
                 i.message = text + " But this folder doesn't hold the rest of the disc (sys/boot.bin, sys/fst.bin and either files or root)." + extract;
                 return i;
             }
+            if (const std::string missing = incomplete_files(input); !missing.empty()) {
+                i.code = 2;
+                i.message = text + " But " + missing + ": the disc's extraction was cut short." + extract;
+                return i;
+            }
             i.code = 0;
             i.ok = true;
             i.message = text + std::format(" It has a library plan of its own (data/{}/plan.tsv): it is recompiled unchecked, with {}'s "
@@ -567,6 +638,13 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
         i.code = 2;
         i.ok = false;
         i.message = "This folder has the right main.dol but sys/fst.bin is incomplete or malformed." + extract;
+        return i;
+    }
+    if (const std::string missing = incomplete_files(input); !missing.empty()) {
+        i.code = 2;
+        i.ok = false;
+        i.message = "This folder has the right main.dol, but " + missing + ": the disc's extraction was cut short. Extract the whole disc again." +
+                    extract;
         return i;
     }
     if (revision && *revision != build->revision) {

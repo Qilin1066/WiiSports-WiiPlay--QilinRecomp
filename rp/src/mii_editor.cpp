@@ -74,28 +74,8 @@ const Rgb* swatch(FieldId f, unsigned v) {
 }
 ImVec4 colour(const Rgb& c) { return ImVec4(c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, 1.0f); }
 
-// The PC's local wall time, counted as if it were UTC: the console's clock (OSGetTime) is local
-// time with no time zone, and a Mii's create ID holds its creation time on that clock, so a Mii made
-// here showed a creation date off by the time zone's offset.
-int64_t now_seconds() {
-    const std::time_t now = std::time(nullptr);
-    std::tm local{};
-#if defined(_WIN32)
-    const bool converted = now != std::time_t(-1) && localtime_s(&local, &now) == 0;
-#else
-    const bool converted = now != std::time_t(-1) && localtime_r(&now, &local) != nullptr;
-#endif
-    if (!converted)
-        return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-    // Days from 1970-01-01 to the local date (the civil calendar's days-from-civil).
-    const int y = local.tm_year + 1900 - (local.tm_mon < 2);
-    const int era = (y >= 0 ? y : y - 399) / 400;
-    const unsigned yoe = unsigned(y - era * 400), m = unsigned(local.tm_mon + 1);
-    const unsigned doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + unsigned(local.tm_mday) - 1;
-    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    const int64_t days = int64_t(era) * 146097 + int64_t(doe) - 719468;
-    return days * 86400 + local.tm_hour * 3600 + local.tm_min * 60 + std::min(local.tm_sec, 59);
-}
+// The console's clock (mii_db.hpp): a Mii's create ID holds its creation time on it.
+int64_t now_seconds() { return mii::console_seconds(); }
 
 struct Editor {
     bool loaded = false, dirty = false;
@@ -346,10 +326,22 @@ void mii_page() {
     if (e.selected >= 0 && mii::slot_used(e.db, unsigned(e.selected))) {
         mii::Raw m = mii::slot(e.db, unsigned(e.selected));
         std::string why;
-        if (mii::rfl_accepts(m, &why))
+        if (mii::rfl_accepts(m, &why)) {
             ImGui::TextColored(ImVec4(0.4f, 0.85f, 0.4f, 1), "The games take this Mii.");
-        else
+        } else {
             ImGui::TextColored(ImVec4(1, 0.45f, 0.4f, 1), "The games skip this Mii: %s.", why.c_str());
+            // (One brought from elsewhere, or made by a tool: a part out of range, no name, a temporary
+            // create ID. The games showed it nowhere, or without its face, and there was no way to put
+            // it right here but part by part, for the faults the sliders show.)
+            ImGui::SameLine();
+            if (ImGui::Button("Repair")) {
+                std::string done;
+                for (const std::string& fix : mii::repair(m, e.db, now_seconds())) done += (done.empty() ? "" : "; ") + fix;
+                e.put(m);
+                e.select(e.selected);
+                e.note = "Repaired (save to keep it): " + done + ".";
+            }
+        }
         const mii::CreateId id = mii::create_id(m);
         ImGui::SameLine();
         ImGui::TextDisabled("(create ID %02X%02X%02X%02X-%02X%02X%02X%02X)", id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7]);
@@ -387,9 +379,9 @@ void mii_page() {
         std::string said;
         const unsigned n = mii::import_drops(qilin::host::user_folder(), e.dir, [&](const std::string& line) { said += line + "\n"; });
         if (n) e.load();
-        e.note = said.empty() ? "No RFL_DB.dat to import: put one (from a Wii's NAND backup, or Dolphin's Wii/shared2/menu/FaceLib) in " +
-                                    qilin::utf8_path(e.dir) + ". It replaces these Miis (a copy of them is kept in " +
-                                    qilin::utf8_path(e.dir / "save-backups") + ")."
+        e.note = said.empty() ? "Nothing to import: put an RFL_DB.dat (from a Wii's NAND backup, or Dolphin's Wii/shared2/menu/FaceLib) in " +
+                                    qilin::utf8_path(e.dir) + ": it replaces these Miis (a copy of them is kept in " +
+                                    qilin::utf8_path(e.dir / "save-backups") + "). Single Miis (.mii, .miigx files) put there join them."
                               : said;
     }
     ImGui::SameLine();
@@ -397,7 +389,8 @@ void mii_page() {
         fs::path written;
         std::string error;
         e.note = mii::export_shared(e.dir, written, error)
-                     ? "Written: " + qilin::utf8_path(written) + " (for a Wii or Dolphin: Wii/shared2/menu/FaceLib/RFL_DB.dat)."
+                     ? "Written: " + qilin::utf8_path(written) + " (for a Wii or Dolphin: Wii/shared2/menu/FaceLib/RFL_DB.dat), and each Mii "
+                           "on its own in " + qilin::utf8_path(written.parent_path() / "miis") + "."
                      : "Not exported: " + error;
     }
     ImGui::SameLine();

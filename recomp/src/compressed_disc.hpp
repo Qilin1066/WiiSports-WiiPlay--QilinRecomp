@@ -1,4 +1,4 @@
-// Compressed GameCube and Wii disc images, read in place: GCZ, WIA and RVZ.
+// Compressed GameCube and Wii disc images, read in place: GCZ, WIA, RVZ and CISO.
 //
 // One self-contained reader, the same file in every project that reads such
 // images (a planned shared sync group): the Wii recompilers' `qilin extract`
@@ -10,14 +10,25 @@
 //        pointer per block (the top bit set: stored as it is), an Adler-32
 //        per block, then the blocks, each a zlib stream. The disc's bytes as
 //        an ISO holds them: a Wii disc's partitions stay encrypted, so only
-//        read_disc() reads one.
+//        read_disc() reads one. Each block's Adler-32 (of its bytes as
+//        stored) is checked when it is read: a stored block, which has no
+//        zlib check of its own, read back damaged without a word.
+//   CISO a 0x8000-byte header: "CISO", the block size (little-endian), and
+//        a byte per block (1 stored, 0 left out: reads as zero), then the
+//        stored blocks in order. No compression; as GCZ, a Wii disc's
+//        partitions stay encrypted. Its size isn't recorded: the disc's
+//        standard size (a GameCube disc's, or a Wii disc's single or dual
+//        layer), or the end of its last block if that is further.
 //   WIA  wit's format (Dolphin's docs/WiaAndRvz.md describes it): the disc
 //   RVZ  cut into chunks ("groups"), each compressed on its own (WIA: none,
 //        purge, bzip2, LZMA, LZMA2; RVZ: none, bzip2, LZMA, LZMA2, zstd, and
 //        RVZ's packing of the discs' pseudo-random padding). A Wii disc's
 //        partitions are stored decrypted and without their hashes, so
 //        read_partition() reads their data with no key at all; the encrypted
-//        form is not reconstructed (read_disc() refuses those bytes).
+//        form is not reconstructed (read_disc() refuses those bytes). An
+//        image from before the formats settled (an RVZ older than 0.3, a WIA
+//        older than 0.8, whose layouts differ) is refused as such, and one
+//        shorter than its header says is "cut short" at once.
 //
 // No key, no decryption, no SHA-1 checks (the images' own hashes are not
 // verified: a damaged chunk shows up as a decompression error or wrong bytes).
@@ -50,10 +61,10 @@ using Result = std::expected<T, std::string>;
 // threads at once: it must keep no seek state of its own.
 using ReadFn = std::function<bool(uint64_t offset, std::span<uint8_t> out)>;
 
-enum class Format { gcz, wia, rvz };
+enum class Format { gcz, wia, rvz, ciso };
 enum class DiscType { unknown, gamecube, wii };
 
-std::string_view name(Format format);  // "GCZ", "WIA", "RVZ"
+std::string_view name(Format format);  // "GCZ", "WIA", "RVZ", "CISO"
 
 // The format an image's first four bytes name, if they name one of these.
 std::optional<Format> detect(std::span<const uint8_t> first_bytes);

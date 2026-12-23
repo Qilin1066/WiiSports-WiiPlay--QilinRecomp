@@ -563,6 +563,110 @@ int main() {
 #endif
     }
 
+    // ---- repairs, single Miis, the hidden list, the hidden Miis' data
+    {
+        // A Mii a tool made: parts out of range, a birthday that isn't a day, no name, no create ID.
+        const std::vector<uint8_t> empty = mii::empty_database();
+        mii::Raw bad = starters[0];
+        mii::set(bad, mii::kEyebrowY, 1);      // under its 3
+        mii::set(bad, mii::kHairType, 100);    // over its 71
+        mii::set(bad, mii::kBirthMonth, 2), mii::set(bad, mii::kBirthDay, 31);
+        mii::set_name(bad, u"");
+        mii::set_create_id(bad, {});
+        check(!mii::rfl_accepts(bad) && !rfl_takes(bad), "a tool's Mii is one RFL skips");
+        const auto fixes = mii::repair(bad, empty, 1796083200);
+        check(fixes.size() == 5 && mii::rfl_accepts(bad) && rfl_takes(bad) && mii::get(bad, mii::kEyebrowY) == 3 &&
+                  mii::get(bad, mii::kHairType) == 71 && mii::get(bad, mii::kBirthMonth) == 0 && mii::name(bad) == u"Mii",
+              "repaired: each fault put right, and RFL takes it");
+        mii::Raw good = starters[1];
+        check(mii::repair(good, empty, 1796083200).empty() && good == starters[1], "a Mii RFL takes is left as it is");
+        mii::Raw special = starters[2];
+        special[0x18] &= 0x7F;  // a special create ID, on a Mii that may leave the console
+        check(!mii::rfl_accepts(special) && !mii::repair(special, empty, 1796083200).empty() && mii::rfl_accepts(special) &&
+                  mii::get(special, mii::kLocalOnly) == 1 && rfl_takes(special),
+              "a special create ID is kept on the console");
+
+        // One Mii's file: 74 bytes, or 76 with its CRC; a 3DS one is refused.
+        mii::Raw read{};
+        std::string why;
+        std::vector<uint8_t> one(starters[3].begin(), starters[3].end());
+        check(mii::read_mii_file(one, read, why) && read == starters[3], "a 74-byte .mii reads");
+        const uint16_t crc = mii::crc16(one);
+        one.push_back(uint8_t(crc >> 8)), one.push_back(uint8_t(crc));
+        check(mii::read_mii_file(one, read, why) && read == starters[3], "a 76-byte one with its CRC reads");
+        one.back() ^= 1;
+        check(!mii::read_mii_file(one, read, why) && why.find("checksum") != std::string::npos, "a wrong CRC is refused");
+        check(!mii::read_mii_file(std::vector<uint8_t>(0x60), read, why) && why.find("3DS") != std::string::npos, "a 3DS Mii is refused");
+
+        // The hidden list: sound when empty, unsound with an index past its 10000 entries, sound again cleared.
+        std::vector<uint8_t> list = mii::empty_database();
+        check(mii::hidden_list_sound(list, why), "an empty hidden list is sound");
+        list[mii::kHiddenAt + 4] = 0x4E, list[mii::kHiddenAt + 5] = 0x20;  // head 20000
+        check(!mii::hidden_list_sound(list, why), "a head past the list is not");
+        list = mii::empty_database();
+        list[mii::kHiddenAt + 8 + 12 * 5 + 8] = 0x30, list[mii::kHiddenAt + 8 + 12 * 5 + 9] = 0x00;  // entry 5's next: 12288
+        check(!mii::hidden_list_sound(list, why) && why.find("entry 5") != std::string::npos, "an entry pointing past it is not");
+        list[mii::kDatabaseSize + 4] = 9;
+        mii::clear_hidden(list);
+        mii::seal(list);
+        check(mii::hidden_list_sound(list, why) && list == mii::empty_database(), "cleared, it is a new database's again");
+
+        // Imports into a shared folder of their own: a database with a broken hidden list and a Mii RFL
+        // skips, then single Miis (one new, one an update of a Mii already there by its create ID).
+        const fs::path shared = folder / "single-miis", data = folder / "single-game";
+        std::error_code made;
+        fs::create_directories(shared, made);
+        fs::create_directories(data, made);
+        std::vector<std::string> said;
+        const mii::Log log = [&](const std::string& line) { said.push_back(line); };
+        std::vector<uint8_t> dropped = mii::empty_database();
+        mii::put_slot(dropped, 0, starters[0]);
+        mii::Raw skipped = starters[1];
+        mii::set(skipped, mii::kMouthType, 30);
+        mii::put_slot(dropped, 1, skipped);
+        dropped[mii::kHiddenAt + 6] = 0x7F, dropped[mii::kHiddenAt + 7] = 0x00;  // tail 32512
+        mii::seal(dropped);
+        check(mii::write_all(data / mii::kDropName, dropped), "a database is dropped in");
+        mii::Raw updated = starters[0];
+        mii::set_name(updated, u"Renamed");
+        check(mii::write_all(shared / "renamed.MII", std::vector<uint8_t>(updated.begin(), updated.end())) &&
+                  mii::write_all(shared / "new.miigx", std::vector<uint8_t>(starters[5].begin(), starters[5].end())) &&
+                  mii::write_all(shared / "wrong.mii", std::vector<uint8_t>(10)),
+              "and single Miis");
+        check(mii::import_drops(data, shared, log) == 3, "the database and two single Miis are imported");
+        std::vector<uint8_t> now = file(mii::shared_file(shared));
+        check(mii::valid_database(now, why) && mii::hidden_list_sound(now, why) && mii::count_miis(now) == 3 &&
+                  mii::name(mii::slot(now, 0)) == u"Renamed" && mii::rfl_accepts(mii::slot(now, 1)) &&
+                  mii::get(mii::slot(now, 1), mii::kMouthType) == 23 && mii::slot(now, 2) == starters[5],
+              "the hidden list emptied, the skipped Mii repaired, the update in its place and the new one in the first free one");
+        check(fs::exists(shared / "renamed.MII.imported") && fs::exists(shared / "new.miigx.imported") && fs::exists(shared / "wrong.mii") &&
+                  fs::exists(data / "RFL_DB.dat.imported"),
+              "the imported files renamed, the one that isn't a Mii left");
+
+        // Export: the database and each Mii on its own.
+        fs::path written;
+        std::string error;
+        check(mii::export_shared(shared, written, error) && fs::is_regular_file(written.parent_path() / "miis" / "01 Renamed.mii") &&
+                  file(written.parent_path() / "miis" / "03 Kofi.mii") == std::vector<uint8_t>(starters[5].begin(), starters[5].end()),
+              "export writes each Mii as a .mii too");
+
+        // The game's newer hidden Miis: the list and the Miis' own data after the database, both taken.
+        const fs::path nand = data / "nand", target = nand / mii::kDatabasePath;
+        mii::prepare(nand, data, shared, log);
+        std::vector<uint8_t> game = file(target);
+        game[mii::kHiddenAt + 8] = 0x80, game[mii::kHiddenAt + 9] = 0x42;  // hidden entry 0's create ID
+        game[mii::kHiddenAt + 4] = 0, game[mii::kHiddenAt + 5] = 0, game[mii::kHiddenAt + 6] = 0, game[mii::kHiddenAt + 7] = 0;
+        game[mii::kDatabaseSize + 0x20] = 0x5A;  // its Mii's data
+        mii::seal(game);
+        mii::write_all(target, game);
+        std::error_code time_error;
+        fs::last_write_time(target, fs::last_write_time(mii::shared_file(shared), time_error) + std::chrono::seconds(5), time_error);
+        mii::prepare(nand, data, shared, log);
+        now = file(mii::shared_file(shared));
+        check(now[mii::kHiddenAt + 9] == 0x42 && now[mii::kDatabaseSize + 0x20] == 0x5A && mii::valid_database(now, why) && file(target) == now,
+              "the game's newer hidden list and its Miis' data are both shared");
+    }
+
     std::error_code ec;
     fs::remove_all(folder, ec);
     std::printf(failures ? "%d failed\n" : "all passed\n", failures);

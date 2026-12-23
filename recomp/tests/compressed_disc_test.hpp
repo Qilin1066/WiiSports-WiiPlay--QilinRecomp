@@ -479,20 +479,34 @@ inline Bytes write_wia(const Source& source, const Spec& spec) {
     return file;
 }
 
+// zlib's Adler-32, written out plainly.
+inline uint32_t adler32_of(const uint8_t* p, size_t n) {
+    uint32_t a = 1, b = 0;
+    for (size_t i = 0; i < n; ++i) {
+        a = (a + p[i]) % 65521;
+        b = (b + a) % 65521;
+    }
+    return b << 16 | a;
+}
+
 // GCZ: every other block stored as it is (the pointer's top bit), the rest as zlib streams.
-inline Bytes write_gcz(const Bytes& iso, uint32_t block) {
+// `hashes`: each block's Adler-32 recorded (as Dolphin writes them), else zeros (not recorded).
+inline Bytes write_gcz(const Bytes& iso, uint32_t block, bool hashes = false) {
     const uint32_t count = static_cast<uint32_t>((iso.size() + block - 1) / block);
     Bytes data;
     std::vector<uint64_t> pointers;
+    std::vector<uint32_t> sums;
     for (uint32_t i = 0; i < count; ++i) {
         const size_t at = size_t{i} * block, n = std::min<size_t>(block, iso.size() - at);
         const Bytes piece(iso.begin() + static_cast<std::ptrdiff_t>(at), iso.begin() + static_cast<std::ptrdiff_t>(at + n));
         if (i % 2) {
             pointers.push_back(data.size() | 1ull << 63);
+            sums.push_back(adler32_of(piece.data(), piece.size()));
             data.insert(data.end(), piece.begin(), piece.end());
         } else {
             pointers.push_back(data.size());
             const Bytes z = zlib_stored(piece);
+            sums.push_back(adler32_of(z.data(), z.size()));
             data.insert(data.end(), z.begin(), z.end());
         }
     }
@@ -509,8 +523,27 @@ inline Bytes write_gcz(const Bytes& iso, uint32_t block) {
         file.resize(file.size() + 8);
         for (int i = 0; i < 8; ++i) file[file.size() - 8 + i] = static_cast<uint8_t>(p >> (8 * i));
     }
-    file.resize(file.size() + 4 * size_t{count}, 0);  // the Adler-32s: not checked
+    for (const uint32_t sum : sums) {
+        file.resize(file.size() + 4);
+        for (int i = 0; i < 4; ++i) file[file.size() - 4 + i] = hashes ? static_cast<uint8_t>(sum >> (8 * i)) : 0;
+    }
     file.insert(file.end(), data.begin(), data.end());
+    return file;
+}
+
+// CISO: a 0x8000-byte header (its block map), then the blocks that aren't all zero.
+inline Bytes write_ciso(const Bytes& iso, uint32_t block) {
+    Bytes file(0x8000, 0);
+    std::memcpy(file.data(), "CISO", 4);
+    for (int i = 0; i < 4; ++i) file[4 + i] = static_cast<uint8_t>(block >> (8 * i));
+    for (size_t at = 0, k = 0; at < iso.size(); at += block, ++k) {
+        const size_t n = std::min<size_t>(block, iso.size() - at);
+        const auto first = iso.begin() + static_cast<std::ptrdiff_t>(at);
+        if (k && std::all_of(first, first + static_cast<std::ptrdiff_t>(n), [](uint8_t b) { return b == 0; })) continue;
+        file[8 + k] = 1;
+        file.insert(file.end(), first, first + static_cast<std::ptrdiff_t>(n));
+        file.resize(file.size() + (block - n), 0);  // (a whole block, as the tools write the last)
+    }
     return file;
 }
 
@@ -721,6 +754,57 @@ inline int run_compressed_disc_tests() {
         }
     }
     {
+        // Recorded Adler-32s: a stored block (no zlib check of its own) damaged is an error, not wrong bytes.
+        const Bytes file = write_gcz(gc.iso, 0x4000, true);
+        auto image = Image::open(reader(file), file.size());
+        c.check(image.has_value(), "GameCube GCZ with checksums", image ? "" : image.error());
+        if (image)
+            c.check(reads_back(gc.iso, [&](uint64_t o, std::span<uint8_t> out) { return image->read_disc(o, out); }, why),
+                    "GameCube GCZ with checksums", why);
+        const uint32_t count = static_cast<uint32_t>((gc.iso.size() + 0x3FFF) / 0x4000);
+        const uint64_t second = (uint64_t{file[32 + 8]} | uint64_t{file[32 + 9]} << 8 | uint64_t{file[32 + 10]} << 16 | uint64_t{file[32 + 11]} << 24);
+        Bytes damaged = file;
+        damaged[32 + 12 * size_t{count} + static_cast<size_t>(second) + 7] ^= 0x01;  // block 1: stored as it is
+        auto bad = Image::open(reader(damaged), damaged.size());
+        if (bad) {
+            Bytes piece(0x4000);
+            const auto r = bad->read_disc(0x4000, piece);
+            c.check(!r && r.error().find("checksum") != std::string::npos, "GameCube GCZ: a damaged stored block is an error");
+        }
+    }
+    {
+        // CISO: the blocks it keeps, zeros for the ones it leaves out, the disc's standard size.
+        const Bytes file = write_ciso(gc.iso, 0x8000);
+        auto image = Image::open(reader(file), file.size());
+        c.check(image.has_value(), "GameCube CISO", image ? "" : image.error());
+        if (image) {
+            c.check(image->format() == Format::ciso && image->disc_type() == DiscType::gamecube && image->disc_size() == 1459978240 &&
+                        std::equal(image->header().begin(), image->header().end(), gc.iso.begin()),
+                    "GameCube CISO: header");
+            c.check(reads_back(gc.iso, [&](uint64_t o, std::span<uint8_t> out) { return image->read_disc(o, out); }, why), "GameCube CISO",
+                    why);
+            uint8_t beyond[16];
+            c.check(image->read_disc(gc.iso.size() + 0x10000, beyond) && std::ranges::all_of(beyond, [](uint8_t b) { return b == 0; }),
+                    "GameCube CISO: past its last block reads as zero");
+        }
+        Bytes broken = file;
+        broken[8 + 3] = 7;
+        c.check(!Image::open(reader(broken), broken.size()), "CISO: a damaged block map is refused");
+        const Bytes cut(file.begin(), file.begin() + static_cast<std::ptrdiff_t>(0x8000 + 0x8000));
+        if (file.size() > 0x8000 * 3) c.check(!Image::open(reader(cut), cut.size()), "CISO: cut short is refused");
+    }
+    {
+        // An RVZ of an early test version is refused, by name; a WIA shorter than its header says is cut short.
+        Bytes old = write_wia(gc, {true, kZstd, 0x8000});
+        put32(old, 4, 0x00020000u);
+        const auto refused = Image::open(reader(old), old.size());
+        c.check(!refused && refused.error().find("early test version") != std::string::npos, "RVZ 0.2 refused");
+        const Bytes whole = write_wia(gc, {false, kLzma2, 0x200000});
+        const Bytes cut(whole.begin(), whole.end() - 100);
+        const auto short_image = Image::open(reader(cut), cut.size());
+        c.check(!short_image && short_image.error().find("cut short") != std::string::npos, "WIA cut short, said at open");
+    }
+    {
         const Bytes file = write_wia(gc, {false, kBzip2, 0x200000});
         const Bytes junk = {'N', 'O', 'P', 'E', 0, 0, 0, 0};
         c.check(!Image::open(reader(junk), junk.size()), "not an image");
@@ -762,6 +846,15 @@ inline int run_compressed_disc_tests() {
             uint8_t b[4];
             c.check(!image->read_partition(0, 0, b), "Wii GCZ: no decrypted data");
         }
+    }
+    {
+        const Bytes file = write_ciso(wii.iso, 0x8000);
+        auto image = Image::open(reader(file), file.size());
+        c.check(image && image->format() == Format::ciso && image->disc_type() == DiscType::wii && image->partitions().size() == 1 &&
+                    !image->partitions()[0].readable && image->partitions()[0].data_offset == wii.data_offset && image->disc_size() == 4699979776,
+                "Wii CISO: encrypted partition", image ? "" : image.error());
+        if (image)
+            c.check(reads_back(wii.iso, [&](uint64_t o, std::span<uint8_t> out) { return image->read_disc(o, out); }, why), "Wii CISO", why);
     }
     return c.failures;
 }

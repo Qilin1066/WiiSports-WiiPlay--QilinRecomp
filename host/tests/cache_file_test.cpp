@@ -65,6 +65,18 @@ int main() {
     check(first_ok && second_ok && (result == first || result == second), "concurrent replacements use separate temporaries");
     for (const auto& entry : fs::directory_iterator(root))
         check(entry.path().filename().native().find(fs::path(".tmp.").native()) == fs::path::string_type::npos, "no temporary files remain");
+    // A temporary a crash left behind long ago goes at the next write; a recent one (another copy of
+    // the game writing now) stays.
+    const auto stale = root / ".qilin.tmp.cache.99999.1", recent = root / ".qilin.tmp.cache.99999.2";
+    { std::ofstream(stale, std::ios::binary) << "stale"; }
+    { std::ofstream(recent, std::ios::binary) << "recent"; }
+    fs::last_write_time(stale, fs::file_time_type::clock::now() - std::chrono::hours(1), ec);
+    check(cache::write(path, "after") && !fs::exists(stale) && fs::exists(recent), "a crash's old temporary is removed, a new one kept");
+    fs::remove(recent, ec);
+    // A read-only cache file (copied with the attribute) is still replaced.
+    fs::permissions(path, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove, ec);
+    check(cache::write(path, "replaced") && read(path) == "replaced", "a read-only cache file is replaced");
+    fs::permissions(path, fs::perms::owner_write, fs::perm_options::add, ec);
     fs::remove(path, ec);
     fs::remove(blocked, ec);
     fs::remove(root, ec);

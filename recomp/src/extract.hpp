@@ -7,7 +7,7 @@
 //
 // Read here, with no key: RVZ and WIA images (compressed_disc.hpp), which
 // keep a Wii disc's partitions decrypted, and GameCube discs as ISO, GCM, GCZ,
-// WIA or RVZ. A Wii disc as an ISO, WBFS, CISO or GCZ image is encrypted:
+// CISO, WIA or RVZ. A Wii disc as an ISO, WBFS, CISO or GCZ image is encrypted:
 // that is exit code 4, "needs Dolphin", and the launcher has Dolphin's disc
 // tool unpack it instead.
 //

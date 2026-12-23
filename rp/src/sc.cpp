@@ -4,8 +4,14 @@
 // SYSCONF file; SCInit's load of it finishes at once.
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
 #include <iterator>
+#include <string>
+#include <string_view>
 #include <system_error>
+#include <utility>
+#include <vector>
 
 #include "boot.hpp"
 #include "game.hpp"
@@ -23,6 +29,7 @@ using rt::Cpu;
 namespace {
 
 ConsoleSettings g_settings;
+bool g_remote_loaded = false;
 
 }  // namespace
 
@@ -67,11 +74,25 @@ void SCGetCounterBias(Cpu& c) {                   // (u32* bias) -> TRUE: the cl
 void SCGetBtDpdSensibility(Cpu& c) { c.r[3] = g_settings.ir_sensitivity; }
 void SCGetWpadSensorBarPosition(Cpu& c) { c.r[3] = g_settings.sensor_bar_top ? 1 : 0; }
 void SCGetWpadSpeakerVolume(Cpu& c) { c.r[3] = g_settings.speaker_volume; }
-void SCSetWpadSpeakerVolume(Cpu& c) {  // (volume): kept until the program ends (the HOME Button Menu sets it)
-    g_settings.speaker_volume = static_cast<uint8_t>(c.r[3] > 127 ? 127 : c.r[3]);
+void keep_wii_remote_settings();
+// (volume) -> TRUE: the HOME Button Menu's, kept in wii-remote.txt (it was forgotten when the game
+// closed, where a console keeps it). The SDK's SCSet* answer whether the item was set: r3 was left
+// holding the argument, so a volume of 0, or rumble turned off, read as a failure.
+void SCSetWpadSpeakerVolume(Cpu& c) {
+    const uint8_t volume = static_cast<uint8_t>(c.r[3] > 127 ? 127 : c.r[3]);
+    const bool changed = volume != g_settings.speaker_volume;
+    g_settings.speaker_volume = volume;
+    if (changed) keep_wii_remote_settings();
+    c.r[3] = 1;
 }
 void SCGetWpadMotorMode(Cpu& c) { c.r[3] = g_settings.rumble ? 1 : 0; }
-void SCSetWpadMotorMode(Cpu& c) { g_settings.rumble = c.r[3] != 0; }
+void SCSetWpadMotorMode(Cpu& c) {  // (mode) -> TRUE
+    const bool rumble = c.r[3] != 0;
+    const bool changed = rumble != g_settings.rumble;
+    g_settings.rumble = rumble;
+    if (changed) keep_wii_remote_settings();
+    c.r[3] = 1;
+}
 // MPLS.MOVIE (Wii Sports Resort): whether the MotionPlus introduction movie has
 // been shown. Not yet, the game hands over to the movie (OSExecl, exec.cpp),
 // which here marks it shown and starts the game again.
@@ -124,10 +145,12 @@ void set_console(unsigned language, bool widescreen, unsigned sound, bool eurgb6
     g_settings.language = static_cast<uint8_t>(language);
     g_settings.widescreen = widescreen;
     g_settings.sound = static_cast<uint8_t>(sound);
-    // The file takes 1-5 (German and Italian too), but a USA disc has only some: said, as the game is
-    // otherwise in another language than the one asked for without a word why.
+    load_wii_remote_settings();
+    // The file takes 0-9, but a disc has only some: said, as the game is otherwise in another language
+    // than the one asked for without a word why.
     if (const uint32_t used = rp::language(); used != g_settings.language) {
-        static constexpr const char* kNames[] = {"Japanese", "English", "German", "French", "Spanish", "Italian", "Dutch"};
+        static constexpr const char* kNames[] = {"Japanese", "English", "German", "French", "Spanish", "Italian", "Dutch",
+                                                 "Simplified Chinese", "Traditional Chinese", "Korean"};
         const auto name = [](uint32_t l) { return l < std::size(kNames) ? kNames[l] : "?"; };
         rt::log("console: language %u (%s) isn't on this disc: the game is in %s", language, name(language), name(used));
     }
@@ -140,6 +163,117 @@ std::span<const rt::Provided> sc_replacements() {
 
 namespace {
 std::filesystem::path mpls_movie_mark() { return qilin::host::user_folder() / "mpls_movie_seen"; }
+
+std::filesystem::path wii_remote_file() { return qilin::host::user_folder() / "wii-remote.txt"; }
+
+// SYSCONF (a 16 KiB file, shared2/sys/SYSCONF on a Wii's flash): "SCv0", the item count (big-endian
+// u16), each item's offset, and the items: a byte (type << 5 | the name's length - 1), the name, then
+// the value (3: a byte, 4: a u16, 5: a u32, 6: a u64, 7: a bool; 1 and 2: arrays with their length).
+// The value of a number item, if `d` holds one called `name`.
+bool sysconf_number(const std::vector<uint8_t>& d, std::string_view name, uint32_t& value) {
+    if (d.size() < 8 || std::memcmp(d.data(), "SCv0", 4) != 0) return false;
+    const unsigned count = unsigned(d[4]) << 8 | d[5];
+    for (unsigned i = 0; i < count && 6 + 2 * size_t{i} + 1 < d.size(); ++i) {
+        const size_t at = size_t{d[6 + 2 * i]} << 8 | d[7 + 2 * i];
+        if (at >= d.size()) continue;
+        const unsigned type = d[at] >> 5, length = (d[at] & 0x1Fu) + 1;
+        const size_t data = at + 1 + length;
+        if (length != name.size() || data > d.size() || std::memcmp(d.data() + at + 1, name.data(), length) != 0) continue;
+        const size_t size = type == 3 || type == 7 ? 1 : type == 4 ? 2 : type == 5 ? 4 : 0;
+        if (!size || data + size > d.size()) return false;
+        value = 0;
+        for (size_t k = 0; k < size; ++k) value = value << 8 | d[data + k];
+        return true;
+    }
+    return false;
+}
+
+std::string trimmed(std::string_view s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) s.remove_suffix(1);
+    return std::string(s);
+}
+
+bool write_wii_remote_file() {
+    const ConsoleSettings& s = g_settings;
+    const std::string text =
+        "# The Wii Remote settings a Wii keeps in its system settings (the Wii Menu's \"Sensor Bar\" and\n"
+        "# \"Wii Remote Settings\" pages). Edit them here while the game is closed; the HOME Button Menu's\n"
+        "# volume and rumble are written back here.\n"
+        "#   sensor_bar: below or above (where the sensor bar sits: the pointer is aimed accordingly)\n"
+        "#   ir_sensitivity: 1 to 5 (the Wii Menu's default is 3)\n"
+        "#   rumble: on or off\n"
+        "#   speaker_volume: 0 to 127 (the Wii Menu's default is 88)\n"
+        "sensor_bar = " + std::string(s.sensor_bar_top ? "above" : "below") + "\n"
+        "ir_sensitivity = " + std::to_string(s.ir_sensitivity) + "\n"
+        "rumble = " + std::string(s.rumble ? "on" : "off") + "\n"
+        "speaker_volume = " + std::to_string(s.speaker_volume) + "\n";
+    return qilin::rt::write_file_atomically(wii_remote_file(), text);
+}
+}  // namespace
+
+void load_wii_remote_settings() {
+    if (std::exchange(g_remote_loaded, true)) return;
+    // A console's own settings, if one was brought (or Dolphin's: its Wii/shared2/sys/SYSCONF).
+    std::string bytes;
+    const std::filesystem::path sysconf = qilin::host::user_folder() / "nand" / "shared2" / "sys" / "SYSCONF";
+    if (qilin::rt::read_file(sysconf, bytes)) {
+        const std::vector<uint8_t> d(bytes.begin(), bytes.end());
+        uint32_t v = 0;
+        unsigned taken = 0;
+        if (sysconf_number(d, "BT.BAR", v)) g_settings.sensor_bar_top = v != 0, ++taken;
+        if (sysconf_number(d, "BT.SENS", v) && v >= 1 && v <= 5) g_settings.ir_sensitivity = static_cast<uint8_t>(v), ++taken;
+        if (sysconf_number(d, "BT.MOT", v)) g_settings.rumble = v != 0, ++taken;
+        if (sysconf_number(d, "BT.SPKV", v) && v <= 127) g_settings.speaker_volume = static_cast<uint8_t>(v), ++taken;
+        rt::log("console: %u Wii Remote settings taken from %s", taken, qilin::utf8_path(sysconf).c_str());
+    }
+    // The player's own, over those.
+    const std::filesystem::path file = wii_remote_file();
+    if (!qilin::rt::read_file(file, bytes)) {
+        if (!write_wii_remote_file()) rt::log("console: %s can't be written", qilin::utf8_path(file).c_str());
+        return;
+    }
+    size_t line_start = 0;
+    unsigned line_number = 0;
+    while (line_start < bytes.size()) {
+        size_t line_end = bytes.find('\n', line_start);
+        if (line_end == std::string::npos) line_end = bytes.size();
+        const std::string line = trimmed(std::string_view(bytes).substr(line_start, line_end - line_start));
+        line_start = line_end + 1;
+        ++line_number;
+        if (line.empty() || line[0] == '#') continue;
+        const size_t equals = line.find('=');
+        const std::string key = equals == std::string::npos ? line : trimmed(std::string_view(line).substr(0, equals));
+        const std::string value = equals == std::string::npos ? std::string() : trimmed(std::string_view(line).substr(equals + 1));
+        char* end = nullptr;
+        const long number = std::strtol(value.c_str(), &end, 10);
+        const bool is_number = !value.empty() && end && *end == 0;
+        bool ok = true;
+        if (key == "sensor_bar") {
+            ok = value == "above" || value == "below" || value == "top" || value == "bottom";
+            if (ok) g_settings.sensor_bar_top = value == "above" || value == "top";
+        } else if (key == "ir_sensitivity") {
+            ok = is_number && number >= 1 && number <= 5;
+            if (ok) g_settings.ir_sensitivity = static_cast<uint8_t>(number);
+        } else if (key == "rumble") {
+            ok = value == "on" || value == "off";
+            if (ok) g_settings.rumble = value == "on";
+        } else if (key == "speaker_volume") {
+            ok = is_number && number >= 0 && number <= 127;
+            if (ok) g_settings.speaker_volume = static_cast<uint8_t>(number);
+        } else {
+            ok = false;
+        }
+        if (!ok) rt::log("console: %s line %u (\"%s\") isn't understood: left as it was", qilin::utf8_path(file).c_str(), line_number, line.c_str());
+    }
+}
+
+namespace {
+void keep_wii_remote_settings() {
+    if (!write_wii_remote_file())
+        rt::log("console: the Wii Remote settings can't be written to %s: the change lasts until the game closes",
+                qilin::utf8_path(wii_remote_file()).c_str());
+}
 }  // namespace
 // Also marked for the program the game's restart starts (its environment): with the mark not written
 // (a read-only folder, a full disk), the restarted game asked for the movie again, and restarted

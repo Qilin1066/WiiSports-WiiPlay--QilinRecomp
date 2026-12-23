@@ -749,7 +749,7 @@ void NANDCheckAsync(Cpu& c) {
 }
 
 // The console's settings written back to SYSCONF on the flash (SCFlushAsync(cb): the HOME Button
-// Menu, after it sets the speaker's volume). Kept for the session here (sc.cpp), so the write is done
+// Menu, after it sets the speaker's volume). Kept in wii-remote.txt here (sc.cpp), so the write is done
 // at once, SC_STATUS_OK (0) to its callback. Not replaced, it went to the SDK's own, which writes
 // through an IOS that isn't here.
 void SCFlushAsync(Cpu& c) {

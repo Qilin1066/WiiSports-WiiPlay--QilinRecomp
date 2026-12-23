@@ -23,6 +23,14 @@ struct ConsoleSettings {
 void set_console_settings(const ConsoleSettings& settings);
 const ConsoleSettings& console_settings();
 
+// The Wii Remote's settings a Wii keeps in its SYSCONF (the sensor bar's place, the IR sensitivity,
+// rumble, the speaker's volume): from <data folder>/wii-remote.txt, which the player may edit (made
+// at the first start, with what each line means), else from a console's or Dolphin's SYSCONF copied
+// to <data folder>/nand/shared2/sys/SYSCONF, else the Wii Menu's defaults. Read once, by set_console.
+// What the game changes (the HOME Button Menu's volume and rumble) is written back to the file as it
+// is set, as a console keeps it in its SYSCONF.
+void load_wii_remote_settings();
+
 // SYSCONF's MPLS.MOVIE (Wii Sports Resort): whether the MotionPlus
 // introduction movie has been shown on this console. The movie's program sets
 // it; here OSExecl does (os.cpp), and it is kept in the data folder.

@@ -284,7 +284,7 @@ Extracted extract_image(const fs::path& image, const fs::path& given_out) {
         const compressed::Image& c = *compressed;
         disc = [&c](uint64_t offset, std::span<uint8_t> bytes) { return c.read_disc(offset, bytes); };
         if (c.disc_type() == compressed::DiscType::wii) {
-            if (*format == compressed::Format::gcz) return needs_dolphin("GCZ");
+            if (*format == compressed::Format::gcz || *format == compressed::Format::ciso) return needs_dolphin(kind);
             const auto data = c.data_partition();
             if (!data) return done(2, name + " is a Wii disc without a game partition.");
             if (!c.partitions()[*data].readable) return done(2, name + "'s game partition isn't stored in it.");
@@ -301,8 +301,6 @@ Extracted extract_image(const fs::path& image, const fs::path& given_out) {
         }
     } else if (got >= 4 && std::memcmp(start, "WBFS", 4) == 0) {
         return needs_dolphin("WBFS");
-    } else if (got >= 4 && std::memcmp(start, "CISO", 4) == 0) {
-        return done(4, name + " is a CISO image: Dolphin's disc tool unpacks it.");
     } else if (got >= 0x20 && be32(start + 0x18) == compressed::kWiiMagic) {
         return needs_dolphin("ISO");
     } else if (got >= 0x20 && be32(start + 0x1C) == compressed::kGameCubeMagic) {
@@ -318,7 +316,7 @@ Extracted extract_image(const fs::path& image, const fs::path& given_out) {
         volume = disc;
         volume_size = std::max<uint64_t>(file.size(), 1'459'978'240);
     } else {
-        return done(2, name + " isn't a disc image this reads (RVZ, WIA, GCZ, or a GameCube ISO).");
+        return done(2, name + " isn't a disc image this reads (RVZ, WIA, GCZ, CISO, or a GameCube ISO).");
     }
     const unsigned shift = wii ? 2 : 0;
     const auto unreadable = [&](const std::string& why) {
@@ -351,6 +349,17 @@ Extracted extract_image(const fs::path& image, const fs::path& given_out) {
     if (!fst) return unreadable(fst.error());
     auto items = parse_fst(*fst, shift, volume_size);
     if (!items) return unreadable(items.error());
+    // A plain image's tail may be trimmed (the padding after the last file left out, which reads as
+    // zero), but not its files: one cut short there (a copy or download that stopped) was extracted
+    // with its last files' ends as zeros, and the game read them so.
+    if (kind == "ISO") {
+        uint64_t needed = 0;
+        for (const Item& item : *items)
+            if (!item.directory && item.size) needed = std::max(needed, item.offset + item.size);
+        if (needed > file.size())
+            return unreadable(std::format("the image is cut short: its files need {} bytes, and it has {} (copy it again)", needed,
+                                          file.size()));
+    }
     // A Wii disc's own header and its game partition's header: plain on the disc.
     struct Extra {
         const char* path;

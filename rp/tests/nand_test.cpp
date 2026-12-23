@@ -355,7 +355,10 @@ int main() {
     const auto log = [&](const std::string& line) { said.push_back(line); };
     const fs::path nand = folder / "nand", drop = folder / "RFL_DB.dat", shared = folder / "miis";
     std::vector<uint8_t> mine = mii::empty_database();
-    for (int k = 0; k < 8; ++k) mine[4 + 0x4A * 2 + 0x18 + k] = uint8_t(0x80 + k);  // a Mii in slot 2
+    mii::Raw slot{};
+    for (int k = 0; k < 8; ++k) slot[0x18 + k] = uint8_t(0x80 + k);
+    (void)mii::repair(slot, mine, 0);  // a Mii RFL takes (an import repairs any other), in slot 2
+    std::memcpy(&mine[4 + 0x4A * 2], slot.data(), slot.size());
     mii::seal(mine);
     std::vector<uint8_t> broken = mine;
     broken[100] ^= 1;
