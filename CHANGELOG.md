@@ -11,6 +11,21 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+- Draw Mii faces and other textures the games build from several EFB copies (face atlases, partial copies, copies read as another format), and honour each copy's stride.
+- Fix indirect texturing with 5-, 4- and 3-bit offsets, TEV alpha rounding, Z16 depth copies, depth writes of alpha-tested cut-outs, and cleared backgrounds in the six-bit EFB format.
+- Pass over bad textures, frame buffers, display lists, vertex arrays and TMEM preloads with a log line instead of stopping the game.
+- Widescreen: aiming with the mouse, touch, a motion controller or a real Wii Remote lands under the cursor, markers over players line up, and menus with Mii portraits keep the console's shape.
+- Offer pictures between frames (display or unlimited frame rate) in every game.
+- Add Low-end and Desktop preset buttons, which now also set the shape, frame rate, FSR 3 and draw distance.
+- Pace pictures better on Linux, macOS and variable-refresh displays, keep widescreen F9 captures in shape, and fix FSR 1's dark edge line and some displays' colours or failed start.
+- Wii Sports Resort plugs in the Nunchuk for Archery, Power Cruising and Cycling, and holds the remote sideways for Wakeboarding; the left stick tilts and twists the remote in Air Sports, Swordplay, Laser Hockey and Pose Mii.
+- Motion controllers: the gyro pointer follows however the pad is held and no longer drifts at rest; battery bars match the Wii's.
+- Read GameCube CISO images directly; catch damaged GCZ blocks, cut-short RVZ/WIA/ISO images and half-extracted folders with a clear message.
+- Set the sensor bar, IR sensitivity, rumble and speaker volume in wii-remote.txt (or take them from a console's SYSCONF); the HOME Button Menu's volume and rumble are kept.
+- Import single .mii files, repair Miis the games would skip, keep hidden Miis' data when shared, and export each Mii as a .mii file.
+- Crash reports now show the full OSPanic text, all registers, the game's threads and what each waits on, stack overflows, and guest function names.
+- Android: builds and disc copies run in a foreground service with a progress notification and Cancel, resume where they stopped, and compile several files at once; Back opens the settings menu, and buttons work while another finger points.
+- Windows scripts pick a CMake that knows your Visual Studio (2026 and Preview too) and work from network folders; Update no longer pulls during another build.
 - Make swings, throws and punches on a standard controller smoother: a stroke asked for during another is thrown after it, the wind-up eases back instead of snapping, and sticks use a round dead zone.
 - Fix Mii faces stretched by widescreen, Mii creation dates off by the time zone, and the Mii editor's name limit not showing while typing.
 - Keep the Mii database the game wrote when the shared one is older, and stop Wii Sports Resort restarting forever when its MotionPlus movie mark can't be written.
