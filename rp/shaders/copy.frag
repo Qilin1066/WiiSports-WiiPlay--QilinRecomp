@@ -67,8 +67,56 @@ bool convert() {
     return true;
 }
 
+// A patch of an EFB copy over a texture (format 0x200 | from << 4 | to: renderer.cpp's compose).
+// The image here is the copy's picture, as the texture format `from` reads it back (I4 ... RGBA8);
+// the texture reads the same memory as format `to`, whose texels are as many bits: each texel's
+// bits as the copy wrote them, decoded as `to` decodes them (texture.cpp's expansions).
+uint c3(uint v) { return (v << 5) | (v << 2) | (v >> 1); }
+uint c5(uint v) { return (v << 3) | (v >> 2); }
+uint c6(uint v) { return (v << 2) | (v >> 4); }
+bool reinterpret() {
+    if ((pc.format & 0xF00u) != 0x200u) return false;
+    vec4 c = texture(efb, uv);
+    uint from = (pc.format >> 4) & 15u, to = pc.format & 15u;
+    if (from == to) {
+        ocol0 = c;
+        return true;
+    }
+    uvec4 q4 = uvec4(round(c * 15.0)), q8 = uvec4(round(c * 255.0));
+    uint bits;
+    switch (from) {
+    case 0u: bits = q4.r; break;                                     // I4
+    case 1u: bits = q8.r; break;                                     // I8
+    case 2u: bits = (q4.a << 4) | q4.r; break;                       // IA4: alpha high
+    case 3u: bits = (q8.a << 8) | q8.r; break;                       // IA8: alpha first
+    case 4u:                                                         // RGB565
+        bits = (uint(round(c.r * 31.0)) << 11) | (uint(round(c.g * 63.0)) << 5) | uint(round(c.b * 31.0));
+        break;
+    case 5u:                                                         // RGB5A3
+        if (c.a >= 1.0) bits = 0x8000u | (uint(round(c.r * 31.0)) << 10) | (uint(round(c.g * 31.0)) << 5) | uint(round(c.b * 31.0));
+        else bits = (uint(round(c.a * 7.0)) << 12) | (q4.r << 8) | (q4.g << 4) | q4.b;
+        break;
+    default: bits = 0u; break;
+    }
+    uvec4 o;
+    switch (to) {
+    case 0u: o = uvec4((bits & 15u) * 17u); break;
+    case 1u: o = uvec4(bits & 255u); break;
+    case 2u: o = uvec4(uvec3((bits & 15u) * 17u), ((bits >> 4) & 15u) * 17u); break;
+    case 3u: o = uvec4(uvec3(bits & 255u), (bits >> 8) & 255u); break;
+    case 4u: o = uvec4(c5((bits >> 11) & 31u), c6((bits >> 5) & 63u), c5(bits & 31u), 255u); break;
+    case 5u:
+        if ((bits & 0x8000u) != 0u) o = uvec4(c5((bits >> 10) & 31u), c5((bits >> 5) & 31u), c5(bits & 31u), 255u);
+        else o = uvec4(((bits >> 8) & 15u) * 17u, ((bits >> 4) & 15u) * 17u, (bits & 15u) * 17u, c3((bits >> 12) & 7u));
+        break;
+    default: o = q8; break;
+    }
+    ocol0 = vec4(o) / 255.0;
+    return true;
+}
+
 void main() {
-    if (convert()) return;
+    if (convert() || reinterpret()) return;
     // The copy filter, as the hardware's (and Dolphin's): the line above, the
     // line and the line below, in 8-bit integers, weighted, over 64; colour
     // only, alpha as it is. Lines are the console's (at any internal
@@ -95,7 +143,8 @@ void main() {
     // The copy's texture format, as whole bytes: a narrower channel keeps its
     // top bits (the hardware drops the rest, it doesn't round), and reads back
     // as that fraction of full scale.
-    bool intensity = (pc.format & 0x100u) != 0u;
+    bool depth = (pc.flags & 2u) != 0u;
+    bool intensity = (pc.format & 0x100u) != 0u && !depth;  // (depth's bytes are one number: no colour conversion)
     uint f = pc.format & 0xFFu;
     // Intensity: the hardware's integer weights over 256, a half rounded up (measured by Dolphin).
     uint y256 = 66u * rgb.r + 129u * rgb.g + 25u * rgb.b + 16u * 256u;
@@ -113,7 +162,9 @@ void main() {
     case 0u: ocol0 = vec4(R4); break;                                                // R4 / I4
     case 1u: case 8u: ocol0 = vec4(R); break;                                        // R8 / I8
     case 2u: ocol0 = vec4(R4, R4, R4, float(a8 & 0xF0u) / 240.0); break;             // RA4 / IA4
-    case 3u: ocol0 = vec4(R, R, R, c.a); break;                                      // RA8 / IA8
+    // RA8 / IA8; of depth, Z16: the middle byte as intensity, the high one as alpha (the order
+    // Dolphin's hardware tests found; the high byte alone, opaque, lost the low eight bits).
+    case 3u: ocol0 = depth ? vec4(c.g, c.g, c.g, c.r) : vec4(R, R, R, c.a); break;
     case 4u: ocol0 = vec4(float(rgb.r & 0xF8u) / 248.0, float(rgb.g & 0xFCu) / 252.0, float(rgb.b & 0xF8u) / 248.0, 1.0); break;  // RGB565
     case 5u:                                                                         // RGB5A3: five bits opaque, else four and three of alpha
         if (a8 >= 224u) ocol0 = vec4(vec3(rgb & 0xF8u) / 248.0, 1.0);
@@ -123,7 +174,8 @@ void main() {
     case 9u: ocol0 = vec4(c.g); break;                                               // G8
     case 10u: ocol0 = vec4(c.b); break;                                              // B8
     case 11u: ocol0 = vec4(c.r, c.r, c.r, c.g); break;                               // RG8 (as IA8): intensity R, alpha G
-    case 12u: ocol0 = vec4(c.g, c.g, c.g, c.b); break;                               // GB8 (as IA8): intensity G, alpha B
+    // GB8 (as IA8): intensity G, alpha B; of depth, Z16L: the low byte as intensity, the middle as alpha.
+    case 12u: ocol0 = depth ? vec4(c.b, c.b, c.b, c.g) : vec4(c.g, c.g, c.g, c.b); break;
     default: ocol0 = c; break;                                                       // RGBA8
     }
 }

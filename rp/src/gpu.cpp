@@ -296,8 +296,15 @@ void on_bp(Cpu& c, uint32_t reg, uint32_t value) {
         else ++g_stats.texture_copies;
         gx::record_copy(regs(), value);
         break;
-    case 0x63:                                                      // TMEM preload
-        if (value & 0x7FFF) rt::fatal(reported(c), "GX preloads TMEM (BP 63 = %06X): not handled", value);
+    // TMEM preload (GXPreloadEntireTexture): not modelled, said once. A texture drawn from what was
+    // preloaded is read from the memory its map's image registers name (the texture's own, where
+    // the game set its address too): it may be drawn wrong, where the preload stopped the game.
+    case 0x63:
+        if (value & 0x7FFF) {
+            static bool said = false;
+            if (!said) rt::log("GX: a TMEM preload (BP 63 = %06X, from %08X): its textures are read from memory instead", value, (g_bp[0x60] & 0xFFFFFFu) << 5);
+            said = true;
+        }
         break;
     case 0x65: gx::record_tlut_load(regs(), value); break;          // palette load
     default: break;
@@ -314,8 +321,14 @@ void call_display_list(Cpu& c, uint32_t address, uint32_t size) {
     const uint32_t physical = address & 0x1FFFFFE0u;
     size &= ~31u;
     const uint32_t limit = physical < 0x10000000u ? 0x01800000u : 0x14000000u;
-    if (uint64_t{physical} + size > limit)
-        rt::fatal(reported(c), "GX display list at %08X (%u bytes) is outside MEM1 and MEM2", address, size);
+    // (One outside memory, a pointer left wild, is passed over and said once, as the console's GPU
+    // reads nothing useful there either; it stopped the game.)
+    if ((physical >= 0x01800000u && physical < 0x10000000u) || uint64_t{physical} + size > limit) {
+        static bool said = false;
+        if (!said) rt::log("GX display list at %08X (%u bytes) is outside MEM1 and MEM2: passed over", address, size);
+        said = true;
+        return;
+    }
     ++g_stats.display_lists;
     size_t used = 0;
     g_dl_address = physical, g_dl_size = size;
@@ -779,8 +792,13 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
             const uint32_t v = be32(p + 1), index = v >> 16, words = ((v >> 12) & 15) + 1, addr = v & 0xFFF;
             const unsigned array = 12 + (op - 0x20) / 8;
             const uint32_t src = (g_cpmem[0xA0 + array] + index * g_cpmem[0xB0 + array]) & 0x1FFFFFFFu;
-            if (!((src < 0x01800000u && src + 4 * words <= 0x01800000u) || (src >= 0x10000000u && src + 4 * words <= 0x14000000u)))
-                rt::fatal(reported(c), "GX indexed load from %08X is outside MEM1 and MEM2", src);
+            // (One outside memory loads nothing, said once: the matrices keep what they held.)
+            const bool inside = (src < 0x01800000u && src + 4 * words <= 0x01800000u) || (src >= 0x10000000u && src + 4 * words <= 0x14000000u);
+            if (!inside) {
+                static bool said = false;
+                if (!said) rt::log("GX: an indexed load from %08X is outside MEM1 and MEM2: left out", src);
+                said = true;
+            } else {
             if (g_dff_recording) gx::dff_use_memory(src, 4 * words);
             const uint8_t* m = rt::guest_ptr(0x80000000u | src);
             bool changed = false;
@@ -799,10 +817,20 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
             }
             if (changed || addr < 120) gx::xf_changed(addr, words);
             if (addr < 120 && words == 12) gx::matrix_loaded(addr, &g_xf[addr], src | 1u, nullptr);  // tagged by where it comes from
+            }
             n = 5;
         } else if (op == 0x40) {  // CALL_DL: address, size
             if (left < 9) return;
-            if (in_display_list) rt::fatal(reported(c), "GX display list calls another display list");
+            // A display list may not call another (the console's GPU doesn't nest them): the call
+            // is passed over, said once, as Dolphin does; it stopped the game.
+            if (in_display_list) {
+                static bool said = false;
+                if (!said) rt::log("GX: a display list calls another display list (%08X): passed over", unsigned(be32(p + 1)));
+                said = true;
+                n = 9;
+                used += n;
+                continue;
+            }
             if (g_dff_recording) {
                 char line[96];
                 g_dl_call_at = g_dff->bytes.size();

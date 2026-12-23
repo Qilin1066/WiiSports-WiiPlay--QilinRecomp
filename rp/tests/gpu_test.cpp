@@ -446,14 +446,20 @@ int main(int argc, char** argv) {
     rt::write16(c, kCpControl, 0x10);  // the command processor reads the CPU's FIFO
 
     // rp_gpu_test --call-past-memory: a display list call whose end lies past 4 GB (a stream the
-    // decoder has lost its place in) stops naming it (CMake expects the message), where the bounds'
-    // sum wrapped to a small number and the decoder read on past MEM2.
+    // decoder has lost its place in) is passed over and named (CMake expects the message), where the
+    // bounds' sum wrapped to a small number and the decoder read on past MEM2. Nothing of it is
+    // decoded, and the commands after it are.
     if (argc >= 2 && std::strcmp(argv[1], "--call-past-memory") == 0) {
+        const rp::Stats was = rp::gpu_stats();
         byte(c, 0x40), word(c, 0x10000000u), word(c, 0x70000000u);  // MEM2's start, 1.75 GB
+        byte(c, 0x40), word(c, 0x01FFFFE0u), word(c, 32);           // and one between MEM1 and MEM2
+        bp(c, 0x47, 0x1234);                                        // a token after them
         flush(c);
         rp::catch_up_gpu();
-        std::printf("FAIL the call was decoded\n");
-        return 1;
+        const rp::Stats now = rp::gpu_stats();
+        check(now.display_lists == was.display_lists, "display lists outside memory are passed over, not decoded");
+        std::fflush(nullptr);
+        return g_failures ? 1 : 0;
     }
 
     // Vertices: a position and a normal index (CP 50), floats (VAT 0); their arrays.
@@ -510,6 +516,29 @@ int main(int argc, char** argv) {
     const rp::Stats colors = rp::gpu_stats();
     check(colors.draws - after.draws == 2 && colors.vertices - after.vertices == 6,
           "vertex colours in the undefined formats 6 and 7 take four bytes (two primitives of 3 vertices)");
+
+    // A display list that calls another (the console's GPU doesn't nest them) has the call passed
+    // over and the rest decoded: its triangle after the call is drawn. And an indexed load from
+    // outside memory loads nothing. Both stopped the game.
+    {
+        constexpr uint32_t kOuter = 0x80302000u;
+        std::vector<uint8_t> list(64, 0);
+        const auto be = [&](size_t at, uint32_t v) {
+            for (int i = 0; i < 4; ++i) list[at + size_t(i)] = uint8_t(v >> (24 - 8 * i));
+        };
+        list[0] = 0x40, be(1, kList & 0x1FFFFFFFu), be(5, 32);  // CALL_DL, inside the list
+        list[9] = 0x91, list[10] = 0, list[11] = 3;             // then triangles in VAT 1: three vertices
+        for (size_t v = 0; v < 3; ++v) be(12 + 16 * v, 0x3F800000u), be(16 + 16 * v, 0x3F800000u), be(20 + 16 * v, 0xBF000000u), be(24 + 16 * v, 0xFF8040FFu);
+        std::memcpy(rt::guest_ptr(kOuter), list.data(), list.size());
+        cp(c, 0xAC, 0x02000000u), cp(c, 0xBC, 16);               // CP array 12 (LOAD_INDX_A) between MEM1 and MEM2
+        byte(c, 0x20), word(c, (5u << 16) | (11u << 12) | 0);    // LOAD_INDX_A: element 5, 12 words to XF 0
+        byte(c, 0x40), word(c, kOuter & 0x1FFFFFFFu), word(c, 64);
+        flush(c);
+        rp::catch_up_gpu();
+        const rp::Stats nested = rp::gpu_stats();
+        check(nested.display_lists - colors.display_lists == 1 && nested.vertices - colors.vertices == 3,
+              "a display list calling another: the call passed over, the triangle after it drawn");
+    }
 
     // The matrix indices of vertices without their own: XF's registers 0x1018 and 0x1019 set them
     // as the CP's 0x30 and 0x40 do, the last written of either counting. Wii Sports' golf sets its

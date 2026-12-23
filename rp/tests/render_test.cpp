@@ -634,7 +634,7 @@ void depth_copy(Target& t, Gx& g) {
         quad(g, 0, 0, 640, 528, -0.3f, 0, 0, 0);
         g.BP(0x43, 3);                                    // Z24: the copy reads depth
         g.BP(0x49, 0), g.BP(0x4A, 63u | (63u << 10));
-        g.BP(0x4B, kCopyTex >> 5), g.BP(0x4D, 64 / 32);
+        g.BP(0x4B, kCopyTex >> 5), g.BP(0x4D, 64 * 32 / 8 / 32);  // (a row of 8x4 tiles, in 32 bytes)
         const uint32_t cmd = k.fmt4 << 3;                 // texture copy: R8 (8) or G8 (9)
         g.BP(0x52, cmd);
         gx::record_copy(g.regs(), cmd);
@@ -660,7 +660,7 @@ void depth_copy(Target& t, Gx& g) {
         g.BP(0x54, 10u | (8u << 6) | (8u << 12));
         g.BP(0x43, 3);                                    // Z24: the copy reads depth
         g.BP(0x49, 0), g.BP(0x4A, 63u | (63u << 10));
-        g.BP(0x4B, kCopyTex >> 5), g.BP(0x4D, 64 / 32);
+        g.BP(0x4B, kCopyTex >> 5), g.BP(0x4D, 64 * 32 / 8 / 32);  // (a row of 8x4 tiles, in 32 bytes)
         const uint32_t cmd = 1u << 3;                     // Z8
         g.BP(0x52, cmd);
         gx::record_copy(g.regs(), cmd);
@@ -686,7 +686,7 @@ void copy_memory_rewritten(Target& t, Gx& g) {
     quad(g, 0, 0, 640, 528, -0.3f, 0, 0, 0);
     g.BP(0x43, 3);                                        // Z24: a Z8 copy, 0x4C, at 128x128 I8 (16 KB)
     g.BP(0x49, 0), g.BP(0x4A, 127u | (127u << 10));
-    g.BP(0x4B, kCopyTex >> 5), g.BP(0x4D, 128 / 32);
+    g.BP(0x4B, kCopyTex >> 5), g.BP(0x4D, 128 * 32 / 8 / 32);
     g.BP(0x52, 1u << 3);
     gx::record_copy(g.regs(), 1u << 3);
     g.BP(0x43, 0);
@@ -711,7 +711,7 @@ void rg8_gb8(Target& t, Gx& g) {
     for (int gb = 0; gb < 2; ++gb) {
         quad(g, 0, 0, 640, 528, -0.5f, 0x40, 0x80, 0xC0);
         g.BP(0x49, 0), g.BP(0x4A, 63u | (63u << 10));
-        g.BP(0x4B, kCopyTex >> 5), g.BP(0x4D, 64 / 16);
+        g.BP(0x4B, kCopyTex >> 5), g.BP(0x4D, 64 * 32 / 4 / 32);  // (a row of 4x4 tiles)
         const uint32_t fmt4 = gb ? 9u : 7u;               // RG8 = 11, GB8 = 12: fmt/2 + (fmt & 1) * 8
         const uint32_t cmd = fmt4 << 3;
         g.BP(0x52, cmd);
@@ -1218,6 +1218,70 @@ int pack_test() {
     for (unsigned i = 0; i < 1202; ++i) gx::textures_end_frame(frame);
     check(std::find(frame.released.begin(), frame.released.end(), face) != frame.released.end(),
           "cache: the aged EFB copy is released after its backing memory changes");
+
+    // EFB copies into part of a texture (a Mii face atlas): each copy's rows land a stride apart
+    // (BP 0x4D), so a 32x8 I8 texture (rows of four 8x4 tiles, 128 bytes) with an 8x8 copy at
+    // its second column of tiles and a 16x4 one at the second tile row's third is drawn as its
+    // memory with the copies' pictures over those rectangles.
+    constexpr uint32_t kAtlas = 0x00720000;
+    std::memset(rt::guest_ptr(0x80000000u | kAtlas), 0x11, 256);
+    const auto map_atlas = [&](uint32_t format, uint32_t tw, uint32_t th) {
+        bp[0x80] = 0, bp[0x84] = 0;
+        bp[0x88] = (tw - 1) | ((th - 1) << 10) | (format << 20), bp[0x94] = kAtlas >> 5;
+    };
+    frame.clear();
+    const int32_t eye = gx::texture_from_copy(kAtlas + 32, 8, 8, 8, frame, 128);
+    const int32_t mouth = gx::texture_from_copy(kAtlas + 128 + 64, 16, 4, 8, frame, 128);
+    map_atlas(1, 32, 8);
+    const int32_t atlas = gx::texture_for(bp, 0, frame, w, h);
+    const auto patch_is = [&](size_t i, int32_t copy, uint32_t sx, uint32_t sy, uint32_t pw, uint32_t ph, uint32_t dx, uint32_t dy) {
+        if (i >= frame.patches.size()) return false;
+        const gx::Patch& q = frame.patches[i];
+        return q.copy == copy && q.src[0] == sx && q.src[1] == sy && q.src[2] == pw && q.src[3] == ph && q.dst[0] == dx && q.dst[1] == dy;
+    };
+    check(atlas >= 0 && atlas != eye && atlas != mouth && frame.composites.size() == 1 && frame.composites[0].texture == atlas &&
+              frame.composites[0].count == 2 && patch_is(frame.composites[0].first, eye, 0, 0, 8, 8, 8, 0) &&
+              patch_is(frame.composites[0].first + 1, mouth, 0, 0, 16, 4, 16, 4) && !frame.packets.empty() &&
+              frame.packets.back().kind == gx::Packet::kCompose,
+          "copies: two copies into an atlas are drawn over its texture, each at its place (" + std::to_string(frame.patches.size()) + " rectangles)");
+    check(gx::texture_for(bp, 0, frame, w, h) == atlas && frame.composites.size() == 1, "copies: the atlas looked up again is the texture made");
+    // The CPU writing the atlas between the eye's two tile rows (the first row's third tile) leaves
+    // the copies: a copy is the memory of its rows, not all from its first to its last.
+    rt::guest_ptr(0x80000000u | kAtlas)[64] ^= 0xFF;
+    gx::textures_invalidated();
+    frame.clear();
+    const int32_t atlas_again = gx::texture_for(bp, 0, frame, w, h);
+    check(atlas_again != atlas && frame.composites.size() == 1 && frame.composites[0].count == 2 &&
+              patch_is(frame.composites[0].first, eye, 0, 0, 8, 8, 8, 0) && patch_is(frame.composites[0].first + 1, mouth, 0, 0, 16, 4, 16, 4),
+          "copies: the CPU writing the atlas beside the copies keeps them");
+    // A smaller copy at an atlas copy's address, its rows as far apart, leaves the rest of the
+    // bigger one in place; a copy of all of it replaces both.
+    frame.clear();
+    const int32_t whole = gx::texture_from_copy(kAtlas, 32, 8, 8, frame, 128);
+    const int32_t corner = gx::texture_from_copy(kAtlas, 8, 4, 8, frame, 128);
+    map_atlas(1, 32, 8);
+    gx::texture_for(bp, 0, frame, w, h);
+    check(std::find(frame.released.begin(), frame.released.end(), whole) == frame.released.end() && frame.composites.size() == 1 &&
+              frame.composites[0].count == 2 && patch_is(frame.composites[0].first, whole, 0, 0, 32, 8, 0, 0) &&
+              patch_is(frame.composites[0].first + 1, corner, 0, 0, 8, 4, 0, 0),
+          "copies: a small copy over a bigger one at its address keeps the bigger one under it");
+    const int32_t again = gx::texture_from_copy(kAtlas, 32, 8, 8, frame, 128);
+    check(std::find(frame.released.begin(), frame.released.end(), whole) != frame.released.end() &&
+              std::find(frame.released.begin(), frame.released.end(), corner) != frame.released.end() && gx::texture_for(bp, 0, frame, w, h) == again,
+          "copies: a copy of the whole texture replaces those it covers, and is drawn as it is");
+    // The texture read as another format of as many bits: an RGB565 copy (copy format 4) under an
+    // IA8 texture is a patch that reads it as IA8.
+    frame.clear();
+    const int32_t rgb = gx::texture_from_copy(kAtlas, 8, 8, 4, frame, 64);
+    map_atlas(3, 8, 8);
+    gx::texture_for(bp, 0, frame, w, h);
+    check(frame.composites.size() == 1 && frame.composites[0].count == 1 && patch_is(frame.composites[0].first, rgb, 0, 0, 8, 8, 0, 0) &&
+              frame.patches[frame.composites[0].first].from == 4 && frame.patches[frame.composites[0].first].to == 3,
+          "copies: an RGB565 copy under an IA8 texture is read as IA8");
+    // A texture format GX hasn't (7) is drawn as none, not the end of the game.
+    map_atlas(7, 8, 8);
+    check(gx::texture_for(bp, 0, frame, w, h) == -1, "textures: format 7 is drawn as none");
+    frame.clear();
 
     fs::remove_all(root, ec);
     std::puts(g_failures ? "FAILED" : "all passed");

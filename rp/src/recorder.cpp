@@ -125,7 +125,15 @@ const uint8_t* array_data(const Registers& r, unsigned array, uint32_t index, ui
     const uint32_t a = (base + index * stride) & 0x1FFFFFFFu;
     if ((a < 0x01800000u && a + bytes <= 0x01800000u) || (a >= 0x10000000u && a + bytes <= 0x14000000u))
         return rt::guest_ptr(0x80000000u | a);
-    rt::fatal(nullptr, "vertex array %u: element %u (%u bytes at %08X) is outside MEM1 and MEM2", array, index, bytes, base + index * stride);
+    // (An element outside memory, an index or array base left wild, reads as zeros, said once: the
+    // vertex is drawn degenerate rather than the game stopped. An element is 36 bytes at most.)
+    static constexpr uint8_t kZeros[64] = {};
+    if (bytes > sizeof kZeros)
+        rt::fatal(nullptr, "vertex array %u: element %u (%u bytes at %08X) is outside MEM1 and MEM2", array, index, bytes, base + index * stride);
+    static bool said = false;
+    if (!said) rt::log("vertex array %u: element %u (%u bytes at %08X) is outside MEM1 and MEM2: read as zeros", array, index, bytes, base + index * stride);
+    said = true;
+    return kZeros;
 }
 
 void read_color(const uint8_t* p, unsigned fmt, uint8_t* out) {
@@ -1179,6 +1187,18 @@ PipelineKey pipeline_key(const uint32_t* bp, bool& alpha_target) {
     return k;
 }
 
+// Whether GX's alpha test (BP 0xF3: two compares, bits 16-18 and 19-21, combined by bits 22-23)
+// can fail for some alpha: not when it always passes whatever the alpha is.
+bool alpha_test_can_fail(uint32_t at) {
+    const uint32_t a = (at >> 16) & 7, b = (at >> 19) & 7;  // 7 always, 0 never
+    switch ((at >> 22) & 3) {
+        case 0: return !(a == 7 && b == 7);
+        case 1: return !(a == 7 || b == 7);
+        case 2: return !((a == 7 && b == 0) || (a == 0 && b == 7));
+        default: return !((a == 7 && b == 7) || (a == 0 && b == 0));
+    }
+}
+
 void viewport_and_scissor(const Registers& r, Draw& d) {
     const float wd = as_float(r.xf[0x101A]), ht = as_float(r.xf[0x101B]), z_range = as_float(r.xf[0x101C]);
     const float x_orig = as_float(r.xf[0x101D]), y_orig = as_float(r.xf[0x101E]), far_z = as_float(r.xf[0x101F]);
@@ -1597,6 +1617,12 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
     // Z textures change the depth written only when Z is compared after texturing
     // (BP 0x43 bit 6 clear); then the shader writes depth.
     if (((r.bp[0xF5] >> 2) & 3) != 0 && d.depth_test && !((r.bp[0x43] >> 6) & 1)) d.pipeline.depth_out = 1;
+    // The Z test before texturing (BP 0x43 bit 6) with an alpha test that can fail: on the console
+    // a pixel the alpha test then kills has already passed the Z test and written its depth (a
+    // cut-out's leaves, a fence: what is drawn behind them later is hidden where they are clear,
+    // which some effects rely on). In Vulkan a discarded pixel writes nothing, unless the tests
+    // come before the shader.
+    else if (d.depth_test && d.depth_write && ((r.bp[0x43] >> 6) & 1) && alpha_test_can_fail(r.bp[0xF3])) d.pipeline.depth_out = 2;
     viewport_and_scissor(r, d);
     bind_textures(r, d);
     d.primitive = g_primitive_serial;
@@ -1676,6 +1702,7 @@ static void record_copy_timed(const Registers& r, uint32_t command) {
     c.src[2] = int32_t((size & 0x3FF) + 1);
     c.src[3] = int32_t(((size >> 10) & 0x3FF) + 1);
     c.dest = (r.bp[0x4B] & 0xFFFFFF) << 5;
+    c.stride = (r.bp[0x4D] & 0x3FF) << 5;
     c.to_xfb = (command >> 14) & 1;
     c.half_scale = (command >> 9) & 1;
     c.clear = (command >> 11) & 1;
@@ -1719,7 +1746,7 @@ static void record_copy_timed(const Registers& r, uint32_t command) {
         c.format = ((command >> 3) & 15) / 2 + (((command >> 3) & 1) * 8) + (((command >> 15) & 1) ? 0x100 : 0);  // + intensity flag
         c.dest_width = uint32_t(c.half_scale ? c.src[2] / 2 : c.src[2]);
         c.dest_height = uint32_t(c.half_scale ? c.src[3] / 2 : c.src[3]);
-        c.texture = texture_from_copy(c.dest, c.dest_width, c.dest_height, c.format, f);
+        c.texture = texture_from_copy(c.dest, c.dest_width, c.dest_height, c.format, f, c.stride);
     }
     f.packets.push_back({Packet::kCopy, uint32_t(f.copies.size())});
     f.copies.push_back(c);

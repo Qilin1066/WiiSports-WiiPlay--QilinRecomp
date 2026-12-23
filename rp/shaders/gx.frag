@@ -222,7 +222,10 @@ int wrap(int coord, uint mode) {
     return 0;
 }
 
-int tev_lerp(int A, int B, int C, int D, uint bias, bool op, uint scale) {
+// The rounding half: the colour combiner adds it unless it divides by two, the alpha combiner
+// only when it does (Dolphin's hardware-tested tevLerp; added to alpha always, alpha blends and
+// alpha tests near a threshold came out one step high).
+int tev_lerp(int A, int B, int C, int D, uint bias, bool op, bool alpha, uint scale) {
     C += C >> 7;
     if (bias == 1u) D += 128;
     else if (bias == 2u) D -= 128;
@@ -230,16 +233,16 @@ int tev_lerp(int A, int B, int C, int D, uint bias, bool op, uint scale) {
     if (scale != 3u) {
         lerp = lerp << scale;
         D = D << scale;
-        lerp = lerp + (op ? 127 : 128);
     }
+    if ((scale == 3u) == alpha) lerp = lerp + (op ? 127 : 128);
     int result = lerp >> 8;
     result = op ? D - result : D + result;
     if (scale == 3u) result = result >> 1;
     return result;
 }
 ivec3 tev_lerp3(ivec3 A, ivec3 B, ivec3 C, ivec3 D, uint bias, bool op, uint scale) {
-    return ivec3(tev_lerp(A.r, B.r, C.r, D.r, bias, op, scale), tev_lerp(A.g, B.g, C.g, D.g, bias, op, scale),
-                 tev_lerp(A.b, B.b, C.b, D.b, bias, op, scale));
+    return ivec3(tev_lerp(A.r, B.r, C.r, D.r, bias, op, false, scale), tev_lerp(A.g, B.g, C.g, D.g, bias, op, false, scale),
+                 tev_lerp(A.b, B.b, C.b, D.b, bias, op, false, scale));
 }
 
 bool tev_compare(uint op, ivec3 a, ivec3 b) {
@@ -362,24 +365,26 @@ void tev_stage(uint stage, uint genmode, inout ivec3 tevcoord) {
             uv = uv >> ivec2(int(bits(scale, 0u, 4u)), int(bits(scale, 4u, 4u)));
             ivec3 indcoord = sample_tex(ind_map, uv).abg;
             if (bs != 0u) AlphaBump = indcoord[bs - 1u];
+            // The format: ITF_8 the whole byte, its bias -128; ITF_5, 4 and 3 the byte's low five,
+            // four or three bits, their bias +1. The bump alpha is the bits the offset doesn't use,
+            // the top three, four or five, in place (Dolphin's tevIndFmtMask, tevIndAlphaMask).
+            ivec3 one = ivec3((bias & 1u) != 0u ? 1 : 0, (bias & 2u) != 0u ? 1 : 0, (bias & 4u) != 0u ? 1 : 0);
             switch (fmt) {
             case 0u:
-                indcoord.x += (bias & 1u) != 0u ? -128 : 0;
-                indcoord.y += (bias & 2u) != 0u ? -128 : 0;
-                indcoord.z += (bias & 4u) != 0u ? -128 : 0;
+                indcoord += one * -128;
                 AlphaBump = AlphaBump & 0xf8;
                 break;
             case 1u:
-                indcoord = (indcoord >> 3) + ivec3((bias & 1u) != 0u ? 1 : 0, (bias & 2u) != 0u ? 1 : 0, (bias & 4u) != 0u ? 1 : 0);
-                AlphaBump = AlphaBump << 5;
+                indcoord = (indcoord & 0x1f) + one;
+                AlphaBump = AlphaBump & 0xe0;
                 break;
             case 2u:
-                indcoord = (indcoord >> 4) + ivec3((bias & 1u) != 0u ? 1 : 0, (bias & 2u) != 0u ? 1 : 0, (bias & 4u) != 0u ? 1 : 0);
-                AlphaBump = AlphaBump << 4;
+                indcoord = (indcoord & 0x0f) + one;
+                AlphaBump = AlphaBump & 0xf0;
                 break;
             default:
-                indcoord = (indcoord >> 5) + ivec3((bias & 1u) != 0u ? 1 : 0, (bias & 2u) != 0u ? 1 : 0, (bias & 4u) != 0u ? 1 : 0);
-                AlphaBump = AlphaBump << 3;
+                indcoord = (indcoord & 0x07) + one;
+                AlphaBump = AlphaBump & 0xf8;
                 break;
             }
             if (matrix_index != 0u) {
@@ -446,7 +451,7 @@ void tev_stage(uint stage, uint genmode, inout ivec3 tevcoord) {
     int aD = alpha_input(bits(ac, 4u, 3u), order, ac, k);
     int alpha;
     if (a_bias != 3u) {
-        alpha = tev_lerp(aA, aB, aC, aD, a_bias, a_op, a_scale);
+        alpha = tev_lerp(aA, aB, aC, aD, a_bias, a_op, true, a_scale);
     } else {
         uint cmp = (a_scale << 1) | uint(a_op);
         if (cmp == 6u) alpha = aA > aB ? aC : 0;

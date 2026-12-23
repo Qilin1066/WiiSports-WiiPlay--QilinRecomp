@@ -94,7 +94,10 @@ struct PipelineKey {
     uint8_t op = 0, op_alpha = 0;                            // Vulkan blend ops
     uint8_t write_mask = 0xF;  // RGBA
     uint8_t logic = 0;        // logic op + 1, or 0 (approximated where the GPU has none)
-    uint8_t depth_out = 0;    // the shader writes depth: Z textures with the Z test after texturing
+    // How depth is tested: 0 as Vulkan does by itself; 1 the shader writes depth (Z textures with
+    // the Z test after texturing); 2 the Z test and write before the pixel shader (BP 0x43 bit 6,
+    // with an alpha test that can fail: a pixel the test kills still writes its depth, as GX's do).
+    uint8_t depth_out = 0;
     uint8_t small_vertices = 0;  // the draw's vertices are SmallVertex (Frame::small)
     bool operator==(const PipelineKey&) const = default;
 };
@@ -219,6 +222,27 @@ struct Copy {
     // stop at the copy's own rectangle (else they come from the EFB around it).
     uint8_t filter[3];
     bool clamp_top, clamp_bottom;
+    // Bytes from one row of the copy's tiles in memory to the next (BP 0x4D, in 32-byte units:
+    // GXSetTexCopyDst's width, which may be wider than the copy's own, as a copy into part of
+    // a larger texture). 0: the copy's own rows, back to back.
+    uint32_t stride = 0;
+};
+
+// A texture drawn from memory with EFB copies over part of it (texture.cpp's texture_lookup): an
+// atlas the game fills with several copies (Mii faces' parts), a copy into part of a larger
+// texture, a copy read at another size, or at another format of the same texel size. The
+// texture's own picture is decoded from memory as ever; at its packet each patch draws a
+// rectangle of a copy's picture over it, newest last, as the console's memory would hold them.
+struct Patch {
+    int32_t copy;           // the copy's texture id
+    uint32_t src[4];        // x, y, width, height in the copy's texels
+    uint32_t dst[2];        // x, y in the texture's texels
+    uint8_t from, to;       // the copy's texture format as it reads back (I4 ... RGBA8), the texture's
+};
+struct Composite {
+    int32_t texture;        // the texture (made this frame, in Frame::textures) the patches go over
+    uint32_t width, height;
+    uint32_t first, count;  // its patches in Frame::patches
 };
 
 // A texture decoded from guest memory, mip levels one after another.
@@ -234,8 +258,8 @@ struct Texture {
 // (8,8,8 as 6,6,6,6 or back). A game that draws in one format on top of what it drew in
 // the other, without clearing in between, sees that. index: 0 RGB8 to RGBA6, 1 back.
 struct Packet {
-    enum Kind : uint8_t { kDraw, kCopy, kConvert } kind;
-    uint32_t index;  // into draws or copies
+    enum Kind : uint8_t { kDraw, kCopy, kConvert, kCompose } kind;
+    uint32_t index;  // into draws, copies or composites
 };
 
 // A vector's allocator that leaves new elements as they are instead of
@@ -342,6 +366,8 @@ struct Frame {
     std::vector<Copy> copies;
     std::vector<Packet> packets;
     std::vector<Texture> textures;  // new this frame
+    std::vector<Composite> composites;  // textures with EFB copies drawn over them (Packet::kCompose)
+    std::vector<Patch> patches;
     std::vector<int32_t> released;  // texture ids no longer used
     bool alpha_target = true;       // the EFB has alpha (RGBA6_Z24)
     bool captured = false;          // the frame RP_DFF captured (main.cpp saves our picture of it)
@@ -355,7 +381,7 @@ struct Frame {
     void clear() {
         vertices.clear(), small.clear(), indices.clear(), states.clear(), draws.clear(), copies.clear(), packets.clear();
         state_info.clear(), loads.clear(), views.clear();
-        textures.clear(), released.clear();
+        textures.clear(), released.clear(), composites.clear(), patches.clear();
         alpha_target = true;
         captured = false;
         widening = 1.0f;

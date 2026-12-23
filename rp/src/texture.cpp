@@ -852,14 +852,25 @@ void release_cached_textures(Frame& frame) {
     g_cache.clear();
     g_cache_bytes = 0;
 }
+// An EFB copy's texture (texture_from_copy): what it covers of memory, and the picture it is on
+// the GPU. Several may be over one place (an atlas filled by a copy for each part; a copy made
+// again smaller over the last): each is kept until a newer one covers all of its bytes.
 struct CopyEntry {
     int32_t id;
+    uint32_t address;  // physical (its key)
+    uint32_t row, rows;  // bytes a tile row, tile rows
     uint32_t width, height;
-    uint32_t bits;  // its texels' (copy_bits)
-    uint64_t ram;   // a hash of the memory under it when it was made
+    uint32_t bits;     // its texels' (copy_bits)
+    uint32_t natural;  // the texture format it reads back as (copy_natural; kNoFormat: none)
+    uint32_t stride;   // bytes from one row of its tiles to the next
+    uint32_t span;     // bytes from its first to past its last
+    uint64_t ram;      // a hash of the memory under it when it was made
     uint64_t used;
+    uint64_t serial;   // the order copies were made in
 };
-std::map<uint32_t, CopyEntry> g_copies;
+std::multimap<uint32_t, CopyEntry> g_copies;  // by physical address
+uint32_t g_copy_span_most = 0;                 // the largest span of any copy made (to find overlaps)
+uint64_t g_copy_serial = 0;
 
 // The last answer for each texture map: draws mostly reuse their textures,
 // and the answer can only change with the map's registers, or when what
@@ -889,13 +900,63 @@ uint32_t copy_bits(uint32_t format) {
         default: return 0;
     }
 }
+constexpr uint32_t kNoFormat = 0xFF;
+// The texture format a copy's texels are when read back as they were written: R4 as I4; R8, A8,
+// G8, B8 (and depth's Z8, Z8M, Z8L) as I8; RA4 as IA4; RA8, RG8, GB8 (Z16, Z16L) as IA8; RGB565,
+// RGB5A3 and RGBA8 (Z24X8) as themselves. The renderer's picture of the copy is that reading.
+uint32_t copy_natural(uint32_t format) {
+    static constexpr uint8_t kNatural[13] = {0, 1, 2, 3, 4, 5, 6, 1, 1, 1, 1, 3, 3};
+    const uint32_t f = format & 0xFF;
+    return f < 13 ? kNatural[f] : kNoFormat;
+}
+// The bits a texel of texture format `format` has in memory (0: not a format's).
+uint32_t format_bits(unsigned format) {
+    switch (format) {
+        case 0: case 8: case 14: return 4;
+        case 1: case 2: case 9: return 8;
+        case 3: case 4: case 5: case 10: return 16;
+        case 6: return 32;
+        default: return 0;
+    }
+}
+// GX's tiles for texels of `bits`: their width and height in texels, and their bytes.
+struct TileShape {
+    uint32_t w, h, bytes;
+};
+TileShape tile_shape(uint32_t bits) {
+    switch (bits) {
+        case 4: return {8, 8, 32};
+        case 8: return {8, 4, 32};
+        case 32: return {4, 4, 64};
+        default: return {4, 4, 32};
+    }
+}
 
-// The memory under a copy of `bits` a texel (copy_bits; 0: as 32), all of it: a write anywhere in
-// it (the CPU's, a heap's reuse) is seen. Hashed as textures are (again after a cache invalidation
-// or a frame's end).
-uint64_t ram_hash(uint32_t address, uint32_t w, uint32_t h, uint32_t bits) {
-    const uint32_t n = texture_bytes(bits == 4 ? 0 : bits == 8 ? 1 : bits == 16 ? 3 : 6, w, h);
+// How many of `bytes` from physical `a` lie in MEM1 or MEM2 (what of a copy's memory there is to
+// look at: a copy's last rows may run past the end of its memory, which the hardware wraps).
+uint32_t in_memory(uint32_t a, uint32_t bytes) {
+    a &= 0x1FFFFFFFu;
+    const uint32_t end = a < 0x01800000u ? 0x01800000u : (a >= 0x10000000u && a < 0x14000000u) ? 0x14000000u : a;
+    return std::min(bytes, end - a);
+}
+
+// The memory under a copy, all of it: a write anywhere in it (the CPU's, a heap's reuse) is seen.
+// Hashed as textures are (again after a cache invalidation or a frame's end, or once written).
+uint64_t ram_hash(uint32_t address, uint32_t span) {
+    const uint32_t n = in_memory(address, span);
+    if (n == 0) return 0;
     return hash_texture(address, guest(address, n), n);
+}
+
+// The memory a copy wrote: its rows, `stride` apart. Rows back to back are one span; rows with
+// room between them (a copy into part of an atlas) are hashed one by one, so the CPU writing the
+// rest of the atlas (another part's texels) leaves the copy as it was, where the span's hash took
+// that for the copy overwritten.
+uint64_t copy_hash(uint32_t address, uint32_t row, uint32_t rows, uint32_t stride) {
+    if (stride <= row || rows <= 1) return ram_hash(address, rows ? (rows - 1) * stride + row : 0);
+    uint64_t h = 0;
+    for (uint32_t r = 0; r < rows; ++r) h = (h ^ ram_hash(address + r * stride, row)) * 0x100000001B3ull + r;
+    return h;
 }
 
 }  // namespace
@@ -1683,11 +1744,114 @@ static int32_t texture_lookup(const uint32_t*, unsigned, Frame& frame, uint32_t&
     const unsigned format = (image0 >> 20) & 15;
     if (address == 0) return -1;
 
-    if (auto c = g_copies.find(address); c != g_copies.end()) {  // an EFB copy, if memory still holds what it did
-        if (c->second.width == w && c->second.height == h && c->second.ram == ram_hash(address, w, h, c->second.bits)) {
-            c->second.used = g_frame;
-            return c->second.id;
+    // Formats 7, 11-13 and 15 aren't GX's: such a texture (a register left wild) is drawn as none,
+    // where decoding it stopped the game.
+    if (format_bits(format) == 0) {
+        static bool said = false;
+        if (!said) rt::log("textures: a texture at %08X has format %u, which isn't one of GX's: drawn as none", address, format);
+        said = true;
+        return -1;
+    }
+    // The texture's first level must be in memory (a level past the end of MEM1 or MEM2 stopped the
+    // game; the levels after the first are cut where memory ends, below).
+    const uint32_t base_bytes = texture_bytes(format, w, h);
+    if (in_memory(address, base_bytes) < base_bytes) {
+        static bool said = false;
+        if (!said) rt::log("textures: a %ux%u texture at %08X runs past the end of its memory: drawn as none", w, h, address);
+        said = true;
+        return -1;
+    }
+
+    // EFB copies over the texture's memory, while memory holds what each left there, oldest first.
+    thread_local std::vector<CopyEntry*> over;
+    over.clear();
+    CopyEntry* same_place = nullptr;  // the newest copy of the texture's size at its address (of any format)
+    if (!g_copies.empty()) {
+        const uint32_t from = address > g_copy_span_most ? address - g_copy_span_most : 0;
+        for (auto it = g_copies.lower_bound(from), end = g_copies.lower_bound(address + base_bytes); it != end; ++it) {
+            CopyEntry& c = it->second;
+            if (it->first + c.span <= address || c.ram != copy_hash(it->first, c.row, c.rows, c.stride)) continue;
+            over.push_back(&c);
+            if (it->first == address && c.width == w && c.height == h && (!same_place || c.serial > same_place->serial)) same_place = &c;
         }
+        std::sort(over.begin(), over.end(), [](const CopyEntry* a, const CopyEntry* b) { return a->serial < b->serial; });
+    }
+    // The newest copy that is the texture itself (its address, size, format and rows): drawn as it
+    // is, unless a newer copy lies over part of it; what is older than it is wholly under it.
+    const uint32_t bits = format_bits(format);
+    const TileShape tiles = tile_shape(bits);
+    const uint32_t row_bytes = (w + tiles.w - 1) / tiles.w * tiles.bytes;
+    size_t first_seen = 0;
+    for (size_t i = over.size(); i-- > 0;) {
+        CopyEntry& c = *over[i];
+        if (c.address == address && c.natural == format && c.width == w && c.height == h && c.stride == row_bytes) {
+            if (i + 1 == over.size()) {
+                c.used = g_frame;
+                return c.id;
+            }
+            first_seen = i;
+            break;
+        }
+    }
+    // The patches: each copy whose texels are the texture's size in memory, read as the texture's
+    // format (not a palette's, nor CMPR), as rectangles of its picture over the texture's, tile row
+    // by tile row where its rows land in the texture's memory.
+    thread_local std::vector<Patch> patches;
+    patches.clear();
+    uint64_t copies_mix = 0;
+    if (format <= 6) {
+        const uint32_t tw = (w + tiles.w - 1) / tiles.w, th = (h + tiles.h - 1) / tiles.h;
+        const int64_t total_tiles = int64_t(tw) * th;
+        constexpr size_t kMostPatches = 1024;
+        for (size_t i = first_seen; i < over.size() && patches.size() < kMostPatches; ++i) {
+            CopyEntry& c = *over[i];
+            const int64_t delta = int64_t(c.address) - int64_t(address);
+            if (c.bits != bits || c.natural > 6 || delta % tiles.bytes != 0 || c.stride % tiles.bytes != 0) continue;
+            const uint32_t cw = (c.width + tiles.w - 1) / tiles.w, ch = (c.height + tiles.h - 1) / tiles.h;
+            const size_t before = patches.size();
+            for (uint32_t ty = 0; ty < ch && patches.size() < kMostPatches; ++ty) {
+                const int64_t j0 = (delta + int64_t(ty) * c.stride) / tiles.bytes;  // the texture's tile the row starts at
+                for (uint32_t tx = j0 < 0 ? uint32_t(std::min<int64_t>(cw, -j0)) : 0; tx < cw && patches.size() < kMostPatches;) {
+                    const int64_t j = j0 + tx;
+                    if (j >= total_tiles) break;
+                    const uint32_t col = uint32_t(j % tw), row = uint32_t(j / tw);
+                    const uint32_t n = std::min(cw - tx, tw - col);
+                    Patch p{};
+                    p.copy = c.id;
+                    p.src[0] = tx * tiles.w, p.src[1] = ty * tiles.h;
+                    p.dst[0] = col * tiles.w, p.dst[1] = row * tiles.h;
+                    p.src[2] = std::min({n * tiles.w, c.width - p.src[0], w - p.dst[0]});
+                    p.src[3] = std::min({tiles.h, c.height - p.src[1], h - p.dst[1]});
+                    p.from = uint8_t(c.natural), p.to = uint8_t(format);
+                    tx += n;
+                    // (The same columns a tile row on in both: the rectangle above made taller.)
+                    if (patches.size() > before) {
+                        Patch& last = patches.back();
+                        if (last.copy == p.copy && last.src[0] == p.src[0] && last.src[2] == p.src[2] && last.dst[0] == p.dst[0] &&
+                            last.src[3] % tiles.h == 0 && last.src[1] + last.src[3] == p.src[1] && last.dst[1] + last.src[3] == p.dst[1]) {
+                            last.src[3] += p.src[3];
+                            continue;
+                        }
+                    }
+                    patches.push_back(p);
+                }
+            }
+            if (patches.size() > before) {
+                c.used = g_frame;
+                copies_mix = (copies_mix ^ (uint64_t(uint32_t(c.id)) | c.serial << 32)) * 0x9E3779B97F4A7C15ull + 1;
+            }
+            if (patches.size() >= kMostPatches) {
+                static bool said = false;
+                if (!said) rt::log("textures: EFB copies over a %ux%u texture at %08X make over %zu rectangles: the rest left out", w, h, address, kMostPatches);
+                said = true;
+            }
+        }
+    }
+    // A copy of the texture's size at its address that no patch could use (another texel size):
+    // drawn as the copy's picture, as before, rather than memory the copy never wrote.
+    if (patches.empty() && same_place) {
+        same_place->used = g_frame;
+        return same_place->id;
     }
     // Mip levels: as many as the sampler can reach.
     uint32_t levels = 1;
@@ -1695,11 +1859,16 @@ static int32_t texture_lookup(const uint32_t*, unsigned, Frame& frame, uint32_t&
         const uint32_t max_lod = (mode1 >> 8) & 0xFF;
         levels = std::min<uint32_t>((max_lod + 15) / 16 + 1, std::bit_width(std::max(w, h)));  // (3.5: blends levels 3 and 4)
     }
-    uint32_t bytes = texture_bytes(format, w, h);
+    uint32_t bytes = base_bytes;
     for (uint32_t l = 1, lw = w, lh = h; l < levels; ++l) {
         lw = std::max(1u, lw / 2);
         lh = std::max(1u, lh / 2);
-        bytes += texture_bytes(format, lw, lh);
+        const uint32_t more = texture_bytes(format, lw, lh);
+        if (in_memory(address, bytes + more) < bytes + more) {
+            levels = l;  // (the rest would be past the end of memory)
+            break;
+        }
+        bytes += more;
     }
     const uint8_t* src = guest(address, bytes);
     if (g_dff_use) [[unlikely]] dff_use_memory(address, bytes);
@@ -1718,7 +1887,8 @@ static int32_t texture_lookup(const uint32_t*, unsigned, Frame& frame, uint32_t&
     RecorderStats& st = recorder_stats();
     st.texture_lookups.fetch_add(1, std::memory_order_relaxed);
     const uint64_t h0 = now_ns();
-    const uint64_t hash = hash_texture(address, src, bytes);
+    // (With copies drawn over it, the copies are part of what it is: another copy, another texture.)
+    const uint64_t hash = hash_texture(address, src, bytes) ^ copies_mix;
     st.hash_ns.fetch_add(now_ns() - h0, std::memory_order_relaxed);
     const Key key{address, format, w, h, levels, palette_hash};
     // Keep the insertion point if this texture is missing.
@@ -1757,7 +1927,8 @@ static int32_t texture_lookup(const uint32_t*, unsigned, Frame& frame, uint32_t&
     st.texture_bytes.fetch_add(bytes, std::memory_order_relaxed);
     PackId pack;
     bool waiting = false;
-    if (g_packs.active) [[unlikely]] waiting = pack_texture(t, pack, format, address, data, bytes, palette, palette_bytes, tf);
+    // (Not one with copies over it: its memory isn't the picture drawn.)
+    if (g_packs.active && patches.empty()) [[unlikely]] waiting = pack_texture(t, pack, format, address, data, bytes, palette, palette_bytes, tf);
     // Count the bytes actually held, including a texture pack's replacement.
     const int32_t id = t.id;
     const Entry entry{id, hash, g_frame, pack, waiting, std::max(total, t.rgba.size())};
@@ -1770,14 +1941,47 @@ static int32_t texture_lookup(const uint32_t*, unsigned, Frame& frame, uint32_t&
     }
     g_cache_bytes += entry.bytes;
     frame.textures.push_back(std::move(t));
+    if (!patches.empty()) {
+        frame.composites.push_back({id, w, h, uint32_t(frame.patches.size()), uint32_t(patches.size())});
+        frame.patches.insert(frame.patches.end(), patches.begin(), patches.end());
+        frame.packets.push_back({Packet::kCompose, uint32_t(frame.composites.size() - 1)});
+    }
     return id;
 }
 
-int32_t texture_from_copy(uint32_t address, uint32_t w, uint32_t h, uint32_t format, Frame& frame) {
+int32_t texture_from_copy(uint32_t address, uint32_t w, uint32_t h, uint32_t format, Frame& frame, uint32_t stride) {
     forget_memo();
-    auto& e = g_copies[address & 0x1FFFFFFFu];
-    if (e.id) frame.released.push_back(e.id);
-    e = {g_next_id++, w, h, copy_bits(format), ram_hash(address, w, h, copy_bits(format)), g_frame};
+    address &= 0x1FFFFFFFu;
+    const uint32_t bits = copy_bits(format);
+    const TileShape tiles = tile_shape(bits ? bits : 32);
+    const uint32_t row = (w + tiles.w - 1) / tiles.w * tiles.bytes, rows = (h + tiles.h - 1) / tiles.h;
+    // (A stride under the copy's own row, 0 when the game never set one: its rows back to back.)
+    if (stride < row) stride = row;
+    const uint32_t span = rows ? (rows - 1) * stride + row : 0;
+    // Copies this one writes over wholly go: at its address, its rows apart, none wider or taller.
+    for (auto [it, end] = g_copies.equal_range(address); it != end;) {
+        const CopyEntry& c = it->second;
+        if (c.stride == stride && c.row <= row && c.rows <= rows) {
+            frame.released.push_back(c.id);
+            it = g_copies.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    // (At most eight at one address, the oldest going first: copies made smaller and smaller there,
+    // none covering the one before, would otherwise pile up while memory stays as it is.)
+    constexpr size_t kMostAtOnePlace = 8;
+    if (g_copies.count(address) >= kMostAtOnePlace) {
+        auto [it, end] = g_copies.equal_range(address);
+        auto oldest = it;
+        for (; it != end; ++it)
+            if (it->second.serial < oldest->second.serial) oldest = it;
+        frame.released.push_back(oldest->second.id);
+        g_copies.erase(oldest);
+    }
+    CopyEntry e{g_next_id++, address, row, rows, w, h, bits, copy_natural(format), stride, span, copy_hash(address, row, rows, stride), g_frame, ++g_copy_serial};
+    g_copy_span_most = std::max(g_copy_span_most, span);
+    g_copies.emplace(address, e);
     return e.id;
 }
 
@@ -1858,7 +2062,7 @@ void textures_end_frame(Frame& frame) {
         if (age <= kKeep) {
             until_sweep = std::min(until_sweep, kKeep + 1 - age);
             ++it;
-        } else if (it->second.ram != ram_hash(it->first, it->second.width, it->second.height, it->second.bits)) {
+        } else if (it->second.ram != copy_hash(it->first, it->second.row, it->second.rows, it->second.stride)) {
             frame.released.push_back(it->second.id);
             it = g_copies.erase(it);
         } else {

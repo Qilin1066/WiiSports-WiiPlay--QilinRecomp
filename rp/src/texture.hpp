@@ -24,10 +24,12 @@ void load_tlut(uint32_t source, uint32_t tmem_address, uint32_t bytes);
 int32_t texture_for(const uint32_t* bp, unsigned map, Frame& frame, uint32_t& width, uint32_t& height);
 
 // An EFB copy to a texture at `address` in copy format `format` (Copy::format, for the bytes it
-// covers): the id it becomes. Later reads of
-// a texture of that size at that address get the copy, until the game
-// writes that memory.
-int32_t texture_from_copy(uint32_t address, uint32_t width, uint32_t height, uint32_t format, Frame& frame);
+// covers), its rows of tiles `stride` bytes apart (Copy::stride; 0: back to back): the id it
+// becomes. Later reads of a texture of that size, format and address get the copy; a texture
+// read anywhere over its memory at another size (an atlas of several copies, a copy into part of
+// a larger texture) or another format of the same texel size gets its memory's picture with the
+// copies drawn over it, newest last (Frame::composites). Until the game writes that memory.
+int32_t texture_from_copy(uint32_t address, uint32_t width, uint32_t height, uint32_t format, Frame& frame, uint32_t stride = 0);
 
 // Once per frame: forget what hasn't been used for a while (ten seconds; an EFB copy only once its
 // memory has changed as well, as it can't be made again), and past kCacheEntries

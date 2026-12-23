@@ -285,6 +285,26 @@ std::vector<uint32_t> with_centroid(const uint32_t* code, size_t bytes) {
     return spv;
 }
 
+// The same pixel shader with its depth and stencil tests before it runs (SPIR-V's
+// EarlyFragmentTests, GLSL's early_fragment_tests), for draws whose Z test GX makes before
+// texturing (gx::PipelineKey::depth_out 2): a pixel the alpha test then discards has written its
+// depth all the same, as on the console. One execution mode beside the module's others, rather
+// than another copy of every module in shaders.inc.
+std::vector<uint32_t> with_early_tests(std::vector<uint32_t> spv) {
+    uint32_t entry = 0;
+    size_t at = 0;
+    for (size_t i = 5; i < spv.size() && (spv[i] >> 16);) {
+        const uint32_t op = spv[i] & 0xFFFFu, words = spv[i] >> 16;
+        if (op == 15 && words >= 3 && !entry) entry = spv[i + 2];  // OpEntryPoint: its function
+        if (op == 16 && !at) at = i;                                // the first OpExecutionMode
+        i += words;
+    }
+    if (!entry || !at) rt::fatal(nullptr, "render: a pixel shader with no entry point or execution mode to put early tests beside");
+    const uint32_t mode[3] = {(3u << 16) | 16u, entry, 9u};  // OpExecutionMode %entry EarlyFragmentTests
+    spv.insert(spv.begin() + long(at), mode, mode + 3);
+    return spv;
+}
+
 VkShaderModule module(VkDevice dev, const uint32_t* code, size_t bytes) {
     VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     ci.codeSize = bytes;
@@ -490,6 +510,8 @@ struct Renderer::Impl {
     VkShaderModule gx_frag_cover, gx_frag_cover_stages[kCoverStages];
     // The plain modules with centroid inputs (with_centroid), for multisampled draws: the same kinds.
     VkShaderModule gx_frag_ms, gx_frag_depth_ms, gx_frag_stages_ms[16];
+    // Each kind again with the depth tests before the shader (with_early_tests; depth_out 2).
+    VkShaderModule early_frag, early_stages[16], early_ms, early_stages_ms[16], early_cover, early_cover_stages[kCoverStages];
     VkDescriptorSetLayout states_layout, textures_layout, copy_set_layout;
     VkPipelineLayout gx_layout, clear_layout, copy_layout;
     std::map<PipelineKey, VkPipeline> pipelines;  // the ubershader's (main thread)
@@ -819,6 +841,16 @@ struct Renderer::Impl {
         } kCover[kCoverStages] = {{kGxFragCoverStages1, sizeof kGxFragCoverStages1}, {kGxFragCoverStages2, sizeof kGxFragCoverStages2},
                                   {kGxFragCoverStages3, sizeof kGxFragCoverStages3}, {kGxFragCoverStages4, sizeof kGxFragCoverStages4}};
         for (unsigned i = 0; i < kCoverStages; ++i) gx_frag_cover_stages[i] = centroid(kCover[i].code, kCover[i].bytes);
+        const auto early = [&](const uint32_t* code, size_t bytes, bool ms) {
+            const std::vector<uint32_t> spv = with_early_tests(ms ? with_centroid(code, bytes) : std::vector<uint32_t>(code, code + bytes / 4));
+            return module(gpu.device, spv.data(), spv.size() * 4);
+        };
+        early_frag = early(kGxFrag, sizeof kGxFrag, false);
+        early_ms = early(kGxFrag, sizeof kGxFrag, true);
+        for (unsigned i = 0; i < 16; ++i) early_stages[i] = early(kStages[i].code, kStages[i].bytes, false);
+        for (unsigned i = 0; i < 16; ++i) early_stages_ms[i] = early(kStages[i].code, kStages[i].bytes, true);
+        early_cover = early(kGxFragCoverage, sizeof kGxFragCoverage, true);
+        for (unsigned i = 0; i < kCoverStages; ++i) early_cover_stages[i] = early(kCover[i].code, kCover[i].bytes, true);
         fs_vert = module(gpu.device, kFullscreenVert, sizeof kFullscreenVert);
         clear_frag = module(gpu.device, kClearFrag, sizeof kClearFrag);
         copy_frag = module(gpu.device, kCopyFrag, sizeof kCopyFrag);
@@ -1083,16 +1115,20 @@ struct Renderer::Impl {
                 default: return (a == 7 && c == 7) || (a == 0 && c == 0);
             }
         };
-        const bool cover = n > 1 && !k.depth_out && (!shape || !test_passes((*shape)[gx::kShapeWords - 1]));
+        const bool cover = n > 1 && k.depth_out != 1 && (!shape || !test_passes((*shape)[gx::kShapeWords - 1]));
         if (cover) {
             values[kCount] = n;
             entries[kCount] = {73, uint32_t(kCount * sizeof(uint32_t)), sizeof(uint32_t)};
             info = shape ? VkSpecializationInfo{kCount + 1, entries, sizeof values, values} : VkSpecializationInfo{1, entries + kCount, sizeof values, values};
         }
         const unsigned stages = shape ? (((*shape)[0] >> 10) & 15) : 0;  // (less one)
-        const VkShaderModule fs = cover ? shape && stages < kCoverStages ? gx_frag_cover_stages[stages] : gx_frag_cover
-                                  : n > 1 ? shape ? gx_frag_stages_ms[stages] : k.depth_out ? gx_frag_depth_ms : gx_frag_ms
-                                  : shape ? gx_frag_stages[stages] : k.depth_out ? gx_frag_depth : gx_frag;
+        const bool early = k.depth_out == 2;  // (the Z test before texturing: before the shader)
+        const VkShaderModule fs = cover ? shape && stages < kCoverStages ? (early ? early_cover_stages : gx_frag_cover_stages)[stages]
+                                                                         : early ? early_cover : gx_frag_cover
+                                  : n > 1 ? shape ? (early ? early_stages_ms : gx_frag_stages_ms)[stages]
+                                                  : k.depth_out == 1 ? gx_frag_depth_ms : early ? early_ms : gx_frag_ms
+                                  : shape ? (early ? early_stages : gx_frag_stages)[stages]
+                                          : k.depth_out == 1 ? gx_frag_depth : early ? early_frag : gx_frag;
         return make_pipeline(gx_vert, fs, gx_layout, true, kTopology[k.topology], b, true, true, logic,
                              k.topology == 1 && gpu.wide_lines, shape || cover ? &info : nullptr, k.small_vertices != 0, gpu.dynamic_blend, n);
     }
@@ -1124,7 +1160,7 @@ struct Renderer::Impl {
             // kLogicBlend) and reach Vulkan as invalid enums. Stop there, keeping what came before.
             const auto factor = [](uint8_t f) { return f <= VK_BLEND_FACTOR_SRC_ALPHA_SATURATE; };
             if (k.topology >= 3 || k.blend > 1 || !factor(k.src) || !factor(k.dst) || !factor(k.src_alpha) || !factor(k.dst_alpha) ||
-                k.op > VK_BLEND_OP_MAX || k.op_alpha > VK_BLEND_OP_MAX || k.write_mask > 15 || k.logic > 16 || k.depth_out > 1 ||
+                k.op > VK_BLEND_OP_MAX || k.op_alpha > VK_BLEND_OP_MAX || k.write_mask > 15 || k.logic > 16 || k.depth_out > 2 ||
                 k.small_vertices > 1)
                 return;
             k = base_key(k);
@@ -1135,7 +1171,7 @@ struct Renderer::Impl {
                 gx::ShapeWords w;
                 std::memcpy(w.data(), p + one, sizeof w);
                 const SpecKey key{k, gx::intern_shape(w), samples};
-                if (!k.depth_out) {
+                if (k.depth_out != 1) {
                     const auto [it, inserted] = requested.try_emplace(key);
                     if (inserted) spec.push_back({false, key, &*it});
                 }
@@ -1177,7 +1213,7 @@ struct Renderer::Impl {
             // topology, depth-writing or not, either vertex layout) are all
             // built now, so no draw ever waits for one.
             for (uint8_t topology = 0; topology < 3; ++topology)
-                for (uint8_t depth_out = 0; depth_out < 2; ++depth_out)
+                for (uint8_t depth_out = 0; depth_out < 3; ++depth_out)
                     for (uint8_t small = 0; small < 2; ++small) {
                         gx::PipelineKey k{};
                         k.topology = topology, k.depth_out = depth_out, k.small_vertices = small;
@@ -1247,7 +1283,7 @@ struct Renderer::Impl {
     VkPipeline gx_pipeline_lookup(const gx::PipelineKey& raw, uint32_t shape) {
         ++draws_total;
         const gx::PipelineKey k = base_key(raw);
-        if (specialize != Specialize::kOff && specialize_on && !k.depth_out) {  // depth-writing draws (rare) keep the ubershader
+        if (specialize != Specialize::kOff && specialize_on && k.depth_out != 1) {  // depth-writing draws (rare) keep the ubershader
             const SpecKey key{k, shape, samples};
             if (auto it = specialized.find(key); it != specialized.end()) {
                 ++draws_specialized;
@@ -1852,6 +1888,80 @@ struct Renderer::Impl {
         begin_efb(cmd);
         if (clears) clear_after(cmd, c);
     }
+    // A texture with EFB copies over it (gx::Packet::kCompose, texture.cpp's texture_lookup): its
+    // picture from memory (uploaded as the frame began) drawn at the internal scale, as the
+    // copies are, texel for texel (nearest), and each patch's rectangle of a copy drawn over it by
+    // the copy shader, read as the texture's format; newest last. It is that texture from then on
+    // (its first level: the copies have no others). In the middle of the EFB's rendering, like a copy.
+    void compose(VkCommandBuffer cmd, Slot& s, const gx::Frame& f, const gx::Composite& c) {
+        const auto base = textures.find(c.texture);
+        if (base == textures.end()) return;
+        vkCmdEndRendering(cmd);
+        barrier(cmd);
+        const uint32_t w = std::max(1u, c.width * scale), h = std::max(1u, c.height * scale);
+        Image im = obtain(w, h, 1, kCopied);
+        host::transition(cmd, im.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        color.imageView = im.view;
+        color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = {{0, 0}, {w, h}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &color;
+        vkCmdBeginRendering(cmd, &ri);
+        // (Format 0x200 from and to the same: the picture as it is.)
+        const auto draw = [&](const Image& from, const uint32_t src[4], const uint32_t dst[2], float from_scale, uint32_t format) {
+            if (!from.width || !from.height) return;
+            bind_copy(cmd, s, VkDescriptorImageInfo{efb_depth_sampler, from.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+            FullscreenPush q{};
+            q.src[0] = float(src[0]) * from_scale / float(from.width), q.src[1] = float(src[1]) * from_scale / float(from.height);
+            q.src[2] = float(src[2]) * from_scale / float(from.width), q.src[3] = float(src[3]) * from_scale / float(from.height);
+            q.format = format;
+            q.gamma = 1.0f;
+            q.filter[1] = 64;
+            vkCmdPushConstants(cmd, copy_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof q, &q);
+            const VkViewport vp{float(dst[0] * scale), float(dst[1] * scale), float(src[2] * scale), float(src[3] * scale), 0, 1};
+            VkRect2D sc{{int32_t(dst[0] * scale), int32_t(dst[1] * scale)}, {src[2] * scale, src[3] * scale}};
+            sc.extent.width = std::min(sc.extent.width, w - std::min(w, uint32_t(sc.offset.x)));
+            sc.extent.height = std::min(sc.extent.height, h - std::min(h, uint32_t(sc.offset.y)));
+            if (!sc.extent.width || !sc.extent.height) return;
+            vkCmdSetViewport(cmd, 0, 1, &vp);
+            vkCmdSetScissor(cmd, 0, 1, &sc);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+        };
+        {
+            const Image& from = base->second.image;
+            const uint32_t whole[4] = {0, 0, c.width, c.height}, origin[2] = {0, 0};
+            // (A texture pack's replacement is bigger than the texture: it is read whole all the same.)
+            draw(from, whole, origin, c.width ? float(from.width) / float(c.width) : 1.0f, 0x200u);
+        }
+        for (uint32_t i = 0; i < c.count && c.first + i < f.patches.size(); ++i) {
+            const gx::Patch& p = f.patches[c.first + i];
+            const auto copy_it = textures.find(p.copy);
+            if (copy_it == textures.end() || !p.src[2] || !p.src[3]) continue;  // (a copy this renderer never made)
+            // (copy.frag: the copy's picture read as the texture's format)
+            draw(copy_it->second.image, p.src, p.dst, float(scale), 0x200u | (uint32_t(p.from) << 4) | p.to);
+        }
+        vkCmdEndRendering(cmd);
+        host::transition(cmd, im.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        s.garbage.push_back(base->second);
+        base->second = {im, kCopied, 0, 0};
+        barrier(cmd);
+        begin_efb(cmd);
+    }
+
+    // A clear's channel as the EFB holds it: with alpha (RGBA6) six bits a channel, as a draw
+    // writes them (gx.frag: n/63), the clear's eight cut to their top six as the console's are
+    // (Dolphin's ClearScreen); else, or in true colour, all eight. (At 255 a channel the six-bit
+    // EFB held 0x80 as 128/255, where a draw of it holds 130: blending over a cleared background
+    // read another colour than over one drawn.)
+    float clear_channel(const gx::Copy& c, int i) const {
+        return c.efb_alpha && !true_color ? float(c.clear_rgba[i] >> 2) / 63.0f : float(c.clear_rgba[i]) / 255.0f;
+    }
+
     // What a copy clears of the EFB once it is made (inside the EFB's rendering).
     void clear_after(VkCommandBuffer cmd, const gx::Copy& c) {
         if (c.clear && (c.clear_color || c.clear_alpha || c.clear_depth)) {
@@ -1867,7 +1977,7 @@ struct Renderer::Impl {
                     uint32_t n = 0;
                     if (mask == 15u) {
                         a[n] = {VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
-                        for (int i = 0; i < 4; ++i) a[n].clearValue.color.float32[i] = float(c.clear_rgba[i]) / 255.0f;
+                        for (int i = 0; i < 4; ++i) a[n].clearValue.color.float32[i] = clear_channel(c, i);
                         ++n;
                     }
                     if (c.clear_depth) {
@@ -1895,7 +2005,7 @@ struct Renderer::Impl {
             vkCmdSetViewport(cmd, 0, 1, &cv);
             vkCmdSetScissor(cmd, 0, 1, &cs);
             FullscreenPush q{};
-            for (int i = 0; i < 4; ++i) q.color[i] = float(c.clear_rgba[i]) / 255.0f;
+            for (int i = 0; i < 4; ++i) q.color[i] = clear_channel(c, i);
             q.depth = float(c.clear_z) / 16777216.0f;
             vkCmdPushConstants(cmd, clear_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof q, &q);
             vkCmdDraw(cmd, 3, 1, 0, 0);
@@ -1944,6 +2054,7 @@ struct Renderer::Impl {
                         pk.index == 0 ? "RGB8 to RGBA6" : "RGBA6 to RGB8", a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
                 continue;
             }
+            if (pk.kind == gx::Packet::kCompose) continue;  // (a texture made: the EFB is as it was)
             if (pk.kind == gx::Packet::kCopy) {
                 const gx::Copy& c = f.copies[pk.index];
                 rt::log("probe #%llu copy%s: rgba %u,%u,%u,%u -> %u,%u,%u,%u  z %.7f -> %.7f", static_cast<unsigned long long>(i), c.clear ? " (clears)" : "",
@@ -2242,6 +2353,7 @@ struct Renderer::Impl {
                 resolve_from(pi + 1);  // (for the pass the copy or conversion begins; this one's was set as it began)
                 if (pi == last_xfb && fsr3_did) make_between(cmd, s, f.copies[pk.index]);
                 if (pk.kind == gx::Packet::kCopy) copy(cmd, s, f.copies[pk.index]);
+                else if (pk.kind == gx::Packet::kCompose) compose(cmd, s, f, f.composites[pk.index]);
                 else convert(cmd, s, pk.index);
                 bound = VK_NULL_HANDLE;
                 blend_set = false;
@@ -3063,7 +3175,7 @@ struct Renderer::Impl {
         } else {  // the frame before's clear
             begin_efb(cmd);
             VkClearAttachment a[2] = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}}, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, {}}};
-            for (int i = 0; i < 4; ++i) a[0].clearValue.color.float32[i] = float(between_clear.clear_rgba[i]) / 255.0f;
+            for (int i = 0; i < 4; ++i) a[0].clearValue.color.float32[i] = clear_channel(between_clear, i);
             a[1].clearValue.depthStencil = {float(between_clear.clear_z) / 16777216.0f, 0};
             const VkClearRect r{{{0, 0}, {efb.width, efb.height}}, 0, 1};
             vkCmdClearAttachments(cmd, 2, a, 1, &r);
@@ -3083,6 +3195,7 @@ struct Renderer::Impl {
                 bound = VK_NULL_HANDLE, bound_textures = VK_NULL_HANDLE, fresh = true;
                 continue;
             }
+            if (pk.kind == gx::Packet::kCompose) continue;  // (the texture was made as the frame was drawn)
             if (pk.kind == gx::Packet::kConvert) {
                 // A change of the EFB's pixel format (Wii Play's frames make one part way: Mario
                 // Kart's renderer gave those no pictures between): converted again, as drawn.
@@ -3203,6 +3316,10 @@ struct Renderer::Impl {
         for (VkShaderModule m : gx_frag_cover_stages) vkDestroyShaderModule(gpu.device, m, nullptr);
         for (VkShaderModule m : {gx_frag_ms, gx_frag_depth_ms}) vkDestroyShaderModule(gpu.device, m, nullptr);
         for (VkShaderModule m : gx_frag_stages_ms) vkDestroyShaderModule(gpu.device, m, nullptr);
+        for (VkShaderModule m : {early_frag, early_ms, early_cover}) vkDestroyShaderModule(gpu.device, m, nullptr);
+        for (VkShaderModule m : early_stages) vkDestroyShaderModule(gpu.device, m, nullptr);
+        for (VkShaderModule m : early_stages_ms) vkDestroyShaderModule(gpu.device, m, nullptr);
+        for (VkShaderModule m : early_cover_stages) vkDestroyShaderModule(gpu.device, m, nullptr);
         if (timestamps) vkDestroyQueryPool(gpu.device, timestamps, nullptr);
         efb.destroy(gpu);
         if (efb_other.image) efb_other.destroy(gpu);
