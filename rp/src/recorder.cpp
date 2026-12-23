@@ -1104,11 +1104,12 @@ void build_bp_derived(const Registers& r, State& s) {
     }
     std::memcpy(s.tev_regs, g_tev_regs, sizeof g_tev_regs);
     std::memcpy(s.konst, g_konst, sizeof g_konst);
-    // Indirect matrices: 11-bit signed S0.10 entries; the scale is 2^(scale - 17).
+    // Indirect matrices: 11-bit signed S0.10 entries; the scale is 2^(scale - 17), its 6 bits two in
+    // each of A, B and C (bits 22-23).
     for (int i = 0; i < 3; ++i) {
         const uint32_t A = r.bp[0x06 + 3 * i], B = r.bp[0x07 + 3 * i], C = r.bp[0x08 + 3 * i];
         const auto s11 = [](uint32_t v) { return int32_t(v << 21) >> 21; };
-        const int scale = int(((A >> 22) & 3) | (((B >> 22) & 3) << 2) | (((C >> 22) & 1) << 4));
+        const int scale = int(((A >> 22) & 3) | (((B >> 22) & 3) << 2) | (((C >> 22) & 3) << 4));
         s.indmtx[2 * i][0] = s11(A), s.indmtx[2 * i][1] = s11(B), s.indmtx[2 * i][2] = s11(C);
         s.indmtx[2 * i + 1][0] = s11(A >> 11), s.indmtx[2 * i + 1][1] = s11(B >> 11), s.indmtx[2 * i + 1][2] = s11(C >> 11);
         s.indmtx[2 * i][3] = 17 - scale;

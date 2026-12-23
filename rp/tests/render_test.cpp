@@ -780,6 +780,29 @@ void rg8_gb8(Target& t, Gx& g) {
     }
 }
 
+// An indirect matrix's scale exponent is six bits, two in each of its three registers (bits 22-23 of
+// BP 0x06, 0x07, 0x08): the draw's state holds 17 less it as the shader's shift. Read as five bits
+// (C's bit 23 lost), an exponent of 32 or more came out 32 too small.
+void indirect_scale(Target& t, Gx& g) {
+    const uint32_t exponent = 0x2D;  // 101101: A's 01, B's 11, C's 10
+    g.BP(0x06, (exponent & 3) << 22), g.BP(0x07, ((exponent >> 2) & 3) << 22), g.BP(0x08, ((exponent >> 4) & 3) << 22);
+    quad(g, 0, 0, 64, 64, -0.5f, 255, 255, 255);
+    g.BP(0x49, 0), g.BP(0x4A, 639u | (527u << 10));
+    g.BP(0x4B, kXfb >> 5), g.BP(0x4D, 640 / 16), g.BP(0x4E, 256);
+    g.BP(0x52, 1u << 14);
+    gx::record_copy(g.regs(), 1u << 14);
+    int shift = 0;
+    bool found = false;
+    while (auto f = gx::next_frame(0)) {
+        if (!f->draws.empty()) shift = f->states[f->draws.back().state].indmtx[0][3], found = true;
+        t.renderer.render(*f);  // (drawn as ever: the renderer keeps account of the frame's textures)
+        gx::recycle_frame(std::move(f));
+    }
+    check(found && shift == 17 - int(exponent), "an indirect matrix's six-bit scale exponent (45) gives the shift -28: " + std::to_string(shift));
+    g.BP(0x06, 0), g.BP(0x07, 0), g.BP(0x08, 0);
+    g.clear();
+}
+
 // Two copies to one address in a frame, each drawn from after it is made: the first is given up
 // with the frame (released), so its image takes the second (renderer.cpp's plan_copy_reuse). Each
 // draw still shows its own copy, and the frame makes one image for both, not two. (48x40: a size
@@ -1460,6 +1483,7 @@ int main(int argc, char** argv) {
         copy_memory_rewritten(t, g);
         rg8_gb8(t, g);
         copies_reused_in_frame(t, g);
+        indirect_scale(t, g);
         g.setup();
         between_frames(t, g, true);
         between_frames(t, g, false);
