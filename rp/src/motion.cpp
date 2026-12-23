@@ -141,15 +141,30 @@ size_t pack_status(const StatusInfo& info, const Sample& s, uint8_t* out) {
         for (size_t i = 0; i < 4; ++i) {
             const Dot& d = s.dots[i];
             if (!d.size) continue;
-            put16(8 + 8 * i, d.x), put16(8 + 8 * i + 2, d.y), put16(8 + 8 * i + 4, d.size);
+            // The extended (full) mode's reports carry a dot's radius, and WPAD gives its area as the size.
+            const bool full = info.dpd == 5;
+            const double area = kPi * d.size * d.size;
+            put16(8 + 8 * i, d.x), put16(8 + 8 * i + 2, d.y);
+            put16(8 + 8 * i + 4, full ? static_cast<uint16_t>(std::lround(area)) : d.size);
             out[8 + 8 * i + 6] = static_cast<uint8_t>(i);
+            if (f == 9 && full) {  // WPADStatusEx's DPDObjEx: the box the dot fills, its pixels and radius
+                const size_t at = 0x2A + 12 * i;
+                put16(at, static_cast<uint16_t>(std::max(0, d.x - d.size)));
+                put16(at + 2, static_cast<uint16_t>(std::max(0, d.y - d.size)));
+                put16(at + 4, static_cast<uint16_t>(std::min(1023, d.x + d.size)));
+                put16(at + 6, static_cast<uint16_t>(std::min(767, d.y + d.size)));
+                put16(at + 8, static_cast<uint16_t>(std::lround(area)));
+                out[at + 10] = d.size;
+            }
         }
     if (nunchuk) {
         for (size_t i = 0; i < 3; ++i) put16(0x2A + 2 * i, static_cast<uint16_t>(s.nunchuk_acc[i]));
         out[0x30] = static_cast<uint8_t>(s.stick[0]);
         out[0x31] = static_cast<uint8_t>(s.stick[1]);
     }
-    if (mp) {
+    // MotionPlus's data only while it is on: switched off, its reports have none (status 0), and a
+    // format 16 left set until KPAD changes it read as valid gyroscope data the remote wasn't sending.
+    if (mp && info.motion_plus_on) {
         uint8_t stat = kMplsDataValid;
         if (s.gyro_slow[0]) stat |= kMplsPitchSlow;
         if (s.gyro_slow[1]) stat |= kMplsYawSlow;
@@ -160,6 +175,38 @@ size_t pack_status(const StatusInfo& info, const Sample& s, uint8_t* out) {
         for (size_t i = 0; i < 3; ++i) put16(0x38 + 2 * i, s.gyro[i]);
     }
     return size;
+}
+
+std::array<Dot, 4> widen_dots(const std::array<Dot, 4>& dots, double widening) {
+    if (!(widening > 1.0001) || !std::isfinite(widening)) return dots;
+    size_t seen[2], n = 0;
+    for (size_t i = 0; i < dots.size() && n < 2; ++i)
+        if (dots[i].size) seen[n++] = i;
+    if (n < 2) return dots;
+    // In KPAD's units (2/1024 a pixel, 0 at the picture's middle).
+    const auto unit_x = [](double px) { return (px * 2 - 1023) / 1024; };
+    const auto unit_y = [](double py) { return (py * 2 - 767) / 1024; };
+    const Dot& a = dots[seen[0]];
+    const Dot& b = dots[seen[1]];
+    double vx = unit_x(b.x) - unit_x(a.x), vy = unit_y(b.y) - unit_y(a.y);
+    const double length = std::sqrt(vx * vx + vy * vy);
+    if (!(length > 0)) return dots;
+    vx /= length, vy /= length;
+    const double mx = (unit_x(a.x) + unit_x(b.x)) / 2, my = (unit_y(a.y) + unit_y(b.y)) / 2;
+    // Turned back by the dots' tilt (as KPAD does; either order of the two gives the same), the
+    // across part made w times as far, and turned again.
+    const double f1 = vx, f2 = -vy;
+    const double rx = (f1 * mx - f2 * my) * widening, ry = f2 * mx + f1 * my;
+    const double nx = f1 * rx + f2 * ry, ny = -f2 * rx + f1 * ry;
+    const double dx = (nx - mx) * 512, dy = (ny - my) * 512;  // in pixels
+    std::array<Dot, 4> out = dots;
+    for (Dot& d : out) {
+        if (!d.size) continue;
+        const long x = std::lround(d.x + dx), y = std::lround(d.y + dy);
+        if (x < 0 || x > 1023 || y < 0 || y > 767) d = {};
+        else d.x = static_cast<uint16_t>(x), d.y = static_cast<uint16_t>(y);
+    }
+    return out;
 }
 
 bool dots_centre(const Pose& p, double& cx, double& cy) {

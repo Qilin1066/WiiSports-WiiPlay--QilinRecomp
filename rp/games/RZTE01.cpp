@@ -21,7 +21,10 @@ constexpr Program kPrograms[] = {
                  .main = 0x8022E3A8u, .exit = 0x80052460u, .db_init = 0x800999A0u, .os_init = 0x80044460u},
         .camera_set_perspective = 0x80188E60u,
         .gx_load_pos_mtx_imm = 0x80039AE0u,  // GXLoadPosMtxImm
-        .kpad = {.base = 0x8076A018u, .stride = 1640, .height = 296},  // KPAD's channels (read in its code)
+        // RPSysSceneMgr's instance (small data, r13 - 0x3488: the scene table's lookup at 0x8022EB78 reads its
+        // current scene's ID at +0x18, as Wii Sports' does) and KPAD's channels (read in its code).
+        .engine = {.scene_manager = 0x806F4C98u},
+        .kpad = {.base = 0x8076A018u, .stride = 1640, .height = 296},
     },
     {
         // The MotionPlus introduction movie: a program of its own, with its

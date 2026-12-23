@@ -131,12 +131,26 @@ struct StatusInfo {
     bool through = false;       // MotionPlus passing the Nunchuk's data through (mode 5)
     bool sdk_2009 = false;      // MotionPlus's format known
     bool present = true;        // false: no remote (error -1, nothing else)
+    bool motion_plus_on = true; // MotionPlus switched on (WPADiControlMpls): its data is valid in format 16
+    uint8_t dpd = 3;            // the camera's mode (WPADControlDpd): 1 basic, 3 standard, 5 extended (full)
 };
 constexpr size_t kStatusMax = 0x5A;
 constexpr uint8_t kMplsDataValid = 0x80, kMplsExtensionValid = 0x40, kMplsYawSlow = 0x08, kMplsPitchSlow = 0x04,
                   kMplsRollSlow = 0x02, kMplsExtensionConnected = 0x01;
 // Writes the status for a sample into `out` (kStatusMax bytes); the size the format has.
+// The camera's objects as its mode reports them: in the standard mode a size of 1 to 15; in the
+// extended (full) mode WPAD's size is the dot's area (its radius squared times pi), and format 9
+// (WPADStatusEx, +0x2A) adds each one's bounding box, pixel count and radius.
 size_t pack_status(const StatusInfo& info, const Sample& s, uint8_t* out);
+
+// A real remote's camera dots, for a frame shown `widening` times wider than the game drew it
+// (hud.hpp): the remote points at the physical screen, where the game's own picture now sits w
+// times narrower about the middle. Both lights are moved together (their spacing, so KPAD's
+// distance and twist, kept) so that the middle KPAD reads, turned back by the dots' own tilt,
+// is w times as far across: the pointer lands where the remote points on the picture shown. A
+// light moved out of the camera's picture is lost, as the camera would lose it. With fewer than
+// two lights seen (or no widening), as they are.
+std::array<Dot, 4> widen_dots(const std::array<Dot, 4>& dots, double widening);
 
 // ---- the pointer: KPAD's view of the dots
 // Where KPAD puts the middle of the two lights in its own units (x right, y

@@ -9,23 +9,23 @@
 
 namespace rp::android_touch {
 namespace {
-// The overlay's buttons, and its stick packed as two signed bytes (x, then y above it).
-std::atomic<uint32_t> g_buttons{0}, g_stick{0};
+// What the overlay holds, in one word so the main thread never reads the buttons of one touch with
+// the stick of another: its buttons (the low 32 bits), and its stick as two signed bytes above
+// them (x, then y). Kept apart, a press read between the two stores came with the stick's old place.
+std::atomic<uint64_t> g_input{0};
 std::atomic<bool> g_enabled{false}, g_tap_a{true}, g_resumed{false}, g_blocked{true}, g_settings{false}, g_request{false},
     g_nunchuk{false};
 
-void release() {
-    g_buttons.store(0, std::memory_order_release);
-    g_stick.store(0, std::memory_order_release);
-}
+void release() { g_input.store(0, std::memory_order_release); }
 }  // namespace
 
-TouchHeld held(bool nunchuk) {
+TouchHeld held(bool nunchuk, bool analog) {
     g_nunchuk.store(nunchuk, std::memory_order_relaxed);
     if (!g_enabled.load(std::memory_order_acquire) || !g_resumed.load() || g_blocked.load()) return {};
-    const uint32_t stick = g_stick.load(std::memory_order_acquire);
-    const TouchState state{g_buttons.load(std::memory_order_acquire), int(int8_t(stick & 0xff)), int(int8_t(stick >> 8))};
-    return touch_held(state, nunchuk);
+    const uint64_t input = g_input.load(std::memory_order_acquire);
+    const uint32_t stick = uint32_t(input >> 32);
+    const TouchState state{uint32_t(input), int(int8_t(stick & 0xff)), int(int8_t((stick >> 8) & 0xff))};
+    return touch_held(state, nunchuk || analog);
 }
 bool tap_clicks() { return !g_enabled.load() || g_tap_a.load(); }
 void update_ui(bool settings, bool blocked) {
@@ -35,9 +35,9 @@ void update_ui(bool settings, bool blocked) {
 }
 bool take_menu_request() { return g_request.exchange(false); }
 void set_input(int buttons, int x, int y) {
-    g_buttons.store(uint32_t(buttons), std::memory_order_release);
-    g_stick.store(uint32_t(uint8_t(int8_t(std::clamp(x, -100, 100)))) | uint32_t(uint8_t(int8_t(std::clamp(y, -100, 100)))) << 8,
-                  std::memory_order_release);
+    const uint32_t stick =
+        uint32_t(uint8_t(int8_t(std::clamp(x, -100, 100)))) | uint32_t(uint8_t(int8_t(std::clamp(y, -100, 100)))) << 8;
+    g_input.store(uint64_t(uint32_t(buttons)) | uint64_t(stick) << 32, std::memory_order_release);
 }
 void configure(bool touch, bool tap_a) {
     release();

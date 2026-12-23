@@ -79,6 +79,13 @@ private:
         motion::Vec3 real_force{0, 0, 1}, real_rate;
         float real_roll = 0;
         bool real = false;
+        // Which way is up in the controller's own axes (its gyroscope's turns, pulled towards its
+        // accelerometer's gravity): the pointer turns about the room's up and across, not the pad's.
+        motion::Vec3 real_up{0, 0, 1};
+        // The gyroscope's resting offset, learnt while the controller lies still (`still_*`: the
+        // stillness so far, its turning summed and how long, and the acceleration it began with).
+        motion::Vec3 gyro_bias, still_sum, still_force;
+        double still_time = 0;
     };
     // Each physical pad or mouse bit can activate several logical controls.
     std::array<uint32_t, 32> pad_controls_{}, mouse_controls_{};
@@ -93,7 +100,7 @@ private:
     // rests there (drift, a trigger resting at mid-range) stops holding the gate after a moment.
     std::optional<std::chrono::steady_clock::time_point> analog_wait_since_;
     bool focused_ = true;  // the window had the input focus at the last update
-    bool charge_ = false;  // Wii Play's Charge! under way (held sideways)
+    bool sideways_scene_ = false;  // the scene's preset holds the remote sideways (Charge!, Wakeboarding)
     int scene_ = -1;       // the game's scene at the last update (logged as it changes)
     std::array<Player, 4> players_;
 

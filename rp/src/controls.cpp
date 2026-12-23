@@ -89,6 +89,79 @@ motion::GestureCommand golf_club() {
     return g;
 }
 
+// ---- each scene's preset: what it asks of a standard controller
+// The scenes are the scene manager's IDs, each game's RPSysSceneCreator table (its scenes'
+// resource folders, read in its code): Wii Sports 3 Baseball, 4 Bowling, 5 Golf, 6 Tennis, 7 Boxing
+// (its getSceneID gives the sports 0-4 those); Wii Play 0x10 to 0x18 its nine games; Wii Sports
+// Resort 4 to 16 its sports (its scene table at 0x80665470, revision 1).
+// What a preset can say: its name (logged as the scene changes); that the game wants the Nunchuk
+// there (nunchuk = game); that the remote is held sideways there; and, with no Nunchuk, that the
+// left stick (or the touch stick) twists and tilts the remote as far as it is pushed rather than
+// being the cross pad: a sport steered by the remote's angle (a plane, a sword, a mallet turned)
+// had only the twist and tilt keys, all or nothing (75 and 85 degrees).
+enum class Stick : uint8_t { pad, aim };
+struct Preset {
+    Family family;
+    int scene;
+    const char* name;
+    bool nunchuk = false, sideways = false;
+    Stick stick = Stick::pad;
+    float twist = 0, tilt = 0;  // degrees at full stick: right side down (pushed right), the nose up (pushed forward; negative: down)
+};
+constexpr Preset kPresets[] = {
+    {Family::wii_sports, 3, "Wii Sports Baseball"},
+    {Family::wii_sports, 4, "Wii Sports Bowling"},
+    {Family::wii_sports, 5, "Wii Sports Golf"},
+    {Family::wii_sports, 6, "Wii Sports Tennis"},
+    {Family::wii_sports, 7, "Wii Sports Boxing"},  // (its Nunchuk: sports_nunchuk, which also sees the checks before it)
+    {Family::wii_sports, 8, "Wii Sports title"},
+    {Family::wii_sports, 9, "Wii Sports menu"},
+    {Family::wii_sports, 10, "Wii Sports Training menu"},
+    {Family::wii_sports, 11, "Wii Fitness menu"},
+    {Family::wii_sports, 12, "Wii Fitness test"},
+    {Family::wii_sports, 13, "Wii Fitness result"},
+    {Family::wii_sports, 14, "Wii Sports Golf course select"},
+    {Family::wii_play, 0x10, "Fishing"},
+    {Family::wii_play, 0x11, "Laser Hockey", false, false, Stick::aim, 75, 0},  // (the mallet turned by the twist)
+    {Family::wii_play, 0x12, "Shooting Range"},
+    {Family::wii_play, 0x13, "Table Tennis"},
+    {Family::wii_play, 0x14, "Billiards"},
+    {Family::wii_play, 0x15, "Charge!", false, true},  // held sideways: no Nunchuk, so the left stick steers and leans
+    {Family::wii_play, 0x16, "Find Mii"},
+    {Family::wii_play, 0x17, "Tanks!"},
+    {Family::wii_play, 0x18, "Pose Mii", false, false, Stick::aim, 75, 0},  // (the Mii turned by the twist)
+    {Family::wii_play, 0x19, "Wii Play title"},
+    {Family::wii_play, 0x1A, "Wii Play menu"},
+    {Family::wii_play, 0x1B, "Wii Play menu"},
+    {Family::wii_sports_resort, 0, "Wii Sports Resort strap screen"},
+    {Family::wii_sports_resort, 1, "Wii Sports Resort save data"},
+    {Family::wii_sports_resort, 2, "Wii Sports Resort title"},
+    {Family::wii_sports_resort, 3, "Wii Sports Resort Mii select"},
+    {Family::wii_sports_resort, 4, "Swordplay", false, false, Stick::aim, 90, 60},  // (the blade's angle)
+    {Family::wii_sports_resort, 5, "Power Cruising", true},
+    {Family::wii_sports_resort, 6, "Archery", true},
+    {Family::wii_sports_resort, 7, "Frisbee Dog"},
+    {Family::wii_sports_resort, 8, "Basketball"},
+    {Family::wii_sports_resort, 9, "Wii Sports Resort Bowling"},
+    {Family::wii_sports_resort, 10, "Canoeing"},
+    {Family::wii_sports_resort, 11, "Wii Sports Resort Table Tennis"},
+    {Family::wii_sports_resort, 12, "Wakeboarding", false, true},  // held sideways, like the tow rope's handle
+    {Family::wii_sports_resort, 13, "Air Sports", false, false, Stick::aim, 75, -45},  // (pushed forward, the nose dives)
+    {Family::wii_sports_resort, 14, "Wii Sports Resort Golf"},
+    {Family::wii_sports_resort, 15, "Frisbee Golf"},
+    {Family::wii_sports_resort, 16, "Cycling", true},
+};
+const Preset* preset_for(int scene) {
+    if (scene < 0) return nullptr;
+    for (const Preset& p : kPresets)
+        if (p.family == game().family && p.scene == scene) return &p;
+    return nullptr;
+}
+
+// A motion controller lying still: under this turning (rad/s, about 2.9 degrees a second) with
+// its acceleration steady for this long, what its gyroscope still reads is its own offset.
+constexpr double kStillRate = 0.05, kStillForce = 0.03, kStillSeconds = 1.5;
+
 }  // namespace
 
 Controls::Controls() {
@@ -275,25 +348,33 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
     else if (mode == 1) place[0] = 0, place[1] = 1, place[2] = 2, place[3] = 3;
     else place[1] = 0, place[2] = 1, place[3] = 2;
 
-    // Into Charge! the remotes turn sideways, and back out of it (the sideways control still switches).
+    // The scene, and its preset (kPresets). Into a scene held sideways (Charge!, Wakeboarding) the remotes
+    // turn sideways, and back out of it (the sideways control still switches).
     if (const int now_scene = scene(); now_scene != scene_) {
-        if (now_scene >= 0) rt::log("scene %d (0x%X)", now_scene, static_cast<unsigned>(now_scene));
+        if (now_scene >= 0) {
+            const Preset* named = preset_for(now_scene);
+            rt::log("scene %d (0x%X)%s%s", now_scene, static_cast<unsigned>(now_scene), named ? ": " : "", named ? named->name : "");
+        }
         scene_ = now_scene;
     }
+    const Preset* preset = preset_for(scene_);
     const bool golf = in_golf();
     const bool bowling = is(Family::wii_sports) && scene_ == 4;
-    const int play_scene = is(Family::wii_play) ? scene_ : -1;
-    const bool charge = play_scene == 0x15;
-    if (charge != charge_)
-        for (Player& p : players_) p.sideways = charge;
-    charge_ = charge;
+    const bool charge = is(Family::wii_play) && scene_ == 0x15;
+    const bool sideways_scene = preset && preset->sideways;
+    if (sideways_scene != sideways_scene_)
+        for (Player& p : players_) p.sideways = sideways_scene;
+    sideways_scene_ = sideways_scene;
 
     // As the game has it: Wii Sports plugs it in for Boxing; Wii Play never. Wii Sports Resort runs its MotionPlus
     // as a pass-through for a Nunchuk the whole time (KPADEnableMpls mode 5, revision 1: 0x80284D2C) and asks for
     // the Nunchuk only in Archery, Cycling and Power Cruising: everywhere else, from its first MotionPlus check
-    // after the save is made, it stops at "Disconnect the extension controller" until it is out. So it starts
-    // unplugged, and the settings menu's Nunchuk box plugs it in where it is asked for.
-    const bool nunchuk = s.nunchuk == 1 || (s.nunchuk == 0 && is(Family::wii_sports) && sports_nunchuk());
+    // after the save is made, it stops at "Disconnect the extension controller" until it is out. So it is plugged
+    // in for those three scenes (the scene manager's, kPresets) and out everywhere else; the settings menu's
+    // Nunchuk box still plugs it in (always) or keeps it out (never). Before, it was out in all three, which then
+    // stopped at "Connect the Nunchuk" until the box was changed by hand (and changed back after).
+    const bool game_nunchuk = is(Family::wii_sports) ? sports_nunchuk() : is(Family::wii_sports_resort) && preset && preset->nunchuk;
+    const bool nunchuk = s.nunchuk == 1 || (s.nunchuk == 0 && game_nunchuk);
     const uint32_t all = display ? display->buttons() : 0;
     const uint32_t mouse = all & (host::kPadClick | host::kPadMouseRight | host::kPadMouseMiddle);
     float mx = 0, my = 0;
@@ -347,9 +428,11 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         // (A real remote lying idle while another controller plays: the Nunchuk is the virtual one, as its data is.)
         r.nunchuk = real.present && !r.native_idle ? real.nunchuk : nunchuk;
         uint32_t pad = wii.present && at >= 0 ? 0 : ps.buttons;  // (-1: the others' buttons as well as the remote's)
-        // (The left stick is the Nunchuk's; with none, held sideways, it turns and tilts the remote.)
+        // (The left stick is the Nunchuk's; with none, held sideways, it turns and tilts the remote, and in a
+        // scene whose preset aims with it, it twists and tilts the remote as far as it is pushed.)
         const bool stick_holds = !nunchuk && pl.sideways;
-        if (nunchuk || stick_holds) pad &= ~ps.stick_buttons;
+        const bool stick_aims = !nunchuk && !pl.sideways && preset && preset->stick == Stick::aim;
+        if (nunchuk || stick_holds || stick_aims) pad &= ~ps.stick_buttons;
         uint32_t scripted = 0;
         if (i < 2)
             for (const Press& p : presses_[i])
@@ -357,7 +440,9 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
 #if defined(QILIN_ANDROID)
         // The touch controls (android_touch.hpp): player one's, as the keyboard's keys. A touch on
         // the picture is the mouse (SDL's), aiming, and clicking unless the overlay's Tap says aim only.
-        TouchHeld touch = keyboard ? android_touch::held(r.nunchuk) : TouchHeld{};
+        // (Its stick as a stick, not the cross pad, wherever the pad's left stick is one: the Nunchuk's, or
+        // steering and aiming the remote. It was the cross pad there, so Charge! couldn't be steered by touch.)
+        TouchHeld touch = keyboard ? android_touch::held(r.nunchuk, stick_holds || stick_aims) : TouchHeld{};
         if (keyboard) pad |= android_touch::tap_clicks() ? mouse : mouse & ~host::kPadClick;
         uint32_t held = controls_held(pad, display, keyboard) | scripted | touch.controls;
 #else
@@ -438,6 +523,12 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         if (std::fabs(touch.stick_x) > std::fabs(sx)) sx = touch.stick_x;
         if (std::fabs(touch.stick_y) > std::fabs(sy)) sy = touch.stick_y;
 #endif
+        // The stick that steers or aims the remote with no Nunchuk: the pad's left stick, or the touch stick.
+        float hold_x = ps.left_x, hold_y = ps.left_y;
+#if defined(QILIN_ANDROID)
+        if (std::fabs(touch.stick_x) > std::fabs(hold_x)) hold_x = touch.stick_x;
+        if (std::fabs(touch.stick_y) > std::fabs(hold_y)) hold_y = touch.stick_y;
+#endif
         const float len = std::sqrt(sx * sx + sy * sy);
         if (len > 1) sx /= len, sy /= len;
         r.stick_x = sx, r.stick_y = sy;
@@ -454,9 +545,13 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
             pl.real_force = {0, 0, 1};
             pl.real_rate = {};
             pl.real_roll = 0;
+            pl.real_up = {0, 0, 1};
+            pl.gyro_bias = pl.still_sum = pl.still_force = {};
+            pl.still_time = 0;
         }
         pl.real = motion_instance != 0;
         if (pl.real) {
+            double readings_time = 0;  // the time the readings of this poll span
             for (const host::MotionReading& m : readings) {
                 const motion::Vec3 a{m.accel[0], m.accel[1], m.accel[2]}, g{m.gyro[0], m.gyro[1], m.gyro[2]};
                 const auto remote = [&](motion::Vec3 v) {
@@ -474,25 +569,70 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
                     discard_real[i] = true;
                 }
                 pl.real_force = remote(a) * (1 / motion::kGravity);
-                pl.real_rate = remote(g);
+                const motion::Vec3 raw_rate = remote(g);
+                // Its gyroscope's offset at rest, learnt while it lies still and taken off: a pad's
+                // gyroscope reads a degree or two a second lying on a table, which walked the pointer
+                // off the screen and turned a MotionPlus (KMPLS sums the turns) away by itself.
+                const motion::Vec3 force_change = pl.real_force - pl.still_force;
+                if (raw_rate.length() < kStillRate && std::fabs(pl.real_force.length() - 1) < 0.1 && pl.still_time > 0 &&
+                    force_change.length() < kStillForce) {
+                    pl.still_sum = pl.still_sum + raw_rate * step;
+                    pl.still_time += step;
+                    if (pl.still_time >= kStillSeconds) {
+                        pl.gyro_bias = pl.still_sum * (1 / pl.still_time);
+                        pl.still_sum = {};
+                        pl.still_time = 1e-9;  // (still: the next window starts at once)
+                    }
+                } else {
+                    pl.still_sum = {};
+                    pl.still_time = 1e-9;  // (a window starts here, from this acceleration)
+                    pl.still_force = pl.real_force;
+                }
+                pl.real_rate = raw_rate - pl.gyro_bias;
                 if (restart_motion) real_out_[i].push_back({pl.real_force, pl.real_rate});
                 pl.real_due += step;
                 while (pl.real_due >= 1 / motion::kSampleHz) {
                     pl.real_due -= 1 / motion::kSampleHz;
                     real_out_[i].push_back({pl.real_force, pl.real_rate});
                 }
-                // The pointer follows its turns: nose up, nose right.
-                pl.point_x = std::clamp(pl.point_x + static_cast<float>(-pl.real_rate.z * step) * kPointerPerRadian, -1.5f, 1.5f);
-                pl.point_y = std::clamp(pl.point_y + static_cast<float>(pl.real_rate.x * step) * kPointerPerRadian, -1.5f, 1.5f);
+                // Which way is up in its axes: carried through its turns, drawn towards what its
+                // accelerometer feels of gravity while that is near 1 g (a half-second blend).
+                const motion::Vec3 rate = pl.real_rate;
+                const double felt = pl.real_force.length();
+                if (restart_motion && felt > 0.5) {
+                    pl.real_up = pl.real_force * (1 / felt);
+                } else {
+                    motion::Vec3 up = pl.real_up - cross(rate, pl.real_up) * step;
+                    if (felt > 0.7 && felt < 1.3) {
+                        const double k = 1 - std::exp(-step / 0.5);
+                        up = up * (1 - k) + pl.real_force * (k / felt);
+                    }
+                    const double n = up.length();
+                    if (n > 1e-6) pl.real_up = up * (1 / n);
+                }
+                // The pointer follows its turns about the room's up (nose right) and its level across
+                // (nose up). Taken about the pad's own axes, a pad held rolled or tipped moved the pointer
+                // the wrong way: held on its side, turning it right moved the pointer up.
+                motion::Vec3 across = motion::Vec3{1, 0, 0} - pl.real_up * pl.real_up.x;
+                if (across.length() < 0.3) across = cross(motion::Vec3{0, 1, 0}, pl.real_up);
+                const double across_length = across.length();
+                if (across_length > 1e-6) across = across * (1 / across_length);
+                const double yaw = dot(rate, pl.real_up), pitch = across_length > 1e-6 ? dot(rate, across) : rate.x;
+                pl.point_x = std::clamp(pl.point_x + static_cast<float>(-yaw * step) * kPointerPerRadian, -1.5f, 1.5f);
+                pl.point_y = std::clamp(pl.point_y + static_cast<float>(pitch * step) * kPointerPerRadian, -1.5f, 1.5f);
+                readings_time += step;
             }
-            // Its tilt, from gravity while it's fairly still: the twist.
+            // Its tilt, from gravity while it's fairly still: the twist. Followed over the time its readings
+            // span (30% each sixtieth of a second): taken as 30% of each poll, it followed twice as fast at
+            // 120 polls a second as at 60, and not at all between readings that came late.
             const motion::Vec3 f = pl.real_force;
             const double n = f.length();
-            if (n > 0.7 && n < 1.3) {
+            if (n > 0.7 && n < 1.3 && readings_time > 0) {
                 const float roll = static_cast<float>(pl.sideways ? std::atan2(f.y, f.z) : std::atan2(-f.x, f.z));
                 const double full_turn = 2 * motion::kPi;
                 const double delta = std::remainder(roll - pl.real_roll, full_turn);
-                pl.real_roll = static_cast<float>(std::remainder(pl.real_roll + delta * 0.3, full_turn));
+                const double follow = 1 - std::pow(0.7, std::min(readings_time, 0.25) * 60);
+                pl.real_roll = static_cast<float>(std::remainder(pl.real_roll + delta * follow, full_turn));
             }
         }
         r.real = pl.real;
@@ -531,13 +671,15 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         };
         const float left = level(kCtlTwistLeft), right = level(kCtlTwistRight);
         twist += (right - left) * static_cast<float>(75 * kDeg);
-        if (stick_holds) twist += ps.left_x * static_cast<float>(75 * kDeg);
+        if (stick_holds) twist += hold_x * static_cast<float>(75 * kDeg);
+        if (stick_aims) twist += hold_x * preset->twist * static_cast<float>(kDeg);
         r.twist = pl.real ? pl.real_roll : twist;
         // The tilt: its keys (all the way, about upright), or the left stick held sideways (Charge!: forward to go).
         float tilt = 0;
         if (on(kCtlTiltBack)) tilt += static_cast<float>(kTiltFull);
         if (on(kCtlTiltForward)) tilt -= static_cast<float>(kTiltFull);
-        if (stick_holds) tilt -= ps.left_y * static_cast<float>(kTiltFull);
+        if (stick_holds) tilt -= hold_y * static_cast<float>(kTiltFull);
+        if (stick_aims) tilt += hold_y * preset->tilt * static_cast<float>(kDeg);
         r.tilt = pl.real ? 0.0f : std::clamp(tilt, static_cast<float>(-kTiltFull), static_cast<float>(kTiltFull));
         // Wii Sports's Nunchuk hand does as the remote's (Boxing's guard and lean are both hands at once).
         if (is(Family::wii_sports)) r.nunchuk_twist = r.twist, r.nunchuk_tilt = r.tilt;

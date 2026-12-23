@@ -9,6 +9,7 @@
 #include "controls.hpp"
 #include "input.hpp"
 #include "os.hpp"
+#include "sc.hpp"
 
 namespace rt = qilin::rt;
 
@@ -70,13 +71,13 @@ int main() {
     rp::g_remote_input[0].nunchuk = false;
     sample(c);
     call(c, "WPADProbe", kStatus);
-    check(rt::peek32(kStatus) == 5 && extensions == std::vector<uint32_t>{255, 5},
-          "unplugging the Nunchuk updates the probe and extension callbacks while MotionPlus is active");
+    check(rt::peek32(kStatus) == 5 && extensions == std::vector<uint32_t>{5},
+          "unplugging the Nunchuk from an active MotionPlus reports MotionPlus alone, with no new extension");
     extensions.clear();
     rp::g_remote_input[0].nunchuk = true;
     sample(c);
     call(c, "WPADProbe", kStatus);
-    check(rt::peek32(kStatus) == 6 && extensions == std::vector<uint32_t>{255, 6},
+    check(rt::peek32(kStatus) == 6 && extensions == std::vector<uint32_t>{6},
           "plugging the Nunchuk back in restores passthrough without reconnecting the remote");
 
     call(c, "WPADSetDataFormat", 16);
@@ -105,6 +106,12 @@ int main() {
     call(c, "WPADGetInfoAsync", kInfo);
     check(c.r[3] == 0 && (rt::peek16(kInfo + 20) >> 8) == 1 && rt::peek32(kInfo + 12) == 1 && rt::peek32(kInfo + 16) == 0,
           "a real remote at 20% reads one bar, low");
+    rp::g_remote_input[0].battery = 50;
+    call(c, "WPADGetInfoAsync", kInfo);
+    check((rt::peek16(kInfo + 20) >> 8) == 4 && rt::peek32(kInfo + 12) == 0, "at 50% (a status byte of 100) WPAD still shows four bars");
+    rp::g_remote_input[0].battery = 30;
+    call(c, "WPADGetInfoAsync", kInfo);
+    check((rt::peek16(kInfo + 20) >> 8) == 2, "at 30% (60 of 200) two bars, as WPAD's 0x33 to 0x43");
     rp::g_remote_input[0].battery = -1;
     call(c, "WPADGetInfoAsync", kInfo);
     check((rt::peek16(kInfo + 20) >> 8) == 4 && rt::peek32(kInfo + 12) == 0, "a remote that tells no battery reads full");
@@ -117,5 +124,48 @@ int main() {
     sample(c);
     call(c, "WPADiControlMpls", 4);
     check(c.r[3] == 0xFFFFFFFCu, "releasing controls for F1 preserves the physical remote's capabilities");
+
+    // Without MotionPlus the Nunchuk is the extension; taken out, the remote is bare at once (no
+    // "initializing" first, as WPAD reports an extension that has gone).
+    call(c, "WPADProbe", kStatus);
+    check(rt::peek32(kStatus) == 1, "with MotionPlus gone, the Nunchuk is the extension");
+    extensions.clear();
+    rp::g_remote_input[0].nunchuk = false;
+    sample(c);
+    call(c, "WPADProbe", kStatus);
+    check(rt::peek32(kStatus) == 0 && extensions == std::vector<uint32_t>{0}, "a Nunchuk taken out reports the bare remote alone");
+    extensions.clear();
+    rp::g_remote_input[0].nunchuk = true;
+    sample(c);
+    check(extensions == std::vector<uint32_t>{255, 1}, "one plugged in is initializing first, then a Nunchuk");
+
+    // A request to a remote that isn't there: the error, to the callback as well (WPAD's way).
+    extensions.clear();
+    c.r[3] = 3, c.r[4] = 3, c.r[5] = kCallback;
+    for (const char* name : {"WPADControlDpd", "WPADControlSpeaker"}) {
+        for (const auto& p : rp::wpad_replacements())
+            if (std::strcmp(p.name, name) == 0) {
+                c.r[3] = 3, c.r[4] = 1, c.r[5] = kCallback;
+                p.fn(c);
+            }
+    }
+    rp::deliver_interrupts_idle(c);
+    check(extensions == std::vector<uint32_t>{0xFFFFFFFFu, 0xFFFFFFFFu}, "no remote: the DPD and speaker callbacks are told so");
+
+    // The speaker's volume within the remote's range, and kept with the rumble setting by WPADSaveConfig.
+    call(c, "WPADSetSpeakerVolume", 0);
+    c.r[3] = 200;
+    for (const auto& p : rp::wpad_replacements())
+        if (std::strcmp(p.name, "WPADSetSpeakerVolume") == 0) p.fn(c);
+    call(c, "WPADGetSpeakerVolume");
+    check(c.r[3] == 127, "a speaker volume over 127 is kept at 127");
+    c.r[3] = 0;
+    for (const auto& p : rp::wpad_replacements())
+        if (std::strcmp(p.name, "WPADEnableMotor") == 0) p.fn(c);
+    c.r[3] = 0;
+    for (const auto& p : rp::wpad_replacements())
+        if (std::strcmp(p.name, "WPADSaveConfig") == 0) p.fn(c);
+    check(c.r[3] == 1 && rp::console_settings().speaker_volume == 127 && !rp::console_settings().rumble,
+          "WPADSaveConfig keeps the volume and the rumble setting in the console's settings");
     return failures ? 1 : 0;
 }

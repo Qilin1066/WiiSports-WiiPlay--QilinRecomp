@@ -355,6 +355,17 @@ void test_packing() {
           "MotionPlus alone: the Nunchuk plugged in but not passed through");
     n = pack_status({16, 0, 0, true, false, false, false}, s, out);
     check(n == 0x2A, "the 2007 SDK has no MotionPlus format");
+    StatusInfo off{16, 0, 0, true, false, false, true};
+    off.motion_plus_on = false;
+    n = pack_status(off, s, out);
+    check(n == 0x3E && out[0x36] == 0 && be16(0x38) == 0, "MotionPlus switched off: format 16 carries no gyroscope data");
+    // The camera's extended (full) mode: the size is the dot's area; format 9 adds its box and pixels.
+    StatusInfo full{9, 0, 0, true, false, false, false};
+    full.dpd = 5;
+    n = pack_status(full, s, out);
+    check(n == 0x5A && be16(12) == 13 && be16(0x2A) == 398 && be16(0x2A + 2) == 484 && be16(0x2A + 4) == 402 &&
+              be16(0x2A + 6) == 488 && be16(0x2A + 8) == 13 && out[0x2A + 10] == 2 && be16(0x2A + 12 + 4) == 626,
+          "full camera mode: area as the size, each dot's bounding box, pixels and radius");
     StatusInfo gone;
     gone.present = false, gone.dev = 253;
     n = pack_status(gone, s, out);
@@ -432,6 +443,35 @@ void test_strokes_kept() {
     check(fastest < 1600, "a big jump of the hold turns within MotionPlus's fast range (its sum stays true)");
 }
 
+// A real remote's dots in a widened frame: KPAD's pointer w times as far across, the height, twist and
+// distance kept; a dot moved out of the camera's picture lost.
+void test_widened_dots() {
+    Kpad k;
+    double worst = 0;
+    bool read_all = true;
+    for (double roll : {0.0, 0.6, -1.0})
+        for (double x : {-0.5, -0.2, 0.0, 0.3, 0.55}) {
+            const double y = 0.25;
+            const Pose p = aim(x, y, roll, k.sensor_height);
+            int16_t c[3];
+            accelerometer(p, {}, kAccOneG, c);
+            double hx = 0, hy = 0, px = 0, py = 0, ox = 0, oy = 0;
+            Kpad::acc_horizon(Kpad::acc(c, kAccOneG), hx, hy);
+            if (!k.read(widen_dots(camera(p), 1.5), hx, hy, px, py, ox, oy)) {
+                read_all = false;
+                continue;
+            }
+            worst = std::max({worst, std::fabs(px - 1.5 * x), std::fabs(py - y), std::fabs(ox - hx) + std::fabs(oy - hy)});
+        }
+    std::printf("  widened 1.5: worst error %.4f\n", worst);
+    check(read_all && worst < 0.02, "a real remote's dots, widened, put KPAD's pointer 1.5 times as far across, its height and twist kept");
+    const std::array<Dot, 4> one{Dot{300, 300, 2}};
+    check(widen_dots(one, 1.5)[0].x == 300, "a single dot is left as it is");
+    const std::array<Dot, 4> edge{Dot{100, 384, 2}, Dot{700, 384, 2}};
+    const auto moved = widen_dots(edge, 2.0);
+    check(!moved[0].size && moved[1].size, "a dot moved out of the camera's picture is lost");
+}
+
 int main() {
     test_rest();
     test_pointer();
@@ -441,6 +481,7 @@ int main() {
     test_strokes_kept();
     test_real();
     test_packing();
+    test_widened_dots();
     std::printf(failures ? "%d failed\n" : "all passed\n", failures);
     return failures ? 1 : 0;
 }

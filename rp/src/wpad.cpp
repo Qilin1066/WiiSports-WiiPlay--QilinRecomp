@@ -26,6 +26,7 @@
 
 #include "boot.hpp"
 #include "game.hpp"
+#include "hud.hpp"
 #include "input.hpp"
 #include "motion.hpp"
 #include "os.hpp"
@@ -154,12 +155,20 @@ uint8_t device_for(const Channel& c) {
     }
 }
 
-// An extension coming or going: "initializing", then what it is, as WPAD reports a new one.
+// An extension coming or going, as WPAD's status and MotionPlus reports tell the extension callback:
+// one plugged in (or MotionPlus switched on) is "initializing" first, then what it is once its
+// type has been read; one taken out is the bare remote at once, with no "initializing" before it
+// (the status report's attach bit gone); and a Nunchuk plugged into or out of a MotionPlus that is
+// on only changes the device between MotionPlus and MotionPlus with the Nunchuk, without the
+// MotionPlus going away (its reports carry the "extension connected" bit). Every change was
+// announced as a new extension, the bare remote included.
 void announce_extension(Cpu& c, uint32_t ch) {
     Channel& p = g_ch[ch];
+    const uint8_t was = p.dev;
     p.dev = device_for(p);
+    const bool initializing = p.dev != kDevCore && !(motion_plus_dev(was) && motion_plus_dev(p.dev));
     if (const uint32_t cb = p.extension_cb) {
-        guest_callback(c, cb, ch, kDevInitializing);
+        if (initializing) guest_callback(c, cb, ch, kDevInitializing);
         // The guest may unregister or replace the callback while handling initialization.
         if (p.extension_cb == cb) guest_callback(c, cb, ch, p.dev);
     }
@@ -279,6 +288,17 @@ void make_sample(Cpu& c, uint32_t ch) {
     if (in.real || in.recentre_seq != p.recentre_seq) p.rotation = {};
     p.recentre_seq = in.recentre_seq;
     p.rotation = (p.rotation * m::Quat::exp(in.turn * (1 / m::kSampleHz))).normalized();
+    // The pointer is where the player points on the picture as it is shown (the mouse, a touch, a
+    // motion controller's turns); the remote is aimed at that place in the game's own picture,
+    // which a widened frame shows w times narrower about the middle (hud.hpp's picture_to_guest).
+    // Aimed at the picture's place itself, a widened scene had the game's pointer (and what it
+    // picks or hits) w times nearer the middle than the mouse.
+    {
+        float gx = in.point_x, gy = in.point_y;
+        hud::picture_to_guest(in.point_x, in.point_y, gx, gy);
+        in.point_x = gx, in.point_y = gy;
+    }
+    const double widening = hud::shown_widening();
     m::Pose target = p.targets.remote(in, sensor_height(ch));
     target.q = (target.q * p.rotation).normalized();
     m::Body::Real real;
@@ -286,7 +306,11 @@ void make_sample(Cpu& c, uint32_t ch) {
     const m::Pose& pose = p.remote.step(target, real);
     m::Sample& s = p.sample;
     m::accelerometer_body(p.remote.force_g(), m::kAccOneG, s.acc);
-    s.dots = in.native && !in.native_idle ? in.dots : in.pointer_on ? m::camera(pose) : std::array<m::Dot, 4>{};
+    // A real remote's camera sees the sensor bar by the physical screen: in a widened frame its
+    // dots are moved as if the game's own picture filled the screen (motion.hpp's widen_dots).
+    s.dots = in.native && !in.native_idle ? m::widen_dots(in.dots, widening)
+             : in.pointer_on                ? m::camera(pose)
+                                            : std::array<m::Dot, 4>{};
     m::gyroscope(p.remote.rate(), s.gyro, s.gyro_slow);
     // The Nunchuk: in the other hand, pointing ahead (level unless the player tilts or twists it).
     p.nunchuk_body.step(p.targets.nunchuk(in), {});
@@ -430,6 +454,10 @@ void WPADSetDataFormat(Cpu& c) {
 void WPADGetInfoAsync(Cpu& c) {  // (chan, WPADInfo*, cb) -> error
     const uint32_t ch = c.r[3], info = c.r[4], cb = c.r[5];
     if (!here(ch)) {
+        // As WPAD answers any request it can't send: the callback too, with the error. KPAD and the
+        // HOME Button Menu wait for it to clear their request (it was never run: a remote gone
+        // between asking and the answer left the request pending for good).
+        later(cb, ch, kErrNoController);
         c.r[3] = kErrNoController;
         return;
     }
@@ -443,7 +471,12 @@ void WPADGetInfoAsync(Cpu& c) {  // (chan, WPADInfo*, cb) -> error
         std::lock_guard lock(g_input_lock);
         percent = g_remote_input[ch & 3].battery;
     }
-    const uint8_t level = percent < 0 ? 4 : percent >= 75 ? 4 : percent >= 50 ? 3 : percent >= 25 ? 2 : percent >= 10 ? 1 : 0;
+    // The remote's status report gives its battery as a byte, 200 when full; WPAD makes the bars of
+    // it at 0x55, 0x44, 0x33 and 3 (four bars down to about 42%, none only when it is all but
+    // flat). SDL's percent is that byte over 2: taken in quarters, the HOME Button Menu showed two
+    // bars at 40% and an empty battery at 9%, and the low-battery warning came early.
+    const int raw = percent < 0 ? 200 : std::clamp(percent, 0, 100) * 2;
+    const uint8_t level = raw >= 0x55 ? 4 : raw >= 0x44 ? 3 : raw >= 0x33 ? 2 : raw >= 0x03 ? 1 : 0;
     rt::poke32(info + 12, level <= 1);  // low
     rt::poke32(info + 16, level == 0);  // nearly empty
     rt::poke8(info + 20, level);        // 0 to 4
@@ -462,7 +495,9 @@ void WPADRead(Cpu& c) {
     const uint32_t ch = c.r[3], s = c.r[4];
     if (here(ch)) {
         const Channel& p = g_ch[ch];
-        const m::StatusInfo info{p.format, p.dev, p.buttons, p.dpd != 0, p.nunchuk, p.mpls == kMplsNunchuk, g_resort};
+        m::StatusInfo info{p.format, p.dev, p.buttons, p.dpd != 0, p.nunchuk, p.mpls == kMplsNunchuk, g_resort};
+        info.motion_plus_on = p.mpls != kMplsOff;
+        info.dpd = static_cast<uint8_t>(p.dpd);
         m::pack_status(info, p.sample, rt::guest_ptr(s));
     } else {
         m::StatusInfo info;
@@ -482,8 +517,34 @@ void WPADEnableMotor(Cpu& c) {
         for (auto& r : g_rumble) r.store(false, std::memory_order_relaxed);
 }
 void WPADIsMotorEnabled(Cpu& c) { c.r[3] = g_motor_enabled; }
-void WPADSaveConfig(Cpu& c) {  // (cb) -> BOOL
-    later(c.r[3], 0, 0);
+// One of SC's setters (sc.cpp's replacements, which keep what is set in wii-remote.txt), by name;
+// false where this game's SC has none (Wii Sports Resort's WPADSaveConfig has them inlined).
+bool sc_set(Cpu& c, const char* name, uint32_t value) {
+    for (const rt::Provided& p : sc_replacements()) {
+        if (std::strcmp(p.name, name) != 0) continue;
+        const uint32_t r3 = c.r[3];
+        c.r[3] = value;
+        p.fn(c);
+        const bool ok = c.r[3] != 0;
+        c.r[3] = r3;
+        return ok;
+    }
+    return false;
+}
+// (cb) -> BOOL: as the SDK's, the speaker's volume and the rumble setting written to the console's
+// settings (SCSetWpadSpeakerVolume, SCSetWpadMotorMode), then flushed, the callback told how that
+// went. The callback was all it did: what the HOME Button Menu set this way was forgotten.
+void WPADSaveConfig(Cpu& c) {
+    const uint32_t cb = c.r[3];
+    bool kept = sc_set(c, "SCSetWpadSpeakerVolume", g_speaker_volume);
+    kept = sc_set(c, "SCSetWpadMotorMode", g_motor_enabled ? 1 : 0) && kept;
+    if (!kept) {  // (no SC setters to call: the settings the game reads back, for this run)
+        ConsoleSettings now = console_settings();
+        now.speaker_volume = g_speaker_volume;
+        now.rumble = g_motor_enabled;
+        set_console_settings(now);
+    }
+    later(cb, 0, 0);  // SC_STATUS_OK
     c.r[3] = 1;
 }
 
@@ -492,6 +553,7 @@ void WPADIsSpeakerEnabled(Cpu& c) { c.r[3] = g_ch[c.r[3] & 3].speaker; }
 void WPADControlSpeaker(Cpu& c) {  // (chan, cmd, cb)
     const uint32_t ch = c.r[3];
     if (!here(ch)) {
+        later(c.r[5], ch, kErrNoController);  // (WPAD runs the callback with the error)
         c.r[3] = kErrNoController;
         return;
     }
@@ -509,7 +571,9 @@ void WPADControlSpeaker(Cpu& c) {  // (chan, cmd, cb)
 }
 void WPADGetSpeakerVolume(Cpu& c) { c.r[3] = g_speaker_volume; }
 void WPADSetSpeakerVolume(Cpu& c) {
-    g_speaker_volume = static_cast<uint8_t>(c.r[3]);
+    // Kept within the speaker's 0 to 127, as WPAD does (WPADGetSpeakerVolume, and the volume saved
+    // to the console's settings, read back more than the remote has).
+    g_speaker_volume = static_cast<uint8_t>(std::min<uint32_t>(c.r[3] & 0xFF, 127));
     for (Speaker& s : g_speakers) s.set_volume(g_speaker_volume);
 }
 void WPADCanSendStreamData(Cpu& c) { c.r[3] = here(c.r[3]); }
@@ -531,6 +595,7 @@ void WPADIsDpdEnabled(Cpu& c) { c.r[3] = g_ch[c.r[3] & 3].dpd != 0; }
 void WPADControlDpd(Cpu& c) {  // (chan, cmd, cb)
     const uint32_t ch = c.r[3];
     if (!here(ch)) {
+        later(c.r[5], ch, kErrNoController);  // (WPAD runs the callback with the error)
         c.r[3] = kErrNoController;
         return;
     }
@@ -543,6 +608,7 @@ void WPADControlDpd(Cpu& c) {  // (chan, cmd, cb)
 void WPADReadFaceData(Cpu& c) {  // (chan, dst, size, src, cb) -> error
     const uint32_t ch = c.r[3];
     if (!here(ch)) {
+        later(c.r[7], ch, kErrNoController);  // (WPAD runs the callback with the error)
         c.r[3] = kErrNoController;
         return;
     }

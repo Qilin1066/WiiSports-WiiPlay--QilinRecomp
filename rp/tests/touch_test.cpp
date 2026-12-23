@@ -49,6 +49,15 @@ int main() {
     touch::set_input(0, 500, -500);
     h = touch::held(true);
     check(h.stick_x == 1.0f && h.stick_y == -1.0f, "the stick is clamped");
+    // A scene that steers or aims the remote with the stick (controls.cpp's presets): a stick without a Nunchuk.
+    touch::set_input(kTouchB, -50, 25);
+    h = touch::held(false, true);
+    check(h.controls == bit(kCtlB) && h.stick_x == -0.5f && h.stick_y == 0.25f && touch::ui_state() == 0,
+          "without a Nunchuk the stick can still be a stick (no cross pad, no C and Z shown)");
+    touch::set_input(kTouchA | kTouchSwingUp, -100, 100);
+    h = touch::held(false, true);
+    check(h.controls == (bit(kCtlA) | bit(kCtlSwingUp)) && h.stick_x == -1.0f && h.stick_y == 1.0f,
+          "the buttons and the stick are read from the same touch");
 
     // Tap: a touch on the picture aims, and clicks (A) unless the overlay says "aim".
     check(touch::tap_clicks(), "a tap clicks by default (as on iPadOS)");

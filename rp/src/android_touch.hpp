@@ -12,8 +12,9 @@ namespace rp::android_touch {
 
 // Main thread, at Controls::update for player one: what the overlay holds,
 // nothing while it's off, the app is in the background or the menu has it.
-// `nunchuk`: the remote has one (the stick is its stick; else the cross pad).
-TouchHeld held(bool nunchuk);
+// `nunchuk`: the remote has one (the stick is its stick; else the cross pad). `analog`: without
+// one, the stick is still wanted as a stick (it steers or aims the remote: controls.cpp's presets).
+TouchHeld held(bool nunchuk, bool analog = false);
 // Whether a touch on the picture clicks (the remote's A) as well as aiming
 // the pointer: the overlay's Tap toggle ("Tap: A" or "Tap: aim").
 bool tap_clicks();
