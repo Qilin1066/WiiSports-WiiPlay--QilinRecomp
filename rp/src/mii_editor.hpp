@@ -2,7 +2,8 @@
 // games share (mii_db.hpp). It lists the Miis; makes, copies, deletes and
 // randomises them; edits the name, creator, gender, birthday, favourite
 // colour, height, weight and every face part within the ranges RFL accepts;
-// repairs a Mii the games would skip; imports a dropped RFL_DB.dat or single
+// repairs a Mii the games would skip; puts back an earlier copy of the database
+// (its save history); imports a dropped RFL_DB.dat or single
 // .mii files and exports both for a Wii, Dolphin or a Mii tool.
 //
 // Changes are saved to the shared database (the one before kept in its save

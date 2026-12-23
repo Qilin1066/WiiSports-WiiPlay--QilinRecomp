@@ -119,6 +119,11 @@ unsigned days_in_month(unsigned month);
 // "Mii", a missing or temporary create ID replaced by a new one (not in `db`), a Mii with a special
 // create ID kept on its console. What was changed, a phrase each (none: RFL took it already).
 std::vector<std::string> repair(Raw& m, std::span<const uint8_t> db, int64_t unix_seconds);
+// Each Mii with the create ID of a Mii in an earlier place (two copies of one Mii a tool made, two
+// databases merged by hand) given a new one (new_create_id): RFL finds a Mii by it
+// (RFLSearchOfficialData, which takes the first), so the later one was taken for the earlier. The
+// places changed, in order (seal after).
+std::vector<unsigned> separate_create_ids(std::span<uint8_t> db, int64_t unix_seconds);
 
 // The console's clock now, as a create ID counts it: the local wall time, in seconds since 1970 as if
 // it were UTC (OSGetTime has no time zone).
@@ -126,11 +131,13 @@ int64_t console_seconds();
 
 // One Mii's own file (.mii or .miigx, as Mii tools and Wii Remote dumps write them): 74 bytes, an
 // RFLiCharData as the database holds it, or 76 with its CRC-16 after it. False, with why, otherwise
-// (a 3DS or Wii U Mii, say, which the Wii's games can't read).
+// (a 3DS or Wii U Mii, say, which the Wii's games can't read, or an empty place a tool wrote out as
+// a file: no create ID and no name).
 bool read_mii_file(std::span<const uint8_t> bytes, Raw& m, std::string& why);
 
 // Whether the hidden database's list (its head, tail and each entry's next and previous) stays
-// inside its 10000 entries; if not, why. RFL follows them without a check.
+// inside its 10000 entries and comes to an end from either end (no circle); if not, why. RFL
+// follows them without a check.
 bool hidden_list_sound(std::span<const uint8_t> db, std::string& why);
 // The hidden part emptied, as a new database's (its list and the hidden Miis' data; seal after).
 void clear_hidden(std::span<uint8_t> db);
@@ -220,5 +227,18 @@ bool save_shared_edits(const std::filesystem::path& shared_dir, std::span<const 
 // or Dolphin takes (Dolphin: Wii/shared2/menu/FaceLib/RFL_DB.dat), and each of
 // its Miis as <dir>/export/miis/<place> <name>.mii (74 bytes) for Mii tools.
 bool export_shared(const std::filesystem::path& shared_dir, std::filesystem::path& written, std::string& error);
+
+// The shared database's earlier copies, newest first: each kept in <dir>/save-backups before the
+// database was replaced (by an import, a save on the Miis page, a game sharing its hidden Miis).
+struct SharedCopy {
+    std::filesystem::path file;
+    std::string when;      // the local time it was put aside, "2026-12-23 14:05:09"
+    unsigned miis = 0;     // how many Miis it holds
+    bool usable = false;   // RFL would take it (its CRC and marks)
+};
+std::vector<SharedCopy> shared_history(const std::filesystem::path& shared_dir);
+// One of shared_history's copies made the shared database again (its hidden list checked as an
+// import's is), the database before it kept in the history first. The games see it at their next start.
+bool restore_shared(const std::filesystem::path& shared_dir, const std::filesystem::path& copy, std::string& error);
 
 }  // namespace rp::mii

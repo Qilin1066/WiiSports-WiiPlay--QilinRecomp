@@ -299,6 +299,20 @@ int main() {
         check(sorted.size() == 2 && sorted[0].file == z && sorted[1].file == a,
               "backups with matching timestamps have a stable path order");
     }
+    {
+        // A merged history's collision suffixes: shown newest first as the pruning orders them
+        // ("-2" after the plain name, "-10" after "-2"), not by the names' characters.
+        const fs::path test_folder = folder / "suffixes";
+        const fs::path history = test_folder / "save-backups" / "title/game/save.dat.history";
+        fs::create_directories(history);
+        const char* names[] = {"00000000000000000005-000000.bak", "00000000000000000005-000000-2.bak", "00000000000000000005-000000-10.bak",
+                               "00000000000000000004-000000.bak"};
+        for (const char* name : names) std::ofstream(history / name, std::ios::binary) << name;
+        const auto listed = rp::save_backups(test_folder);
+        check(listed.size() == 4 && listed[0].file.filename() == names[2] && listed[1].file.filename() == names[1] &&
+                  listed[2].file.filename() == names[0] && listed[3].file.filename() == names[3],
+              "collision-suffixed copies are listed newest first, as they are pruned");
+    }
     fs::remove_all(folder);
     return failures ? 1 : 0;
 }

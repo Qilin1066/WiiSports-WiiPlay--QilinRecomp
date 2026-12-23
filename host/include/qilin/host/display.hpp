@@ -44,6 +44,11 @@ public:
 
     // Handle the window's events. False once the player has closed it.
     bool poll();
+    // How many times the player has asked to close the window or quit (the window's close button,
+    // the system's quit, Cmd+Q): each request makes one poll answer false. The display stays
+    // usable after one, so a caller can let the game finish (save) while it goes on polling and
+    // presenting, and take a second request as "quit now".
+    unsigned close_requests() const;
     // Every controller SDL lists is opened (the first listed can be a virtual
     // pad or a wheel's base, with the player's real one after it).
     // The buttons held on all of them together and the mouse's left button

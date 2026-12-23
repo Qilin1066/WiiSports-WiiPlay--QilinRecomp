@@ -106,22 +106,26 @@ bool replace(const std::filesystem::path& path, Write write_contents) {
         // again for up to a second, not for a folder in its place. (One such moment failed the write.)
         // A read-only cache file in the way (copied from elsewhere with the attribute) is replaced as on
         // other systems: it was retried for a second at every save, then the save failed, for good.
-        bool cleared = false;
+        // (Its attribute put back if the replacement fails all the same, as rt::rename_file does: the
+        // old file stays, and it was left writable, unlike the copy it was.)
+        DWORD cleared = 0;
         for (int tries = 0;; ++tries) {
             ok = MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
             if (ok || tries == 100) break;
             const DWORD error = GetLastError();
             const DWORD attributes = GetFileAttributesW(path.c_str());
             if (!cleared && error == ERROR_ACCESS_DENIED && attributes != INVALID_FILE_ATTRIBUTES &&
-                (attributes & FILE_ATTRIBUTE_READONLY) && !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
-                cleared = SetFileAttributesW(path.c_str(), attributes & ~DWORD{FILE_ATTRIBUTE_READONLY}) != 0;
-                if (cleared) continue;
+                (attributes & FILE_ATTRIBUTE_READONLY) && !(attributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                SetFileAttributesW(path.c_str(), attributes & ~DWORD{FILE_ATTRIBUTE_READONLY})) {
+                cleared = attributes;
+                continue;
             }
             if ((error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) ||
                 (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)))
                 break;
             Sleep(10);
         }
+        if (!ok && cleared) (void)SetFileAttributesW(path.c_str(), cleared);
 #else
         std::error_code ec;
         std::filesystem::rename(temporary, path, ec);

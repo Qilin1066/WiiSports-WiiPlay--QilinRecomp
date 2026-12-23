@@ -171,7 +171,10 @@ bool odd_path(const std::string& guest) {
     // IOS's own limits: a path of at most 63 characters (NAND_MAX_PATH with its end), and characters a
     // host's file can take (Windows refuses * ? " < > | and controls: such a save failed as ACCESS,
     // with a "couldn't be written" notice, where the console's answer is INVALID).
-    if (guest.size() > 63) return true;
+    // The limit is on the whole path IOS is given: a relative one, short itself, past it once the
+    // current directory is put before it (the home directory alone is 29 characters) was taken here
+    // and made a file the console would have refused.
+    if (guest.size() > 63 || absolute(guest).size() > 63) return true;
     if (std::any_of(guest.begin(), guest.end(), [](char ch) { return static_cast<unsigned char>(ch) < 0x20 || std::string_view("*?\"<>|").find(ch) != std::string_view::npos; }))
         return true;
     for (size_t at = 0; at <= guest.size();) {
@@ -586,6 +589,11 @@ int32_t do_length(uint32_t info, uint32_t out) {
 }
 int32_t do_move(const std::string& path, const std::string& dir) {
     if (odd_path(path) || odd_path(dir)) return kInvalid;
+    {
+        // (The new path, the folder and the name, is what IOS's rename takes, and is held to its 63 too.)
+        const std::string source = absolute(path), folder = absolute(dir);
+        if ((folder == "/" ? 0 : folder.size()) + source.size() - source.rfind('/') > 63) return kInvalid;
+    }
     const fs::path from = host_path(path), destination = host_path(dir);
     const fs::path to = destination / from.filename();
     std::error_code ec;

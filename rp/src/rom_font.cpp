@@ -112,10 +112,10 @@ constexpr uint8_t kBasic[95][8] = {
     {0x6E, 0x3B, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},  // ~
 };
 
-// Accents, drawn in the two empty rows above a small letter.
-enum Accent : uint8_t { kNone, kGrave, kAcute, kCircumflex, kTilde, kDiaeresis, kRing };
+// Accents, drawn in the two empty rows above a small letter (above a capital, squashed: below).
+enum Accent : uint8_t { kNone, kGrave, kAcute, kCircumflex, kTilde, kDiaeresis, kRing, kCaron };
 constexpr uint8_t kAccentRows[][2] = {
-    {0x00, 0x00}, {0x06, 0x0C}, {0x18, 0x0C}, {0x0C, 0x12}, {0x26, 0x19}, {0x00, 0x33}, {0x0C, 0x0C},
+    {0x00, 0x00}, {0x06, 0x0C}, {0x18, 0x0C}, {0x0C, 0x12}, {0x26, 0x19}, {0x00, 0x33}, {0x0C, 0x0C}, {0x12, 0x0C},
 };
 
 struct Look {
@@ -124,20 +124,41 @@ struct Look {
 };
 
 // What a code past ASCII is drawn as (Windows-1252, then Latin-1): a letter
-// and its accent, or 0 for the invalid character.
+// and its accent, or 0 for the invalid character. A sign with no glyph of its
+// own is drawn as the nearest ASCII one (low quotes as quotes, a superscript
+// two as a two), as a reader would take it.
 Look look(uint32_t code) {
     if (code >= 0x20 && code < 0x7F) return {char(code), kNone};
     switch (code) {
-        case 0x85: case 0xB7: return {'.', kNone};
-        case 0x91: case 0x92: return {'\'', kNone};
-        case 0x93: case 0x94: return {'"', kNone};
-        case 0x96: case 0x97: case 0xAD: return {'-', kNone};
+        case 0x85: case 0x95: case 0xB7: return {'.', kNone};
+        case 0x82: case 0x91: case 0x92: case 0xB4: return {'\'', kNone};
+        case 0x84: case 0x93: case 0x94: case 0xA8: return {'"', kNone};
+        case 0x96: case 0x97: case 0xAC: case 0xAD: case 0xAF: return {'-', kNone};
+        case 0x83: return {'f', kNone};
+        case 0x88: return {'^', kNone};
+        case 0x89: return {'%', kNone};
+        case 0x8A: return {'S', kCaron};
+        case 0x8B: return {'<', kNone};
+        case 0x8E: return {'Z', kCaron};
+        case 0x98: return {'~', kNone};
+        case 0x9A: return {'s', kCaron};
+        case 0x9B: return {'>', kNone};
+        case 0x9E: return {'z', kCaron};
+        case 0x9F: return {'Y', kDiaeresis};
         case 0xA0: return {' ', kNone};
         case 0xA1: return {'!', kNone};
-        case 0xA9: return {'c', kNone};
+        case 0xA2: case 0xA9: return {'c', kNone};
+        case 0xA6: return {'|', kNone};
+        case 0xAA: return {'a', kNone};
         case 0xAB: return {'<', kNone};
         case 0xAE: return {'r', kNone};
-        case 0xB0: return {'o', kNone};
+        case 0xB0: case 0xBA: return {'o', kNone};
+        case 0xB1: return {'+', kNone};
+        case 0xB2: return {'2', kNone};
+        case 0xB3: return {'3', kNone};
+        case 0xB5: return {'u', kNone};
+        case 0xB8: return {',', kNone};
+        case 0xB9: return {'1', kNone};
         case 0xBB: return {'>', kNone};
         case 0xBF: return {'?', kNone};
         case 0xD7: return {'x', kNone};
@@ -154,16 +175,44 @@ Look look(uint32_t code) {
     const char base = kBases[code - 0xC0];
     Accent accent = kAccents[(code - 0xC0) & 31];
     if (code == 0xFF) accent = kDiaeresis;
-    if (base >= 'A' && base <= 'Z') accent = kNone;  // no room above a capital
     return {base, accent};
 }
 
-// A character's 8x8 bitmap.
-void bitmap(uint32_t code, uint8_t out[8]) {
+// A character's 16 rows of pixels in the cell, each as its 8 source columns (bit 0 the leftmost,
+// each drawn two pixels wide). A plain glyph's 8 rows are each drawn twice. A capital has no empty
+// row above it for an accent: it was drawn without one ("Ü" as "U", "É" as "E", in a European
+// disc's text), so its seven rows are squashed to six (one that repeats its neighbour is dropped,
+// else the middle one) under the accent, at one pixel a row.
+void bitmap(uint32_t code, uint8_t out[16]) {
+    // The two currency signs font8x8 has no glyph for, drawn here in its manner.
+    static constexpr uint8_t kEuro[8] = {0x1C, 0x22, 0x0F, 0x02, 0x0F, 0x22, 0x1C, 0x00};
+    static constexpr uint8_t kPound[8] = {0x1C, 0x22, 0x02, 0x0F, 0x02, 0x42, 0x3F, 0x00};
+    if (code == 0x80 || code == 0xA3) {
+        for (unsigned y = 0; y < 16; ++y) out[y] = (code == 0x80 ? kEuro : kPound)[y / 2];
+        return;
+    }
     Look l = look(code);
     if (!l.base) l = {char(kInvalChar), kNone};
-    std::memcpy(out, kBasic[l.base - 0x20], 8);
-    if (l.accent != kNone) out[0] = kAccentRows[l.accent][0], out[1] = kAccentRows[l.accent][1];
+    const uint8_t* rows = kBasic[l.base - 0x20];
+    const bool capital = l.accent != kNone && l.base >= 'A' && l.base <= 'Z';
+    if (!capital) {
+        uint8_t source[8];
+        std::memcpy(source, rows, 8);
+        if (l.accent != kNone) source[0] = kAccentRows[l.accent][0], source[1] = kAccentRows[l.accent][1];
+        for (unsigned y = 0; y < 16; ++y) out[y] = source[y / 2];
+        return;
+    }
+    unsigned drop = 3;
+    for (unsigned r = 1; r < 6; ++r)
+        if (rows[r] == rows[r - 1] || rows[r] == rows[r + 1]) {
+            drop = r;
+            break;
+        }
+    out[0] = kAccentRows[l.accent][0], out[1] = kAccentRows[l.accent][1];
+    unsigned y = 2;
+    for (unsigned r = 0; r < 7; ++r)
+        if (r != drop) out[y++] = rows[r], out[y++] = rows[r];
+    out[14] = out[15] = rows[7];
 }
 
 void put16(uint8_t* p, uint32_t v) { p[0] = uint8_t(v >> 8), p[1] = uint8_t(v); }
@@ -201,7 +250,7 @@ void write(uint8_t* buffer) {
     buffer[0x2C] = 0x00, buffer[0x2D] = 0x55, buffer[0x2E] = 0xAA, buffer[0x2F] = 0xFF;  // the four levels of the ROM's 2-bit sheets
     uint8_t* sheet = buffer + kSheetImage;
     for (uint32_t code = kFirstChar; code <= kLastChar; ++code) {
-        uint8_t rows[8];
+        uint8_t rows[16];
         bitmap(code, rows);
         // Proportional: the ink moved to the cell's left edge, the width its
         // columns and one blank, at twice the size. A blank glyph is a space.
@@ -213,7 +262,7 @@ void write(uint8_t* buffer) {
         for (uint32_t y = 0; y < 16; ++y)
             for (uint32_t x = 0; x < 16; ++x) {
                 const uint32_t bx = x / 2 + uint32_t(left);
-                if (bx > 7 || !(rows[y / 2] >> bx & 1)) continue;
+                if (bx > 7 || !(rows[y] >> bx & 1)) continue;
                 // I4: 8x8 tiles of 32 bytes, row by row; two texels a byte, the left one high.
                 const uint32_t tx = x0 + x, ty = y0 + y;
                 uint8_t& b = sheet[((ty / 8) * (kSheetWidth / 8) + tx / 8) * 32 + (ty % 8) * 4 + (tx % 8) / 2];

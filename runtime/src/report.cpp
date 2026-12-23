@@ -24,9 +24,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#else
-#include <csignal>
 #endif
+#include <csignal>
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
@@ -186,6 +185,22 @@ LONG WINAPI on_exception(EXCEPTION_POINTERS* e) {
     report_crash(what);
     std::_Exit(70);
 }
+
+void __cdecl on_abort_signal(int) {
+    begin_report();
+    report_crash("an abort (std::abort: a check in the program or a library failed)");
+    std::_Exit(70);
+}
+void __cdecl on_invalid_parameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned, uintptr_t) {
+    begin_report();
+    report_crash("an invalid argument to the C library (a closed or null file, a null format, a size past a buffer)");
+    std::_Exit(70);
+}
+void __cdecl on_purecall() {
+    begin_report();
+    report_crash("a pure virtual function called (an object used while it was being made or destroyed)");
+    std::_Exit(70);
+}
 #else
 // What si_code adds to the signal: for a fault on memory, whether nothing was mapped there or the
 // mapping refused the access, which tell a stray pointer from a write to read-only data.
@@ -212,7 +227,9 @@ const char* signal_detail(int sig, int code) {
     }
 }
 // The instruction that faulted, from the signal's context where this platform's layout is known
-// (Linux and Android on x86-64 and ARM64, macOS on x86-64), else nullptr.
+// (Linux and Android on x86-64, ARM64 and 32-bit ARM, macOS on x86-64 and ARM64), else nullptr.
+// (macOS on ARM64, every Mac sold since 2020, gave none: its reports named no address and no
+// lifted function.)
 const void* fault_pc(const void* context) {
     if (!context) return nullptr;
     const auto* uc = static_cast<const ucontext_t*>(context);
@@ -220,8 +237,16 @@ const void* fault_pc(const void* context) {
     return reinterpret_cast<const void*>(uc->uc_mcontext.gregs[REG_RIP]);
 #elif defined(__linux__) && defined(__aarch64__)
     return reinterpret_cast<const void*>(uc->uc_mcontext.pc);
+#elif defined(__linux__) && defined(__arm__)
+    return reinterpret_cast<const void*>(uc->uc_mcontext.arm_pc);
 #elif defined(__APPLE__) && defined(__x86_64__)
     return reinterpret_cast<const void*>(uc->uc_mcontext->__ss.__rip);
+#elif defined(__APPLE__) && defined(__aarch64__)
+#if defined(__darwin_arm_thread_state64_get_pc)
+    return reinterpret_cast<const void*>(__darwin_arm_thread_state64_get_pc(uc->uc_mcontext->__ss));
+#else
+    return reinterpret_cast<const void*>(uc->uc_mcontext->__ss.__pc);
+#endif
 #else
     (void)uc;
     return nullptr;
@@ -233,8 +258,9 @@ void on_signal(int sig, siginfo_t* info, void* context) {
                        : sig == SIGBUS ? "a bus error"
                        : sig == SIGILL ? "an illegal instruction"
                        : sig == SIGFPE ? "an arithmetic fault"
+                       : sig == SIGTRAP ? "a trap instruction (a check compiled into the program failed)"
                                        : "an abort";
-    const char* detail = info && sig != SIGABRT ? signal_detail(sig, info->si_code) : nullptr;
+    const char* detail = info && sig != SIGABRT && sig != SIGTRAP ? signal_detail(sig, info->si_code) : nullptr;
     char guest[128] = "";
     if (info && (sig == SIGSEGV || sig == SIGBUS)) guest_place(info->si_addr, guest, sizeof guest);
     const void* pc = sig == SIGABRT ? nullptr : fault_pc(context);
@@ -262,7 +288,20 @@ void install_crash_handler() {
     // reporting thread is blocked there, which ends the program.)
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;  // (on prepare_crash_stack's stack where the thread has one)
     sigemptyset(&sa.sa_mask);
-    for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) sigaction(sig, &sa, nullptr);
+    // SIGTRAP too: on ARM64 a trap the compiler or a library puts in (__builtin_trap, a hardened
+    // library's bounds check) is a brk instruction, which raises it (x86-64's ud2 is SIGILL), and it
+    // ended the program with no report.
+    for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP}) sigaction(sig, &sa, nullptr);
+#endif
+#if defined(_WIN32)
+    // What Microsoft's C library does past the exception filter, each of which ended the program
+    // with no report: std::abort (a library's failed check) shows its own box or none and exits with
+    // code 3; an invalid argument to it (a closed file, a null format) and a pure virtual call end
+    // the program at once (a fast fail, which no exception filter sees).
+    (void)_set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    (void)std::signal(SIGABRT, on_abort_signal);
+    (void)_set_invalid_parameter_handler(on_invalid_parameter);
+    (void)_set_purecall_handler(on_purecall);
 #endif
     prepare_crash_stack();
 }

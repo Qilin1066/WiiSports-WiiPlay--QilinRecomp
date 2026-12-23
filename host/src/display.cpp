@@ -305,11 +305,26 @@ struct Display::Impl {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     Buffer staging;
+    // Headless: what read_back copies the target into, kept from one call to the next. (Made and
+    // freed at each call, a frame dump or hash run allocated and freed a picture's worth of
+    // host-visible memory every frame, the slowest allocation a driver has.)
+    Buffer readback;
     Image frame;      // the uploaded frame
     Image target;     // headless: what's presented
     bool need_rebuild = false;
     bool fullscreen_changed = false;  // (take_fullscreen_changed)
+    // What full screen's mode was last chosen for (fullscreen_on): the display, and its desktop mode
+    // then. A window taken to another display (the system's own shortcut, a display unplugged) or a
+    // desktop mode changed under it (another refresh rate) has it chosen again.
+    SDL_DisplayID mode_display = 0;
+    int mode_desk_w = 0, mode_desk_h = 0;
+    float mode_desk_hz = 0, mode_desk_density = 0;
+    // Close requests seen (the window's close button, the system's quit): close_requests.
+    unsigned close_requests = 0;
     bool vsync_built = true;  // the present mode the swapchain has
+    // The swapchain takes both FIFO and free_present_mode, switched at a present (build_swapchain).
+    bool modes_switchable = false;
+    VkPresentModeKHR free_present_mode = VK_PRESENT_MODE_FIFO_KHR;
     // iPadOS: the app isn't in front (in the background, or the system's view
     // over it). Nothing is drawn or submitted then (in_background).
     bool background = false;
@@ -940,14 +955,50 @@ struct Display::Impl {
         if (!mn) die("the window's surface offers no present mode");
         modes.resize(mn);
         const auto has = [&](VkPresentModeKHR m) { return std::find(modes.begin(), modes.end(), m) != modes.end(); };
-        VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
-        if (!picture.vsync) mode = has(VK_PRESENT_MODE_MAILBOX_KHR)     ? VK_PRESENT_MODE_MAILBOX_KHR
-                                   : has(VK_PRESENT_MODE_IMMEDIATE_KHR) ? VK_PRESENT_MODE_IMMEDIATE_KHR
-                                                                        : VK_PRESENT_MODE_FIFO_KHR;
+        const VkPresentModeKHR free_mode = has(VK_PRESENT_MODE_MAILBOX_KHR)     ? VK_PRESENT_MODE_MAILBOX_KHR
+                                           : has(VK_PRESENT_MODE_IMMEDIATE_KHR) ? VK_PRESENT_MODE_IMMEDIATE_KHR
+                                                                                : VK_PRESENT_MODE_FIFO_KHR;
+        const VkPresentModeKHR mode = picture.vsync ? VK_PRESENT_MODE_FIFO_KHR : free_mode;
         vsync_built = picture.vsync;
+        // Both modes on one swapchain where the driver can switch between them at a present
+        // (VK_EXT_swapchain_maintenance1, which present_fences stands for): turning vsync off and on
+        // (the unlimited frame rate does as the menu opens and closes) made the swapchain again each
+        // time, a wait for the whole GPU and a picture lost; now the next present says the mode.
+        uint32_t least_images = caps.minImageCount;
+        modes_switchable = false;
+        VkPresentModeKHR both[2] = {mode, mode == VK_PRESENT_MODE_FIFO_KHR ? free_mode : VK_PRESENT_MODE_FIFO_KHR};
+        if (present_fences && free_mode != VK_PRESENT_MODE_FIFO_KHR && vkGetPhysicalDeviceSurfaceCapabilities2KHR) {
+            const auto query = [&](VkPresentModeKHR asked, uint32_t& images, std::vector<VkPresentModeKHR>* compatible) {
+                VkSurfacePresentModeEXT which{VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_EXT};
+                which.presentMode = asked;
+                VkPhysicalDeviceSurfaceInfo2KHR info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR, &which};
+                info.surface = surface;
+                VkPresentModeKHR listed[16];
+                VkSurfacePresentModeCompatibilityEXT compat{VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_EXT};
+                compat.presentModeCount = 16;
+                compat.pPresentModes = listed;
+                VkSurfaceCapabilities2KHR caps2{VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR, &compat};
+                if (vkGetPhysicalDeviceSurfaceCapabilities2KHR(gpu.physical, &info, &caps2) != VK_SUCCESS) return false;
+                images = caps2.surfaceCapabilities.minImageCount;
+                if (compatible) compatible->assign(listed, listed + std::min<uint32_t>(compat.presentModeCount, 16));
+                return true;
+            };
+            std::vector<VkPresentModeKHR> compatible;
+            uint32_t first = 0, second = 0;
+            if (query(both[0], first, &compatible) && std::find(compatible.begin(), compatible.end(), both[1]) != compatible.end() &&
+                query(both[1], second, nullptr)) {
+                modes_switchable = true;
+                least_images = std::max({least_images, first, second});
+            }
+        }
+        VkSwapchainPresentModesCreateInfoEXT switchable{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT};
+        switchable.presentModeCount = 2;
+        switchable.pPresentModes = both;
         VkSwapchainCreateInfoKHR sci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+        if (modes_switchable) sci.pNext = &switchable;
         sci.surface = surface;
-        sci.minImageCount = caps.minImageCount;
+        sci.minImageCount = least_images;
+        if (caps.maxImageCount && sci.minImageCount > caps.maxImageCount) sci.minImageCount = caps.maxImageCount;
         if (sci.minImageCount < (caps.maxImageCount ? caps.maxImageCount : UINT32_MAX)) ++sci.minImageCount;
         sci.imageFormat = chosen.format;
         sci.imageColorSpace = chosen.colorSpace;
@@ -974,7 +1025,20 @@ struct Display::Impl {
         sci.oldSwapchain = swapchain;
         check(vkDeviceWaitIdle(gpu.device), "vkDeviceWaitIdle before swapchain recreation");
         VkSwapchainKHR next = VK_NULL_HANDLE;
-        const VkResult made = vkCreateSwapchainKHR(gpu.device, &sci, nullptr, &next);
+        VkResult made = vkCreateSwapchainKHR(gpu.device, &sci, nullptr, &next);
+        if (made != VK_SUCCESS && modes_switchable && made != VK_ERROR_SURFACE_LOST_KHR && made != VK_ERROR_OUT_OF_DATE_KHR) {
+            // (A driver that lists the modes as compatible and then refuses them together: one mode, as before.)
+            // The old one is retired by the failed call, and a retired swapchain can't be oldSwapchain.
+            modes_switchable = false;
+            sci.pNext = nullptr;
+            wait_all_presented();
+            destroy_views();
+            if (swapchain) vkDestroySwapchainKHR(gpu.device, swapchain, nullptr);
+            swapchain = VK_NULL_HANDLE;
+            sci.oldSwapchain = VK_NULL_HANDLE;
+            made = vkCreateSwapchainKHR(gpu.device, &sci, nullptr, &next);
+        }
+        free_present_mode = free_mode;
         wait_all_presented();
         // oldSwapchain is retired even when vkCreateSwapchainKHR fails.
         destroy_views();
@@ -1355,6 +1419,7 @@ Display::~Display() {
     if (d.gpu.device) {
         vkDeviceWaitIdle(d.gpu.device);
         d.staging.destroy(d.gpu);
+        d.readback.destroy(d.gpu);
         d.frame.destroy(d.gpu);
         d.target.destroy(d.gpu);
         d.post.destroy();
@@ -1429,6 +1494,7 @@ bool Display::poll() {
         if (activity) d.others_used = d.polled;
     };
     bool refresh_pads = false;
+    bool rechoose_mode = false;
     while (SDL_PollEvent(&e)) {
         if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND ||
             (e.type == SDL_EVENT_WINDOW_FOCUS_LOST && e.window.windowID == window_id)) {
@@ -1460,7 +1526,16 @@ bool Display::poll() {
         } else if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
             d.motion_focused = !d.background;
         }
-        if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return false;
+        if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+            // One close of the last window comes as both (SDL adds the quit): counted once, so
+            // that a second request (close_requests) is the player's, not SDL's echo of the first.
+            if (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) SDL_FlushEvent(SDL_EVENT_QUIT);
+            ++d.close_requests;
+            return false;
+        }
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+        if (e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED || e.type == SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED) rechoose_mode = true;
+#endif
         const bool fullscreen_event = e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN || e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN;
         const bool display_event = e.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED || e.type == SDL_EVENT_DISPLAY_ORIENTATION;
         if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
@@ -1665,6 +1740,18 @@ bool Display::poll() {
             d.moved = true;
         }
     }
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+    // Full screen's mode chosen again for the display the window is on now, or for its new desktop
+    // mode: it kept the old display's mode (taking the window back there) or a choice made for a
+    // refresh rate the desktop no longer has (uneven frames, or a switch no longer needed).
+    if (rechoose_mode && fullscreen()) {
+        const SDL_DisplayID now_on = SDL_GetDisplayForWindow(d.window);
+        const SDL_DisplayMode* desk = now_on ? SDL_GetDesktopDisplayMode(now_on) : nullptr;
+        if (desk && (now_on != d.mode_display || desk->w != d.mode_desk_w || desk->h != d.mode_desk_h ||
+                     desk->refresh_rate != d.mode_desk_hz || desk->pixel_density != d.mode_desk_density))
+            fullscreen_on(true, now_on);
+    }
+#endif
     int key_count = 0;
     const bool* held_keys = SDL_GetKeyboardState(&key_count);
     const int available_keys = held_keys ? std::clamp(key_count, 0, static_cast<int>(SDL_SCANCODE_COUNT)) : 0;
@@ -2019,7 +2106,7 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
             return false;
         }
 #endif
-        if ((d.need_rebuild || d.vsync_built != d.picture.vsync || !d.swapchain) && !d.build_swapchain()) {
+        if ((d.need_rebuild || (d.vsync_built != d.picture.vsync && !d.modes_switchable) || !d.swapchain) && !d.build_swapchain()) {
             d.wait_hidden();
             return false;
         }
@@ -2138,7 +2225,18 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
             fenced.pNext = pi.pNext;
             pi.pNext = &fenced;
         }
+        // Vsync turned on or off since the swapchain was made: this present says the new mode.
+        const bool switching = d.modes_switchable && d.vsync_built != d.picture.vsync;
+        const VkPresentModeKHR switch_to = d.picture.vsync ? VK_PRESENT_MODE_FIFO_KHR : d.free_present_mode;
+        VkSwapchainPresentModeInfoEXT mode_info{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT};
+        if (switching) {
+            mode_info.swapchainCount = 1;
+            mode_info.pPresentModes = &switch_to;
+            mode_info.pNext = pi.pNext;
+            pi.pNext = &mode_info;
+        }
         const VkResult r = vkQueuePresentKHR(d.gpu.queue, &pi);
+        if (switching && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)) d.vsync_built = d.picture.vsync;
         if (r == VK_ERROR_OUT_OF_DATE_KHR) d.need_rebuild = true;
         else if (r == VK_SUBOPTIMAL_KHR || (r == VK_SUCCESS && acquire_suboptimal)) {
 #if defined(QILIN_ANDROID)
@@ -2248,7 +2346,12 @@ std::vector<uint8_t> Display::read_back() {
     if (d.window) die("read_back is for headless displays");
     if (!d.headless_pixels_ready) return {};
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
-    Buffer out = Buffer::host_visible(d.gpu, VkDeviceSize{d.target.width} * d.target.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    const VkDeviceSize bytes = VkDeviceSize{d.target.width} * d.target.height * 4;
+    if (d.readback.size != bytes) {
+        d.readback.destroy(d.gpu);
+        d.readback = Buffer::host_visible(d.gpu, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    }
+    const Buffer& out = d.readback;
     check(vkResetFences(d.gpu.device, 1, &d.done), "vkResetFences");
     check(vkResetCommandBuffer(d.cmd, 0), "vkResetCommandBuffer");
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -2275,9 +2378,7 @@ std::vector<uint8_t> Display::read_back() {
     check(vkQueueSubmit2(d.gpu.queue, 1, &si, d.done), "vkQueueSubmit2");
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     const auto* p = static_cast<const uint8_t*>(out.mapped);
-    std::vector<uint8_t> pixels(p, p + out.size);
-    out.destroy(d.gpu);
-    return pixels;
+    return std::vector<uint8_t>(p, p + bytes);
 }
 
 const std::string& Display::device_name() const { return impl_->gpu.name; }
@@ -2342,7 +2443,9 @@ static const SDL_DisplayMode* even_mode(SDL_DisplayID id, const Picture& p, std:
     SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(id, &n);
     const SDL_DisplayMode* best = nullptr;
     for (int i = 0; modes && i < n; ++i)
-        if (modes[i]->w == desk->w && modes[i]->h == desk->h && even(*modes[i]) &&
+        // (The desktop's pixel density too: a macOS display lists scaled modes of the same size, and one
+        // of those showed the game at another size than the desktop's.)
+        if (modes[i]->w == desk->w && modes[i]->h == desk->h && modes[i]->pixel_density == desk->pixel_density && even(*modes[i]) &&
             (!best || modes[i]->refresh_rate > best->refresh_rate))
             best = modes[i];
     char line[320];
@@ -2361,6 +2464,7 @@ static const SDL_DisplayMode* even_mode(SDL_DisplayID id, const Picture& p, std:
 }
 
 bool Display::take_fullscreen_changed() { return std::exchange(impl_->fullscreen_changed, false); }
+unsigned Display::close_requests() const { return impl_->close_requests; }
 
 void Display::set_fullscreen(bool on) {
     if (!impl_->window) return;
@@ -2376,6 +2480,11 @@ void Display::fullscreen_on(bool on, uint32_t display) {
     std::string why;
     const SDL_DisplayMode* mode = on ? even_mode(display, impl_->picture, why) : nullptr;
     impl_->mode_note = why;
+    impl_->mode_display = display;
+    if (const SDL_DisplayMode* desk = SDL_GetDesktopDisplayMode(display)) {
+        impl_->mode_desk_w = desk->w, impl_->mode_desk_h = desk->h;
+        impl_->mode_desk_hz = desk->refresh_rate, impl_->mode_desk_density = desk->pixel_density;
+    }
     SDL_SetWindowFullscreenMode(impl_->window, mode);  // nullptr: borderless, at the desktop's mode
     SDL_SetWindowFullscreen(impl_->window, on);
 }
@@ -2393,6 +2502,17 @@ void Display::move_to(const std::string& monitor) {
     const SDL_DisplayID id = display_named(monitor);
     const bool full = fullscreen();
     if (full) SDL_SetWindowFullscreen(w, false);
+    // Made to fit the new display as the first window is (nine tenths of its free area at most, its
+    // shape kept): a window brought from a large display to a small one was centred there larger
+    // than it, its title bar off the screen and out of reach.
+    if (SDL_Rect free_area{}; SDL_GetDisplayUsableBounds(id, &free_area) && free_area.w > 0 && free_area.h > 0) {
+        int ww = 0, wh = 0;
+        if (SDL_GetWindowSize(w, &ww, &wh) && ww > 0 && wh > 0) {
+            const double fit = std::min({1.0, 0.9 * free_area.w / double(ww), 0.9 * free_area.h / double(wh)});
+            if (fit < 1.0)
+                SDL_SetWindowSize(w, int(std::max(320.0, std::floor(ww * fit))), int(std::max(180.0, std::floor(wh * fit))));
+        }
+    }
     const int at = int(SDL_WINDOWPOS_CENTERED_DISPLAY(id));
     SDL_SetWindowPosition(w, at, at);
     // (Not the mode chosen before: that is the old display's, and would take the window back there.)

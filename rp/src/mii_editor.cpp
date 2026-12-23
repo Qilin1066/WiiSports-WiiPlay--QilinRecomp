@@ -85,14 +85,40 @@ struct Editor {
     std::string note;
     fs::path dir;
     std::mt19937 rng{std::random_device{}()};
+    // The shared file as it was when loaded, and when that was last looked at (watch, below).
+    fs::file_time_type stamp{};
+    std::chrono::steady_clock::time_point looked{};
+    // The database's earlier copies (the page's history part), read when it is opened.
+    std::vector<mii::SharedCopy> history;
+    bool history_loaded = false;
 
-    void load() {
+    fs::file_time_type written() const {
+        std::error_code ec;
+        const fs::file_time_type t = fs::last_write_time(mii::shared_file(dir), ec);
+        return ec ? fs::file_time_type{} : t;
+    }
+    // `keep`: the Mii chosen stays chosen, if it is still there.
+    void load(bool keep = false) {
+        const int before = selected;
         dir = mii::shared_folder();
         original = db = mii::load_shared(dir);
+        stamp = written();
         loaded = true, dirty = false;
+        history_loaded = false;
         selected = -1;
+        if (keep && before >= 0 && mii::slot_used(db, unsigned(before))) select(before);
         for (unsigned i = 0; i < mii::kSlots && selected < 0; ++i)
             if (mii::slot_used(db, i)) select(int(i));
+    }
+    // The shared database changed on the disk since it was loaded (a game's start importing a dropped
+    // one, another game's settings menu saving, a game sharing its hidden Miis): loaded again, once a
+    // second at most, while nothing here is unsaved. The page showed the Miis as they were when first
+    // opened until the game was started again, and a save then could only be refused as a conflict.
+    void watch() {
+        const auto now = std::chrono::steady_clock::now();
+        if (dirty || now - looked < std::chrono::seconds(1)) return;
+        looked = now;
+        if (written() != stamp) load(true);
     }
     void select(int i) {
         selected = i;
@@ -125,6 +151,8 @@ struct Editor {
         }
         original = db;
         dirty = false;
+        stamp = written();
+        history_loaded = false;
         if (selected >= 0 && !mii::slot_used(db, unsigned(selected))) selected = -1;
         select(selected);
         note = "Saved. The games read their Miis when they start: a game that is running now shows the change the next "
@@ -257,11 +285,50 @@ void list(Editor& e) {
     ImGui::EndChild();
 }
 
+// The shared database's earlier copies, each kept before it was replaced: one can be put back. They
+// were kept (an import's note said so), but nothing here could go back to one: by hand only, a file
+// named by its time in microseconds, copied over the database with every game closed.
+void history_part(Editor& e) {
+    if (!ImGui::CollapsingHeader("Earlier copies of these Miis")) return;
+    if (!e.history_loaded) e.history = mii::shared_history(e.dir), e.history_loaded = true;
+    ImGui::TextWrapped("The last five, each kept when the Miis were replaced: by an import, a save here, or a game sharing "
+                       "the Miis it met. Going back keeps the Miis now as a copy too.");
+    if (e.history.empty()) ImGui::TextDisabled("None yet.");
+    ImGui::BeginDisabled(e.dirty);
+    for (size_t i = 0; i < e.history.size(); ++i) {
+        const mii::SharedCopy& c = e.history[i];
+        ImGui::PushID(int(i));
+        ImGui::BeginDisabled(!c.usable);
+        const bool back = ImGui::SmallButton("Go back to this");
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (c.usable)
+            ImGui::Text("%s: %u Mii%s", c.when.c_str(), c.miis, c.miis == 1 ? "" : "s");
+        else
+            ImGui::TextDisabled("%s: damaged, can't be used", c.when.c_str());
+        ImGui::PopID();
+        if (back) {
+            std::string error;
+            if (mii::restore_shared(e.dir, c.file, error)) {
+                const std::string when = c.when;
+                e.load();
+                e.note = "The Miis are as they were at " + when + ". A game that is running now shows them the next time it starts.";
+            } else {
+                e.note = "Not put back: " + error;
+            }
+            break;  // (the list is read again)
+        }
+    }
+    ImGui::EndDisabled();
+    if (e.dirty) ImGui::TextDisabled("(save or undo your changes first)");
+}
+
 }  // namespace
 
 void mii_page() {
     Editor& e = g_editor;
     if (!e.loaded) e.load();
+    e.watch();
 
     ImGui::TextWrapped("The Miis all three games share: %u of 100. Each game keeps a Mii's records (skill, medals, best "
                        "scores) by its place here and its create ID: editing a Mii keeps them; deleting one ends them.",
@@ -395,6 +462,7 @@ void mii_page() {
     }
     ImGui::SameLine();
     ImGui::TextDisabled("Folder: %s", qilin::utf8_path(e.dir).c_str());
+    history_part(e);
     if (!e.note.empty()) ImGui::TextWrapped("%s", e.note.c_str());
 }
 

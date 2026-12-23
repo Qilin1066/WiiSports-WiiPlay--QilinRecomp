@@ -23,6 +23,7 @@
 #else
 #include <cstring>
 #include <fcntl.h>
+#include <pwd.h>
 #include <sys/file.h>
 #include <unistd.h>
 #endif
@@ -50,11 +51,34 @@ void set_app(const char* folder, const char* title) {
 const char* app_title() { return g_title; }
 
 namespace {
+#if !defined(_WIN32) && !defined(QILIN_ANDROID) && !defined(QILIN_IOS)
+// The user's home folder from the system's own record of them, for a start with no HOME (a service,
+// a cron job, a launcher that clears the environment): the game stopped there, "can't find a folder
+// for saves", where the user's own folder was known all along.
+std::filesystem::path home_of_user() {
+    long size = sysconf(_SC_GETPW_R_SIZE_MAX);
+    std::vector<char> buffer(size > 0 ? static_cast<size_t>(size) : 16384);
+    passwd entry{};
+    passwd* found = nullptr;
+    int error;
+    while ((error = getpwuid_r(getuid(), &entry, buffer.data(), buffer.size(), &found)) == ERANGE && buffer.size() < (size_t{1} << 20))
+        buffer.resize(buffer.size() * 2);
+    if (error != 0 || !found || !found->pw_dir || !*found->pw_dir || found->pw_dir[0] != '/') return {};
+    return found->pw_dir;
+}
+#endif
+
 std::filesystem::path user_data_base() {
 #if defined(_WIN32)
     // Wide: a narrow getenv gives it in the ANSI code page, which can't hold
     // every user name (Japanese on an English Windows, say).
     if (const wchar_t* p = _wgetenv(L"LOCALAPPDATA"); p && *p) return p;
+    // No LOCALAPPDATA (a program started with a bare environment: a service, some launchers and
+    // scripts): the profile's own AppData\Local, from USERPROFILE or the system's record of the
+    // profile (SDL asks the shell for it). The game stopped there, "can't find a folder for saves".
+    if (const wchar_t* p = _wgetenv(L"USERPROFILE"); p && *p) return std::filesystem::path(p) / L"AppData" / L"Local";
+    if (const char* p = SDL_GetUserFolder(SDL_FOLDER_HOME); p && *p)
+        return std::filesystem::path(reinterpret_cast<const char8_t*>(p)) / L"AppData" / L"Local";
 #elif defined(QILIN_ANDROID)
     // The app's own files (internal storage): its launcher exports the log from there.
     if (const char* p = SDL_GetAndroidInternalStoragePath(); p && *p) return std::filesystem::path(reinterpret_cast<const char8_t*>(p));
@@ -64,10 +88,12 @@ std::filesystem::path user_data_base() {
     return ios::documents();
 #elif defined(__APPLE__)
     if (const char* p = std::getenv("HOME"); p && *p) return std::filesystem::path(p) / "Library" / "Application Support";
+    if (const auto home = home_of_user(); !home.empty()) return home / "Library" / "Application Support";
 #else
     // (A relative one is ignored, as the XDG spec says: it put the saves under whichever folder the game was started from.)
     if (const char* p = std::getenv("XDG_DATA_HOME"); p && *p && std::filesystem::path(p).is_absolute()) return p;
     if (const char* p = std::getenv("HOME"); p && *p) return std::filesystem::path(p) / ".local" / "share";
+    if (const auto home = home_of_user(); !home.empty()) return home / ".local" / "share";
 #endif
     return {};
 }

@@ -17,6 +17,7 @@
 #include <process.h>
 #else
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -158,8 +159,18 @@ bool write_file_atomically(const std::filesystem::path& path, std::string_view b
     };
     if (!valid_file_path(path)) return finish(std::make_error_code(std::errc::invalid_argument));
     std::error_code ec;
-    const auto destination = std::filesystem::absolute(path, ec);
+    auto destination = std::filesystem::absolute(path, ec);
     if (ec) return finish(ec);
+    // A file that is a symbolic link (the settings or a save linked into a synced folder) is written
+    // where it points: the rename made a plain file in the link's place, and the copy it pointed to
+    // was never written again.
+    for (int hops = 0; hops < 8; ++hops) {
+        std::error_code link_error;
+        if (!std::filesystem::is_symlink(std::filesystem::symlink_status(destination, link_error))) break;
+        const auto target = std::filesystem::read_symlink(destination, link_error);
+        if (link_error || target.empty()) break;
+        destination = (target.is_absolute() ? target : destination.parent_path() / target).lexically_normal();
+    }
     static std::atomic<unsigned> serial{0};
 #if defined(_WIN32)
     const auto pid = _getpid();
@@ -187,6 +198,15 @@ bool write_file_atomically(const std::filesystem::path& path, std::string_view b
         if (!out && errno != EEXIST) break;
     }
     if (!out) return finish(std::error_code(errno ? errno : EIO, std::generic_category()));
+#if !defined(_WIN32)
+    // The file it replaces keeps its permissions: the copy was made with the process's default
+    // (0644 under the usual umask), so a file the player had kept to themselves (0600) was opened
+    // to every user of the machine at its next write.
+    if (struct stat before; stat(destination.c_str(), &before) == 0 && S_ISREG(before.st_mode) &&
+                            fchmod(fileno(out), before.st_mode & 07777) != 0) {
+        // (Kept as made: the write itself goes on.)
+    }
+#endif
     errno = 0;
     if ((!bytes.empty() && std::fwrite(bytes.data(), 1, bytes.size(), out) != bytes.size()) || !sync_file(out))
         ec = std::error_code(errno ? errno : EIO, std::generic_category());

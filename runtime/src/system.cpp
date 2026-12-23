@@ -5,11 +5,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "qilin/program_name.hpp"
@@ -423,12 +426,26 @@ void report_crash(const char* what) {
 namespace {
 // Set by one thread, read by whichever thread fails: atomic, and read once.
 std::atomic<void (*)(const char*)> g_show_fatal{nullptr};
+// One fatal report at a time, and one message. Two threads stopping at once (the GPU thread and
+// the game's, on the same bad data) mixed their lines in the log, each showed a message, and the
+// first one closed ended the program under the other: the later report now follows the first, and
+// its thread waits for the first message to end the program (a minute at most: on macOS a message
+// from another thread is shown by the main one, which may be the one waiting).
+std::mutex g_fatal_report;
+std::atomic<bool> g_fatal_shown{false};
+thread_local bool tl_in_fatal = false;
 }
 
 void on_fatal(void (*show)(const char* message)) { g_show_fatal.store(show, std::memory_order_release); }
 
 void fatal(Cpu* c, const char* format, ...) {
     tl_last_words = true;
+    if (tl_in_fatal) {  // (a fatal error inside the report or its message: the first one stands)
+        std::fputs("(a fatal error while reporting one)\n", stderr);
+        std::fflush(nullptr);
+        std::_Exit(70);
+    }
+    tl_in_fatal = true;
     va_list args;
     va_start(args, format);
     char text[1024] = "";
@@ -439,14 +456,23 @@ void fatal(Cpu* c, const char* format, ...) {
         std::vsnprintf(text, sizeof text, format, again);
         va_end(again);
     }
-    vreport(c, format, args);
+    {
+        const std::lock_guard hold(g_fatal_report);
+        vreport(c, format, args);
+        if (!c && tl_role) emit("  (on %s)\n", tl_role);
+        emit_note();
+        if (const char* build = g_build.load(std::memory_order_acquire)) emit("  build: %s\n", build);
+        if (!g_log_path.empty()) emit("  this is in the log: %s\n", g_log_path.c_str());
+        std::fflush(nullptr);
+    }
     va_end(args);
-    if (!c && tl_role) emit("  (on %s)\n", tl_role);
-    emit_note();
-    if (const char* build = g_build.load(std::memory_order_acquire)) emit("  build: %s\n", build);
-    if (!g_log_path.empty()) emit("  this is in the log: %s\n", g_log_path.c_str());
-    std::fflush(nullptr);
-    if (show) show(text);
+    if (show) {
+        if (!g_fatal_shown.exchange(true, std::memory_order_acq_rel)) {
+            show(text);
+        } else {
+            for (int second = 0; second < 60; ++second) std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+    }
     std::_Exit(70);  // EX_SOFTWARE; other guest threads may be parked: no static destructors
 }
 

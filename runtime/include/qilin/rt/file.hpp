@@ -96,11 +96,18 @@ bool write_file_atomically(const std::filesystem::path& path, std::string_view b
 // fsync, but on macOS and iOS F_FULLFSYNC first: their fsync only hands the data to the drive, whose
 // own cache can still lose it at a power cut (Apple's fsync(2)); F_FULLFSYNC has the drive write it
 // out. A file system that doesn't take it (some network or FAT ones) gets the fsync.
+// Each is tried again when a signal interrupts it (EINTR, which network and FUSE file systems give):
+// such a save was said to have failed, and the game told so, with nothing wrong with it.
 inline bool sync_descriptor(int fd) {
+    int result;
 #if defined(__APPLE__) && defined(F_FULLFSYNC)
-    if (fcntl(fd, F_FULLFSYNC) == 0) return true;
+    do result = fcntl(fd, F_FULLFSYNC);
+    while (result != 0 && errno == EINTR);
+    if (result == 0) return true;
 #endif
-    return fsync(fd) == 0;
+    do result = fsync(fd);
+    while (result != 0 && errno == EINTR);
+    return result == 0;
 }
 #endif
 inline bool sync_file(FILE* file) {

@@ -606,6 +606,22 @@ int main() {
         list = mii::empty_database();
         list[mii::kHiddenAt + 8 + 12 * 5 + 8] = 0x30, list[mii::kHiddenAt + 8 + 12 * 5 + 9] = 0x00;  // entry 5's next: 12288
         check(!mii::hidden_list_sound(list, why) && why.find("entry 5") != std::string::npos, "an entry pointing past it is not");
+        {
+            // A list of three, head 2 -> 7 -> 4 (tail), each entry's previous the one before: sound. Then
+            // entry 4's next pointing back to 2, and separately 7's previous pointing to itself: circles.
+            std::vector<uint8_t> ring = mii::empty_database();
+            const auto link = [&](unsigned entry, unsigned next, unsigned prev) {
+                const size_t at = mii::kHiddenAt + 8 + 12 * size_t{entry} + 8;
+                ring[at] = uint8_t(next >> 8), ring[at + 1] = uint8_t(next), ring[at + 2] = uint8_t(prev >> 8), ring[at + 3] = uint8_t(prev);
+            };
+            ring[mii::kHiddenAt + 4] = 0, ring[mii::kHiddenAt + 5] = 2, ring[mii::kHiddenAt + 6] = 0, ring[mii::kHiddenAt + 7] = 4;
+            link(2, 7, 0x7FFF), link(7, 4, 2), link(4, 0x7FFF, 7);
+            check(mii::hidden_list_sound(ring, why), "a hidden list that ends both ways is sound");
+            link(4, 2, 7);
+            check(!mii::hidden_list_sound(ring, why) && why.find("circle") != std::string::npos, "one whose last entry leads back to its first is not");
+            link(4, 0x7FFF, 7), link(7, 4, 7);
+            check(!mii::hidden_list_sound(ring, why) && why.find("circle") != std::string::npos, "nor one whose previous links loop");
+        }
         list[mii::kDatabaseSize + 4] = 9;
         mii::clear_hidden(list);
         mii::seal(list);
@@ -665,6 +681,45 @@ int main() {
         now = file(mii::shared_file(shared));
         check(now[mii::kHiddenAt + 9] == 0x42 && now[mii::kDatabaseSize + 0x20] == 0x5A && mii::valid_database(now, why) && file(target) == now,
               "the game's newer hidden list and its Miis' data are both shared");
+
+        // An empty place written out as a Mii's file is no Mii.
+        check(!mii::read_mii_file(std::vector<uint8_t>(mii::kMiiSize), read, why) && why.find("empty") != std::string::npos,
+              "a .mii of an empty place (74 zeros) is refused");
+
+        // Two Miis with one create ID: the later one given its own, the rest as they were.
+        std::vector<uint8_t> twins = mii::empty_database();
+        mii::put_slot(twins, 0, starters[0]), mii::put_slot(twins, 1, starters[1]), mii::put_slot(twins, 3, starters[0]);
+        const std::vector<unsigned> separated = mii::separate_create_ids(twins, 1796083200);
+        check(separated == std::vector<unsigned>{3} && mii::slot(twins, 0) == starters[0] && mii::slot(twins, 1) == starters[1] &&
+                  mii::create_id(mii::slot(twins, 3)) != mii::create_id(starters[0]) &&
+                  mii::create_id(mii::slot(twins, 3)) != mii::create_id(starters[1]) && mii::name(mii::slot(twins, 3)) == mii::name(starters[0]) &&
+                  mii::rfl_accepts(mii::slot(twins, 3)) && mii::separate_create_ids(twins, 1796083200).empty(),
+              "two Miis with one create ID: the later one given a new one");
+        {
+            const fs::path twin_shared = folder / "twin-miis", twin_data = folder / "twin-game";
+            fs::create_directories(twin_shared, made);
+            fs::create_directories(twin_data, made);
+            mii::put_slot(twins, 3, starters[0]);  // (the twin again)
+            mii::seal(twins);
+            check(mii::write_all(twin_data / mii::kDropName, twins) && mii::import_drops(twin_data, twin_shared, log) == 1, "a database with twins is imported");
+            const std::vector<uint8_t> in = file(mii::shared_file(twin_shared));
+            check(mii::count_miis(in) == 3 && mii::create_id(mii::slot(in, 3)) != mii::create_id(mii::slot(in, 0)) && mii::valid_database(in, why),
+                  "and its twins are told apart");
+        }
+
+        // The shared database's earlier copies: listed newest first, and one put back.
+        const std::vector<mii::SharedCopy> copies = mii::shared_history(shared);
+        bool newest_first = copies.size() >= 2;
+        for (size_t i = 1; newest_first && i < copies.size(); ++i)
+            newest_first = copies[i - 1].file.filename().string() > copies[i].file.filename().string();
+        check(newest_first && copies.back().usable && copies.back().miis > 0, "the shared database's earlier copies are listed, newest first");
+        const std::vector<uint8_t> before_restore = file(mii::shared_file(shared)), oldest = file(copies.back().file);
+        check(mii::restore_shared(shared, copies.back().file, error) && file(mii::shared_file(shared)) == oldest &&
+                  mii::shared_history(shared).front().miis == mii::count_miis(before_restore) &&
+                  file(mii::shared_history(shared).front().file) == before_restore,
+              "an earlier copy put back, the one before kept");
+        check(!mii::restore_shared(shared, mii::shared_file(shared), error) && !mii::restore_shared(shared, data / "nand" / mii::kDatabasePath, error),
+              "a file that isn't one of the copies isn't put back");
     }
 
     std::error_code ec;

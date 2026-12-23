@@ -101,6 +101,10 @@ int main() {
         std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(buffer)), odd);
         check(call("NANDCreate", buffer) == -8 && call("NANDGetType", buffer, result) == -8, odd);
     }
+    // A relative path of 44 characters, 74 once the home folder is put before it: past 63 too.
+    std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(buffer)), "aaaaaaaaaaaa/bbbbbbbbbbbb/cccccccccccc/x.dat");
+    check(call("NANDCreate", buffer) == -8 && call("NANDGetType", buffer, result) == -8,
+          "a relative path past 63 characters once made absolute is invalid");
     std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(buffer)), "thirteenchars");
     check(call("NANDCreateDir", buffer) == -8, "a folder's name past 12 characters is refused, as a file's is");
     std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(buffer)), "console.dat");

@@ -13,8 +13,8 @@
 
 namespace qilin::host {
 
-// An RGBA8 picture as a PNG (8-bit RGB; the alpha is dropped). Stored, not
-// compressed: a capture is a few frames, and the archive is what gets sent.
+// An RGBA8 picture as a PNG (8-bit RGB; the alpha is dropped): each line
+// filtered and deflated (fixed codes), small enough for a bug report to carry.
 // Returns an empty result if the input is invalid or memory for the PNG is unavailable.
 std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint32_t height);
 

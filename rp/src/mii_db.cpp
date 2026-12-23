@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <system_error>
@@ -336,6 +337,23 @@ std::vector<std::string> repair(Raw& m, std::span<const uint8_t> db, int64_t uni
     return fixes;
 }
 
+std::vector<unsigned> separate_create_ids(std::span<uint8_t> db, int64_t unix_seconds) {
+    std::vector<unsigned> changed;
+    for (unsigned i = 1; has_slot(db, i); ++i) {
+        if (!used_slot(db, i)) continue;
+        const CreateId id = create_id(slot(db, i));
+        bool earlier = false;
+        for (unsigned j = 0; j < i && !earlier; ++j) earlier = used_slot(db, j) && create_id(slot(db, j)) == id;
+        if (!earlier) continue;
+        Raw m = slot(db, i);
+        // (A new one is never in `db`: each given is in its place before the next is made.)
+        set_create_id(m, new_create_id(db, unix_seconds));
+        put_slot(db, i, m);
+        changed.push_back(i);
+    }
+    return changed;
+}
+
 int64_t console_seconds() {
     const std::time_t now = std::time(nullptr);
     std::tm local{};
@@ -372,6 +390,13 @@ bool read_mii_file(std::span<const uint8_t> bytes, Raw& m, std::string& why) {
         return false;
     }
     std::copy(bytes.begin(), bytes.end(), m.begin());
+    // An empty place written out as a file (tools that save all 100 places, a cleared slot's zeros):
+    // no Mii, though it is a Mii's size. Imported, the repair made it a Mii named "Mii" with every part
+    // at zero, one for each such file, filling the places.
+    if (std::all_of(m.begin() + kCreateIdAt, m.begin() + kCreateIdAt + 8, [](uint8_t b) { return b == 0; }) && name(m).empty()) {
+        why = "it is an empty place, with no Mii in it (no create ID, no name)";
+        return false;
+    }
     return true;
 }
 
@@ -393,6 +418,20 @@ bool hidden_list_sound(std::span<const uint8_t> db, std::string& why) {
             why = "its hidden entry " + std::to_string(i) + " points outside the list";
             return false;
         }
+    }
+    // Followed from either end, the links come to an end: a list that runs in a circle (a tool's
+    // merge, two entries naming each other) kept RFL walking it for good, and the game hung where
+    // it looks for a Mii met on another Wii Remote.
+    const auto ends = [&](unsigned from, size_t link) {
+        for (unsigned at = from, steps = 0; at != 0xFFFF && at != 0x7FFF; ++steps) {
+            if (steps >= kHiddenEntries) return false;
+            at = be16_at(db, kHiddenAt + 8 + 12 * size_t{at} + link) & 0x7FFF;
+        }
+        return true;
+    };
+    if (!ends(be16_at(db, kHiddenAt + 4), 8) || !ends(be16_at(db, kHiddenAt + 6), 10)) {
+        why = "its hidden list runs in a circle";
+        return false;
     }
     return true;
 }
@@ -772,6 +811,10 @@ void repair_all(std::vector<uint8_t>& d, const Log& log) {
         put_slot(d, i, m);
         log("Miis: " + before + " was one the games skip (" + why + "): repaired, " + fixes);
     }
+    // Two Miis with one create ID (one copied by a tool, or two databases merged by hand): the later
+    // given its own. (Here, as it comes in: the games keep no records for it yet.)
+    for (const unsigned i : separate_create_ids(d, console_seconds()))
+        log("Miis: " + who(slot(d, i), i) + " had the create ID of a Mii before it, so the games took it for that one: given its own");
 }
 // A file name's extension in lower case: ".mii".
 std::string lower_extension(const fs::path& p) {
@@ -979,9 +1022,21 @@ void prepare(const fs::path& nand, const fs::path& data_folder, const fs::path& 
             log("Miis: " + error);
     }
 
+    // A shared database whose hidden list RFL can't follow (imported before that was checked):
+    // its hidden part emptied, as an import's is now, the Miis kept.
+    shared = whole(std::move(shared));
+    if (std::string why; !hidden_list_sound(shared, why)) {
+        clear_hidden(shared);
+        seal(shared);
+        std::string error;
+        if (replace_shared(shared_dir, shared, error))
+            log("Miis: the shared database's hidden Miis (the ones met on other Wii Remotes) are left out: " + why);
+        else
+            log("Miis: " + error);
+    }
+
     // 4. Into the game's flash. A copy there holding other Miis (an import of an
     // earlier version) goes to the game's save history first.
-    shared = whole(std::move(shared));
     std::vector<uint8_t> own;
     const bool have = fs::is_regular_file(target, ec) && read_all(target, own);
     {
@@ -1155,6 +1210,89 @@ bool export_shared(const fs::path& shared_dir, fs::path& written, std::string& e
         }
     }
     return true;
+}
+
+namespace {
+// Where replace_shared's save history keeps the shared database's copies (save_history.cpp: the
+// database's folder's parent's save-backups, the file's name with .history).
+fs::path history_folder(const fs::path& shared_dir) { return shared_dir / "save-backups" / (std::string(kDropName) + ".history"); }
+// A history copy's name, "<20 digits: microseconds since 1970>-<6 digits>[-<n>...].bak": its time.
+bool copy_time(const fs::path& file, int64_t& micros) {
+    const std::string n = qilin::utf8_path(file.filename());
+    if (n.size() < 31 || n[20] != '-' || !n.ends_with(".bak")) return false;
+    micros = 0;
+    for (size_t i = 0; i < 20; ++i) {
+        if (n[i] < '0' || n[i] > '9' || micros > (std::numeric_limits<int64_t>::max() - 9) / 10) return false;
+        micros = micros * 10 + (n[i] - '0');
+    }
+    return true;
+}
+// Older first, as the history's pruning orders them: the time and sequence, then a collision suffix.
+bool copy_older(const fs::path& a, const fs::path& b) {
+    const std::string x = qilin::utf8_path(a.filename()), y = qilin::utf8_path(b.filename());
+    if (const int head = x.compare(0, 27, y, 0, 27); head != 0) return head < 0;
+    return x.size() != y.size() ? x.size() < y.size() : x < y;
+}
+}  // namespace
+
+std::vector<SharedCopy> shared_history(const fs::path& shared_dir) {
+    std::lock_guard hold(g_lock);
+    std::vector<SharedCopy> out;
+    std::error_code ec;
+    for (fs::directory_iterator it(history_folder(shared_dir), ec), end; !ec && it != end; it.increment(ec)) {
+        int64_t micros = 0;
+        std::error_code type;
+        if (!copy_time(it->path(), micros) || !it->is_regular_file(type)) continue;
+        SharedCopy copy;
+        copy.file = it->path();
+        const std::time_t seconds = static_cast<std::time_t>(micros / 1000000);
+        std::tm local{};
+#if defined(_WIN32)
+        const bool converted = localtime_s(&local, &seconds) == 0;
+#else
+        const bool converted = localtime_r(&seconds, &local) != nullptr;
+#endif
+        char when[32] = "an unknown time";
+        if (converted) std::strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S", &local);
+        copy.when = when;
+        std::vector<uint8_t> d;
+        std::string why;
+        copy.usable = read_all(copy.file, d) && valid_database(d, why);
+        copy.miis = copy.usable ? count_miis(d) : 0;
+        out.push_back(std::move(copy));
+    }
+    std::sort(out.begin(), out.end(), [](const SharedCopy& a, const SharedCopy& b) { return copy_older(b.file, a.file); });
+    return out;
+}
+
+bool restore_shared(const fs::path& shared_dir, const fs::path& copy, std::string& error) {
+    std::lock_guard hold(g_lock);
+    int64_t micros = 0;
+    if (copy.parent_path().lexically_normal() != history_folder(shared_dir).lexically_normal() || !copy_time(copy, micros)) {
+        error = "that isn't one of the shared database's earlier copies";
+        return false;
+    }
+    std::vector<uint8_t> d;
+    std::string why;
+    if (!read_all(copy, d)) {
+        error = qilin::utf8_path(copy) + " can't be read";
+        return false;
+    }
+    if (!valid_database(d, why)) {
+        error = "that copy can't be used: " + why;
+        return false;
+    }
+    const SharedWriteLock lock(shared_dir);
+    if (!lock) {
+        error = "the shared database could not be locked";
+        return false;
+    }
+    d = whole(std::move(d));
+    if (!hidden_list_sound(d, why)) {
+        clear_hidden(d);
+        seal(d);
+    }
+    return replace_shared(shared_dir, d, error);
 }
 
 }  // namespace rp::mii
