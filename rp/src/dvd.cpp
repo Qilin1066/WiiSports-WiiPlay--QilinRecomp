@@ -419,6 +419,7 @@ bool read_bytes(const Entry& e, uint8_t* out, uint32_t length, uint32_t offset, 
 // drive would return.
 int32_t read_file(Cpu& c, uint32_t start, uint32_t addr, uint32_t length, uint32_t offset) {
     const Entry& e = entry_for_read(c, start, length, offset);
+    const HostWaitTimer waited(HostWait::disc);
     std::string failure;
     if (!read_bytes(e, rt::guest_ptr(addr), length, offset, failure)) rt::fatal(&c, "%s", failure.c_str());
     return static_cast<int32_t>(length);

@@ -57,6 +57,7 @@ private:
     struct Point {
         double at;
         float x, y;
+        int scene = -1;  // as Press::scene: `at` from the moment the game last began this scene
     };
     // One player's state between polls.
     struct Player {

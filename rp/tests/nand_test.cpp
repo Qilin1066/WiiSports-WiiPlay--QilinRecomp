@@ -35,6 +35,9 @@ namespace rp {
 void post_interrupt(std::function<void(rt::Cpu&)> fn) { pending.push_back(std::move(fn)); }
 void guest_callback(rt::Cpu&, uint32_t, uint32_t result, uint32_t) { ++callbacks; last_callback_result = result; }
 void io_wait(rt::Cpu&, uint64_t ticks) { waited += ticks; }
+void note_host_wait(HostWait, uint64_t) {}
+HostWaitTimer::HostWaitTimer(HostWait kind) : kind_(kind), began_(0) {}
+HostWaitTimer::~HostWaitTimer() { note_host_wait(kind_, began_); }
 }
 int main() {
     // A data folder named outside the system's code page (Japanese, accents),

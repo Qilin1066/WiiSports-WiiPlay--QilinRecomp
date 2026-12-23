@@ -35,6 +35,9 @@ void wake_idle() {}
 void wait_on(rt::Cpu&, uint32_t) {}
 void wake_all(rt::Cpu&, uint32_t) {}
 bool can_wait() { return false; }
+void note_host_wait(HostWait, uint64_t) {}
+HostWaitTimer::HostWaitTimer(HostWait kind) : kind_(kind), began_(0) {}
+HostWaitTimer::~HostWaitTimer() { note_host_wait(kind_, began_); }
 }
 int main(int argc, char** argv) {
     if (argc != 2) return 2;

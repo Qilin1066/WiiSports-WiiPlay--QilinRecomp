@@ -83,6 +83,23 @@ void sleep_shortly_before(uint64_t ns);
 uint64_t idle_time_ns();
 // Of that, the time spent yielding just before exact deadlines (a core kept busy), for the report.
 uint64_t idle_spin_ns();
+// Host work the game's thread waits for where it stands, reaching no safe point meanwhile (so no sound
+// interrupt): a disc read made in place, the NAND's file work. Totals so far, said with an audio skip.
+enum class HostWait : uint8_t { disc, nand };
+void note_host_wait(HostWait kind, uint64_t ns);
+uint64_t host_wait_ns(HostWait kind);
+// Times its own scope as one of those.
+class HostWaitTimer {
+public:
+    explicit HostWaitTimer(HostWait kind);
+    ~HostWaitTimer();
+    HostWaitTimer(const HostWaitTimer&) = delete;
+    HostWaitTimer& operator=(const HostWaitTimer&) = delete;
+
+private:
+    HostWait kind_;
+    uint64_t began_;
+};
 
 // Called when the guest writes WPAR (PPCMtwpar), which resets the write-gather
 // pipe; the GPU (gpu.cpp) installs it.

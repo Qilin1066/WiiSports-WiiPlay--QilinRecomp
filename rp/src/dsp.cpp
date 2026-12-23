@@ -28,6 +28,7 @@
 // After Dolphin's DSP.cpp, AudioInterface.cpp, DSPHLE.cpp, MailHandler.cpp,
 // UCodes.cpp, ROM.cpp and INIT.cpp: the register map and mail protocol are
 // facts taken from there; no code is.
+#include <chrono>
 #include <deque>
 #include <utility>
 #include <vector>
@@ -330,11 +331,23 @@ void change_dma_rate(unsigned rate) {
 
 // The guest's waits for the GPU thread as of the last poll: a stall's share of them (said with the skip).
 uint64_t g_gpu_waited_ns = 0, g_gpu_caught_up_ns = 0;
+// The same for the host work the game's thread waited for in place (os.hpp's HostWait) and its idle
+// sleeps, and the host's clock at the last poll: a skip with no GPU wait said nothing of its cause.
+uint64_t g_disc_waited_ns = 0, g_nand_waited_ns = 0, g_idled_ns = 0, g_polled_ns = 0;
+
+uint64_t host_clock_ns() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
 
 void poll() {
     const uint64_t gpu_waited = fifo_wait_ns(), gpu_wait = gpu_waited - g_gpu_waited_ns;
     const uint64_t caught_up = catch_up_wait_ns(), catch_up = caught_up - g_gpu_caught_up_ns;
     g_gpu_waited_ns = gpu_waited, g_gpu_caught_up_ns = caught_up;
+    const uint64_t disc_waited = host_wait_ns(HostWait::disc), disc_wait = disc_waited - g_disc_waited_ns;
+    const uint64_t nand_waited = host_wait_ns(HostWait::nand), nand_wait = nand_waited - g_nand_waited_ns;
+    const uint64_t idled = idle_time_ns(), idle = idled - g_idled_ns;
+    const uint64_t polled = host_clock_ns(), since_poll = g_polled_ns ? polled - g_polled_ns : 0;
+    g_disc_waited_ns = disc_waited, g_nand_waited_ns = nand_waited, g_idled_ns = idled, g_polled_ns = polled;
     if (active() && !g_line_posted) {  // raised while the OS had it masked
         const uint32_t mask = interrupt_mask();
         for (uint16_t flag : {kAid, kAram, kDspFlag})
@@ -354,10 +367,17 @@ void poll() {
     if (stalled) {
         // (With what held the game up meanwhile, where it is known: it reaches no safe point, where the sound's
         // interrupt runs, while it waits for the GPU thread.)
-        rt::log("audio: %llu ms behind, skipping ahead (since the last safe point the game waited %llu ms for the GPU thread, "
-                "%llu of them for it to catch up)",
-                static_cast<unsigned long long>((now - end) * 1000 / kTimerHz), static_cast<unsigned long long>(gpu_wait / 1000000),
-                static_cast<unsigned long long>(catch_up / 1000000));
+        // The rest of the host's time since the last safe point is the game's own code (with
+        // interrupts off: a safe point can't deliver) or a host call not named here.
+        const uint64_t named = gpu_wait + disc_wait + nand_wait + idle;
+        rt::log("audio: %llu ms behind, skipping ahead (since the last safe point, %llu ms ago, the game waited %llu ms for the GPU "
+                "thread, %llu of them for it to catch up; %llu ms for disc reads made in place, %llu ms for the NAND's files; idle "
+                "%llu ms; %llu ms otherwise)",
+                static_cast<unsigned long long>((now - end) * 1000 / kTimerHz), static_cast<unsigned long long>(since_poll / 1000000),
+                static_cast<unsigned long long>(gpu_wait / 1000000), static_cast<unsigned long long>(catch_up / 1000000),
+                static_cast<unsigned long long>(disc_wait / 1000000), static_cast<unsigned long long>(nand_wait / 1000000),
+                static_cast<unsigned long long>(idle / 1000000),
+                static_cast<unsigned long long>((since_poll > named ? since_poll - named : 0) / 1000000));
         discard_speaker_audio();
     } else {
         ++g_stats.dma_periods;

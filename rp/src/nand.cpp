@@ -323,6 +323,7 @@ FILE* file_of(uint32_t info, uint32_t& fd) {
 
 // ---- the operations, each giving a NAND result
 int32_t do_create(const std::string& path) {
+    const HostWaitTimer waited(HostWait::nand);
     if (odd_path(path)) return kInvalid;
     std::string guest = absolute(path);
     if (guest.size() - guest.rfind('/') - 1 > kNameMax) return kInvalid;
@@ -339,6 +340,7 @@ int32_t do_create(const std::string& path) {
     return std::fclose(f) == 0 ? kOk : kAccess;
 }
 int32_t do_create_dir(const std::string& path) {
+    const HostWaitTimer waited(HostWait::nand);
     if (odd_path(path)) return kInvalid;
     const std::string guest = absolute(path);
     if (guest.size() - guest.rfind('/') - 1 > kNameMax) return kInvalid;  // (12 characters, as a file's: IOS's limit for both)
@@ -374,6 +376,7 @@ int32_t remove_kept(const fs::path& p) {
     return ec ? kAccess : kOk;
 }
 int32_t do_delete(const std::string& path) {
+    const HostWaitTimer waited(HostWait::nand);
     if (odd_path(path) || absolute(path) == "/") return kInvalid;
     const fs::path p = host_path(path);
     std::error_code ec;
@@ -409,6 +412,7 @@ void leak_descriptor(size_t fd, uint32_t info) {
 }
 // mode: 1 read, 2 write, 3 both. `safe` (and writing): through a copy, swapped in on close.
 int32_t do_open(const std::string& path, uint32_t info, uint32_t mode, bool safe = false) {
+    const HostWaitTimer waited(HostWait::nand);
     if (!info || mode < 1 || mode > 3 || odd_path(path)) return kInvalid;
     const fs::path p = host_path(path);
     std::error_code ec;
@@ -453,6 +457,7 @@ int32_t do_open(const std::string& path, uint32_t info, uint32_t mode, bool safe
     return kOk;
 }
 int32_t do_close(uint32_t info) {
+    const HostWaitTimer waited(HostWait::nand);
     uint32_t fd;
     FILE* f = file_of(info, fd);
     if (!f) return kInvalid;
@@ -510,6 +515,7 @@ int32_t do_close(uint32_t info) {
 // SDK's NAND maps its EACCES, -102, to NAND_RESULT_ACCESS): the file isn't touched, no history
 // copy is made, and its close is still OK.
 int32_t do_read(uint32_t info, uint32_t buf, uint32_t len) {
+    const HostWaitTimer waited(HostWait::nand);
     uint32_t fd;
     FILE* f = file_of(info, fd);
     if (!f) return kInvalid;
@@ -520,6 +526,7 @@ int32_t do_read(uint32_t info, uint32_t buf, uint32_t len) {
     return std::ferror(f) ? kAccess : static_cast<int32_t>(n);
 }
 int32_t do_write(uint32_t info, uint32_t buf, uint32_t len) {
+    const HostWaitTimer waited(HostWait::nand);
     uint32_t fd;
     FILE* f = file_of(info, fd);
     if (!f) return kInvalid;
@@ -588,6 +595,7 @@ int32_t do_length(uint32_t info, uint32_t out) {
     return kOk;
 }
 int32_t do_move(const std::string& path, const std::string& dir) {
+    const HostWaitTimer waited(HostWait::nand);
     if (odd_path(path) || odd_path(dir)) return kInvalid;
     {
         // (The new path, the folder and the name, is what IOS's rename takes, and is held to its 63 too.)

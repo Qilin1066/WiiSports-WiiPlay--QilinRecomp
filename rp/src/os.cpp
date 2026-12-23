@@ -858,6 +858,17 @@ void idle_sleep(uint64_t ns, bool on_time) {
 }
 uint64_t idle_time_ns() { return g_idle_ns.load(std::memory_order_relaxed); }
 
+namespace {
+std::atomic<uint64_t> g_host_wait_ns[2]{};
+uint64_t steady_ns() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+}  // namespace
+void note_host_wait(HostWait kind, uint64_t ns) { g_host_wait_ns[static_cast<size_t>(kind)].fetch_add(ns, std::memory_order_relaxed); }
+uint64_t host_wait_ns(HostWait kind) { return g_host_wait_ns[static_cast<size_t>(kind)].load(std::memory_order_relaxed); }
+HostWaitTimer::HostWaitTimer(HostWait kind) : kind_(kind), began_(steady_ns()) {}
+HostWaitTimer::~HostWaitTimer() { note_host_wait(kind_, steady_ns() - began_); }
+
 // ---- the poll clock (start_poll_clock): its thread sets rt::g_poll_due for
 // lifted loops when the next deadline comes. The guest's thread publishes the
 // deadline wherever it works it out; the clock waits for it, woken early if a

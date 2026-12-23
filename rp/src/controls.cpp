@@ -239,15 +239,35 @@ constexpr double kCentreLead = 0.12, kCentreHold = 0.35;
 constexpr float kFlickOut = 0.6f, kFlickAgain = 0.3f;
 // Resort Bowling's assisted delivery (MotionPlus calls Wii Sports' full-speed swing "too abrupt"): the arm drawn back
 // 70 degrees over 0.6 s and swung through at a third of full speed (about half a second, 360 degrees a second at
-// most, where Wii Sports' reaches 1,100), B let go this far through the stroke (the arm about straight down).
-constexpr motion::GestureCommand kResortDelivery = [] {
+// most, where Wii Sports' reaches 1,100), B let go this far through the stroke. The game asks for a throwing style
+// first (Manual or Automatic); under Automatic it says "do not release B" for this release (not yet followed).
+// RP_RESORT_BOWL="back,through,slowest,release" (degrees, degrees, seconds, share of the stroke) tries another in
+// test runs.
+struct ResortDelivery {
     motion::GestureCommand g{motion::Gesture::swing, 0, 1, 0.3};
-    g.back = 70 * kDeg;
-    g.wind_time = 0.6;
-    g.slowest = 0.7;
-    return g;
-}();
-constexpr double kResortRelease = 0.55;
+    double release = 0.5;
+};
+const ResortDelivery& resort_delivery() {
+    static const ResortDelivery d = [] {
+        ResortDelivery r;
+        double back = 70, through = 62, slowest = 0.7, release = 0.55;
+        if (const char* e = std::getenv("RP_RESORT_BOWL")) {
+            double b, t, sl, re;
+            if (std::sscanf(e, "%lf,%lf,%lf,%lf", &b, &t, &sl, &re) == 4 && b > 0 && b < 180 && t > 0 && t < 180 && sl > 0.18 && sl < 3 &&
+                re > 0 && re <= 1.5)
+                back = b, through = t, slowest = sl, release = re;
+            else
+                rt::log("RP_RESORT_BOWL: expected back,through,slowest,release (\"70,62,0.7,0.55\"): the usual delivery");
+        }
+        r.g.back = back * kDeg;
+        r.g.through = through * kDeg;
+        r.g.wind_time = 0.6;
+        r.g.slowest = slowest;
+        r.release = release;
+        return r;
+    }();
+    return d;
+}
 // Resort Golf's assisted swing: B tapped for the stance once the remote points down, from and to these
 // times after the swing control is pressed; A held from `grip`; the backswing from `draw`.
 constexpr double kStanceFrom = 0.08, kStanceTo = 0.18, kResortGrip = 0.25, kResortDraw = 0.35;
@@ -313,7 +333,8 @@ Controls::Controls() {
         }
         return out;
     };
-    // RP_POINTER="x,y" holds the pointer there (-1 to 1, y up); "x,y;x,y@40" moves it there at 40 s.
+    // RP_POINTER="x,y" holds the pointer there (-1 to 1, y up); "x,y;x,y@40" moves it there at 40 s; "x,y@s3:4" 4 s
+    // after the game last began scene 3, as RP_INPUT's presses (a menu's icons pointed at whatever its loads took).
     const auto points = [](const char* variable) {
         std::vector<Point> out;
         const char* p = std::getenv(variable);
@@ -324,12 +345,26 @@ Controls::Controls() {
             if (std::sscanf(at, "%f,%f%n", &pt.x, &pt.y, &used) != 2) rt::fatal(nullptr, "%s: expected x,y at \"%s\"", variable, at);
             at += used;
             if (*at == '@') {
-                if (std::sscanf(at + 1, "%lf%n", &pt.at, &used) != 1) rt::fatal(nullptr, "%s: expected seconds after @", variable);
-                at += 1 + used;
+                ++at;
+                if (*at == 's') {
+                    int scene = -1;
+                    used = 0;
+                    if (std::sscanf(at + 1, "%d:%n", &scene, &used) != 1 || used == 0 || scene < 0 || scene >= 64)
+                        rt::fatal(nullptr, "%s: expected s<scene 0-63>:<seconds> after @", variable);
+                    pt.scene = scene;
+                    at += 1 + used;
+                }
+                if (std::sscanf(at, "%lf%n", &pt.at, &used) != 1) rt::fatal(nullptr, "%s: expected seconds after @", variable);
+                at += used;
             }
             if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.at) || pt.at < 0.0)
                 rt::fatal(nullptr, "%s: coordinates and times must be finite, with nonnegative times", variable);
-            if (!out.empty() && pt.at < out.back().at) rt::fatal(nullptr, "%s: times must increase", variable);
+            // (Increasing among the points timed from the same moment: those from different scenes needn't be.)
+            for (auto it = out.rbegin(); it != out.rend(); ++it)
+                if (it->scene == pt.scene) {
+                    if (pt.at < it->at) rt::fatal(nullptr, "%s: times must increase", variable);
+                    break;
+                }
             out.push_back(pt);
             if (*at == ';') ++at;
             else if (*at) rt::fatal(nullptr, "%s: unexpected \"%s\"", variable, at);
@@ -851,8 +886,10 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         // The mouse aims directly. The right stick turns the virtual remote at up to 180 degrees/s.
         if (keyboard && !wait_release_ && mouse_moved) pl.point_x = mx, pl.point_y = my;
         if (i < 2)
-            for (const Point& p : points_[i])
-                if (seconds >= p.at && seconds < p.at + 0.2) pl.point_x = p.x, pl.point_y = p.y;
+            for (const Point& p : points_[i]) {
+                const double from = p.scene < 0 ? 0.0 : scene_began_[size_t(p.scene)];
+                if (from >= 0 && seconds >= from + p.at && seconds < from + p.at + 0.2) pl.point_x = p.x, pl.point_y = p.y;
+            }
         // (Not where the right stick swings the remote instead: Preset::strokes.)
         // (Nor, held sideways in a scene that holds it so, where it flicks: Charge!'s and Wakeboarding's jump.)
         r.sideways = pl.sideways && !pointing_home;
@@ -995,9 +1032,10 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         constexpr uint32_t bowl_controls = bit(kCtlSwingUp) | bit(kCtlThrust);
         // Resort's Bowling reads the delivery from MotionPlus and refuses a full-speed one: every assisted delivery
         // (Wii Sports' swing, 135 degrees in 0.18 s) got "Try not to swing the ball too abruptly." Its delivery is a
-        // bowler's unhurried arm instead (kResortDelivery), B let go as the arm passes the bottom of its swing.
-        const motion::GestureCommand& bowl = is(Family::wii_sports_resort) ? kResortDelivery : kinds[2];
-        const double release = is(Family::wii_sports_resort) ? kResortRelease * motion::stroke_length(bowl) : motion::kBowlingReleaseSeconds;
+        // bowler's unhurried arm instead (resort_delivery), B let go as the arm comes forward past the bottom of its swing.
+        const motion::GestureCommand& bowl = is(Family::wii_sports_resort) ? resort_delivery().g : kinds[2];
+        const double release =
+            is(Family::wii_sports_resort) ? resort_delivery().release * motion::stroke_length(bowl) : motion::kBowlingReleaseSeconds;
         bool assisted_bowling = false;
         if (bowling && !r.native && !pointing_home) {
             if ((pressed & bowl_controls) && !on(kCtlB) && !pl.bowling_since)

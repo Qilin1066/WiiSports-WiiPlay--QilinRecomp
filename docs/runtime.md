@@ -225,6 +225,7 @@ Two threads share the work. The game's thread records what the command stream as
   - the textures held on the GPU, the spares, and the images made.
 
   It shows which side holds the game back on a given machine.
+- **An audio skip's line** ("N ms behind, skipping ahead") says what held the game's thread from its last safe point: the host time since then, the waits for the GPU thread (and how much of that was a catch-up), disc reads made in place, the NAND's file work, idle sleeps, and what is left (the game's own code with interrupts off, or a host call not counted).
 - **Testing without a screen:**
   - `--offscreen` draws with no window, for example on llvmpipe.
   - `RP_DUMP=dir` writes every 60th frame shown as a PPM at 1280×720 and logs the time of each; `RP_DUMP_EVERY=n` changes the 60. The main thread reads each picture back and a thread of its own writes the file (up to four waiting), so a slow disk no longer holds the game up.
@@ -232,7 +233,9 @@ Two threads share the work. The game's thread records what the command stream as
   - Pictures between frames (`frame_rate`, `enhancements.md`): `RP_PRESENT_HZ=120` stands in for a display's refresh where there is none (`--offscreen`), `RP_DUMP_BURST=n` also dumps the two frames held at phases 1/n to n/n with each dumped picture, and `RP_INTERP_LOG=file` writes what the pairing finds every 600 frames (and the log what the pictures cost).
   - `RP_INPUT="Y@16,Start@20.5"` presses pad buttons at those seconds of game time, for a fifth of a second each; `B@12+1.5` holds one for a second and a half. A Wii Remote control by its name in the settings file (`swing_up@14+0.4`, `thrust@20`, `sideways@3`) is held the same way, as if its binding were: a stroke draws back while held and strikes when let go. Game time is the frames the game has handed VI, over 60: the game waits for the GPU, so on a slow one this keeps a script in step with the screen where the clock would drift.
   - `A@s12:3` presses it 3 s (of game time) after the game last began scene 12 (the scene manager's ID, as the log names it), and only once it has: a sport's play scripted from its start, where the menus before it take a different time each run.
-  - `RP_POINTER="x,y"` holds the pointer at a point (−1 to 1, y up); `"x,y;x,y@40;x,y@52"` moves it at those times.
+  - `RP_POINTER="x,y"` holds the pointer at a point (−1 to 1, y up); `"x,y;x,y@40;x,y@52"` moves it at those times. `"x,y@s3:4"` moves it 4 s after the game last began scene 3, as `RP_INPUT`'s presses are timed, so a menu's icons are pointed at however long its loads took.
+  - `RP_RESORT_BOWL="back,through,slowest,release"` tries another assisted Resort Bowling delivery: degrees drawn back, degrees swung through past level, the stroke's seconds at its slowest, and the share of the stroke at which B is let go (the usual is `70,62,0.7,0.55`).
+  - `RP_GPU_COPY_LISTS=0` has the GPU thread read each display list from memory when it reaches the call, instead of from the copy the guest's side makes as it sends the call (gpu.cpp's ListScan, after Wii Fit QilinRecomp's: a list freed and cleared before the GPU thread got to it was read as whatever its memory held by then). The five-second report counts the copies, and an unknown command in a list says whether it was a copy and whether the list's memory has changed since.
   - The save lives in the per-user folder's `nand/`; copying it aside and back makes a scripted run repeatable.
   - `RP_GPU_THREAD=0` decodes the command stream on the guest's thread instead of the GPU thread (v0.17.0; gpu.cpp explains the 16 KB queue).
   - **Deterministic replays** (`os.hpp`, `replay`): `RP_REPLAY=1` makes a scripted run the same every time, to compare two builds by.
