@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+- With pictures between frames on, a frame where nothing moved (a paused scene, a still menu over a 3D backdrop, a results screen) is shown again instead of being drawn again for each picture between: the same picture at a fraction of the GPU's work.
 - Disc reads now run beside the game, as the console's drive does: a scene's start no longer holds every game thread up for the read (60 to 160 ms each for Wii Play's and Wii Sports' archives and sound banks), so the music and sound no longer skip as a sport or minigame loads. Disc files are opened shared, so a launcher or backup program can replace or move them while the game reads.
 
 - Closing the window, choosing Quit, Ctrl+C or a system shut-down now powers the game off as the console's POWER button does, so a save in progress finishes first (at most 10 s; close again to quit at once). A new settings button presses the console's RESET button.

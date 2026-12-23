@@ -3220,6 +3220,9 @@ struct Renderer::Impl {
         }
         between_clear = last;
         can_blend = blender.pair(*held_prev, *held);
+        // (Nothing moved since the frame before: the frame is shown again, not drawn again. Not said:
+        // a scene can stand still every other frame.)
+        if (!can_blend && blender.counts().still) return;
         because(can_blend ? 0 : 21, can_blend ? "drawn" : "none, nothing pairs with the frame before (a change of scene)");
     }
 

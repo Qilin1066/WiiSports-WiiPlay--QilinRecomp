@@ -362,7 +362,7 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
         std::memcpy(o.q, p.q, sizeof o.q), std::memcpy(o.s, p.s, sizeof o.s), std::memcpy(o.t, p.t, sizeof o.t);
         o.rigid = p.rigid;
     };
-    bool any = false;
+    bool any = false, stirred = false;
     for (size_t v = 0, camera = 0; v < views; ++v) {
         ViewPair& vp = views_[v];
         const bool is_camera = !combined_view(cur.views[v].m);
@@ -378,6 +378,7 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
         std::memcpy(vp.projection[0], a.projection, 24), std::memcpy(vp.projection[1], b.projection, 24);
         const PoseParts pa = parts_of(a.m), pb = parts_of(b.m);
         from_parts(pa, vp.from), from_parts(pb, vp.to);
+        stirred |= std::memcmp(a.m, b.m, sizeof a.m) != 0 || std::memcmp(a.projection, b.projection, sizeof a.projection) != 0;
         float eye_a[12];
         invert_rigid(a.m, eye_a);
         for (int i = 0; i < 3; ++i) vp.from.t[i] = eye_a[4 * i + 3], vp.to.t[i] = vp.inverse[4 * i + 3];  // the eyes, not the translations
@@ -482,6 +483,7 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
                 } else {
                     from_parts(parts_of(m0), pr.from), from_parts(parts_of(m1), pr.to);
                     std::memcpy(pr.from.m, m0, sizeof m0);
+                    stirred |= std::memcmp(l0->mv, l1.mv, sizeof l1.mv) != 0;
                     std::memcpy(pr.mv0, l0->mv, sizeof pr.mv0);
                     pr.prev = prev_keys_[p + (i - c)].index;
                     pr.how = 1;
@@ -497,7 +499,15 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
     pair_textures(prev, cur);
     if (g_probe) g_probe->textures += counts_.textures, g_probe->texture_snaps += counts_.texture_snaps;
     // Nothing to move (a movie, a menu: flat drawing only): the picture between would be the frame.
-    return counts_.paired + counts_.alone > 0;
+    if (counts_.paired + counts_.alone == 0) return false;
+    // Nothing moved (a paused scene, a still menu over a 3D backdrop, a held results screen): every
+    // camera, projection and paired matrix as the frame before had them and no texture scrolling.
+    // Each picture between would be the frame drawn again, bit for bit, at a whole frame's GPU cost.
+    if (!stirred && tex_.empty()) {  // (a load that jumped is drawn where the newer frame has it)
+        counts_.still = true;
+        return false;
+    }
+    return true;
 }
 
 // A texture matrix whose translation moves by more than a quarter of the texture in a tick has
