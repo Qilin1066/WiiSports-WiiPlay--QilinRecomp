@@ -23,9 +23,11 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -131,6 +133,60 @@ extern const ::qilin::lifted::Build kLiftedBuild;
 }  // namespace qilin::gen
 namespace {
 [[maybe_unused]] const bool g_lifted_build_known = (qilin::lifted::g_build = &qilin::gen::kLiftedBuild, true);
+}  // namespace
+
+namespace {
+// RP_DUMP's pictures, written beside the game. The main thread reads each back (that needs the renderer) and
+// hands it here; this thread writes the PPM and its line in frames.csv, in order. Written on the main thread,
+// a dump took 110 to 400 ms on a busy disk: the renderer took no frame meanwhile, so the GPU thread and the game
+// behind it waited too, and the game's sound skipped, once a second at RP_DUMP_EVERY=60 (and scripted runs'
+// timings moved with them). At most four wait; the main thread waits only past that.
+class DumpWriter {
+public:
+    struct Job {
+        std::filesystem::path path;
+        std::vector<uint8_t> pixels;
+        std::string index_line, said;
+    };
+    // Never destroyed: its thread (detached) may still be writing at exit.
+    static DumpWriter& open(const std::filesystem::path& index) {
+        auto* w = new DumpWriter;
+        w->index_.open(index, std::ios::app);
+        if (!w->index_) qilin::rt::fatal(nullptr, "cannot open capture frame index %s", qilin::utf8_path(index).c_str());
+        std::thread([w] { w->run(); }).detach();
+        return *w;
+    }
+    void push(Job job) {
+        std::unique_lock l(lock_);
+        room_.wait(l, [this] { return jobs_.size() < 4; });
+        jobs_.push_back(std::move(job));
+        work_.notify_one();
+    }
+
+private:
+    void run() {
+        for (;;) {
+            Job job;
+            {
+                std::unique_lock l(lock_);
+                work_.wait(l, [this] { return !jobs_.empty(); });
+                job = std::move(jobs_.front());
+                jobs_.pop_front();
+            }
+            room_.notify_one();
+            if (!qilin::rt::write_ppm(job.path, job.pixels, 1280, 720, 1280, 720))
+                qilin::rt::fatal(nullptr, "cannot write capture frame %s", qilin::utf8_path(job.path).c_str());
+            index_ << job.index_line;
+            index_.flush();
+            if (!index_) qilin::rt::fatal(nullptr, "capture frame index write failed");
+            qilin::rt::log("%s", job.said.c_str());
+        }
+    }
+    std::mutex lock_;
+    std::condition_variable work_, room_;
+    std::deque<Job> jobs_;
+    std::ofstream index_;
+};
 }  // namespace
 
 namespace {
@@ -939,15 +995,13 @@ int main(int argc, char** argv) {
 
     const auto dump_root = offscreen ? rt::environment_path("RP_DUMP") : std::filesystem::path{};
     std::filesystem::path dump;
-    std::ofstream dump_index;
+    DumpWriter* dump_writer = nullptr;
     if (!dump_root.empty()) {
         std::error_code error;
         dump = rt::open_frame_dump(dump_root, error);
         if (error) rt::fatal(nullptr, "cannot prepare capture folder %s: %s", qilin::utf8_path(dump_root).c_str(),
                              error.message().c_str());
-        const auto index = dump / "frames.csv";
-        dump_index.open(index, std::ios::app);
-        if (!dump_index) rt::fatal(nullptr, "cannot open capture frame index %s", qilin::utf8_path(index).c_str());
+        dump_writer = &DumpWriter::open(dump / "frames.csv");
         rt::log("writing frame dumps to %s", qilin::utf8_path(dump).c_str());
     }
     const uint64_t every = std::max<uint64_t>(1, rt::env_integer<uint64_t>("RP_DUMP_EVERY").value_or(60));
@@ -1366,14 +1420,11 @@ int main(int argc, char** argv) {
             }
         }
         if (presented && !dump.empty() && ++shown % every == 0) {
-            const auto write = [&](const char* name, const std::vector<uint8_t>& px, double phase) {
-                const auto path = dump / name;
-                if (!rt::write_ppm(path, px, 1280, 720, 1280, 720))
-                    rt::fatal(nullptr, "cannot write capture frame %s", qilin::utf8_path(path).c_str());
-                dump_index << name << ',' << sequence << '\n';
-                dump_index.flush();
-                if (!dump_index) rt::fatal(nullptr, "capture frame index write failed");
-                rt::log("dumped %s at %.1f s of game time (phase %.3f)", name, rp::frame_count() / double(rp::retrace_hz()), phase);
+            const auto write = [&](const char* name, std::vector<uint8_t> px, double phase) {
+                char said[160];
+                std::snprintf(said, sizeof said, "dumped %s at %.1f s of game time (phase %.3f)", name,
+                              rp::frame_count() / double(rp::retrace_hz()), phase);
+                dump_writer->push({dump / name, std::move(px), std::string(name) + ',' + std::to_string(sequence) + '\n', said});
             };
             char name[80];
             std::snprintf(name, sizeof name, "frame%05llu.ppm", static_cast<unsigned long long>(shown / every));
