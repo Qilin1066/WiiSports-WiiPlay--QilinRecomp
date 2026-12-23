@@ -155,7 +155,7 @@ constexpr Preset kPresets[] = {
     {Family::wii_play, 0x14, "Billiards"},
     {Family::wii_play, 0x15, "Charge!", false, true},  // held sideways: no Nunchuk, so the left stick steers and leans
     {Family::wii_play, 0x16, "Find Mii"},
-    {Family::wii_play, 0x17, "Tanks!"},
+    {Family::wii_play, 0x17, "Tanks!", true},  // (the Nunchuk's stick drives the tank: the left stick)
     {Family::wii_play, 0x18, "Pose Mii", false, false, Stick::aim, 75, 0},  // (the Mii turned by the twist)
     {Family::wii_play, 0x19, "Wii Play title"},
     {Family::wii_play, 0x1A, "Wii Play menu"},
@@ -457,7 +457,9 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
     // in for those three scenes (the scene manager's, kPresets) and out everywhere else; the settings menu's
     // Nunchuk box still plugs it in (always) or keeps it out (never). Before, it was out in all three, which then
     // stopped at "Connect the Nunchuk" until the box was changed by hand (and changed back after).
-    const bool game_nunchuk = is(Family::wii_sports) ? sports_nunchuk() : is(Family::wii_sports_resort) && preset && preset->nunchuk;
+    // Wii Play's Tanks! drives with the Nunchuk's stick: plugged in for its scene. (It was never plugged in
+    // for Wii Play, so the tank couldn't move on a pad without the settings' Nunchuk box.)
+    const bool game_nunchuk = is(Family::wii_sports) ? sports_nunchuk() : preset && preset->nunchuk;
     const bool nunchuk = s.nunchuk == 1 || (s.nunchuk == 0 && game_nunchuk);
     const uint32_t all = display ? display->buttons() : 0;
     const uint32_t mouse = all & (host::kPadClick | host::kPadMouseRight | host::kPadMouseMiddle);
