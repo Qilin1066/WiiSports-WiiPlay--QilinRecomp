@@ -32,7 +32,7 @@ const AudioStats& audio_stats();
 // Between dsp.cpp and ax.cpp.
 namespace dsp {
 // The DSP sends a mail to the CPU; with `interrupt`, the CPU's DSP interrupt
-// is raised when the mail before it has been read (or now, if none waits).
+// is raised when the mail just before it has been read (or now, if none waits).
 void push_mail(uint32_t mail, bool interrupt);
 // Load the ROM's boot microcode again (a task asked for a DSP reset).
 void reset_to_rom();

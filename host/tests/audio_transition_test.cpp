@@ -117,6 +117,29 @@ int main() {
         for (int i = 0; i < 130 && ordered; ++i) ordered = out[2 * i] == 330 + i && out[2 * i + 1] == -(330 + i);
         check(ordered, "then plays on in order, across the ring's end");
     }
+    // New limits (a device that takes a different period: set_device_period) under what is queued:
+    // the oldest goes, down to the new target, and the newest plays on in order; raised limits let
+    // the queue grow past its old cap, keeping what it holds.
+    {
+        AudioQueue q(100, 200);
+        std::vector<int16_t> lr;
+        for (int i = 0; i < 180; ++i) lr.push_back(int16_t(i)), lr.push_back(int16_t(-i));
+        q.push(lr.data(), 180);
+        q.set_limits(50, 120);
+        bool dry = false;
+        std::vector<int16_t> out(2 * 60);
+        bool newest = q.size() == 50 && q.pull(out.data(), 50, dry) == 50 && !dry;
+        for (int i = 0; i < 50 && newest; ++i) newest = out[2 * i] == 130 + i && out[2 * i + 1] == -(130 + i);
+        check(newest, "limits lowered under what is queued keep the newest, down to the new target");
+        q.set_limits(200, 400);
+        q.push(lr.data(), 180);
+        q.push(lr.data(), 180);
+        check(q.size() == 360, "raised limits let the queue hold past its old cap");
+        out.resize(2 * 360);
+        bool kept = q.pull(out.data(), 360, dry) == 360 && !dry;
+        for (int i = 0; i < 360 && kept; ++i) kept = out[2 * i] == i % 180 && out[2 * i + 1] == -(i % 180);
+        check(kept, "and plays what it holds in order");
+    }
     std::printf("audio_transition_test: %d failures\n", failures);
     return failures ? 1 : 0;
 }

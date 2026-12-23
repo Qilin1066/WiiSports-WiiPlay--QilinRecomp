@@ -72,7 +72,11 @@ void AudioOut::unavailable(const char* reason) {
     if (!warned_) std::fprintf(stderr, "%s: sound unavailable: %s: %s (retrying)\n", g_program_name, reason, SDL_GetError());
     warned_ = true;
     open_failures_.fetch_add(1, std::memory_order_relaxed);
-    retry_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    // Each try starts SDL's sound and opens a device on the game's thread (push), a hitch in the
+    // picture: with no output at all (none connected, the system's sound service stopped) it came
+    // every second for good. Tries in a row wait 1, 2, 4, then 8 s; a success starts again at 1.
+    retry_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(1u << std::min(retries_, 3u));
+    ++retries_;
 }
 
 void AudioOut::mark_failed(const char* reason) {
@@ -215,6 +219,7 @@ bool AudioOut::try_open() {
     if (!stream) { unavailable("no playback device"); close(); return false; }
     using_named_device_ = id != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
     prefer_default_ = false;
+    retries_ = 0;
     adopt_shared_stream(stream);
     if (warned_) {
         std::fprintf(stderr, "%s: sound output recovered\n", g_program_name);

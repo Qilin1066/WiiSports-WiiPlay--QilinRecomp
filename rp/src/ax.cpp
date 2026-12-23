@@ -18,8 +18,8 @@
 // Three Wii versions differ in their command numbering and PB layout; the
 // microcode's hash says which. The polyphase resampling coefficients live
 // in the DSP's ROM: if the user puts a 4096-byte dump at
-// <user folder>/dsp_coef.bin it's used, otherwise polyphase voices are
-// resampled linearly.
+// <user folder>/dsp_coef.bin it's used, otherwise tables of this project's
+// own (make_coefs) stand in for them.
 //
 // After Dolphin's AX.cpp, AXWii.cpp, AXVoice.h, AXStructs.h and
 // DSPAccelerator.cpp: the formats, the arithmetic and the order of
@@ -28,9 +28,11 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <fstream>
+#include <utility>
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <emmintrin.h>
@@ -184,6 +186,11 @@ struct Accelerator {
     s16 gain = 0, yn1 = 0, yn2 = 0;
     bool stopped = false;
 
+    // The 4 KB of guest memory the last sample came from: a voice reads its samples in order,
+    // so the lookup (and its range check) is made once a page rather than once a sample.
+    uint32_t page = ~0u;
+    const uint8_t* page_data = nullptr;
+
     void setup(Cpu& c, PB& p) {
         cpu = &c;
         pb = &p;
@@ -195,21 +202,52 @@ struct Accelerator {
         set_yn2(p.adpcm.yn2);
         gain = static_cast<s16>(p.adpcm.gain);
         pred_scale = p.adpcm.pred_scale & 0x7F;
+        // A format the accelerator can't read from memory (a block the game hasn't finished
+        // setting up, or a game's bug) stopped the whole game with a fatal error; on the console
+        // only that voice is wrong. It plays silence here, said once a format.
+        const unsigned decode = (format >> 2) & 3;
+        const char* why = (format & 3) == 3 ? "sample size 3"
+                          : (decode == 1 || decode == 3) ? "samples from the accelerator's input register"
+                          : (decode == 2 && ((format >> 4) & 3) == 3) ? "gain scale 3"
+                                                                      : nullptr;
+        if (why) {
+            static uint16_t said[8];
+            static unsigned said_count = 0;
+            if (std::find(said, said + said_count, format) == said + said_count && said_count < std::size(said)) {
+                said[said_count++] = format;
+                rt::log("dsp: a voice has sample format %04X (%s): not handled, it plays silence", format, why);
+            }
+            stopped = true;  // (after set_yn2, which clears it)
+        }
     }
     void set_yn2(s16 v) {
         yn2 = v;
         stopped = false;
     }
-    uint8_t memory(uint32_t a) const { return *dsp::physical(cpu, a & 0x13FFFFFFu, 1); }
-    u16 raw() const {
+    uint8_t memory(uint32_t a) {
+        a &= 0x13FFFFFFu;
+        const uint32_t p = a & ~0xFFFu;
+        if (p != page) {
+            // Outside MEM1 and MEM2 (a voice's addresses run past its sound): the console's DSP reads
+            // something and the game plays on. It ended the game here; now it reads silence, said once.
+            if (!(p < 0x01800000u || p >= 0x10000000u)) {
+                static bool said = false;
+                if (!std::exchange(said, true)) rt::log("dsp: a voice reads its samples at %08X, outside MEM1 and MEM2: read as silence", a);
+                return 0;
+            }
+            page = p;
+            page_data = dsp::physical(cpu, p, 0x1000);  // (MEM1's and MEM2's ends are on 4 KB boundaries)
+        }
+        return page_data[a & 0xFFF];
+    }
+    u16 raw() {
         switch (format & 3) {
             case 0: {
                 const u16 b = memory(current >> 1);
                 return (current & 1) ? (b & 0xF) : (b >> 4);
             }
             case 1: return memory(current);
-            case 2: return u16((memory(current * 2) << 8) | memory(current * 2 + 1));
-            default: rt::fatal(cpu, "a voice has sample format %04X: not handled", format);
+            default: return u16((memory(current * 2) << 8) | memory(current * 2 + 1));  // (size 3 is refused in setup)
         }
     }
     void end_reached() {  // the voice's last sample was read
@@ -227,8 +265,7 @@ struct Accelerator {
     }
     s16 sample(const s16* coefs) {
         if (stopped) return 0;
-        const unsigned decode = (format >> 2) & 3;
-        if (decode == 1 || decode == 3) rt::fatal(cpu, "a voice reads its samples from the accelerator's input register (format %04X)", format);
+        const unsigned decode = (format >> 2) & 3;  // (0 ADPCM or 2 PCM: the others are refused in setup)
         s16 in = static_cast<s16>(raw());
         const unsigned k = (pred_scale >> 4) & 7;
         const int32_t c1 = coefs[2 * k], c2 = coefs[2 * k + 1];
@@ -255,8 +292,7 @@ struct Accelerator {
             switch ((format >> 4) & 3) {
                 case 0: shift = 11; break;
                 case 1: shift = 0; break;
-                case 2: shift = 16; break;
-                default: rt::fatal(cpu, "a voice has gain scale 3 (format %04X)", format);
+                default: shift = 16; break;  // (2; 3 is refused in setup)
             }
             const int32_t v = ((int32_t(gain) * in) >> shift) + ((c1 * yn1) >> shift) + ((c2 * yn2) >> shift);
             out = static_cast<s16>(v);
@@ -278,7 +314,39 @@ struct Accelerator {
 // --- resampling ---
 
 std::array<s16, 0x800> g_coefs;
-bool g_have_coefs = false;
+
+// Without the ROM's tables, tables of this project's own, made to do the same job: four of 128
+// phases of 4 taps (oldest input first), each phase a Hann-windowed sinc centred between the
+// second and third taps at the phase's fraction, summing to unity (0x7FFF). The SDK's 4-tap
+// choices are tables 0, 1 and 2, picked by pitch (8, 12 and 16 kHz, cut at a half, three
+// quarters and all of the input's Nyquist frequency so a voice played faster doesn't alias);
+// table 3 is full band too. Every polyphase voice, the usual kind, was resampled linearly
+// instead: dull at low pitches, aliasing at high ones.
+void make_coefs() {
+    constexpr double kPi = 3.14159265358979323846;
+    constexpr double kCutoff[4] = {0.5, 0.75, 1.0, 1.0};
+    for (unsigned table = 0; table < 4; ++table) {
+        for (unsigned phase = 0; phase < 128; ++phase) {
+            const double x = 1.0 + phase / 128.0;  // where the output falls among the taps
+            double w[4], sum = 0;
+            for (unsigned k = 0; k < 4; ++k) {
+                const double d = double(k) - x, b = kCutoff[table];
+                const double sinc = d == 0 ? 1.0 : std::sin(kPi * b * d) / (kPi * b * d);
+                const double window = std::fabs(d) >= 2.0 ? 0.0 : 0.5 + 0.5 * std::cos(kPi * d / 2.0);
+                w[k] = sinc * window;
+                sum += w[k];
+            }
+            s16* c = &g_coefs[table * 0x200 + phase * 4];
+            int total = 0, largest = 0;
+            for (unsigned k = 0; k < 4; ++k) {
+                c[k] = s16(std::lround(w[k] / sum * 32767.0));
+                total += c[k];
+                if (std::abs(c[k]) > std::abs(c[largest])) largest = int(k);
+            }
+            c[largest] = s16(c[largest] + (32767 - total));  // (the rounding's remainder: exactly unity)
+        }
+    }
+}
 
 template <class Input>
 uint32_t resample(Input&& input, s16* out, unsigned count, s16* last, uint32_t pos, uint32_t ratio, u16 type, const s16* coefs) {
@@ -446,11 +514,10 @@ void biquad(s16* s, unsigned count, Biquad& f) {
 
 void process_voice(Cpu& c, PB& pb, const BusPtrs& out, unsigned count) {
     if (pb.running != 1) return;
-    ++dsp::stats().voices;
-    // Four tables of 0x200 in the DSP's coefficient ROM: a voice block naming another (a game's bug,
-    // a block not yet set up) would read past the copy here, on the host; it resamples linearly, as
-    // without the ROM's tables.
-    const s16* coefs = g_have_coefs && pb.coef_select < g_coefs.size() / 0x200 ? &g_coefs[size_t(pb.coef_select) * 0x200] : nullptr;
+    // Four tables of 0x200 in the DSP's coefficient ROM (or make_coefs'): a voice block naming
+    // another (a game's bug, a block not yet set up) would read past the copy here, on the host; it
+    // resamples linearly.
+    const s16* coefs = pb.coef_select < g_coefs.size() / 0x200 ? &g_coefs[size_t(pb.coef_select) * 0x200] : nullptr;
     s16 s[kSamples];
     Accelerator acc;
     acc.setup(c, pb);
@@ -519,7 +586,16 @@ void process_voice(Cpu& c, PB& pb, const BusPtrs& out, unsigned count) {
 
 void process_list(Cpu& c, uint32_t a) {
     PB pb;
-    while (a) {
+    // A list whose links come round again (a block freed and linked twice, memory overwritten)
+    // made the guest's thread mix forever: the game froze, where on the console the DSP is on its
+    // own and only the sound goes wrong. AX has 96 voices: past 256 blocks the list is cut, said once.
+    constexpr unsigned kMostBlocks = 256;
+    for (unsigned walked = 0; a; ++walked) {
+        if (walked == kMostBlocks) {
+            static bool said = false;
+            if (!std::exchange(said, true)) rt::log("dsp: the AX voice list goes past %u blocks (its links loop?): the rest are skipped", kMostBlocks);
+            break;
+        }
         // A voice that isn't playing (most of the 96, most of the time) mixes nothing, and its block
         // would go back as it came: only its link to the next is read. (Not with the older versions'
         // timed updates, which change a block whether or not it plays.) The words read are the first
@@ -555,6 +631,7 @@ void process_list(Cpu& c, uint32_t a) {
                 return kPbWords;  // past the guest's block
             };
             unsigned first = 0;
+            bool counted = false;
             for (unsigned ms = 0; ms < 3; ++ms) {
                 // (A count past the 32 pairs: what fits is applied, where the whole millisecond was skipped.)
                 const unsigned n = first < 32 ? std::min<unsigned>(counts[ms], 32 - first) : 0;
@@ -567,11 +644,14 @@ void process_list(Cpu& c, uint32_t a) {
                     }
                 }
                 first += counts[ms];
+                // (A voice-frame for the log once a frame, as for the newer versions, not once a millisecond.)
+                if (pb.running == 1 && !std::exchange(counted, true)) ++dsp::stats().voices;
                 process_voice(c, pb, out, 32);
                 for (auto& r : out.regular) r += 32;
                 for (auto& r : out.remote) r += 6;
             }
         } else {
+            if (pb.running == 1) ++dsp::stats().voices;
             process_voice(c, pb, out, kSamples);
         }
         write_pb(c, a, pb);
@@ -841,6 +921,13 @@ void start(uint32_t crc) {
     for (const Version& v : kVersions)
         if (v.crc == crc) g_version = &v;
     rt::log("dsp: AX as in %s", g_version->what);
+    // A fresh boot of the microcode starts from its own initial state, not the last run's (a reset
+    // to the ROM and AX booted again): the output and aux volumes the first frame ramps from, the
+    // compressor's place in its release, and the buses.
+    g_last_main_volume = 0x8000;
+    std::fill(std::begin(g_last_aux_volume), std::end(g_last_aux_volume), u16{0x8000});
+    g_compressor = 0;
+    g_bus = {};
     std::ifstream f(qilin::host::user_folder() / "dsp_coef.bin", std::ios::binary);
     char raw[0x1000];
     // Exactly the coefficient ROM's 4096 bytes: a larger file (dsp_rom.bin renamed, say) was taken
@@ -850,13 +937,14 @@ void start(uint32_t crc) {
     const bool exact = whole && f.peek() == std::char_traits<char>::eof();
     if (exact) {
         for (size_t i = 0; i < g_coefs.size(); ++i) g_coefs[i] = s16((uint8_t(raw[2 * i]) << 8) | uint8_t(raw[2 * i + 1]));
-        g_have_coefs = true;
         rt::log("dsp: polyphase resampling with dsp_coef.bin");
     } else if (f.is_open()) {
         rt::log("dsp: dsp_coef.bin in the user folder isn't the DSP's 4096-byte coefficient ROM (it is %s): "
-                "polyphase voices are resampled linearly", whole ? "larger" : "smaller");
+                "polyphase voices are resampled with built-in tables", whole ? "larger" : "smaller");
+        make_coefs();
     } else {
-        rt::log("dsp: no dsp_coef.bin in the user folder: polyphase voices are resampled linearly");
+        rt::log("dsp: no dsp_coef.bin in the user folder: polyphase voices are resampled with built-in tables");
+        make_coefs();
     }
     g_state = State::ListSize;
     dsp::push_mail(0xDCD10000, true);  // DSP_INIT

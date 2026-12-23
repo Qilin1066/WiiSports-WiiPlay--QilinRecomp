@@ -512,8 +512,11 @@ namespace dsp {
 void push_mail(uint32_t mail, bool interrupt) {
     ++g_stats.mails_out;
     if (interrupt) {
+        // Raised when the mail just before this one is read. (It was tied to the oldest mail waiting:
+        // with three or more, a later mail's interrupt was spent on the first read and the last mail
+        // sat unread with no interrupt to fetch it.)
         if (g_mail.empty()) raise_flag(kDspFlag);
-        else g_mail.front().second = true;
+        else g_mail.back().second = true;
     }
     g_mail.emplace_back(mail, false);
 }

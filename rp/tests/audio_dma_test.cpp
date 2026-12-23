@@ -198,6 +198,25 @@ int main() {
     ai_write(0x63);  // restart and reset
     advance(c, ms(3));
     check(counter() == 144, "counter reset starts counting anew at the selected rate");
+
+    // The DSP's mails to the CPU: each one sent with an interrupt raises the DSP flag when the
+    // mail just before it is read, so three in a row are fetched one interrupt at a time.
+    {
+        const auto read16 = [&](uint32_t offset) { return static_cast<uint16_t>(ranges[0].read(c, 0xCC005000 + offset, 2)); };
+        constexpr uint32_t kRunning = 0x0800, kDspFlag = 0x80;  // (init kept, not halted)
+        write(0x0A, kRunning | kDspFlag);
+        while (read16(0x04) & 0x8000) (void)read16(0x06);  // (the ROM's greeting)
+        write(0x0A, kRunning | kDspFlag);
+        const auto flag = [&] { return (read16(0x0A) & kDspFlag) != 0; };
+        for (uint32_t m : {0x80000001u, 0x80000002u, 0x80000003u}) rp::dsp::push_mail(m, true);
+        bool chained = flag();
+        for (uint16_t n = 1; n <= 3; ++n) {
+            write(0x0A, kRunning | kDspFlag);
+            chained &= (read16(0x04) & 0x8000) != 0 && read16(0x06) == n;
+            chained &= flag() == (n < 3);
+        }
+        check(chained, "three mails sent with interrupts raise one interrupt each, as each before them is read");
+    }
     if (failures) std::printf("%d failed\n", failures);
     else std::printf("all passed\n");
     return failures ? 1 : 0;

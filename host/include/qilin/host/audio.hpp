@@ -333,6 +333,7 @@ private:
     bool using_named_device_ = false;
     bool audio_initialized_ = false, warned_ = false, paused_ = false;
     std::chrono::steady_clock::time_point retry_at_{};
+    unsigned retries_ = 0;  // opens failed in a row (unavailable's wait)
     // push's look for a device gone quiet: the callbacks seen, when they last moved, the last push.
     std::atomic<uint64_t> feeds_{0};
     uint64_t feeds_seen_ = 0;
