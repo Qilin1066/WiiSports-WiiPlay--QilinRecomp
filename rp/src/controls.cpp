@@ -98,8 +98,24 @@ motion::GestureCommand golf_club() {
 // there (nunchuk = game); that the remote is held sideways there; and, with no Nunchuk, that the
 // left stick (or the touch stick) twists and tilts the remote as far as it is pushed rather than
 // being the cross pad: a sport steered by the remote's angle (a plane, a sword, a mallet turned)
-// had only the twist and tilt keys, all or nothing (75 and 85 degrees).
-enum class Stick : uint8_t { pad, aim };
+// had only the twist and tilt keys, all or nothing (75 and 85 degrees). `bars`: the remote and the
+// Nunchuk held like handlebars (Power Cruising, Cycling), the stick (still the Nunchuk's too)
+// turning both together as far as it is pushed, and the twist keys both hands, as a player steers
+// them; the Nunchuk stayed level while the remote alone leaned. `strokes`: the right stick swings the
+// remote (strokes_from_stick) rather than turning it, in a sport played by swinging it in any
+// direction (a pad's buttons are all the remote's: the swing keys are only on the keyboard, so on a
+// pad alone Tennis, Baseball and Swordplay had no swing). `grip`: B held through a throw for the
+// player, as the game wants it held from the backswing to the moment the ball or disc leaves the
+// hand (a key's or a stick's swing can't be timed against a button by hand). `upright`: the remote
+// held pointing up, its face to the player, as the game's own instructions show it (Archery's bow,
+// Canoeing's paddle in both hands, Cycling's hands with the Nunchuk upright too): the twist leans it
+// left and right, the pointer turns it with the body. It was held pointing at the screen, where the
+// game's reading of it is of a remote held some other way. `depth`: its swings go to and from the
+// screen (Canoeing's stroke, the paddle pulled from front to back) rather than across it. `draw`: the
+// Nunchuk drawn back towards the player while Z is held (Archery: "pull the Nunchuk back at the same
+// time to draw faster"), let go without a stroke.
+enum class Stick : uint8_t { pad, aim, bars };
+enum class Grip : uint8_t { none, bowling, frisbee };
 struct Preset {
     Family family;
     int scene;
@@ -107,12 +123,15 @@ struct Preset {
     bool nunchuk = false, sideways = false;
     Stick stick = Stick::pad;
     float twist = 0, tilt = 0;  // degrees at full stick: right side down (pushed right), the nose up (pushed forward; negative: down)
+    bool strokes = false;
+    Grip grip = Grip::none;
+    bool upright = false, depth = false, draw = false;
 };
 constexpr Preset kPresets[] = {
-    {Family::wii_sports, 3, "Wii Sports Baseball"},
-    {Family::wii_sports, 4, "Wii Sports Bowling"},
+    {Family::wii_sports, 3, "Wii Sports Baseball", false, false, Stick::pad, 0, 0, true},  // (the bat, and the pitch)
+    {Family::wii_sports, 4, "Wii Sports Bowling", false, false, Stick::pad, 0, 0, false, Grip::bowling},
     {Family::wii_sports, 5, "Wii Sports Golf"},
-    {Family::wii_sports, 6, "Wii Sports Tennis"},
+    {Family::wii_sports, 6, "Wii Sports Tennis", false, false, Stick::pad, 0, 0, true},
     {Family::wii_sports, 7, "Wii Sports Boxing"},  // (its Nunchuk: sports_nunchuk, which also sees the checks before it)
     {Family::wii_sports, 8, "Wii Sports title"},
     {Family::wii_sports, 9, "Wii Sports menu"},
@@ -137,19 +156,24 @@ constexpr Preset kPresets[] = {
     {Family::wii_sports_resort, 1, "Wii Sports Resort save data"},
     {Family::wii_sports_resort, 2, "Wii Sports Resort title"},
     {Family::wii_sports_resort, 3, "Wii Sports Resort Mii select"},
-    {Family::wii_sports_resort, 4, "Swordplay", false, false, Stick::aim, 90, 60},  // (the blade's angle)
-    {Family::wii_sports_resort, 5, "Power Cruising", true},
-    {Family::wii_sports_resort, 6, "Archery", true},
-    {Family::wii_sports_resort, 7, "Frisbee Dog"},
-    {Family::wii_sports_resort, 8, "Basketball"},
-    {Family::wii_sports_resort, 9, "Wii Sports Resort Bowling"},
-    {Family::wii_sports_resort, 10, "Canoeing"},
-    {Family::wii_sports_resort, 11, "Wii Sports Resort Table Tennis"},
+    // (Swordplay: the blade's angle on the left stick, a slash in eight directions on the right: Speed Slice's
+    // diagonals too, and Duel's guard is B held with the blade angled.)
+    {Family::wii_sports_resort, 4, "Swordplay", false, false, Stick::aim, 90, 60, true},
+    {Family::wii_sports_resort, 5, "Power Cruising", true, false, Stick::bars, 45, 0},
+    {Family::wii_sports_resort, 6, "Archery", true, false, Stick::pad, 0, 0, false, Grip::none, true, false, true},
+    {Family::wii_sports_resort, 7, "Frisbee Dog", false, false, Stick::aim, 60, 0, true, Grip::frisbee},  // (the disc's tilt)
+    // (Tilted down to take the ball with B, swung up over the head to jump and shoot, down to dribble.)
+    {Family::wii_sports_resort, 8, "Basketball", false, false, Stick::aim, 45, 60, true},
+    {Family::wii_sports_resort, 9, "Wii Sports Resort Bowling", false, false, Stick::pad, 0, 0, false, Grip::bowling},
+    // (Upright in both hands, leant to the side to paddle on, and how far out; strokes front to back.)
+    {Family::wii_sports_resort, 10, "Canoeing", false, false, Stick::aim, 60, 0, true, Grip::none, true, true},
+    // (The paddle's face on the left stick, turned for backhands and spin; strokes on the right.)
+    {Family::wii_sports_resort, 11, "Wii Sports Resort Table Tennis", false, false, Stick::aim, 90, 45, true},
     {Family::wii_sports_resort, 12, "Wakeboarding", false, true},  // held sideways, like the tow rope's handle
     {Family::wii_sports_resort, 13, "Air Sports", false, false, Stick::aim, 75, -45},  // (pushed forward, the nose dives)
     {Family::wii_sports_resort, 14, "Wii Sports Resort Golf"},
-    {Family::wii_sports_resort, 15, "Frisbee Golf"},
-    {Family::wii_sports_resort, 16, "Cycling", true},
+    {Family::wii_sports_resort, 15, "Frisbee Golf", false, false, Stick::aim, 60, 0, true, Grip::frisbee},
+    {Family::wii_sports_resort, 16, "Cycling", true, false, Stick::bars, 45, 0, false, Grip::none, true},
 };
 const Preset* preset_for(int scene) {
     if (scene < 0) return nullptr;
@@ -157,6 +181,33 @@ const Preset* preset_for(int scene) {
         if (p.family == game().family && p.scene == scene) return &p;
     return nullptr;
 }
+
+// The right stick as a swing (Preset::strokes): pushed past `out`, it draws the remote back that way (the
+// swing goes the other way, snapped to the nearest of eight directions); under `back` again it is let
+// go and strikes, as hard as it was pushed; pushed through past the middle to the other side, it
+// strikes and draws back again from there (a forehand straight into a backhand).
+constexpr float kStrokeOut = 0.5f, kStrokeBack = 0.25f;
+// Two swing keys pressed together for a diagonal (Swordplay's Speed Slice) are never at quite the same
+// moment: a change of direction this soon after the draw began turns it rather than striking.
+constexpr double kSwingRedirect = 0.1;
+// Frisbee: B let go this far through the throw's stroke (its arm out in front: the disc leaves the hand).
+constexpr double kFrisbeeRelease = 0.7;
+// HOME pressed from the settings menu: held this long (game time), as a press the game sees.
+constexpr double kHomePress = 0.15;
+// Archery's draw: the Nunchuk pulled this far back towards the player (metres), over this long.
+constexpr double kDrawBack = 0.35, kDrawSeconds = 0.5;
+// A paddle stroke (`depth`): reached this far forward (radians) and pulled this far through.
+constexpr double kPaddleReach = 35 * kDeg, kPaddleThrough = 60 * kDeg;
+// Canoeing's recentre (the cross pad's down, the remote pointing at the screen): the remote is turned
+// to the screen first and the button pressed this much later (game time), when it has got there, and
+// kept pointing there this long at least.
+constexpr double kCentreLead = 0.12, kCentreHold = 0.35;
+// The right stick pushed up this far flicks a remote held sideways (Charge!'s and Wakeboarding's jump);
+// under `again` it can flick again.
+constexpr float kFlickOut = 0.6f, kFlickAgain = 0.3f;
+// Resort Golf's assisted swing: B tapped for the stance once the remote points down, from and to these
+// times after the swing control is pressed; A held from `grip`; the backswing from `draw`.
+constexpr double kStanceFrom = 0.08, kStanceTo = 0.18, kResortGrip = 0.25, kResortDraw = 0.35;
 
 // A motion controller lying still: under this turning (rad/s, about 2.9 degrees a second) with
 // its acceleration steady for this long, what its gyroscope still reads is its own offset.
@@ -305,6 +356,9 @@ void Controls::release_all(host::Display* display) {
         p.bowling_since.reset();
         p.golf_addressing = false;
         p.golf_until = 0;
+        p.stroke_out = p.swing_lock = p.flick_out = false;
+        p.grip_until = 0;
+        p.centre_since = -1;
     }
     if (display) display->rumble(false);
 }
@@ -356,11 +410,28 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
             rt::log("scene %d (0x%X)%s%s", now_scene, static_cast<unsigned>(now_scene), named ? ": " : "", named ? named->name : "");
         }
         scene_ = now_scene;
+        // (A new scene: the HOME Button Menu left by its Reset or Wii Menu, the game's own controls again.)
+        for (Player& p : players_) p.home_pointer = false, p.centre_since = -1;
     }
     const Preset* preset = preset_for(scene_);
-    const bool golf = in_golf();
-    const bool bowling = is(Family::wii_sports) && scene_ == 4;
+    // Golf's assisted swing: Wii Sports's, and Resort's (scene 14), whose stance is B pressed pointing down
+    // and whose swing is A held ("Hold A to step up to the ball and then swing the club").
+    const bool resort_golf = is(Family::wii_sports_resort) && scene_ == 14;
+    const bool golf = in_golf() || resort_golf;
+    // Bowling's assisted delivery: Wii Sports's, and Resort's, which holds B through the swing as well.
+    const bool bowling = preset && preset->grip == Grip::bowling;
+    const bool frisbee = preset && preset->grip == Grip::frisbee;
     const bool charge = is(Family::wii_play) && scene_ == 0x15;
+    // The sticks' style: the scene's preset, or one the player chose (the settings, the stick_style control).
+    if (int(s.sticks) != sticks_setting_) sticks_setting_ = int(s.sticks), sticks_ = unsigned(s.sticks);
+    const Sticks style = Sticks(sticks_);
+    const bool preset_aims = preset && preset->stick == Stick::aim;
+    const bool want_aim = style == Sticks::game ? preset_aims : style == Sticks::angle || style == Sticks::angle_strokes;
+    const bool want_bars = style == Sticks::game && preset && preset->stick == Stick::bars;
+    const bool strokes = style == Sticks::game ? preset && preset->strokes : style == Sticks::strokes || style == Sticks::angle_strokes;
+    const float aim_twist = preset_aims ? preset->twist : 75.0f, aim_tilt = preset_aims ? preset->tilt : 60.0f;
+    const float bars_twist = want_bars ? preset->twist : 0.0f;
+    bool cycle_sticks = false;
     const bool sideways_scene = preset && preset->sideways;
     if (sideways_scene != sideways_scene_)
         for (Player& p : players_) p.sideways = sideways_scene;
@@ -431,8 +502,9 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         // (The left stick is the Nunchuk's; with none, held sideways, it turns and tilts the remote, and in a
         // scene whose preset aims with it, it twists and tilts the remote as far as it is pushed.)
         const bool stick_holds = !nunchuk && pl.sideways;
-        const bool stick_aims = !nunchuk && !pl.sideways && preset && preset->stick == Stick::aim;
-        if (nunchuk || stick_holds || stick_aims) pad &= ~ps.stick_buttons;
+        const bool stick_aims = !nunchuk && !pl.sideways && want_aim;
+        const bool stick_bars = want_bars && !pl.sideways;  // (the Nunchuk's stick as well, where it is plugged in)
+        if (nunchuk || stick_holds || stick_aims || stick_bars) pad &= ~ps.stick_buttons;
         uint32_t scripted = 0;
         if (i < 2)
             for (const Press& p : presses_[i])
@@ -442,7 +514,7 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         // the picture is the mouse (SDL's), aiming, and clicking unless the overlay's Tap says aim only.
         // (Its stick as a stick, not the cross pad, wherever the pad's left stick is one: the Nunchuk's, or
         // steering and aiming the remote. It was the cross pad there, so Charge! couldn't be steered by touch.)
-        TouchHeld touch = keyboard ? android_touch::held(r.nunchuk, stick_holds || stick_aims) : TouchHeld{};
+        TouchHeld touch = keyboard ? android_touch::held(r.nunchuk, stick_holds || stick_aims || stick_bars, stick_holds) : TouchHeld{};
         if (keyboard) pad |= android_touch::tap_clicks() ? mouse : mouse & ~host::kPadClick;
         uint32_t held = controls_held(pad, display, keyboard) | scripted | touch.controls;
 #else
@@ -480,9 +552,11 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         // The buttons: the cross pad as the player sees it.
         const auto on = [&](Control c) { return (held & bit(c)) != 0; };
         if (pressed & bit(kCtlSideways)) pl.sideways = !pl.sideways;
+        if (pressed & bit(kCtlSticks)) cycle_sticks = true;
         r.sideways = pl.sideways;
         uint16_t b = 0;
-        if (pl.sideways) {  // turned a quarter: the player's up is the remote's right
+        // (Pointing at the screen for the HOME Button Menu, the cross pad is as it lies.)
+        if (pl.sideways && !(pl.home_pointer && !wii.present)) {  // turned a quarter: the player's up is the remote's right
             if (on(kCtlUp)) b |= kRight;
             if (on(kCtlDown)) b |= kLeft;
             if (on(kCtlLeft)) b |= kUp;
@@ -500,6 +574,36 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         if (on(kCtlPlus)) b |= kPlus;
         if (on(kCtlMinus)) b |= kMinus;
         if (on(kCtlHome)) b |= kHome;
+        // HOME from the settings menu (input.hpp's ControlRequests), once the controls held to work it are let go.
+        if (keyboard && g_control_requests.press_home && !wait_release_) {
+            g_control_requests.press_home = false;
+            home_until_ = seconds + kHomePress;
+        }
+        if (keyboard && seconds < home_until_) b |= kHome;
+        // The HOME Button Menu is worked with the pointer: on HOME, a pad's remote is held pointing at the
+        // screen and its right stick turns it, until HOME again or a new scene (its Reset, its Wii Menu).
+        // Held sideways or upright it saw no sensor bar, and where the right stick swings (Swordplay,
+        // Tennis, Table Tennis, Frisbee) it couldn't be pointed at all: the menu couldn't be used or closed.
+        {
+            const bool home = (b & kHome) != 0;
+            if (home && !pl.home_before && !wii.present && !wait_release_) {
+                pl.home_pointer = !pl.home_pointer;
+                if (strokes || sideways_scene || (preset && preset->upright))
+                    g_control_requests.notice = pl.home_pointer ? "HOME Button Menu: the right stick points (HOME again: the game's controls)"
+                                                                : "The game's controls again";
+            }
+            pl.home_before = home;
+        }
+        const bool pointing_home = pl.home_pointer && !wii.present;
+        // Canoeing's recentre: the cross pad's down with the remote pointing at the screen (the game's own
+        // instructions), so it isn't held upright while it is pressed; the press reaches the game once the
+        // remote has turned there. (Upright, the recentre was taken with the paddle pointing up.)
+        if (preset && preset->depth && !pl.sideways && (pressed & bit(kCtlDown))) pl.centre_since = seconds;
+        const bool centring = pl.centre_since >= 0 && (on(kCtlDown) || seconds - pl.centre_since < kCentreHold);
+        if (!centring) pl.centre_since = -1;
+        else if (seconds - pl.centre_since < kCentreLead) b &= static_cast<uint16_t>(~kDown);
+        const bool upright = preset && preset->upright && !pointing_home && !centring && !pl.sideways;
+        const bool player_strokes = strokes && !pointing_home;
         r.buttons = b;
         r.c = on(kCtlC), r.z = on(kCtlZ);
         if (wii.present) {
@@ -643,17 +747,36 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         if (i < 2)
             for (const Point& p : points_[i])
                 if (seconds >= p.at && seconds < p.at + 0.2) pl.point_x = p.x, pl.point_y = p.y;
-        if (!pl.real && !wait_release_) r.turn = {ps.right_y * motion::kPi, 0, -ps.right_x * motion::kPi};
+        // (Not where the right stick swings the remote instead: Preset::strokes.)
+        // (Nor, held sideways in a scene that holds it so, where it flicks: Charge!'s and Wakeboarding's jump.)
+        r.sideways = pl.sideways && !pointing_home;
+        r.upright = upright;
+        const bool stick_flicks = sideways_scene && r.sideways && !pl.real && !wii.present;
+        if (!pl.real && !wait_release_ && !player_strokes && !stick_flicks) r.turn = {ps.right_y * motion::kPi, 0, -ps.right_x * motion::kPi};
         if (pressed & bit(kCtlRecentre)) {
             pl.point_x = pl.point_y = 0;
             pl.wheel_twist = 0;
             ++pl.recentre_seq;
         }
         r.recentre_seq = pl.recentre_seq;
+        // A real remote points where its own camera sees the sensor bar: its pointer is KPAD's from those
+        // dots (the cursor the game draws there is placed by it: hud.hpp's set_aim, and a motion controller's
+        // turns go on from it where the bar is lost). It was the gyroscope's sum, which drifts and starts
+        // wherever the remote did, so a widened scene's cursor sat away from the game's own pointer.
+        bool real_aim = false;
+        if (wii.present && !wait_release_) {
+            double kx = 0, ky = 0;
+            if (motion::dots_pointer(r.dots, kpad_sensor_height(unsigned(i)), kx, ky) && std::isfinite(kx) && std::isfinite(ky)) {
+                pl.point_x = std::clamp(static_cast<float>(kx), -1.5f, 1.5f);
+                pl.point_y = std::clamp(static_cast<float>(-ky), -1.5f, 1.5f);  // (KPAD's y is down)
+                real_aim = true;
+            }
+        }
         r.point_x = pl.point_x, r.point_y = pl.point_y;
         // Charge! expects no IR marks while the remote is held sideways.
-        r.pointer_on = !(charge && pl.sideways) && focused &&
+        r.pointer_on = !(charge && r.sideways) && focused &&
                        std::fabs(pl.point_x) <= 1.1f && std::fabs(pl.point_y) <= 1.1f;
+        if (wii.present) r.pointer_on = real_aim && focused;
 
         // The twist: a motion controller's own tilt, or the triggers (as far as pressed), the keys, the wheel.
         // (A wheel's notch is 5 degrees: Pose Mii turns the Mii four times the remote's twist, and wants it within 20.)
@@ -672,17 +795,22 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         const float left = level(kCtlTwistLeft), right = level(kCtlTwistRight);
         twist += (right - left) * static_cast<float>(75 * kDeg);
         if (stick_holds) twist += hold_x * static_cast<float>(75 * kDeg);
-        if (stick_aims) twist += hold_x * preset->twist * static_cast<float>(kDeg);
+        if (stick_aims) twist += hold_x * aim_twist * static_cast<float>(kDeg);
+        if (stick_bars) twist += hold_x * bars_twist * static_cast<float>(kDeg);
         r.twist = pl.real ? pl.real_roll : twist;
         // The tilt: its keys (all the way, about upright), or the left stick held sideways (Charge!: forward to go).
         float tilt = 0;
         if (on(kCtlTiltBack)) tilt += static_cast<float>(kTiltFull);
         if (on(kCtlTiltForward)) tilt -= static_cast<float>(kTiltFull);
         if (stick_holds) tilt -= hold_y * static_cast<float>(kTiltFull);
-        if (stick_aims) tilt += hold_y * preset->tilt * static_cast<float>(kDeg);
+        if (stick_aims) tilt += hold_y * aim_tilt * static_cast<float>(kDeg);
         r.tilt = pl.real ? 0.0f : std::clamp(tilt, static_cast<float>(-kTiltFull), static_cast<float>(kTiltFull));
-        // Wii Sports's Nunchuk hand does as the remote's (Boxing's guard and lean are both hands at once).
+        // Wii Sports's Nunchuk hand does as the remote's (Boxing's guard and lean are both hands at once); so
+        // does it on Resort's handlebars, turned together to steer (the remote's own tilt is its throttle).
         if (is(Family::wii_sports)) r.nunchuk_twist = r.twist, r.nunchuk_tilt = r.tilt;
+        else if (want_bars) r.nunchuk_twist = r.twist;
+        // (Cycling's hands both upright: the Nunchuk's too, leant with the remote to steer.)
+        if (upright && want_bars) r.nunchuk_tilt = static_cast<float>(motion::kPi / 2);
 
         // The strokes: swings and thrusts drawn back while held, struck when let go; a flick and a shake at once.
         static_assert(kCtlSwingRight == kCtlSwingLeft + 1 && kCtlSwingUp == kCtlSwingLeft + 2 &&
@@ -691,16 +819,75 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         static constexpr motion::GestureCommand kinds[] = {
             {motion::Gesture::swing, -1, 0, 1}, {motion::Gesture::swing, 1, 0, 1}, {motion::Gesture::swing, 0, 1, 1},
             {motion::Gesture::swing, 0, -1, 1}, {motion::Gesture::thrust, 0, 0, 1}, {}};
-        // The first held Wii Remote gesture wins. With none held, select the empty entry.
-        const uint32_t remote_wind = (held & (kSwingControls | bit(kCtlThrust))) | bit(kCtlNunchukThrust);
         constexpr unsigned thrust = kCtlThrust - kCtlSwingLeft;
         constexpr unsigned no_gesture = kCtlNunchukThrust - kCtlSwingLeft;
-        motion::GestureCommand wind[2] = {kinds[std::countr_zero(remote_wind) - kCtlSwingLeft],
-                                          kinds[on(kCtlNunchukThrust) ? thrust : no_gesture]};
+        // The swing keys: one alone, or two at right angles together for a diagonal (up and left: up to the
+        // left); else a thrust. (The first held one won: there was no diagonal swing, which Swordplay's Speed
+        // Slice asks for.)
+        motion::GestureCommand wind[2] = {kinds[no_gesture], kinds[on(kCtlNunchukThrust) ? thrust : no_gesture]};
+        {
+            const int across = (on(kCtlSwingRight) ? 1 : 0) - (on(kCtlSwingLeft) ? 1 : 0);
+            const int upward = (on(kCtlSwingUp) ? 1 : 0) - (on(kCtlSwingDown) ? 1 : 0);
+            if (across || upward) {
+                const double n = std::sqrt(double(across * across + upward * upward));
+                wind[0] = {motion::Gesture::swing, across / n, upward / n, 1};
+            } else if (held & kSwingControls) {  // (left and right, or up and down, together: the first)
+                wind[0] = kinds[std::countr_zero(held & kSwingControls) - kCtlSwingLeft];
+            } else if (on(kCtlThrust)) {
+                wind[0] = kinds[thrust];
+            }
+        }
+        const bool key_stroke = wind[0].kind != motion::Gesture::none;
+        // A key stroke struck by a change of keys (another pressed, or one of a diagonal let go first) leaves
+        // the rest held: they draw nothing back until every one is let go (they struck a second stroke when
+        // they were, so one diagonal slash was two).
+        if (!(held & (kSwingControls | bit(kCtlThrust)))) pl.swing_lock = false;
+        if (pl.swing_lock) wind[0] = {};
+        // The right stick's swing (Preset::strokes), where no key draws one.
+        if (player_strokes && !wait_release_ && !key_stroke && !pl.swing_lock) {
+            const float rx = ps.right_x, ry = ps.right_y, reach = std::sqrt(rx * rx + ry * ry);
+            const auto aim_stroke = [&] {
+                const double eighth = motion::kPi / 4;
+                const double a = std::round(std::atan2(double(ry), double(rx)) / eighth) * eighth;
+                pl.stroke_x = static_cast<float>(std::cos(a)), pl.stroke_y = static_cast<float>(std::sin(a));
+                pl.stroke_peak = reach;
+            };
+            if (!pl.stroke_out) {
+                if (reach > kStrokeOut) pl.stroke_out = true, aim_stroke();
+            } else if (reach < kStrokeBack) {
+                pl.stroke_out = false;  // let go: it strikes (below, as a key let go)
+            } else if (reach > kStrokeOut && rx * pl.stroke_x + ry * pl.stroke_y < -0.5f * reach) {
+                aim_stroke();  // through to the other side: struck, and drawn back from there
+            } else {
+                pl.stroke_peak = std::max(pl.stroke_peak, reach);
+            }
+            if (pl.stroke_out)
+                wind[0] = {motion::Gesture::swing, -double(pl.stroke_x), -double(pl.stroke_y), std::min(double(pl.stroke_peak), 1.0)};
+        } else {
+            pl.stroke_out = false;
+        }
+        // A paddle's strokes (Preset::depth): up and down, the stick's or the keys', go to and from the screen
+        // instead: pushed forward, the paddle reaches forward (its top back) and is pulled through when let
+        // go (its top forward, its blade back); pushed back, a backstroke. Across, as ever, a sweep.
+        if (preset && preset->depth && wind[0].kind == motion::Gesture::swing && upright) {
+            wind[0].dir_depth = -wind[0].dir_y;
+            wind[0].dir_y = 0;
+            wind[0].back = kPaddleReach;
+            wind[0].through = kPaddleThrough;
+        }
+        // Archery's draw: Z held pulls the Nunchuk back towards the player (the game draws faster for it);
+        // let go, the arrow flies and the hand eases back, no stroke struck.
+        if (preset && preset->draw && !r.native && !wait_release_ && r.z && wind[1].kind == motion::Gesture::none) {
+            wind[1] = {motion::Gesture::thrust, 0, 0, 1};
+            wind[1].back = kDrawBack;
+            wind[1].wind_time = kDrawSeconds;
+        } else if (pl.wind[1].kind == motion::Gesture::thrust && pl.wind[1].back == kDrawBack && wind[1].kind == motion::Gesture::none) {
+            pl.wind[1] = {};
+        }
         // The default gamepad maps the right stick click to Thrust. Use it as a swing in Bowling and Golf.
         constexpr uint32_t bowl_controls = bit(kCtlSwingUp) | bit(kCtlThrust);
         bool assisted_bowling = false;
-        if (bowling && !r.native) {
+        if (bowling && !r.native && !pointing_home) {
             if ((pressed & bowl_controls) && !on(kCtlB) && !pl.bowling_since)
                 pl.bowling_since = seconds;
             if (pl.bowling_since) {
@@ -723,7 +910,7 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         // Wii Sports Golf: a swing key addresses the ball (A held, the remote pointing down) for a moment, then
         // draws the club back (longer, harder), and strikes when let go; A stays held through the shot.
         bool assisted_golf = false;
-        if (golf) {
+        if (golf && !pointing_home) {
             const uint32_t swing_controls = kSwingControls | (r.native ? 0u : bit(kCtlThrust));
             const bool swing = (held & swing_controls) != 0;
             if (swing && !(pl.held_before & swing_controls) && seconds >= pl.golf_until) {
@@ -743,13 +930,17 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
             }
             assisted_golf = pl.golf_addressing || seconds < pl.golf_until;
             if (swing || assisted_golf) {
-                wind[0] = pl.golf_addressing && seconds - pl.golf_since >= kGolfAddress ? pl.golf_stroke : motion::GestureCommand{};
+                const double draw_from = resort_golf ? kResortDraw : kGolfAddress;
+                wind[0] = pl.golf_addressing && seconds - pl.golf_since >= draw_from ? pl.golf_stroke : motion::GestureCommand{};
             }
             if (assisted_golf) {
                 // The game's swing recogniser reads gravity, so use the addressed pose for these samples.
-                r.buttons |= kA;
+                // Resort's: B tapped for the stance once pointing down, then A held through the swing.
+                const double since = seconds - pl.golf_since;
+                if (!resort_golf || !pl.golf_addressing || since >= kResortGrip) r.buttons |= kA;
+                if (resort_golf && pl.golf_addressing && since >= kStanceFrom && since < kStanceTo) r.buttons |= kB;
                 r.point_x = r.point_y = 0;
-                r.pointer_on = r.sideways = r.real = false;
+                r.pointer_on = r.sideways = r.upright = r.real = false;
                 r.turn = {};  // (nor the right stick's turning of the virtual remote)
                 r.tilt = static_cast<float>(-kGolfDown);
                 r.twist = static_cast<float>(pl.golf_stroke.dir_x < 0 ? 0.0 : motion::kPi / 2);
@@ -764,16 +955,52 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         const bool stroke_busy = pl.wind[0].kind != motion::Gesture::none || wind[0].kind != motion::Gesture::none;
         if (!assisted_golf && !assisted_bowling && !stroke_busy && (pressed & bit(kCtlFlick))) ++pl.strike_seq[0], pl.strike[0] = {motion::Gesture::flick, 0, 0, 1};
         else if (!assisted_golf && !assisted_bowling && !stroke_busy && (pressed & bit(kCtlShake))) ++pl.strike_seq[0], pl.strike[0] = {motion::Gesture::shake, 0, 0, 1};
+        // A pad's flick, held sideways where the scene holds it so (the flick key is the keyboard's alone, and
+        // every pad button a remote's: Charge! and Wakeboarding couldn't jump on a pad): the right stick pushed
+        // up, as hard as it's pushed.
+        if (stick_flicks && !wait_release_) {
+            if (!pl.flick_out && ps.right_y > kFlickOut) {
+                pl.flick_out = true;
+                if (!assisted_golf && !assisted_bowling && !stroke_busy) {
+                    const double strength = std::clamp(0.5 + (ps.right_y - kFlickOut) / (1 - kFlickOut) * 0.5, 0.5, 1.0);
+                    ++pl.strike_seq[0], pl.strike[0] = {motion::Gesture::flick, 0, 0, strength};
+                }
+            } else if (pl.flick_out && ps.right_y < kFlickAgain) {
+                pl.flick_out = false;
+            }
+        } else {
+            pl.flick_out = false;
+        }
         for (size_t hand = 0; hand < 2; ++hand) {
-            const motion::GestureCommand& was = pl.wind[hand];
-            const bool same = was.kind == wind[hand].kind && was.dir_x == wind[hand].dir_x && was.dir_y == wind[hand].dir_y;
-            if (was.kind != motion::Gesture::none && !same) ++pl.strike_seq[hand], pl.strike[hand] = was;  // let go: it strikes
+            const motion::GestureCommand was = pl.wind[hand];
+            bool same = was.kind == wind[hand].kind && was.dir_x == wind[hand].dir_x && was.dir_y == wind[hand].dir_y &&
+                        was.dir_depth == wind[hand].dir_depth;
+            // (A key swing turned in its first moments: a diagonal's second key, drawn back along the diagonal.)
+            if (hand == 0 && !same && key_stroke && pl.wind_keys && was.kind == motion::Gesture::swing &&
+                wind[0].kind == motion::Gesture::swing && seconds - pl.wind_since < kSwingRedirect)
+                same = true;
+            if (was.kind != motion::Gesture::none && !same) {  // let go: it strikes
+                ++pl.strike_seq[hand], pl.strike[hand] = was;
+                if (hand == 0 && key_stroke && pl.wind_keys && wind[0].kind != motion::Gesture::none) pl.swing_lock = true, wind[0] = {};
+                if (hand == 0 && frisbee) pl.grip_until = seconds + kFrisbeeRelease * motion::stroke_length(was);
+            }
+            if (hand == 0 && (wind[0].kind == motion::Gesture::none || !same)) pl.wind_since = seconds, pl.wind_keys = key_stroke;
             pl.wind[hand] = wind[hand];
             r.wind[hand] = wind[hand];
             r.strike[hand] = pl.strike[hand];
             r.strike_seq[hand] = pl.strike_seq[hand];
         }
+        // Frisbee: B held from the draw back to the throw's release point (and the player's own B as ever).
+        if (frisbee && !wait_release_ && !pointing_home && (pl.wind[0].kind != motion::Gesture::none || seconds < pl.grip_until)) r.buttons |= kB;
+        else if (!frisbee) pl.grip_until = 0;
         pl.held_before = held;
+    }
+    if (cycle_sticks) {
+        sticks_ = (sticks_ + 1) % kSticksCount;
+        std::string notice = std::string("Sticks: ") + sticks_label(Sticks(sticks_));
+        if (sticks_ == 0 && preset) notice += std::string(" (") + preset->name + ")";
+        rt::log("controls: %s", notice.c_str());
+        g_control_requests.notice = std::move(notice);
     }
     if (wait_release_) {
         // The buttons must be let go. A stick or trigger still off centre holds the gate too, but
@@ -797,12 +1024,16 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         std::lock_guard lock(g_input_lock);
         publish_real_motion(out, real_out_, discard_real);
     }
+    // The rumble, while the window has the focus: losing it stopped the motors (release_all), but this
+    // put them on again in the same update, so a controller rumbling then (a long rumble, one the game
+    // never stopped) went on buzzing in the player's hands while they were in another window.
     if (display) {
+        const bool rumble = s.rumble && focused;
         if (place[0] == -1) {
-            display->rumble(s.rumble && g_rumble[0].load(std::memory_order_relaxed));
+            display->rumble(rumble && g_rumble[0].load(std::memory_order_relaxed));
         } else {
             for (size_t i = 0; i < kRemotes; ++i)
-                if (place[i] >= 0) display->rumble_pad(place[i], s.rumble && g_rumble[i].load(std::memory_order_relaxed));
+                if (place[i] >= 0) display->rumble_pad(place[i], rumble && g_rumble[i].load(std::memory_order_relaxed));
         }
     }
 }

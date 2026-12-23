@@ -1,7 +1,9 @@
 // MotionPlus extension changes and sustained virtual gyro through WPAD's public entry points.
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -90,6 +92,35 @@ int main() {
     for (int i = 0; i < 20; ++i) sample(c);
     call(c, "WPADRead", kStatus);
     check(rt::peek16(kStatus + 0x3A) == rp::motion::kGyroZero, "releasing the stick stops the gyro");
+    // Held upright (Archery's bow), the stick turns it about the room's up: about its own nose, MotionPlus's
+    // roll, not its yaw (taken about its own axes, it leant the bow over).
+    rp::g_remote_input[0].upright = true;
+    for (int i = 0; i < 40; ++i) sample(c);
+    rp::g_remote_input[0].turn = {0, 0, -rp::motion::kPi};
+    for (int i = 0; i < 20; ++i) sample(c);
+    call(c, "WPADRead", kStatus);
+    const int roll = int(rt::peek16(kStatus + 0x3C)) - rp::motion::kGyroZero, yaw = int(rt::peek16(kStatus + 0x3A)) - rp::motion::kGyroZero;
+    check(std::abs(roll) > 3000 && std::abs(yaw) < 300, "held upright, the stick across turns it about its nose (MotionPlus's roll)");
+    rp::g_remote_input[0].turn = {};
+    rp::g_remote_input[0].upright = false;
+    ++rp::g_remote_input[0].recentre_seq;
+    for (int i = 0; i < 40; ++i) sample(c);
+    // A motion controller whose readings stop (the window unfocused, the menu, a stalled stream): its last
+    // turning isn't repeated for ever, MotionPlus reads it still.
+    rp::g_remote_input[0].real = true;
+    {
+        std::lock_guard lock(rp::g_input_lock);
+        for (int i = 0; i < 9; ++i) rp::g_real_samples[0].push_back({{0, 0, 1}, {0, 0, -2}});
+    }
+    sample(c);
+    call(c, "WPADRead", kStatus);
+    const bool turning = rt::peek16(kStatus + 0x3A) > rp::motion::kGyroZero + 1000;
+    for (int i = 0; i < 4; ++i) sample(c, 30);
+    call(c, "WPADRead", kStatus);
+    check(turning && rt::peek16(kStatus + 0x3A) == rp::motion::kGyroZero,
+          "a motion controller's last turning stops once its readings stop coming");
+    rp::g_remote_input[0].real = false;
+    for (int i = 0; i < 4; ++i) sample(c);
     rp::g_remote_input[0].native = true;
     rp::g_remote_input[0].motion_plus = true;
     rp::g_remote_input[0].dots[0] = {308, 598, 1};

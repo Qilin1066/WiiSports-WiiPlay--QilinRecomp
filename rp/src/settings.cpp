@@ -25,14 +25,18 @@ constexpr const char* kControlNames[kControlCount] = {
     "up", "down", "left", "right", "one", "two", "a", "plus", "minus", "home",
     "b", "c", "z", "stick_up", "stick_down", "stick_left", "stick_right",
     "swing_left", "swing_right", "swing_up", "swing_down", "thrust", "nunchuk_thrust", "flick", "shake",
-    "twist_left", "twist_right", "tilt_forward", "tilt_back", "sideways", "recentre"};
+    "twist_left", "twist_right", "tilt_forward", "tilt_back", "sideways", "recentre", "stick_style"};
 constexpr const char* kControlLabels[kControlCount] = {
     "Up", "Down", "Left", "Right", "1", "2", "A", "+", "-", "Home",
     "B (trigger)", "Nunchuk C", "Nunchuk Z", "Nunchuk stick up", "Nunchuk stick down", "Nunchuk stick left", "Nunchuk stick right",
     "Swing left", "Swing right", "Swing up (bowl, underhand)", "Swing down (overhead)", "Thrust (punch, cue)",
     "Nunchuk thrust (left punch)", "Flick up (pull, jump)", "Shake", "Twist left", "Twist right",
     "Tilt forward (lean on)", "Tilt back (guard up)",
-    "Hold sideways (switch)", "Point at the middle"};
+    "Hold sideways (switch)", "Point at the middle", "Next stick style"};
+constexpr const char* kSticksNames[kSticksCount] = {"game", "cross pad", "angle", "strokes", "angle and strokes"};
+constexpr const char* kSticksLabels[kSticksCount] = {
+    "As the game has it", "Left: cross pad; right: turns the remote", "Left: angles the remote; right: turns it",
+    "Left: cross pad; right: swings", "Left: angles the remote; right: swings"};
 struct PadName {
     const char* name;   // in the file
     const char* label;  // in the menu
@@ -140,6 +144,9 @@ const char* fsr3_name(Fsr3 f) {
 
 }  // namespace
 
+const char* sticks_name(Sticks s) { return kSticksNames[unsigned(s) < kSticksCount ? unsigned(s) : 0]; }
+const char* sticks_label(Sticks s) { return kSticksLabels[unsigned(s) < kSticksCount ? unsigned(s) : 0]; }
+
 const char* control_name(Control c) { return kControlNames[c]; }
 const char* control_label(Control c) { return kControlLabels[c]; }
 
@@ -208,6 +215,7 @@ Settings default_settings() {
     s.controls[kCtlTiltBack] = {key("V")};
     s.controls[kCtlSideways] = {key("Tab")};
     s.controls[kCtlRecentre] = {{Binding::kMouse, host::kPadMouseMiddle, {}}, key("R")};
+    s.controls[kCtlSticks] = {key("M")};
     return s;
 }
 
@@ -641,6 +649,13 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             if (!boolean(s.speaker)) return false;
             return true;
         }
+        if (name == "sticks") {
+            unsigned pick = 0;
+            while (pick < kSticksCount && v != kSticksNames[pick]) ++pick;
+            if (pick == kSticksCount) return fail("sticks is game, cross pad, angle, strokes or angle and strokes");
+            s.sticks = Sticks(pick);
+            return true;
+        }
         if (name == "second_player") {
             if (v == "off") s.second_player = 0;
             else if (v == "second controller") s.second_player = 1;
@@ -651,7 +666,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         unsigned c = 0;
         while (c < kControlCount && name != kControlNames[c]) ++c;
         if (c == kControlCount)
-            return fail("'" + name + "' isn't a Wii Remote button or stroke (up down left right one two a b plus minus home, c z, stick_..., swing_..., thrust, flick, shake, twist_..., tilt_..., sideways, recentre) or a setting of [controls]");
+            return fail("'" + name + "' isn't a Wii Remote button or stroke (up down left right one two a b plus minus home, c z, stick_..., swing_..., thrust, flick, shake, twist_..., tilt_..., sideways, recentre, stick_style) or a setting of [controls]");
         std::vector<Binding> list;  // (built aside and moved in whole: a bad item leaves the control as it was)
         for (std::string item : input_items(value)) {
             if (trim(item).empty()) continue;
@@ -860,8 +875,15 @@ std::string settings_text(const Settings& s) {
         "#   first controller   player one has the keyboard and mouse, the controller is the second Wii Remote\n"
         "second_player = " + std::string(s.second_player == 1 ? "second controller" : s.second_player == 2 ? "first controller" : "off") + "\n"
         "#                      (players three and four: the next controllers to have a button pressed)\n"
-        "# A Nunchuk in each Wii Remote: game (Wii Sports: for Boxing; Wii Sports Resort and Wii Play: no, tick it on the menu for Resort's Archery, Cycling and Power Cruising), always, never.\n"
+        "# A Nunchuk in each Wii Remote: game (Wii Sports: for Boxing; Wii Sports Resort: for Archery, Cycling and\n"
+        "# Power Cruising; Wii Play: never), always, never.\n"
         "nunchuk = " + std::string(s.nunchuk == 1 ? "always" : s.nunchuk == 2 ? "never" : "game") + "\n"
+        "# What a pad's sticks do without a Nunchuk: game (as each scene has it: Swordplay's left stick angles the\n"
+        "# blade and its right stick swings; Tennis's right stick swings), cross pad (left: the cross pad, right:\n"
+        "# turns the remote), angle (left: twists and tilts the remote as far as pushed), strokes (right: held out\n"
+        "# draws the remote back that way, let go it swings the other way) or angle and strokes. stick_style\n"
+        "# below steps through them while playing.\n"
+        "sticks = " + sticks_name(s.sticks) + "\n"
         "# A controller with motion sensors (DualSense, DualShock 4, Switch Pro, Joy-Con) is the Wii Remote's\n"
         "# accelerometer and MotionPlus, and points by turning it.\n"
         "motion_controls = " + b(s.motion_controls) + "\n"

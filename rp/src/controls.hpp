@@ -71,6 +71,18 @@ private:
         motion::GestureCommand golf_stroke;
         uint32_t strike_seq[2] = {0, 0};
         motion::GestureCommand strike[2];
+        double wind_since = 0;     // game time the remote's present draw began
+        bool wind_keys = false;    // ... drawn by the swing keys (not the right stick, nor an assist)
+        bool swing_lock = false;   // a key stroke struck by a change of keys: the rest draw nothing until let go
+        // The right stick's swing: held out (the way it went, snapped to eight, and how far at most).
+        bool stroke_out = false;
+        float stroke_x = 0, stroke_y = 0, stroke_peak = 0;
+        double grip_until = 0;     // game time B is held to (Frisbee's throw)
+        // HOME pressed: the HOME Button Menu taken to be open, the remote pointing at the screen and the
+        // right stick turning it, until HOME again or a new scene. (HOME held at the last update.)
+        bool home_pointer = false, home_before = false;
+        double centre_since = -1;  // game time Canoeing's recentre (the cross pad's down) began; -1: none
+        bool flick_out = false;    // the right stick pushed up to flick (held sideways), not yet back
         // A motion controller: its readings turned to 200 a second, the pointer's turning, and
         // its tilt (from gravity) for the twist.
         uint32_t motion_instance = 0;
@@ -102,6 +114,11 @@ private:
     bool focused_ = true;  // the window had the input focus at the last update
     bool sideways_scene_ = false;  // the scene's preset holds the remote sideways (Charge!, Wakeboarding)
     int scene_ = -1;       // the game's scene at the last update (logged as it changes)
+    // The sticks' style (settings.hpp's Sticks): the settings' at the start and whenever the menu changes it,
+    // stepped on by the stick_style control meanwhile.
+    unsigned sticks_ = 0;
+    int sticks_setting_ = -1;
+    double home_until_ = 0;  // game time HOME is held to (the settings menu's HOME button)
     std::array<Player, 4> players_;
 
     uint32_t controls_held(uint32_t pad_buttons, const qilin::host::Display* display, bool keys) const;

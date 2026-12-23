@@ -52,8 +52,12 @@ int main() {
     // A scene that steers or aims the remote with the stick (controls.cpp's presets): a stick without a Nunchuk.
     touch::set_input(kTouchB, -50, 25);
     h = touch::held(false, true);
-    check(h.controls == bit(kCtlB) && h.stick_x == -0.5f && h.stick_y == 0.25f && touch::ui_state() == 0,
+    check(h.controls == bit(kCtlB) && h.stick_x == -0.5f && h.stick_y == 0.25f && touch::ui_state() == 4,
           "without a Nunchuk the stick can still be a stick (no cross pad, no C and Z shown)");
+    h = touch::held(false, true, true);
+    check(touch::ui_state() == (4 | 8), "a stick that steers a sideways remote is labelled as steering");
+    h = touch::held(true, true, true);
+    check(touch::ui_state() == 2, "with a Nunchuk the stick is its stick, neither angle nor steer");
     touch::set_input(kTouchA | kTouchSwingUp, -100, 100);
     h = touch::held(false, true);
     check(h.controls == (bit(kCtlA) | bit(kCtlSwingUp)) && h.stick_x == -1.0f && h.stick_y == 1.0f,

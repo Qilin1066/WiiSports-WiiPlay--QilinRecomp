@@ -488,6 +488,8 @@ void Menu::tick() {
         }
         return;
     }
+    // What the controls have to say (a stick style chosen while playing), as a notice.
+    if (!g_control_requests.notice.empty()) notify(std::exchange(g_control_requests.notice, std::string()), 4000);
     if (hint_ && SDL_GetTicks() >= hint_until_) hint_ = false;
     if (banner_until_ && SDL_GetTicks() >= banner_until_) banner_until_ = 0;
     const bool banner = banner_until_ != 0;
@@ -525,9 +527,8 @@ bool Menu::take_capture_frame() {
     std::vector<uint8_t> rgba;
     uint32_t w = 0, h = 0;
     if (!frame_source_ || !frame_source_(rgba, w, h)) return false;
-    auto png = host::png_rgb(rgba, w, h);
-    if (png.empty()) return false;
-    frames_.push_back(std::move(png));
+    if (rgba.size() < size_t(w) * h * 4 || w == 0 || h == 0) return false;
+    frames_.push_back({std::move(rgba), w, h});
     return true;
 }
 
@@ -548,8 +549,10 @@ void Menu::finish_capture(bool exiting) {
     const std::string name = qilin::host::capture_archive_name();
     const std::filesystem::path file = dir / (name + ".tar");
     host::TarWriter tar(file);
-    for (size_t i = 0; i < frames_.size(); ++i)
-        tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", frames_[i].data(), frames_[i].size());
+    for (size_t i = 0; i < frames_.size(); ++i) {
+        const auto png = host::png_rgb(frames_[i].rgba, frames_[i].width, frames_[i].height);
+        if (!png.empty()) tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", png.data(), png.size());
+    }
     const std::string settings = settings_text(s_);
     const std::string exe = game().exe;
     tar.add_text(name + "/" + exe + ".ini", settings);
@@ -822,11 +825,43 @@ void Menu::controls_page() {
     if (s_.nunchuk != 0 && !real_remote.present) {  // back to the game's usual (the file's nunchuk = game)
         ImGui::SameLine();
         if (ImGui::SmallButton("As the game has it")) s_.nunchuk = 0;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Wii Sports: plugged in for Boxing; Resort and Wii Play: unplugged (tick it for Resort's Archery, Cycling and Power Cruising).");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Wii Sports: plugged in for Boxing; Resort: for Archery, Cycling and Power Cruising; Wii Play: unplugged.");
     }
     if (real_remote.present)
         ImGui::TextDisabled("Real Wii Remote connected. Its physical Nunchuk is used automatically. MotionPlus %s.",
                             real_remote.motion_plus ? "detected" : "not detected");
+    {
+        // What a pad's sticks do (settings.hpp's Sticks); the stick_style control steps through them while playing.
+        int sticks = int(s_.sticks);
+        if (ImGui::BeginCombo("Sticks", sticks_label(s_.sticks))) {
+            for (unsigned i = 0; i < kSticksCount; ++i)
+                if (ImGui::Selectable(sticks_label(Sticks(i)), int(i) == sticks)) s_.sticks = Sticks(i);
+            ImGui::EndCombo();
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Without a Nunchuk. The left stick: the cross pad, or the remote's angle (twisted and tilted as far as "
+                              "pushed). The right stick: turns the remote, or swings it (hold it out to draw back, let go to "
+                              "swing the other way). As the game has it: Swordplay angles the blade and swings, Tennis and "
+                              "Baseball swing, Basketball tilts and swings, Canoeing leans the paddle and strokes it front to back, Power Cruising "
+                              "and Cycling steer both hands; held sideways (Charge!, Wakeboarding) the right stick up jumps. Next stick style (a control below) "
+                              "changes it while playing.");
+    }
+    // HOME on player one's remote as the menu closes: a pad's Guide (PS, Xbox) button is often the system's own.
+    if (ImGui::Button("HOME Button Menu")) {
+        g_control_requests.press_home = true;
+        close_asked_ = true;
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Closes this menu and presses the Wii Remote's HOME, for a controller whose Guide button the system keeps. "
+                          "In the HOME Button Menu a pad's right stick points; HOME again gives the game's controls back.");
+    // The console's RESET button (os.hpp): the game's own reset callback, back to its title as a Wii's RESET
+    // does. There was no way to press it: only the HOME Button Menu's Reset, which needs the pointer.
+    ImGui::SameLine();
+    if (ImGui::Button("Reset (console RESET button)")) {
+        close_asked_ = true;
+        if (!press_reset_button()) notify("The game hasn't set up the RESET button yet: nothing happens. Try again from its title.", 4000);
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Closes this menu and presses the Wii's RESET: the game goes back to its title, as on a console.");
     ImGui::Checkbox("Motion controls", &s_.motion_controls);
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("A controller with motion sensors (DualSense, DualShock 4, Switch Pro, Joy-Con) is the Wii Remote's "
@@ -1245,6 +1280,22 @@ void Menu::game_page() {
         static constexpr const char* kTv[] = {"50 Hz", "EuRGB60 (60 Hz)"};
         int tv = s_.eurgb60 ? 1 : 0;
         if (ImGui::Combo("TV", &tv, kTv, 2)) s_.eurgb60 = tv == 1;
+    }
+    {
+        // The Wii Remote's settings a Wii keeps (sc.hpp: wii-remote.txt), as the Wii Menu sets them: the sensor
+        // bar's place (where the pointer's aiming point sits) and the IR sensitivity. Only the file could set them.
+        ConsoleSettings console = console_settings();
+        static constexpr const char* kBar[] = {"Below the screen", "Above the screen"};
+        int bar = console.sensor_bar_top ? 1 : 0;
+        bool changed = false, save = false;
+        if (ImGui::Combo("Sensor bar", &bar, kBar, 2)) console.sensor_bar_top = bar == 1, changed = save = true;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Where the sensor bar sits, for a Wii Remote's pointer (kept in wii-remote.txt).");
+        int ir = std::clamp(int(console.ir_sensitivity), 1, 5);
+        if (ImGui::SliderInt("IR sensitivity", &ir, 1, 5, "%d", ImGuiSliderFlags_AlwaysClamp)) console.ir_sensitivity = uint8_t(ir), changed = true;
+        save |= ImGui::IsItemDeactivatedAfterEdit();  // (written once the slider is let go, not for every step of a drag)
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("The Wii Menu's sensor bar sensitivity, 1 to 5 (kept in wii-remote.txt).");
+        if (changed) set_console_settings(console);
+        if (save) save_wii_remote_settings();
     }
 
     ImGui::SeparatorText("About");

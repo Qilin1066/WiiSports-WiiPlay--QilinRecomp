@@ -160,6 +160,11 @@ std::array<Dot, 4> widen_dots(const std::array<Dot, 4>& dots, double widening);
 // the screen, -0.2 above). False if either light is out of view.
 bool dots_centre(const Pose& p, double& cx, double& cy);
 double pointer_scale(double sensor_height);
+// KPAD's pointer (x right, y down, -1 to 1 about the screen) from a camera's dots, as KPAD works it
+// out for a remote held the right way up: the first two dots seen, the left one first, their middle
+// turned back by their tilt, from the aiming point, scaled. For a real remote, whose dots are the
+// camera's own: where the game's pointer is. False with fewer than two dots.
+bool dots_pointer(const std::array<Dot, 4>& dots, double sensor_height, double& x, double& y);
 // The pose (at the rest position) whose dots put KPAD's pointer at (x, y),
 // turned `roll` radians about where it points (right side down for more).
 Pose aim(double x, double y, double roll, double sensor_height);
@@ -177,6 +182,14 @@ Pose tilted(Pose p, double tilt);
 // held up still leans left or right (Boxing's guard and its lean); tilted
 // forward, it turns about where it points (Golf's grip).
 Pose hold(double x, double y, double twist, double tilt, double sensor_height, bool sideways);
+// Held upright (Archery's bow, Canoeing's paddle, Cycling's hands): pointing up, its face (the
+// buttons) towards the player, tipped by `tilt` more (its top towards the player for more), leant
+// `lean` radians about the line towards the television (its top to the right for more), and turned
+// with the player's body about the room's up as far as aiming at (x, y), as aim's, turns a remote
+// pointing ahead (x) and tips it (y, up the screen: its back, towards the television, rising). A remote held up this way
+// sees no sensor bar. Taken from hold(), aiming turned an upright remote about its own nose's old
+// direction, so moving the aim right leant it over instead of turning it.
+Pose upright(double x, double y, double lean, double tilt, double sensor_height);
 // The Nunchuk in the other hand, level and pointing ahead, tilted and twisted
 // as the remote is.
 Pose nunchuk_hold(double twist, double tilt);
@@ -202,8 +215,13 @@ struct GestureCommand {
     // A swing's shape where a game wants its own (0: the usual): how far back it is drawn (radians),
     // how long drawing it all the way back takes (seconds), how far through it goes (radians), how long
     // the stroke takes at strength 0 (seconds; at 1 it takes 0.18 s).
+    // (A thrust's `back`: how far it is drawn back, metres.)
     double back = 0, wind_time = 0, through = 0, slowest = 0;
     bool by_wound = false;  // struck as hard as it was drawn back (strength times the part drawn back)
+    // A swing's direction towards the television (with dir_x and dir_y): a remote held upright swung
+    // so that its top goes towards the screen (a paddle pulled through the water: its blade, below the
+    // hands, goes back). In the screen's plane alone, an upright remote couldn't be swung that way.
+    double dir_depth = 0;
 };
 constexpr double kWindSeconds = 0.35;  // to draw all the way back
 
@@ -220,6 +238,8 @@ struct Offset {
     Vec3 move;
 };
 double gesture_length(const GestureCommand& g);
+// The stroke itself (to where it has gone furthest), without the return to rest after it.
+double stroke_length(const GestureCommand& g);
 Offset gesture_at(const GestureCommand& g, Vec3 rest_forward, double t);
 Offset wound_at(const GestureCommand& g, Vec3 rest_forward, double wound);
 

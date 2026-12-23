@@ -26,12 +26,12 @@ namespace rp {
 // cross pad as the player sees it: held sideways, the remote's own is turned
 // a quarter), a Nunchuk's, the strokes made with them (motion.hpp: swings,
 // thrusts, a flick, a shake), the twist and the tilt; holding it sideways, and
-// pointing it back at the middle.
+// pointing it back at the middle; and the next of the sticks' styles (Sticks).
 enum Control : unsigned {
     kCtlUp, kCtlDown, kCtlLeft, kCtlRight, kCtlOne, kCtlTwo, kCtlA, kCtlPlus, kCtlMinus, kCtlHome,
     kCtlB, kCtlC, kCtlZ, kCtlStickUp, kCtlStickDown, kCtlStickLeft, kCtlStickRight,
     kCtlSwingLeft, kCtlSwingRight, kCtlSwingUp, kCtlSwingDown, kCtlThrust, kCtlNunchukThrust, kCtlFlick, kCtlShake,
-    kCtlTwistLeft, kCtlTwistRight, kCtlTiltForward, kCtlTiltBack, kCtlSideways, kCtlRecentre,
+    kCtlTwistLeft, kCtlTwistRight, kCtlTiltForward, kCtlTiltBack, kCtlSideways, kCtlRecentre, kCtlSticks,
     kControlCount
 };
 const char* control_name(Control c);   // as the file names it: "one"
@@ -80,6 +80,17 @@ inline unsigned fsr3_least_scale(Fsr3 f) {
     return f == Fsr3::off ? 0u : f == Fsr3::native ? 2u : f == Fsr3::quality ? 3u : 4u;
 }
 inline bool fsr3_allowed(Fsr3 f, unsigned scale) { return f != Fsr3::off && scale >= fsr3_least_scale(f); }
+
+// What a pad's two sticks do (controls.cpp) where there is no Nunchuk: as the scene's preset has it
+// (game), or the same everywhere. The left stick is the cross pad, or angles the remote (twists it as
+// far as pushed across, tilts it as far as pushed up and down); the right stick turns the remote (its
+// MotionPlus), or swings it: held out, it draws the remote back that way, and let go (or pushed through
+// to the other side) it strikes the other way, as hard as it was pushed. The stick_style control steps
+// through them while playing; this is where each run starts.
+enum class Sticks : uint8_t { game, pad, angle, strokes, angle_strokes };
+constexpr unsigned kSticksCount = 5;
+const char* sticks_name(Sticks s);   // as the file writes it: "angle and strokes"
+const char* sticks_label(Sticks s);  // as the menu and the notice say it
 
 struct Settings {
     // [display]
@@ -137,6 +148,7 @@ struct Settings {
     // A controller with motion sensors moves its Wii Remote (and points with it).
     bool motion_controls = true;
     bool speaker = true;  // the Wii Remote speaker's sounds, from the PC's speakers
+    Sticks sticks = Sticks::game;  // what a pad's sticks do (above)
     std::vector<Binding> controls[kControlCount];
     // [console]: what the game reads as the Wii's own settings
     unsigned language = 1;   // 0 Japanese, 1 English, 2 German, 3 French, 4 Spanish, 5 Italian, 6 Dutch, 9 Korean (SC's codes; a USA disc has 1, 3 and 4)

@@ -34,7 +34,8 @@ bool same(const rp::Settings& a, const rp::Settings& b) {
         a.trigger_threshold != b.trigger_threshold || a.pointer_deadzone != b.pointer_deadzone || a.rumble_strength != b.rumble_strength ||
         a.volume != b.volume || a.mute_unfocused != b.mute_unfocused || a.language != b.language || a.widescreen != b.widescreen || a.sound != b.sound || a.eurgb60 != b.eurgb60 ||
         a.aspect_w != b.aspect_w || a.aspect_h != b.aspect_h || a.aspect_auto != b.aspect_auto || a.hud != b.hud || a.sound_device != b.sound_device || a.sound_latency_ms != b.sound_latency_ms || a.hud_placement != b.hud_placement || a.hud_inset_x != b.hud_inset_x || a.hud_inset_y != b.hud_inset_y || a.frame_rate != b.frame_rate ||
-        a.texture_dump != b.texture_dump || a.texture_load != b.texture_load || a.variable_refresh != b.variable_refresh)
+        a.texture_dump != b.texture_dump || a.texture_load != b.texture_load || a.variable_refresh != b.variable_refresh ||
+        a.sticks != b.sticks || a.nunchuk != b.nunchuk || a.motion_controls != b.motion_controls)
         return false;
     for (unsigned c = 0; c < rp::kControlCount; ++c) {
         if (a.controls[c].size() != b.controls[c].size()) return false;
@@ -278,6 +279,7 @@ int main() {
         s.low_latency = false, s.variable_refresh = true, s.performance_overlay = true;
         s.texture_dump = true, s.texture_load = false, s.draw_distance = 16, s.lod_bias = -3, s.true_color = false;
         s.controller3 = "guid:n:70616433:0", s.controller4 = "guid:n:70616434:0", s.nunchuk = 2, s.motion_controls = false;
+        s.sticks = rp::Sticks::angle_strokes;
         for (unsigned c = 0; c < rp::kControlCount; ++c) s.controls[c] = {{Binding::kKey, 0, "Keypad " + std::to_string(c)}};
         s.controls[rp::kCtlOne] = {{Binding::kPad, host::kPadLT, {}}, {Binding::kKey, 0, "Left Shift"}};
         rp::Settings back;
@@ -386,6 +388,18 @@ int main() {
         check(error_of("[console]\neurgb60 = 50\n").find("eurgb60 is true or false") != std::string::npos, "eurgb60 is a boolean");
     }
     check(error_of("[controls]\nrumble = maybe\n").find("rumble is true or false") != std::string::npos, "a boolean that isn't");
+    {
+        // The sticks' style: each by its name, a wrong one refused, and the control that steps through them.
+        rp::Settings t;
+        std::string e;
+        check(d.sticks == rp::Sticks::game && rp::parse_settings("[controls]\nsticks = cross pad\n", t, e) && t.sticks == rp::Sticks::pad &&
+                  rp::parse_settings("[controls]\nsticks = angle and strokes\n", t, e) && t.sticks == rp::Sticks::angle_strokes &&
+                  error_of("[controls]\nsticks = both\n").find("sticks is game") != std::string::npos,
+              "sticks: game, cross pad, angle, strokes or angle and strokes");
+        check(rp::parse_settings("[controls]\nstick_style = key:N\n", t, e) && t.controls[rp::kCtlSticks].size() == 1 &&
+                  t.controls[rp::kCtlSticks][0].key == "N" && !d.controls[rp::kCtlSticks].empty(),
+              "the stick_style control is bound like any other, with a key of its own by default");
+    }
     check(error_of("[controls]\nsecond_player = third controller\n").find("second_player is off") != std::string::npos, "a second player that isn't");
     {
         rp::Settings t;

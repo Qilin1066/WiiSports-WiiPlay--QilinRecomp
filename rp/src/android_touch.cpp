@@ -14,13 +14,15 @@ namespace {
 // them (x, then y). Kept apart, a press read between the two stores came with the stick's old place.
 std::atomic<uint64_t> g_input{0};
 std::atomic<bool> g_enabled{false}, g_tap_a{true}, g_resumed{false}, g_blocked{true}, g_settings{false}, g_request{false},
-    g_nunchuk{false};
+    g_nunchuk{false}, g_analog{false}, g_steer{false};
 
 void release() { g_input.store(0, std::memory_order_release); }
 }  // namespace
 
-TouchHeld held(bool nunchuk, bool analog) {
+TouchHeld held(bool nunchuk, bool analog, bool steer) {
     g_nunchuk.store(nunchuk, std::memory_order_relaxed);
+    g_analog.store(analog && !nunchuk, std::memory_order_relaxed);
+    g_steer.store(analog && steer && !nunchuk, std::memory_order_relaxed);
     if (!g_enabled.load(std::memory_order_acquire) || !g_resumed.load() || g_blocked.load()) return {};
     const uint64_t input = g_input.load(std::memory_order_acquire);
     const uint32_t stick = uint32_t(input >> 32);
@@ -53,7 +55,10 @@ void request_menu() {
     g_blocked.store(true);
     g_request.store(true);
 }
-int ui_state() { return (g_settings.load() ? 1 : 0) | (g_nunchuk.load(std::memory_order_relaxed) ? 2 : 0); }
+int ui_state() {
+    return (g_settings.load() ? 1 : 0) | (g_nunchuk.load(std::memory_order_relaxed) ? 2 : 0) |
+           (g_analog.load(std::memory_order_relaxed) ? 4 : 0) | (g_steer.load(std::memory_order_relaxed) ? 8 : 0);
+}
 
 }  // namespace rp::android_touch
 

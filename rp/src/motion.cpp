@@ -1,6 +1,7 @@
 #include "motion.hpp"
 
 #include <algorithm>
+#include <utility>
 
 namespace rp::motion {
 
@@ -218,6 +219,28 @@ bool dots_centre(const Pose& p, double& cx, double& cy) {
     return true;
 }
 
+bool dots_pointer(const std::array<Dot, 4>& dots, double sensor_height, double& x, double& y) {
+    size_t seen[2], n = 0;
+    for (size_t i = 0; i < dots.size() && n < 2; ++i)
+        if (dots[i].size) seen[n++] = i;
+    if (n < 2) return false;
+    const Dot* a = &dots[seen[0]];
+    const Dot* b = &dots[seen[1]];
+    if (b->x < a->x) std::swap(a, b);
+    const auto unit_x = [](double px) { return (px * 2 - 1023) / 1024; };
+    const auto unit_y = [](double py) { return (py * 2 - 767) / 1024; };
+    double vx = unit_x(b->x) - unit_x(a->x), vy = unit_y(b->y) - unit_y(a->y);
+    const double length = std::sqrt(vx * vx + vy * vy);
+    if (!(length > 0)) return false;
+    vx /= length, vy /= length;
+    const double mx = (unit_x(a->x) + unit_x(b->x)) / 2, my = (unit_y(a->y) + unit_y(b->y)) / 2;
+    const double f1 = vx, f2 = -vy;
+    const double rx = f1 * mx - f2 * my, ry = f2 * mx + f1 * my;
+    const double scale = pointer_scale(sensor_height);
+    x = -rx * scale, y = (sensor_height - ry) * scale;
+    return true;
+}
+
 double pointer_scale(double sensor_height) {
     // KPAD's: the picture's half diagonal over the nearer edge from the aiming point.
     const double sx = 1.0, sy = 768.0 / 1024.0;
@@ -284,6 +307,18 @@ Pose hold(double x, double y, double twist, double tilt, double sensor_height, b
     return p;
 }
 
+Pose upright(double x, double y, double lean, double tilt, double sensor_height) {
+    // The turn and tip that aiming at (x, y) gives a remote pointing ahead, from where aiming at the
+    // middle points it (the sensor height's lift taken off): the body turned with the aim.
+    const Vec3 f = aim(x, y, 0, sensor_height).forward(), middle = aim(0, 0, 0, sensor_height).forward();
+    const double yaw = std::atan2(f.x, f.y);
+    const double pitch = std::atan2(f.z, std::hypot(f.x, f.y)) - std::atan2(middle.z, std::hypot(middle.x, middle.y));
+    Pose p;
+    p.q = (Quat::axis_angle({0, 0, -1}, yaw) * Quat::axis_angle({0, 1, 0}, lean) * Quat::axis_angle({1, 0, 0}, kPi / 2 + tilt + pitch))
+              .normalized();
+    return p;
+}
+
 Pose nunchuk_hold(double twist, double tilt) {
     Pose p;
     p.pos = {-0.25, -1.9, -0.2};
@@ -296,7 +331,7 @@ namespace {
 
 // A swing's arc: about the axis that carries where it points towards the direction given.
 Vec3 swing_axis(const GestureCommand& g, Vec3 f) {
-    Vec3 d{g.dir_x, 0, g.dir_y};
+    Vec3 d{g.dir_x, g.dir_depth, g.dir_y};
     d = d - f * dot(d, f);
     double length = d.length();
     if (length < 1e-6) {
@@ -321,6 +356,7 @@ constexpr double kSwingBack = 45 * kDeg;  // drawn all the way back
 double swing_back(const GestureCommand& g) { return g.back > 0 ? g.back : kSwingBack; }
 constexpr double kSwingRadius = 0.5;      // the pivot (elbow and shoulder) behind the hand
 constexpr double kThrustBack = 0.12;      // metres drawn back
+double thrust_back(const GestureCommand& g) { return g.back > 0 ? g.back : kThrustBack; }
 // The stroke's time and reach, by strength.
 double stroke_seconds(const GestureCommand& g) {
     const double s = std::clamp(g.strength, 0.0, 1.0);
@@ -363,11 +399,13 @@ double gesture_length(const GestureCommand& g) {
     return 0;
 }
 
+double stroke_length(const GestureCommand& g) { return stroke_seconds(g); }
+
 Offset wound_at(const GestureCommand& g, Vec3 f, double wound) {
     const double w = smooth(std::clamp(wound, 0.0, 1.0));
     Offset o;
     if (g.kind == Gesture::swing) o = arc(swing_axis(g, f), f, kSwingRadius, -swing_back(g) * w);
-    else if (g.kind == Gesture::thrust) o.move = thrust_move(f, -kThrustBack * w);
+    else if (g.kind == Gesture::thrust) o.move = thrust_move(f, -thrust_back(g) * w);
     return o;
 }
 
@@ -384,7 +422,7 @@ Offset gesture_at(const GestureCommand& g, Vec3 f, double t) {
             break;
         }
         case Gesture::thrust: {
-            const double start = -kThrustBack * smooth(from), reach = thrust_reach(g);
+            const double start = -thrust_back(g) * smooth(from), reach = thrust_reach(g);
             const double d = t < ts ? start + (reach - start) * smooth(t / ts) : reach * (1 - smooth((t - ts) / kRecover));
             o.move = thrust_move(f, d);
             break;
@@ -441,7 +479,7 @@ void Body::strike(GestureCommand g) {
     }
     g.wound = wind_.kind == g.kind ? wind_.wound : 0;
     if (g.by_wound) g.strength *= g.wound;
-    if (wind_.kind == g.kind) g.dir_x = wind_.dir_x, g.dir_y = wind_.dir_y;  // (the arc it was drawn back along)
+    if (wind_.kind == g.kind) g.dir_x = wind_.dir_x, g.dir_y = wind_.dir_y, g.dir_depth = wind_.dir_depth;  // (the arc it was drawn back along)
     wind_ = {};
     wind_target_ = 0;
     unwinding_ = false;

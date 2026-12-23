@@ -14,7 +14,9 @@ namespace rp::android_touch {
 // nothing while it's off, the app is in the background or the menu has it.
 // `nunchuk`: the remote has one (the stick is its stick; else the cross pad). `analog`: without
 // one, the stick is still wanted as a stick (it steers or aims the remote: controls.cpp's presets).
-TouchHeld held(bool nunchuk, bool analog = false);
+// `steer`: of those, the remote is held sideways and the stick steers it (the overlay's "Steer" label;
+// otherwise "Angle").
+TouchHeld held(bool nunchuk, bool analog = false, bool steer = false);
 // Whether a touch on the picture clicks (the remote's A) as well as aiming
 // the pointer: the overlay's Tap toggle ("Tap: A" or "Tap: aim").
 bool tap_clicks();
@@ -27,7 +29,8 @@ void set_input(int buttons, int x, int y);
 void configure(bool touch, bool tap_a);
 void set_resumed(bool resumed);
 void request_menu();
-// For the overlay: 1 the settings menu is open, 2 the remote has a Nunchuk.
+// For the overlay: 1 the settings menu is open, 2 the remote has a Nunchuk, 4 without one the stick
+// steers or angles the remote (a stick, not the cross pad: its label can say so).
 int ui_state();
 
 }  // namespace rp::android_touch

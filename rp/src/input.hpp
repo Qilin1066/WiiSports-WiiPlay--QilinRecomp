@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include "motion.hpp"
@@ -31,6 +32,7 @@ struct RemoteInput {
                                      // player: positive; nose up, or held sideways, leaning back)
     float nunchuk_twist = 0, nunchuk_tilt = 0;  // the Nunchuk's hold, alike
     bool sideways = false;           // held like a NES pad (twist steers)
+    bool upright = false;            // held pointing up, its face to the player (motion.hpp's upright: twist leans it)
     bool nunchuk = false;            // a Nunchuk plugged in
     motion::Vec3 turn;               // virtual gyro from the right stick, radians per second
     uint32_t recentre_seq = 0;       // reset the accumulated virtual rotation
@@ -79,5 +81,19 @@ inline void publish_real_motion(const std::array<RemoteInput, kRemotes>& input,
 
 // Whether the guest wants each remote to rumble.
 inline std::array<std::atomic<bool>, kRemotes> g_rumble{};
+
+// The aiming height KPAD has for a remote (wpad.cpp: what the game set with KPADSetSensorHeight, else
+// the console's sensor bar's), for a real remote's pointer worked out from its own camera's dots.
+double kpad_sensor_height(unsigned remote);
+
+// Between the settings menu and the controls, both on the main thread: HOME pressed on player one's
+// remote once the menu has closed (a pad's Guide button is often the system's: Steam's, the Xbox
+// Game Bar's, the PlayStation button's, and never reaches the game); and what the controls have to
+// say on screen (a stick style chosen by its binding), shown by the menu as its notices are.
+struct ControlRequests {
+    bool press_home = false;
+    std::string notice;
+};
+inline ControlRequests g_control_requests;
 
 }  // namespace rp

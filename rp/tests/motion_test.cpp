@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <utility>
 
 using namespace rp::motion;
 
@@ -472,8 +473,76 @@ void test_widened_dots() {
     check(!moved[0].size && moved[1].size, "a dot moved out of the camera's picture is lost");
 }
 
+// A real remote's own dots to KPAD's pointer (the cursor placed where the game's pointer is).
+void test_dots_pointer() {
+    Kpad k;
+    double worst = 0;
+    bool read_all = true;
+    for (double roll : {0.0, 0.4, -0.7})
+        for (double x : {-0.6, 0.0, 0.45})
+            for (double y : {-0.5, 0.1, 0.6}) {
+                const Pose p = aim(x, y, roll, k.sensor_height);
+                double px = 0, py = 0;
+                if (!dots_pointer(camera(p), k.sensor_height, px, py)) {
+                    read_all = false;
+                    continue;
+                }
+                worst = std::max({worst, std::fabs(px - x), std::fabs(py - y)});
+            }
+    std::printf("  dots to the pointer: worst error %.4f\n", worst);
+    check(read_all && worst < 0.01, "a remote's dots give KPAD's pointer where it was aimed, twisted or not");
+    std::array<Dot, 4> swapped = camera(aim(0.3, -0.2, 0, k.sensor_height));
+    std::swap(swapped[0], swapped[1]);
+    double sx = 0, sy = 0;
+    check(dots_pointer(swapped, k.sensor_height, sx, sy) && near(sx, 0.3, 0.01) && near(sy, -0.2, 0.01),
+          "whichever order the camera lists the two lights in");
+    const std::array<Dot, 4> one{Dot{300, 300, 2}};
+    check(!dots_pointer(one, k.sensor_height, sx, sy), "one light alone gives no pointer");
+}
+
+// Held upright (Archery's bow, Canoeing's paddle): pointing up with its face to the player, leant about the
+// line to the screen, turned with the body about the room's up by the aim; and a paddle's stroke, swung
+// towards the screen, tips its top forward and back again, MotionPlus's sum following it.
+void test_upright() {
+    const Pose p = upright(0, 0, 0, 0, 0.2);
+    check(near(p.forward().z, 1, 1e-6) && near(p.up().y, -1, 1e-6), "upright: pointing up, its face towards the player");
+    const auto dots = camera(p);
+    check(!dots[0].size && !dots[1].size, "upright: the camera sees no sensor bar");
+    const Pose leant = upright(0, 0, 0.3, 0, 0.2);
+    check(near(leant.forward().x, std::sin(0.3), 1e-6) && leant.right().z < -0.2, "upright, leant: its top to the right, its right side down");
+    const Pose turned = upright(0.5, 0, 0, 0, 0.2);  // (a quarter screen across: about 5 degrees)
+    check(near(turned.forward().z, 1, 1e-6) && -turned.up().x > 0.05, "upright, aimed right: turned about the room's up, still upright");
+    const Pose raised = upright(0, -0.5, 0, 0, 0.2);  // (KPAD's y, down for more)
+    check(-raised.up().z > 0.05, "upright, aimed up: its back, towards the screen, rises");
+
+    GestureCommand stroke{Gesture::swing, 0, 0, 1};
+    stroke.dir_depth = 1;
+    Body b;
+    b.reset(p);
+    Kmpls m;
+    m.set(p);
+    double forward = 0;
+    for (int i = 0; i < 300; ++i) {
+        if (i == 0) b.strike(stroke);
+        b.step(p, {});
+        forward = std::max(forward, b.pose().forward().y);
+        uint16_t raw[3];
+        bool sl[3];
+        gyroscope(b.rate(), raw, sl);
+        m.step(raw, sl, 1 / kSampleHz);
+        if (i == 60) {
+            Kmpls want;
+            want.set(b.pose());
+            const double err = std::max({(m.X - want.X).length(), (m.Y - want.Y).length(), (m.Z - want.Z).length()});
+            check(err < 0.03, "a paddle stroke: KMPLS's pose is the remote's through it");
+        }
+    }
+    check(forward > 0.6 && near(b.pose().forward().z, 1, 1e-3), "a paddle stroke tips the upright remote's top towards the screen, and back");
+}
+
 int main() {
     test_rest();
+    test_upright();
     test_pointer();
     test_sideways();
     test_gyroscope();
@@ -482,6 +551,7 @@ int main() {
     test_real();
     test_packing();
     test_widened_dots();
+    test_dots_pointer();
     std::printf(failures ? "%d failed\n" : "all passed\n", failures);
     return failures ? 1 : 0;
 }

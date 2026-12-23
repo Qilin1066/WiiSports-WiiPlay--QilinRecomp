@@ -55,6 +55,9 @@ constexpr uint64_t kMplsCompletionQueued = UINT64_MAX;
 constexpr uint64_t kSampleTicks = kTimerHz / 200;  // the remote reports at 200 Hz
 constexpr uint64_t kQueuedSamples = 8;  // At most 40 ms of reports await guest interrupt delivery.
 constexpr RealSample kStillRemote{{0, 0, 1}, {}};
+// A motion controller's readings come with each poll (60 or more a second), turned into reports at 200 a
+// second with up to 45 ms queued: this many reports (50 ms) without one is a stop, not a late poll.
+constexpr unsigned kStarvedReports = 10;
 // KPAD's aiming height: the pointer's middle sits this far up the camera's picture (bar below the screen) or down (above).
 // The games set their own (KPADSetSensorHeight: RP's engine asks 0.35 with the bar below, -0.15 above), and the pose that
 // puts the pointer where the player points has to use the same: it is read from KPAD's channel (the level KPADSetSensorHeight
@@ -71,6 +74,12 @@ double sensor_height(uint32_t ch) {
     return console_settings().sensor_bar_top ? -0.2 : 0.2;
 }
 
+}  // namespace
+
+double kpad_sensor_height(unsigned remote) { return sensor_height(remote & 3); }
+
+namespace {
+
 // Reuse the target poses for repeated reports. Only the target is cached:
 // the accumulated rotation and both bodies still advance for every sample.
 struct PoseTargets {
@@ -82,9 +91,11 @@ struct PoseTargets {
     m::Pose remote(const RemoteInput& in, double height) {
         // Bit keys preserve signed zero in the angles and coordinates.
         const std::array<uint64_t, 6> key{std::bit_cast<uint32_t>(in.point_x), std::bit_cast<uint32_t>(in.point_y),
-            std::bit_cast<uint32_t>(in.twist), std::bit_cast<uint32_t>(in.tilt), std::bit_cast<uint64_t>(height), in.sideways};
+            std::bit_cast<uint32_t>(in.twist), std::bit_cast<uint32_t>(in.tilt), std::bit_cast<uint64_t>(height),
+            uint64_t{in.sideways} | uint64_t{in.upright} << 1};
         if (!remote_valid || key != remote_key) {
-            remote_pose = m::hold(in.point_x, -in.point_y, in.twist, in.tilt, height, in.sideways);
+            remote_pose = in.upright && !in.sideways ? m::upright(in.point_x, -in.point_y, in.twist, in.tilt, height)
+                                                     : m::hold(in.point_x, -in.point_y, in.twist, in.tilt, height, in.sideways);
             remote_key = key;
             remote_valid = true;
         }
@@ -120,11 +131,14 @@ struct Channel {
     uint64_t pending_samples = 0, sample_epoch = 0;
     m::Body remote, nunchuk_body;
     PoseTargets targets;
-    m::Quat rotation;
+    // The right stick's turning, summed: about the room's up (nose right for more) and its level
+    // across (nose up), radians.
+    double turn_yaw = 0, turn_pitch = 0;
     uint32_t recentre_seq = 0;
     uint32_t seen_strike[2] = {0, 0};
     double held[2] = {0, 0};
     RealSample last_real = kStillRemote;
+    unsigned real_starved = 0;  // reports in a row with no new reading of a motion controller's
     uint32_t motion_instance = 0;
     m::Sample sample;
     uint16_t buttons = 0;  // with the sample
@@ -230,7 +244,7 @@ void disconnect(uint32_t ch) {
         p.held[0] = p.held[1] = 0;
         p.last_real = kStillRemote;
         p.motion_instance = 0;
-        p.rotation = {};
+        p.turn_yaw = p.turn_pitch = 0;
         {
             std::lock_guard lock(g_input_lock);
             g_real_samples[ch].clear();
@@ -256,6 +270,15 @@ void make_sample(Cpu& c, uint32_t ch) {
         if (!q.empty()) {
             p.last_real = q.front();
             q.pop_front();
+            p.real_starved = 0;
+        } else if (p.real_starved < kStarvedReports && ++p.real_starved == kStarvedReports) {
+            // No reading for a while (the window lost the focus, the settings menu, a controller whose
+            // sensors stopped reporting): held still where it is, its gravity kept. Its last reading,
+            // repeated, kept MotionPlus turning at the rate it last had for as long as none came, so
+            // Resort's pose spun away by itself (and a swing's pull stayed felt).
+            p.last_real.rate = {};
+            const double g = p.last_real.force_g.length();
+            p.last_real.force_g = g > 1e-6 ? p.last_real.force_g * (1 / g) : m::Vec3{0, 0, 1};
         }
     }
     p.nunchuk = in.nunchuk;
@@ -285,9 +308,14 @@ void make_sample(Cpu& c, uint32_t ch) {
             bodies[k]->unwind();
         }
     }
-    if (in.real || in.recentre_seq != p.recentre_seq) p.rotation = {};
+    // The right stick turns the remote as a player turns it: about the room's up and across, from the
+    // way it is held. (Its turns about the remote's own axes put on after the hold: a remote held
+    // upright, Archery's bow, was leant over by the stick across rather than turned, and one twisted
+    // or tipped turned askew.) Its nose up and down is kept short of straight up or down.
+    if (in.real || in.recentre_seq != p.recentre_seq) p.turn_yaw = p.turn_pitch = 0;
     p.recentre_seq = in.recentre_seq;
-    p.rotation = (p.rotation * m::Quat::exp(in.turn * (1 / m::kSampleHz))).normalized();
+    p.turn_yaw = std::remainder(p.turn_yaw - in.turn.z / m::kSampleHz, 2 * m::kPi);
+    p.turn_pitch = std::clamp(p.turn_pitch + in.turn.x / m::kSampleHz, -80 * m::kPi / 180, 80 * m::kPi / 180);
     // The pointer is where the player points on the picture as it is shown (the mouse, a touch, a
     // motion controller's turns); the remote is aimed at that place in the game's own picture,
     // which a widened frame shows w times narrower about the middle (hud.hpp's picture_to_guest).
@@ -300,7 +328,8 @@ void make_sample(Cpu& c, uint32_t ch) {
     }
     const double widening = hud::shown_widening();
     m::Pose target = p.targets.remote(in, sensor_height(ch));
-    target.q = (target.q * p.rotation).normalized();
+    if (p.turn_yaw != 0 || p.turn_pitch != 0)
+        target.q = (m::Quat::axis_angle({0, 0, -1}, p.turn_yaw) * m::Quat::axis_angle({1, 0, 0}, p.turn_pitch) * target.q).normalized();
     m::Body::Real real;
     if (in.real) real = {true, p.last_real.force_g, p.last_real.rate};
     const m::Pose& pose = p.remote.step(target, real);
@@ -543,6 +572,9 @@ void WPADSaveConfig(Cpu& c) {
         now.speaker_volume = g_speaker_volume;
         now.rumble = g_motor_enabled;
         set_console_settings(now);
+        // Kept in wii-remote.txt too, as a console keeps them in its SYSCONF (Resort's SC setters are
+        // inlined into its WPADSaveConfig: the HOME Button Menu's volume and rumble lasted the run only).
+        save_wii_remote_settings();
     }
     later(cb, 0, 0);  // SC_STATUS_OK
     c.r[3] = 1;

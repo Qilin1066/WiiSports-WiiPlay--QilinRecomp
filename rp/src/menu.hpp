@@ -134,7 +134,13 @@ private:
     // went is said as notify() says things.
     std::function<bool(std::vector<uint8_t>&, uint32_t&, uint32_t&)> frame_source_;
     unsigned frames_wanted_ = 0;
-    std::vector<std::vector<uint8_t>> frames_;
+    // The captured frames as read back, made into PNGs when the capture ends: encoding one (deflate)
+    // takes up to a few hundred ms at 1080p, which between captured frames held the game up.
+    struct CapturedFrame {
+        std::vector<uint8_t> rgba;
+        uint32_t width = 0, height = 0;
+    };
+    std::vector<CapturedFrame> frames_;
     // When F9 was pressed, and the frames shown by then: with no new frame a
     // second later (the game stuck), the picture as it is, once.
     uint64_t capture_last_frame_ms_ = 0, capture_last_picture_ms_ = 0, frames_shown_ = 0;
