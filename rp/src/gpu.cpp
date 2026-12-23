@@ -196,7 +196,20 @@ unsigned vertex_size_of(const std::array<uint32_t, 256>& cp, unsigned vat) {
 std::array<unsigned, 8> vertex_sizes;
 uint32_t valid_vertex_sizes = 0;
 
-void write_cp_register(uint8_t reg, uint32_t value) {
+// The command processor decodes a register by its group (the high four bits), and for the vertex
+// attribute tables also by the format (the low three bits); the arrays' bases and strides by the low
+// four. So 0x58 is the vertex descriptor's 0x50 and 0x7B is table 0x73. Kept as written, such a
+// write was lost and the vertex size read after it was wrong (the decoder lost its place).
+uint8_t cp_register(uint8_t reg) {
+    switch (reg & 0xF0u) {
+    case 0x30: case 0x40: case 0x50: case 0x60: return static_cast<uint8_t>(reg & 0xF0u);
+    case 0x70: case 0x80: case 0x90: return static_cast<uint8_t>(reg & 0xF7u);
+    default: return reg;
+    }
+}
+
+void write_cp_register(uint8_t written, uint32_t value) {
+    const uint8_t reg = cp_register(written);
     if (g_cpmem[reg] == value) return;
     g_cpmem[reg] = value;
     if (reg == 0x50 || reg == 0x60) {
@@ -1061,7 +1074,7 @@ void ListScan::feed(const uint8_t* p, size_t n) {
         if (have < need) continue;
         have = 0;
         const uint8_t op = head[0];
-        if (op == 0x08) cp[head[1]] = be32(head + 2);
+        if (op == 0x08) cp[cp_register(head[1])] = be32(head + 2);
         else if (op == 0x10) skip = 4u * ((head[2] & 0xFu) + 1);
         else if (op == 0x40) called(command_at, be32(head + 1), be32(head + 5));
         else if (op >= 0x80) skip = uint64_t{static_cast<uint32_t>(head[1] << 8 | head[2])} * vertex(op & 7);
@@ -1080,7 +1093,7 @@ void ListScan::walk_list(const uint8_t* d, size_t size) {
         if (op == 0x10) n += 4u * ((d[used + 2] & 0xFu) + 1);
         else if (op >= 0x80) n += size_t{static_cast<uint32_t>(d[used + 1] << 8 | d[used + 2])} * vertex(op & 7);
         if (left < n) return;
-        if (op == 0x08) cp[d[used + 1]] = be32(d + used + 2);
+        if (op == 0x08) cp[cp_register(d[used + 1])] = be32(d + used + 2);
         used += n;
     }
 }

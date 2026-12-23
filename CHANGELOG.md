@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+- Graphics: a vertex format or attribute table set through one of the command processor's other addresses for it (0x58 for 0x50, 0x7B for 0x73, as the hardware reads them) is no longer lost. The draws after it were read with the old format, and the decoder lost its place in the commands.
 - Graphics: each display list is copied as the game sends the call to it, and the GPU thread draws the copy. The GPU thread can be a frame behind the game, and a list the game had freed or cleared by then was read as whatever its memory held, which stopped Wii Fit's Step Class with "unknown command" and could do the same here. `RP_GPU_COPY_LISTS=0` reads lists from memory as before.
 - Wii Sports Resort Bowling on a pad: the assisted delivery (the right stick's click) is now a bowler's unhurried arm, drawn back further and swung through in about half a second. The game refused Wii Sports' full-speed swing every time with "Try not to swing the ball too abruptly."
 - Wii Sports Resort on a pad: Archery, Cycling and Power Cruising no longer stop at their player select asking for the Nunchuk. It is plugged in as one of them is chosen in the menu, read from the game, where before it came only with the sport's own scene, after the check that asked for it.

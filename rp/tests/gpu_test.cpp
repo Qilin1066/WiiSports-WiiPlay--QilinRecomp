@@ -488,11 +488,12 @@ int main(int argc, char** argv) {
     const rp::Stats before = rp::gpu_stats();
     // First a list that sets a vertex format of its own (a position matrix index too: 3 bytes a
     // vertex) and draws 3 vertices, and the FIFO's draw of 2 in that format after it; the list's
-    // memory is cleared before the GPU thread reaches the call (a game freeing it). The guest's
+    // memory is cleared before the GPU thread reaches the call (a game freeing it). The list sets
+    // its format through 0x58, which the command processor reads as 0x50. The guest's
     // side follows the formats to find the calls after it, and the GPU thread decodes the copy.
     constexpr uint32_t kFreedList = 0x80300100u;
     {
-        const uint8_t list[32] = {0x08, 0x50, 0x00, 0x00, 0x14, 0x01, 0x98, 0x00, 0x03, 0, 0, 0, 0, 1, 1, 0, 2, 2};
+        const uint8_t list[32] = {0x08, 0x58, 0x00, 0x00, 0x14, 0x01, 0x98, 0x00, 0x03, 0, 0, 0, 0, 1, 1, 0, 2, 2};
         std::memcpy(rt::guest_ptr(kFreedList), list, sizeof list);
     }
     byte(c, 0x40), word(c, kFreedList & 0x1FFFFFFFu), word(c, 32);
