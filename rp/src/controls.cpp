@@ -237,6 +237,17 @@ constexpr double kCentreLead = 0.12, kCentreHold = 0.35;
 // The right stick pushed up this far flicks a remote held sideways (Charge!'s and Wakeboarding's jump);
 // under `again` it can flick again.
 constexpr float kFlickOut = 0.6f, kFlickAgain = 0.3f;
+// Resort Bowling's assisted delivery (MotionPlus calls Wii Sports' full-speed swing "too abrupt"): the arm drawn back
+// 70 degrees over 0.6 s and swung through at a third of full speed (about half a second, 360 degrees a second at
+// most, where Wii Sports' reaches 1,100), B let go this far through the stroke (the arm about straight down).
+constexpr motion::GestureCommand kResortDelivery = [] {
+    motion::GestureCommand g{motion::Gesture::swing, 0, 1, 0.3};
+    g.back = 70 * kDeg;
+    g.wind_time = 0.6;
+    g.slowest = 0.7;
+    return g;
+}();
+constexpr double kResortRelease = 0.55;
 // Resort Golf's assisted swing: B tapped for the stance once the remote points down, from and to these
 // times after the swing control is pressed; A held from `grip`; the backswing from `draw`.
 constexpr double kStanceFrom = 0.08, kStanceTo = 0.18, kResortGrip = 0.25, kResortDraw = 0.35;
@@ -593,6 +604,7 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
                         }
                     }
                 }
+            }
 #if defined(QILIN_ANDROID)
         // The touch controls (android_touch.hpp): player one's, as the keyboard's keys. A touch on
         // the picture is the mouse (SDL's), aiming, and clicking unless the overlay's Tap says aim only.
@@ -981,6 +993,11 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         }
         // The default gamepad maps the right stick click to Thrust. Use it as a swing in Bowling and Golf.
         constexpr uint32_t bowl_controls = bit(kCtlSwingUp) | bit(kCtlThrust);
+        // Resort's Bowling reads the delivery from MotionPlus and refuses a full-speed one: every assisted delivery
+        // (Wii Sports' swing, 135 degrees in 0.18 s) got "Try not to swing the ball too abruptly." Its delivery is a
+        // bowler's unhurried arm instead (kResortDelivery), B let go as the arm passes the bottom of its swing.
+        const motion::GestureCommand& bowl = is(Family::wii_sports_resort) ? kResortDelivery : kinds[2];
+        const double release = is(Family::wii_sports_resort) ? kResortRelease * motion::stroke_length(bowl) : motion::kBowlingReleaseSeconds;
         bool assisted_bowling = false;
         if (bowling && !r.native && !pointing_home) {
             if ((pressed & bowl_controls) && !on(kCtlB) && !pl.bowling_since)
@@ -991,12 +1008,12 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
                 assisted_bowling = true;
                 r.real = false;
                 r.turn = {};
-                wind[0] = elapsed >= motion::kBowlingGripSeconds && elapsed < delivery ? kinds[2] : motion::GestureCommand{};
-                if (elapsed < delivery + motion::kBowlingReleaseSeconds) r.buttons |= kB;
+                wind[0] = elapsed >= motion::kBowlingGripSeconds && elapsed < delivery ? bowl : motion::GestureCommand{};
+                if (elapsed < delivery + release) r.buttons |= kB;
                 else r.buttons &= ~kB;
-                if (elapsed >= delivery + motion::gesture_length(kinds[2])) pl.bowling_since.reset();
+                if (elapsed >= delivery + motion::gesture_length(bowl)) pl.bowling_since.reset();
             } else if (held & bowl_controls) {
-                wind[0] = on(kCtlB) ? kinds[2] : motion::GestureCommand{};
+                wind[0] = on(kCtlB) ? bowl : motion::GestureCommand{};
             }
         } else if (pl.bowling_since) {
             pl.bowling_since.reset();

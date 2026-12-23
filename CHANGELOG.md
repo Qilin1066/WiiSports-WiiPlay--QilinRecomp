@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+- Wii Sports Resort Bowling on a pad: the assisted delivery (the right stick's click) is now a bowler's unhurried arm, drawn back further and swung through in about half a second. The game refused Wii Sports' full-speed swing every time with "Try not to swing the ball too abruptly."
 - Wii Sports Resort on a pad: Archery, Cycling and Power Cruising no longer stop at their player select asking for the Nunchuk. It is plugged in as one of them is chosen in the menu, read from the game, where before it came only with the sport's own scene, after the check that asked for it.
 - Wii Sports Resort Cycling can be pedalled on a pad: the right stick pushed forward swings the remote and the Nunchuk down in turn, faster the further it is pushed. Before, the bike never moved without the keyboard's swing keys.
 - Wii Sports Resort's HOME Button Menu is followed from the game's own manager, as in Wii Sports and Wii Play: closed with its own Close or B, the sticks are the game's again at once.
