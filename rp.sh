@@ -77,6 +77,14 @@ fi
 
 # Tools: git (CMake fetches SDL3, the Vulkan headers and volk with it), CMake 3.25+, make, and GCC 14+ or Clang 19+.
 command -v git >/dev/null || stop "git isn't installed (Debian, Ubuntu, Raspberry Pi OS: sudo apt install git)"
+mkdir -p "$build"
+# One build at a time in the build folder (two started together built over each other's files), taken
+# before an update's git pull too (it changed the code under another window's build); the lock is let go
+# before the game starts.
+if command -v flock >/dev/null; then
+    exec 9>"$build/.build-lock"
+    flock -n 9 || stop "another build is running in $build: let it finish, then try again"
+fi
 if [ "$mode" = update ]; then
     git -C "$root" rev-parse --git-dir >/dev/null 2>&1 ||
         stop "this folder isn't a git clone (a downloaded source zip?), so it can't update itself: download the new source, or clone it with git"
@@ -122,18 +130,18 @@ if [ -r /proc/meminfo ]; then
                [ "$mem_kb" -le "$left" ] || mem_kb=$left ;;
         esac
     fi
+elif [ "$(uname -s)" = Darwin ]; then
+    # macOS has no /proc/meminfo: its memory from sysctl (all of it: macOS keeps little free and
+    # reclaims its caches), so an 8 GB Mac with 8 cores ran 8 compiles of 1.5 GB each and swapped.
+    mem_bytes=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
+    case "$mem_bytes" in ""|*[!0-9]*|0) ;; *) mem_kb=$((mem_bytes / 1024)) ;; esac
+fi
+if [ -n "${mem_kb:-}" ]; then
     by_mem=$((mem_kb / 1500000))
     [ "$by_mem" -ge 1 ] || by_mem=1
     [ "$jobs" -le "$by_mem" ] || jobs=$by_mem
 fi
 
-mkdir -p "$build"
-# One build at a time in the build folder (two started together built over each other's files);
-# the lock is let go before the game starts.
-if command -v flock >/dev/null; then
-    exec 9>"$build/.build-lock"
-    flock -n 9 || stop "another build is running in $build: let it finish, then try again"
-fi
 echo "Building $title with $CXX, $jobs at a time (the first build lifts the whole game to C++)."
 # The compiler is passed, not only exported: CMake reads CC and CXX at a build folder's first configure
 # only, so after one stopped on a compiler too old, the newer one installed was never used.

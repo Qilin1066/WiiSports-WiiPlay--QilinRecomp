@@ -20,7 +20,13 @@ final class TouchControls extends View {
     // Fingers that landed on the picture while another held a control: Android gives them to this
     // full-screen layer (it already has the gesture), so they are passed on to SDL here, as its surface
     // would (they were swallowed: no pointing or Tap-A while holding A, B or the stick).
-    private final java.util.Set<Integer> passed = new java.util.HashSet<>();
+    // Each with its device and where it was last, so that it can be let go (release).
+    private static final class Finger {
+        final int device;
+        float x, y;
+        Finger(int device, float x, float y) { this.device = device; this.x = x; this.y = y; }
+    }
+    private final java.util.Map<Integer, Finger> passed = new java.util.HashMap<>();
     private void pass(MotionEvent event, int i, int action) {
         float p = Math.min(event.getPressure(i), 1f);
         float x = getWidth() > 1 ? event.getX(i) / (getWidth() - 1) : .5f, y = getHeight() > 1 ? event.getY(i) / (getHeight() - 1) : .5f;
@@ -28,7 +34,16 @@ final class TouchControls extends View {
         // SDL's id for touches it makes from the mouse, and those fingers were merged with them.)
         int device = event.getDeviceId();
         if (device < 0) device -= 1;
-        org.libsdl.app.SDLActivity.onNativeTouch(device, event.getPointerId(i), action, x, y, p);
+        int id = event.getPointerId(i);
+        if (action == MotionEvent.ACTION_DOWN) passed.put(id, new Finger(device, x, y));
+        else if (action == MotionEvent.ACTION_MOVE && passed.containsKey(id)) { passed.get(id).x = x; passed.get(id).y = y; }
+        else passed.remove(id);
+        org.libsdl.app.SDLActivity.onNativeTouch(device, id, action, x, y, p);
+    }
+    // A finger, not a mouse or a pen (SDL's surface makes those its mouse and its pen itself).
+    private static boolean finger(MotionEvent event, int i) {
+        int tool = event.getToolType(i);
+        return tool == MotionEvent.TOOL_TYPE_FINGER || tool == MotionEvent.TOOL_TYPE_UNKNOWN;
     }
     TouchControls(Context context, boolean enabled, boolean tapA) {
         super(context); this.enabled=enabled; this.tapA=tapA;
@@ -49,7 +64,15 @@ final class TouchControls extends View {
         rebuild(); return super.onApplyWindowInsets(insets);
     }
     @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) { super.onSizeChanged(w,h,oldw,oldh); rebuild(); }
-    void release() { if (layout != null) layout.clear(); GameActivity.nativeTouch(0,0,0); invalidate(); }
+    // Every control let go, and every finger passed on to SDL lifted there too: the settings menu opening,
+    // or the game going to the background, left SDL holding a finger down (the pointer's A held on).
+    void release() {
+        if (layout != null) layout.clear();
+        for (java.util.Map.Entry<Integer, Finger> f : passed.entrySet())
+            org.libsdl.app.SDLActivity.onNativeTouch(f.getValue().device, f.getKey(), MotionEvent.ACTION_UP, f.getValue().x, f.getValue().y, 0f);
+        passed.clear();
+        GameActivity.nativeTouch(0,0,0); invalidate();
+    }
     void setState(boolean open, boolean withNunchuk) {
         boolean changed=menu != open || nunchuk != withNunchuk;
         if (menu != open) { menu=open; release(); }
@@ -69,17 +92,19 @@ final class TouchControls extends View {
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
             if (action == MotionEvent.ACTION_DOWN) passed.clear();
             if (!layout.down(event.getPointerId(at),event.getX(at),event.getY(at))) {
-                if (action == MotionEvent.ACTION_DOWN) return false;
-                passed.add(event.getPointerId(at));
+                // A first finger on the picture is this layer's too, passed on to SDL as its surface would:
+                // given to the surface, the whole gesture was the surface's, so a finger pointing (aiming in
+                // Shooting Range, say) kept every other finger off the buttons (B, the stick) until it lifted.
+                if (action == MotionEvent.ACTION_DOWN && !finger(event, at)) return false;
                 pass(event, at, MotionEvent.ACTION_DOWN);
             }
         } else if (action == MotionEvent.ACTION_MOVE) {
             for (int i=0;i<event.getPointerCount();++i) {
-                if (passed.contains(event.getPointerId(i))) pass(event, i, MotionEvent.ACTION_MOVE);
+                if (passed.containsKey(event.getPointerId(i))) pass(event, i, MotionEvent.ACTION_MOVE);
                 else layout.move(event.getPointerId(i),event.getX(i),event.getY(i));
             }
         } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) {
-            if (passed.remove(event.getPointerId(at))) {
+            if (passed.containsKey(event.getPointerId(at))) {
                 pass(event, at, MotionEvent.ACTION_UP);
             } else {
                 layout.move(event.getPointerId(at),event.getX(at),event.getY(at));
@@ -89,7 +114,7 @@ final class TouchControls extends View {
         } else if (action == MotionEvent.ACTION_CANCEL) {
             layout.clear();
             for (int i=0;i<event.getPointerCount();++i)
-                if (passed.contains(event.getPointerId(i))) pass(event, i, MotionEvent.ACTION_CANCEL);
+                if (passed.containsKey(event.getPointerId(i))) pass(event, i, MotionEvent.ACTION_CANCEL);
             passed.clear();
         }
         if (layout.tapA != tapA) {  // Tap switched: kept for the next start too

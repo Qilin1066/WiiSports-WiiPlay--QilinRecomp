@@ -76,11 +76,28 @@ def main() -> int:
     # No dead "another game loaded" guard: SDL's onCreate System.exits a second start first.
     check("static String loaded" not in game, "GameActivity keeps the unreachable loaded-library guard")
 
+    # Builds and disc copies run in BuildService, a foreground service (dataSync, with its permissions and
+    # Android 15's time limit handled), never on a thread of the launcher's screen, which Android ended
+    # with the app in the background.
+    service = code(JAVA / "BuildService.java")
+    check(re.search(r'<service android:name="\.BuildService"[^>]*android:foregroundServiceType="dataSync"', manifest) is not None,
+          "BuildService isn't a dataSync foreground service in the manifest")
+    for permission in ("FOREGROUND_SERVICE", "FOREGROUND_SERVICE_DATA_SYNC", "POST_NOTIFICATIONS", "WAKE_LOCK"):
+        check(f'"android.permission.{permission}"' in manifest, f"the manifest lacks {permission}")
+    check("FOREGROUND_SERVICE_TYPE_DATA_SYNC" in service, "BuildService doesn't start in the foreground as dataSync")
+    check("void onTimeout(int" in service, "BuildService doesn't stop at Android's foreground-service time limit")
+    check("DeviceBuild.build(" in service and "DeviceBuild.build(" not in launcher, "LauncherActivity builds on its own thread")
+    check("DeviceBuild.importDisc(" in service and "DeviceBuild.importDisc(" not in launcher,
+          "LauncherActivity copies the disc on its own thread")
+    check("POST_NOTIFICATIONS" in launcher, "LauncherActivity never asks for the notification permission")
+    # Back in the game opens the settings menu (SDL's surface took it as a key the game ignores).
+    check(re.search(r"KEYCODE_BACK.*?nativeSettings\(\)", game, re.S) is not None, "Back doesn't open the game's settings menu")
+
     if failures:
         for failure in failures:
             print("android app:", failure, file=sys.stderr)
         return 1
-    print("android app: Tap the game's own, touch passed with the game, one :game process ended in every APK, its ending waited for")
+    print("android app: Tap the game's own, touch passed with the game, one :game process ended in every APK, its ending waited for, builds in a foreground service")
     return 0
 
 

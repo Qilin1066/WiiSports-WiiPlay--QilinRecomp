@@ -15,7 +15,7 @@ foreach ($relative in @("tools/build-rp.ps1", "tools/player-kit/android-builder/
 # build-rp.ps1's own helpers, taken from its parsed text and run here (without starting a build).
 $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $root "tools/build-rp.ps1"), [ref]$null, [ref]$null)
-foreach ($name in @("Test-Disc", "Get-DiscId", "Get-DiscPlan", "Format-Argument")) {
+foreach ($name in @("Test-Disc", "Get-DiscId", "Get-DiscPlan", "Format-Argument", "Get-VsGenerator")) {
     $definition = $ast.Find({ param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
     if (-not $definition) { throw "build-rp.ps1 has no function $name" }
@@ -48,6 +48,17 @@ try {
     if (-not (Get-DiscPlan $disc "RSPP01")) { throw "Get-DiscPlan found no plan for the European Wii Sports (data/RSPP01)" }
     [System.IO.File]::WriteAllBytes((Join-Path $disc "sys/boot.bin"), [byte[]](0x52, 0x53, 0x50, 0x4A, 0x30, 0x31, 0, 1))
     if (Get-DiscPlan $disc "RSPJ01") { throw "Get-DiscPlan found a plan for a Japanese Wii Sports, which has none" }
+    # Visual Studio's generator as the CMake found names it, or none: a CMake that doesn't know it (an older
+    # one on the PATH, without Visual Studio 2026's) is passed over for the next.
+    if (($PSVersionTable.PSEdition -eq "Desktop") -or $IsWindows) {
+        $fake = Join-Path $scratch "cmake.cmd"
+        Set-Content -LiteralPath $fake -Encoding ASCII -Value '@echo {"generators":[{"name":"Ninja"},{"name":"Visual Studio 17 2022"}]}'
+        $name = Get-VsGenerator $fake 17
+        if ($name -ne "Visual Studio 17 2022") { throw "Get-VsGenerator gave '$name' for Visual Studio 17, not its generator" }
+        if (Get-VsGenerator $fake 18) { throw "Get-VsGenerator took a CMake that doesn't know Visual Studio 18's generator" }
+        Set-Content -LiteralPath $fake -Encoding ASCII -Value '@exit /b 1'
+        if (Get-VsGenerator $fake 17) { throw "Get-VsGenerator took a CMake whose capabilities failed" }
+    }
 } finally {
     Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
 }

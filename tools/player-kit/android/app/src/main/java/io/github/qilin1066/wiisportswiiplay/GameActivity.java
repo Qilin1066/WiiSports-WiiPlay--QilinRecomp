@@ -7,6 +7,8 @@ import android.os.Looper;
 import android.graphics.Insets;
 import android.graphics.Color;
 import android.content.res.ColorStateList;
+import android.view.InputDevice;
+import android.view.KeyEvent;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.widget.Button;
@@ -75,6 +77,19 @@ public final class GameActivity extends SDLActivity {
             p.topMargin=safe.top+Math.round(8*density); p.rightMargin=safe.right+Math.round(12*density);
             view.setLayoutParams(p); return insets;
         });
+    }
+    // Back (the navigation bar's, the edge swipe, a keyboard's) opens the settings menu, and closes it, as
+    // Settings and the desktop's Esc do; the menu's "Quit the game" asks before ending it. SDL's surface
+    // took it as a key the game doesn't use, so Back did nothing at all. A controller's own Back (its
+    // Select) is still the controller's, and a mouse's back button SDL's.
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (controls != null && event.getKeyCode() == KeyEvent.KEYCODE_BACK
+                && !org.libsdl.app.SDLControllerManager.isDeviceSDLJoystick(event.getDeviceId())
+                && (event.getSource() & InputDevice.SOURCE_MOUSE) != InputDevice.SOURCE_MOUSE) {
+            if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) { controls.release(); nativeSettings(); }
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
     }
     // The overlay's Tap: whether a touch on the picture presses A, kept for the next start.
     void tapChanged(boolean tapA) {

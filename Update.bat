@@ -2,10 +2,13 @@
 rem Update: double-click. Gets the latest code from GitHub and rebuilds
 rem every game built here before (each from the disc it was built from).
 setlocal
-cd /d "%~dp0"
+rem pushd, not cd: cmd can't make a network folder (\\server\share) its current
+rem folder, and the build script wasn't found from one; pushd maps a drive letter.
+pushd "%~dp0"
 powershell -NoProfile -ExecutionPolicy Bypass -File "tools\build-rp.ps1" -Pull -All
 if errorlevel 1 (
     echo.
     echo The update stopped. The message above says where; copy it.
     pause
 )
+popd

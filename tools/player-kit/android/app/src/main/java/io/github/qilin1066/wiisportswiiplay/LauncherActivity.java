@@ -2,20 +2,19 @@ package io.github.qilin1066.wiisportswiiplay;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.FeatureInfo;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Bundle;
-import android.provider.DocumentsContract;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -29,11 +28,14 @@ import java.util.List;
 // is told which game it is (DeviceRecipe.gameOf) and kept as that game's, with
 // its own build and saves, beside the other games'.
 public final class LauncherActivity extends Activity {
-    private static final int IMPORT = 1, EXPORT_LOG = 2;
-    private Button choose, log;
+    private static final int IMPORT = 1, EXPORT_LOG = 2, NOTIFY = 3;
+    private Button choose, log, cancel;
     // Each game's Build or Play button (DeviceRecipe.games), shown once its disc is copied in.
     private final List<Button> games = new ArrayList<>();
+    // The screen's own short work under way (the start-up's, a game starting, the log's export); a build
+    // or a disc copy is BuildService's, which outlives this screen.
     private boolean copying;
+    private boolean askedNotifications;
     // The start-up's own work under way (the earlier install's copy taken over), and a disc or log
     // chosen meanwhile: the picker's answer can reach a recreated activity before that work is done
     // (its process ended while the picker was open), and it was dropped without a word.
@@ -50,14 +52,14 @@ public final class LauncherActivity extends Activity {
     private static File discRoot(Context c, String game) {
         return DeviceBuild.importedImage(c, game, importDestination(c, game));
     }
-    private static File importDestination(Context c, String game) { return new File(discs(c), game + "/disc"); }
+    static File importDestination(Context c, String game) { return new File(discs(c), game + "/disc"); }
     // A chosen disc's copy, until it is told which game it is (DeviceBuild.importDisc).
-    private static File incoming(Context c) { return new File(discs(c), "disc.incoming"); }
+    static File incoming(Context c) { return new File(discs(c), "disc.incoming"); }
     static File gameFolder(Context c, String game) {
         File data = new File(discRoot(c, game), "DATA");
         return complete(data) ? data : discRoot(c, game);
     }
-    private static boolean complete(File folder) {
+    static boolean complete(File folder) {
         return new File(folder, "sys/main.dol").isFile() && new File(folder, "sys/boot.bin").isFile()
             && new File(folder, "sys/fst.bin").isFile() && new File(folder, "files").isDirectory();
     }
@@ -90,7 +92,7 @@ public final class LauncherActivity extends Activity {
               + "the folder holding sys and files. It is copied onto this phone, so allow space for a full copy.");
         instruction.setPadding(0, 8, 0, 12); view.addView(instruction);
         choose = new Button(this); choose.setAllCaps(false); view.addView(choose);
-        choose.setOnClickListener(v -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), IMPORT));
+        choose.setOnClickListener(v -> pick(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), IMPORT));
         for (String game : DeviceRecipe.games(this)) {
             Button play = new Button(this); play.setAllCaps(false); view.addView(play); games.add(play);
             play.setOnClickListener(v -> {
@@ -119,9 +121,12 @@ public final class LauncherActivity extends Activity {
         log = new Button(this); log.setText("Save troubleshooting log"); log.setAllCaps(false); view.addView(log);
         log.setOnClickListener(v -> {
             if (!logFile().isFile()) { message("No log yet", "Build or start the game first."); return; }
-            startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
+            pick(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
                 .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, logFile().getName()), EXPORT_LOG);
         });
+        // A build or a copy under way (BuildService) can be stopped; a build carries on where it stopped.
+        cancel = new Button(this); cancel.setText("Cancel"); cancel.setAllCaps(false); view.addView(cancel, 3);
+        cancel.setOnClickListener(v -> BuildService.cancel(this));
         android.widget.ScrollView scroll = new android.widget.ScrollView(this);
         scroll.addView(view); setContentView(scroll);
         // CI's check of the toolchain in an emulator (a debug APK only): see DeviceBuild.selfTest.
@@ -146,7 +151,8 @@ public final class LauncherActivity extends Activity {
             runOnUiThread(() -> {
                 copying = false;
                 starting = false;
-                update();
+                if (gone()) return;
+                refresh();
                 if (pendingData != null) {
                     Intent chosen = pendingData;
                     pendingData = null;
@@ -170,7 +176,7 @@ public final class LauncherActivity extends Activity {
         new Thread(() -> {
             String result;
             try {
-                DeviceBuild.selfTest(this, value -> runOnUiThread(() -> status.setText(value)));
+                DeviceBuild.selfTest(this, (value, done, total) -> runOnUiThread(() -> { if (!gone()) status.setText(value); }));
                 result = "SELFTEST OK\n";
             } catch (Exception e) {
                 result = "SELFTEST FAILED: " + e + "\n";
@@ -180,7 +186,7 @@ public final class LauncherActivity extends Activity {
                     java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
             } catch (IOException ignored) {}
             String shown = result.trim();
-            runOnUiThread(() -> { copying = false; update(); status.setText(shown); });
+            runOnUiThread(() -> { if (gone()) return; copying = false; update(); status.setText(shown); });
         }, "self-test").start();
     }
     // The newest of the build log and the games' own logs: the one the last "See the build log", or
@@ -193,9 +199,35 @@ public final class LauncherActivity extends Activity {
         }
         return newest;
     }
+    // This screen closed (or made again: its replacement shows the work's outcome): what a thread of its
+    // own finds is left unsaid. A dialog on a closed screen ended the app.
+    private boolean gone() { return isFinishing() || isDestroyed(); }
+    private boolean busy() { return copying || BuildService.running(); }
+    @Override protected void onStart() {
+        super.onStart();
+        BuildService.listen(this::refresh);
+        refresh();
+    }
+    @Override protected void onStop() {
+        BuildService.listen(null);
+        super.onStop();
+    }
+    // BuildService's job: its line while it runs, and its outcome once, when this screen is in front.
+    private void refresh() {
+        if (gone()) return;
+        update();
+        if (BuildService.running()) status.setText(BuildService.line());
+        if (copying) return;
+        BuildService.Result result = BuildService.takeResult(this);
+        if (result == null) return;
+        if (result.failed) message(result.title, result.text);
+        else status.setText(result.text);
+    }
     private void update() {
-        choose.setEnabled(!copying); log.setEnabled(!copying);
-        if (copying) { for (Button play : games) play.setEnabled(false); return; }
+        boolean busy = busy();
+        choose.setEnabled(!busy); log.setEnabled(!copying);
+        cancel.setVisibility(BuildService.running() ? android.view.View.VISIBLE : android.view.View.GONE);
+        if (busy) { for (Button play : games) play.setEnabled(false); return; }
         boolean supported = hasVulkan13();
         int imported = 0, ready = 0;
         for (int i = 0; i < games.size(); ++i) {
@@ -213,21 +245,28 @@ public final class LauncherActivity extends Activity {
             : imported == 0 ? "Choose your game's folder to get started" : ready == imported ? "Ready to play" : "Ready to build your game");
         choose.setText(imported == 0 ? "Choose game folder" : DeviceBuild.installed(this) ? "Add or change a game folder" : "Change game folder");
     }
+    // The system's folder or file picker; a device without one (some TV boxes have no Files app) said
+    // so instead of ending the app.
+    private void pick(Intent intent, int request) {
+        try {
+            startActivityForResult(intent, request);
+        } catch (ActivityNotFoundException e) {
+            message("No file picker", "This device has no app to choose folders and files with (Android's Files app). "
+                + "Install or enable one, then try again.");
+        }
+    }
+    // Android 13's notification permission, asked once a launch when a build or a copy starts: its
+    // progress and its end are shown there. Without it the work runs all the same.
+    private void askNotifications() {
+        if (askedNotifications || checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                == PackageManager.PERMISSION_GRANTED) return;
+        askedNotifications = true;
+        requestPermissions(new String[] { android.Manifest.permission.POST_NOTIFICATIONS }, NOTIFY);
+    }
     private void buildGame(String game) {
-        copying = true;
-        update();
-        new Thread(() -> {
-            try {
-                DeviceBuild.build(this, game, value -> runOnUiThread(() -> status.setText(value)));
-                runOnUiThread(() -> { copying = false; update(); });
-            } catch (Exception e) {
-                runOnUiThread(() -> {
-                    copying = false;
-                    update();
-                    message("Could not build the game", reason(e));
-                });
-            }
-        }, "device-build").start();
+        askNotifications();
+        BuildService.start(this, game, null);
+        refresh();
     }
     // The game in a new :game process: the last game's, should it still be ending, ends first
     // (DeviceBuild.endGameProcess), so that no process ever holds two games' libraries.
@@ -245,7 +284,8 @@ public final class LauncherActivity extends Activity {
             boolean start = ended;
             runOnUiThread(() -> {
                 copying = false;
-                update();
+                if (gone()) return;
+                refresh();
                 // The touch switch goes with the game: the game's process never reads this one's settings.
                 if (start) startActivity(new Intent(this, GameActivity.class).putExtra(GameActivity.GAME, game)
                     .putExtra(GameActivity.TOUCH, getSharedPreferences("controls", MODE_PRIVATE).getBoolean("touch", true)));
@@ -254,97 +294,49 @@ public final class LauncherActivity extends Activity {
         }, "game-start").start();
     }
     private void message(String title, String text) {
+        if (gone()) return;
         new AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton("OK", null).show();
-    }
-    private long copyTree(Uri tree, String id, File into, long copied, java.util.Set<String> skip) throws IOException {
-        return DocumentTree.copy(getContentResolver(), tree, id, into, copied, true, 64L << 20,
-            total -> runOnUiThread(() -> status.setText("Preparing your game… " + (total >> 20) + " MB copied")), skip);
     }
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (result != RESULT_OK || data == null || data.getData() == null) return;
-        if (copying) {
-            if (starting) {  // (taken up when the start-up's work is done)
-                pendingRequest = request;
-                pendingData = data;
-            }
+        if (request == NOTIFY || result != RESULT_OK || data == null || data.getData() == null) return;
+        if (copying && starting) {  // (taken up when the start-up's work is done)
+            pendingRequest = request;
+            pendingData = data;
+            return;
+        }
+        if (busy()) {  // (a folder chosen while a build runs: nothing was said)
+            message(request == IMPORT ? "Could not use this folder" : "Could not save the log",
+                "The app is busy with a build or a copy. When it is done, try again.");
             return;
         }
         handleResult(request, data);
     }
     private void handleResult(int request, Intent data) {
         Uri uri = data.getData();
+        if (request == IMPORT) {
+            // The copy is BuildService's: it carries on with the app in the background.
+            askNotifications();
+            BuildService.start(this, null, uri);
+            refresh();
+            return;
+        }
+        if (request != EXPORT_LOG) return;
         copying = true; update();
-        status.setText(request == IMPORT ? "Copying the game…" : "Exporting log…");
+        status.setText("Exporting log…");
+        File source = logFile();
         new Thread(() -> {
             try {
-                if (request == IMPORT) {
-                    String added = DeviceBuild.importDisc(this, incoming(this), game -> importDestination(this, game), "disc.importing", temporary -> {
-                        // The disc's sys folder first, and which game it is, then its files (the gigabytes).
-                        String top = DocumentsContract.getTreeDocumentId(uri);
-                        DocumentTree.Entry files = DocumentTree.folder(getContentResolver(), uri, top, "files");
-                        DocumentTree.Entry dataFolder = DocumentTree.folder(getContentResolver(), uri, top, "DATA");
-                        DocumentTree.Entry dataFiles = dataFolder == null ? null : DocumentTree.folder(getContentResolver(), uri, dataFolder.id, "files");
-                        java.util.Set<String> later = new java.util.HashSet<>();
-                        if (files != null) later.add(files.id);
-                        if (dataFiles != null) later.add(dataFiles.id);
-                        // Dolphin's Extract Entire Disc writes the disc's other partitions beside DATA (the system
-                        // update's IOS files, a channel): never the game's, and hundreds of MB copied unasked, before
-                        // the space check. Not copied.
-                        if (dataFolder != null)
-                            for (String other : new String[] {"UPDATE", "CHANNEL", "INSTALL"}) {
-                                DocumentTree.Entry partition = DocumentTree.folder(getContentResolver(), uri, top, other);
-                                if (partition != null) later.add(partition.id);
-                            }
-                        long copied = copyTree(uri, top, temporary, 0, later);
-                        File discFolder = new File(temporary, "sys").isDirectory() || dataFolder == null ? temporary : new File(temporary, "DATA");
-                        DocumentTree.Entry discFiles = discFolder == temporary ? files : dataFiles;
-                        if (discFiles != null && new File(discFolder, "sys").isDirectory()) {
-                            File filesFolder = new File(discFolder, "files");
-                            if (DeviceBuild.installed(this)) {
-                                runOnUiThread(() -> status.setText("Checking which game it is…"));
-                                if (!filesFolder.mkdir()) throw new IOException("Cannot prepare the game's copy.");
-                                DeviceBuild.identifyEarly(this, discFolder);
-                                if (!filesFolder.delete()) throw new IOException("Cannot prepare the game's copy.");
-                            }
-                            // Room for it, said before the copy rather than as "no space" gigabytes into it
-                            // (with 1 GB to spare: the build needs its own room after, which it checks).
-                            long needed = DocumentTree.size(getContentResolver(), uri, discFiles.id), free = temporary.getUsableSpace();
-                            if (needed + (1L << 30) > free)
-                                throw new IOException(String.format(java.util.Locale.ROOT,
-                                    "The disc's files need %.1f GB free on this device and %.1f GB are free. Free some space, then add the disc again.",
-                                    (needed + (1L << 30)) / 1e9, free / 1e9));
-                            copied = copyTree(uri, discFiles.id, filesFolder, copied, java.util.Set.of());
-                        }
-                        // (Another layout's files folder, not the disc's: copied too, as before.)
-                        if (files != null && discFiles != files) copyTree(uri, files.id, new File(temporary, "files"), copied, java.util.Set.of());
-                        File inside = new File(temporary, "DATA");
-                        if (!complete(temporary) && !complete(inside))
-                            throw new IOException("This folder isn't a whole extracted disc: it needs sys/main.dol, sys/boot.bin, "
-                                + "sys/fst.bin and files (or the DATA folder holding them). Extract the entire disc with Dolphin.");
-                        if (DeviceBuild.installed(this)) runOnUiThread(() -> status.setText("Checking which game it is…"));
-                        return complete(inside) ? inside : temporary;
-                    });
-                    // Said which game the disc is (the app tells, as the README says), and what's next.
-                    if (added != null) {
-                        String name = DeviceRecipe.title(this, added);
-                        String next = DeviceBuild.installed(this) ? " Tap Build " + name + " to build it." : "";
-                        runOnUiThread(() -> { copying = false; update(); status.setText(name + " is added." + next); });
-                        return;
-                    }
-                } else if (request == EXPORT_LOG) {
-                    try (InputStream in = new FileInputStream(logFile());
-                         OutputStream out = getContentResolver().openOutputStream(uri)) {
-                        if (out == null) throw new IOException("Cannot write the log.");
-                        byte[] buffer = new byte[65536]; int n;
-                        while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
-                    }
+                try (InputStream in = new FileInputStream(source);
+                     OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+                    if (out == null) throw new IOException("Cannot write the log.");
+                    byte[] buffer = new byte[65536]; int n;
+                    while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
                 }
-                runOnUiThread(() -> { copying = false; update(); });
+                runOnUiThread(() -> { copying = false; if (!gone()) { refresh(); status.setText("The log is saved."); } });
             } catch (Exception e) {
-                String title = request == IMPORT ? "Could not use this folder" : "Could not save the log";
-                runOnUiThread(() -> { copying = false; update(); message(title, reason(e)); });
+                runOnUiThread(() -> { copying = false; if (!gone()) { refresh(); message("Could not save the log", reason(e)); } });
             }
-        }, "disc-copy").start();
+        }, "log-export").start();
     }
 }

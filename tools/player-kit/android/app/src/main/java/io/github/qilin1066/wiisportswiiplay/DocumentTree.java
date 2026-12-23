@@ -42,7 +42,10 @@ final class DocumentTree {
             while (cursor.moveToNext()) {
                 String id = cursor.getString(0), name = cursor.getString(1), mime = cursor.getString(2);
                 if (ignoreHidden && name != null && name.startsWith(".") && !name.equals(".") && !name.equals("..")) continue;
-                if (id == null || id.isEmpty() || mime == null || mime.isEmpty() || name == null || name.isEmpty() ||
+                // A file whose type the provider doesn't say (some USB drive and network share providers leave
+                // it empty) is a file: the whole copy was refused as "an invalid entry" for it.
+                if (mime == null || mime.isEmpty()) mime = "application/octet-stream";
+                if (id == null || id.isEmpty() || name == null || name.isEmpty() ||
                     name.equals(".") || name.equals("..") || name.contains("/") || name.contains("\\"))
                     throw new IOException("The chosen folder contains an invalid file or directory entry.");
                 if (!names.add(name)) throw new IOException("The chosen folder contains duplicate entries named " + name + ".");
@@ -112,6 +115,8 @@ final class DocumentTree {
                     if (input == null) throw new IOException("Cannot open " + entry.name + ".");
                     try (OutputStream stream = Files.newOutputStream(output.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
                         for (int size; (size = input.read(buffer)) != -1;) {
+                            // Cancel (BuildService) stops a copy of gigabytes here, not after it.
+                            if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("Cancelled");
                             stream.write(buffer, 0, size);
                             long before = copied / interval;
                             copied += size;

@@ -1,0 +1,7 @@
+<!-- The status bar's mark for the app's notifications: the play mark alone, in white (Android shows a
+     small icon by its shape, so the launcher icon's filled square showed as a blank square). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#FFFFFFFF" android:pathData="M30,14 L94,54 L30,94 Z" />
+</vector>

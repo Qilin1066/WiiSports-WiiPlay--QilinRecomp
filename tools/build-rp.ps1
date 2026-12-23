@@ -118,31 +118,94 @@ function Invoke-Step([string]$what, [string]$exe, [string[]]$arguments) {
 function Add-Tool([string]$name, [string[]]$folders) {
     if (Get-Command $name -ErrorAction SilentlyContinue) { return $true }
     foreach ($f in $folders) {
-        if ($f -and (Test-Path (Join-Path $f "$name.exe"))) {
+        if ($f -and (Test-Path -LiteralPath (Join-Path $f "$name.exe"))) {
             $env:PATH = "$f;$env:PATH"
             return $true
         }
     }
     return $false
 }
+# The Visual Studios with the C++ tools, 17.10 or newer, newest first (Build Tools alone, or an install
+# without C++, isn't enough). -Prerelease: Preview and Insiders installs too.
+function Get-VisualStudios([string]$vswhere, [switch]$Prerelease) {
+    $query = @("-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-version", "[17.10,", "-format", "json")
+    if ($Prerelease) { $query += "-prerelease" }
+    $json = (& $vswhere @query) -join "`n"
+    if (-not $json) { return @() }
+    @(@($json | ConvertFrom-Json) | Where-Object { $_.installationPath } | Sort-Object { [version]$_.installationVersion } -Descending)
+}
+# The name of Visual Studio <major>'s generator as this CMake knows it ("Visual Studio 18 2026"), or ""
+# when it doesn't know it: an older CMake on the PATH (a standalone one, Python's, Strawberry Perl's)
+# knows no Visual Studio 2026, and the configure stopped with "Could not create named generator".
+function Get-VsGenerator([string]$cmake, [int]$major) {
+    $was = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try { $text = (& $cmake -E capabilities 2>$null) -join "`n" } catch { $text = "" } finally { $ErrorActionPreference = $was }
+    if (-not $text) { return "" }
+    try { $capabilities = $text | ConvertFrom-Json } catch { return "" }
+    $name = @(@($capabilities.generators) | ForEach-Object { $_.name } | Where-Object { $_ -match "^Visual Studio $major \d{4}$" }) | Select-Object -First 1
+    if ($name) { return [string]$name }
+    return ""
+}
+$cmake = "cmake"
+$generator = ""
+$freshConfigure = $false
 if ($onWindows) {
-    $vs = ""
     $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
-    # One with the C++ tools, 17.10 or newer (Build Tools alone, or an install without C++, isn't enough).
-    $vsVersion = ""
-    if (Test-Path $vswhere) {
-        $found = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -version "[17.10," -format json) -join "`n" | ConvertFrom-Json
-        if ($found) { $vs = @($found)[0].installationPath; $vsVersion = [string]@($found)[0].installationVersion }
+    $studios = @()
+    if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+        $studios = @(Get-VisualStudios $vswhere)
+        # Only a Preview or Insiders Visual Studio installed: that one, rather than "not found".
+        if ($studios.Count -eq 0) { $studios = @(Get-VisualStudios $vswhere -Prerelease) }
     }
-    $ide = if ($vs) { Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft" } else { "" }
-    $haveCmake = Add-Tool "cmake" @($(if ($ide) { Join-Path $ide "CMake\CMake\bin" }), (Join-Path $env:ProgramFiles "CMake\bin"))
-    $haveGit = Add-Tool "git" @((Join-Path $env:ProgramFiles "Git\cmd"), $(if ($ide) { Join-Path $ide "TeamFoundation\Team Explorer\Git\cmd" }))
-    if (-not $vs) { throw "Visual Studio 2022 (17.10 or newer) or 2026 with C++ wasn't found. Install it (the free Community edition) with 'Desktop development with C++'." }
-    if (-not $haveCmake) { throw "CMake wasn't found. In the Visual Studio Installer, add 'C++ CMake tools for Windows'." }
+    if ($studios.Count -eq 0) { throw "Visual Studio 2022 (17.10 or newer) or 2026 with C++ wasn't found. Install it (the free Community edition) with 'Desktop development with C++'." }
+    # The build folder's own Visual Studio while it is installed, else the newest. A folder set up with one
+    # that has since been uninstalled (2022 replaced by 2026) is set up again for the newest: its
+    # configure stopped on the missing generator, every time.
+    $vs = $studios[0]
+    $cache = Join-Path $build "CMakeCache.txt"
+    if (Test-Path -LiteralPath $cache -PathType Leaf) {
+        $line = Select-String -LiteralPath $cache -Pattern '^CMAKE_GENERATOR:INTERNAL=(.+)$' | Select-Object -First 1
+        $cached = if ($line) { $line.Matches[0].Groups[1].Value.Trim() } else { "" }
+        if ($cached -match '^Visual Studio (\d+) ') {
+            $cachedMajor = [int]$Matches[1]
+            $same = @($studios | Where-Object { ([version]$_.installationVersion).Major -eq $cachedMajor }) | Select-Object -First 1
+            if ($same) { $vs = $same }
+            else {
+                $freshConfigure = $true
+                Write-Host "The build folder was set up with $cached, which isn't installed now: setting it up again for Visual Studio $(([version]$vs.installationVersion).Major) (the first build after takes as long as the first one did)." -ForegroundColor Yellow
+            }
+        }
+    }
+    $major = ([version]$vs.installationVersion).Major
+    $ide = Join-Path $vs.installationPath "Common7\IDE\CommonExtensions\Microsoft"
+    # The first CMake that knows this Visual Studio's generator: the PATH's, Visual Studio's own, the usual place's.
+    $candidates = @()
+    $onPath = Get-Command cmake -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($onPath) { $candidates += $onPath.Source }
+    $candidates += @((Join-Path $ide "CMake\CMake\bin\cmake.exe"), (Join-Path $env:ProgramFiles "CMake\bin\cmake.exe")) |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+    $candidates = @($candidates | Where-Object { $_ } | Select-Object -Unique)
+    if ($candidates.Count -eq 0) { throw "CMake wasn't found. In the Visual Studio Installer, add 'C++ CMake tools for Windows'." }
+    foreach ($candidate in $candidates) {
+        $name = Get-VsGenerator $candidate $major
+        if ($name) { $cmake = $candidate; $generator = $name; break }
+    }
+    if (-not $generator) {
+        throw "No CMake found here knows Visual Studio $major's generator ($($candidates -join ', ')). Update Visual Studio and its 'C++ CMake tools for Windows' in the Visual Studio Installer, or install a newer CMake from cmake.org."
+    }
+    $haveGit = Add-Tool "git" @((Join-Path $env:ProgramFiles "Git\cmd"), (Join-Path $ide "TeamFoundation\Team Explorer\Git\cmd"))
     if (-not $haveGit) { throw "Git wasn't found. Install Git for Windows (git-scm.com), or add 'Git for Windows' in the Visual Studio Installer." }
 } elseif (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
     throw "CMake isn't installed."
 }
+
+# One build at a time in the build folder: two Play .bat files double-clicked together ran two configures
+# and two MSBuilds over the same files, and Update.bat's git pull changed the code under a build that was
+# compiling it. The lock goes with this process.
+New-Item -ItemType Directory -Force -Path $build | Out-Null
+try { $buildLock = [IO.File]::Open((Join-Path $build ".build-lock"), 'OpenOrCreate', 'ReadWrite', 'None') }
+catch { throw "another build is running in this folder (another Play or Update window): let it finish, then try again" }
 
 if ($Pull) {
     Write-Host "== Getting the latest code" -ForegroundColor Cyan
@@ -204,21 +267,20 @@ if ($All) {
 # Built for this PC's own processor (QILIN_NATIVE: AVX2 and FMA where it has them).
 $configure = @("-S", $root, "-B", $build, "-DQILIN_NATIVE=ON")
 foreach ($name in $discs.Keys) { $configure += "-D$($games[$name].Variable)=$(Join-Path $discs[$name] 'sys\main.dol')" }
+if ($onWindows -and $freshConfigure) {
+    # (CMake's own --fresh needs 3.24: its cache and CMakeFiles removed by hand instead.)
+    Remove-Item -LiteralPath (Join-Path $build "CMakeCache.txt") -Force
+    if (Test-Path -LiteralPath (Join-Path $build "CMakeFiles")) { Remove-Item -LiteralPath (Join-Path $build "CMakeFiles") -Recurse -Force }
+}
 if ($onWindows -and -not (Test-Path -LiteralPath (Join-Path $build "CMakeCache.txt") -PathType Leaf)) {
-    # The generator of the Visual Studio found (2026 only: the 2022 generator can't find it).
-    $generator = if ($vsVersion.StartsWith("18.")) { "Visual Studio 18 2026" } else { "Visual Studio 17 2022" }
+    # The generator of the Visual Studio found, as the CMake chosen above names it.
     $configure += @("-G", $generator, "-A", "x64")
 }
-# One build at a time in the build folder: two Play .bat files double-clicked together ran two configures
-# and two MSBuilds over the same files. The lock goes with this process.
-New-Item -ItemType Directory -Force -Path $build | Out-Null
-try { $buildLock = [IO.File]::Open((Join-Path $build ".build-lock"), 'OpenOrCreate', 'ReadWrite', 'None') }
-catch { throw "another build is running in this folder (another Play or Update window): let it finish, then try again" }
 if (-not $onWindows) { $configure += "-DCMAKE_BUILD_TYPE=Release" }
-Invoke-Step "Configuring" "cmake" $configure
+Invoke-Step "Configuring" $cmake $configure
 foreach ($name in $discs.Keys) {
     $t = $games[$name].Title
-    Invoke-Step "Building $t (the first time lifts and compiles the whole game: 10 to 40 minutes)" "cmake" @("--build", $build, "--config", "Release", "--target", $name, "--parallel")
+    Invoke-Step "Building $t (the first time lifts and compiles the whole game: 10 to 40 minutes)" $cmake @("--build", $build, "--config", "Release", "--target", $name, "--parallel")
     $program = Find-Program $name
     if (-not $program) { throw "built, but $name$exeSuffix isn't where it should be" }
     # Commit the selection only after both compilation and finding the output succeed.

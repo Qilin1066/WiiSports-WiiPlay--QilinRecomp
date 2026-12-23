@@ -16,10 +16,15 @@
         {
           "type": "file",
           "extensions": [
+            "rvz",
+            "wia"
+          ]
+        },
+        {
+          "type": "file",
+          "extensions": [
             "iso",
             "wbfs",
-            "rvz",
-            "wia",
             "gcz",
             "ciso"
           ],
@@ -45,10 +50,15 @@
         {
           "type": "file",
           "extensions": [
+            "rvz",
+            "wia"
+          ]
+        },
+        {
+          "type": "file",
+          "extensions": [
             "iso",
             "wbfs",
-            "rvz",
-            "wia",
             "gcz",
             "ciso"
           ],
@@ -74,10 +84,15 @@
         {
           "type": "file",
           "extensions": [
+            "rvz",
+            "wia"
+          ]
+        },
+        {
+          "type": "file",
+          "extensions": [
             "iso",
             "wbfs",
-            "rvz",
-            "wia",
             "gcz",
             "ciso"
           ],
