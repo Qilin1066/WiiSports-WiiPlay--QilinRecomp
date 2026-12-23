@@ -1251,6 +1251,15 @@ void hand_over() {
     if (was_empty) g_gpu_work.notify_one();
 }
 
+// Bytes kept in g_fifo for the next batch, sized first and copied with their count. (GCC 14's
+// -Wstringop-overflow misread vector::insert of a pointer range here as a write past the end.)
+void keep_in_fifo(const uint8_t* from, size_t count) {
+    if (count == 0) return;
+    const size_t at = g_fifo.size();
+    g_fifo.resize(at + count);
+    std::memcpy(g_fifo.data() + at, from, count);
+}
+
 // The GPU's side of the FIFO: decode what has arrived (the GPU thread, or the
 // guest's own with RP_GPU_THREAD=0).
 void consume(Cpu& c, const uint8_t* bytes, size_t n) {
@@ -1266,9 +1275,9 @@ void consume(Cpu& c, const uint8_t* bytes, size_t n) {
         g_decoding = bytes;
         decode(c, bytes, n, used, false);
         g_stream_base += used;
-        if (used < n) g_fifo.assign(bytes + used, bytes + n), g_fifo_at = 0;
+        if (used < n) g_fifo.clear(), keep_in_fifo(bytes + used, n - used), g_fifo_at = 0;
     } else {
-        g_fifo.insert(g_fifo.end(), bytes, bytes + n);
+        keep_in_fifo(bytes, n);
         g_decoding = g_fifo.data();
         decode(c, g_fifo.data(), g_fifo.size(), g_fifo_at, false);
         if (g_fifo_at == g_fifo.size()) {
