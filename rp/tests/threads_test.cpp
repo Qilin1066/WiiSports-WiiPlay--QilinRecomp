@@ -962,6 +962,36 @@ void test_memory_map(Cpu& c) {
            {"11223344 BEEF 5A 22", "CAFEF00D 01020304 0304", "A1B2C3EE A1B2C3EE"});
 }
 
+// OSPanic's message (os.cpp's format_guest): the guest's format with its variable arguments as the
+// EABI passes them. Words from r6 on (OSPanic's file, line and format take r3-r5), doubles from f1,
+// a 64-bit integer in the next odd-even register pair, and the rest in the caller's parameter area
+// 8 bytes above r1, 64-bit values aligned to 8 there. Strings are read from guest memory; a null or
+// wild one is said, not followed.
+void test_guest_format(Cpu& c) {
+    constexpr uint32_t kFormat = 0x80130800u, kText = 0x80130900u, kStack = 0x80131000u;
+    const auto put = [](uint32_t at, const char* text) { std::memcpy(rt::guest_ptr(at), text, std::strlen(text) + 1); };
+    Cpu a = c;
+    put(kText, "court");
+    put(kFormat, "%d %u %x %s %c %5.2f|%-4d|%lld %p %%");
+    a.r[6] = static_cast<uint32_t>(-7), a.r[7] = 42, a.r[8] = 0xBEEF, a.r[9] = kText, a.r[10] = 'A';
+    a.ps0[1] = 3.14159;
+    a.r[1] = kStack;  // past r10: the parameter area
+    rt::poke32(kStack + 8, 12);
+    rt::poke32(kStack + 16, 1), rt::poke32(kStack + 20, 2);  // (aligned up from +12)
+    rt::poke32(kStack + 24, 0x80001234u);
+    note(rp::format_guest(a, kFormat, 6));
+    put(kFormat, "%lld|%d|%hhd|%04hx");  // the pair starts at r7, odd, past an even r6
+    a.r[7] = 0, a.r[8] = 5, a.r[9] = 9, a.r[10] = 0x1FF;
+    rt::poke32(kStack + 8, 0x12345);
+    note(rp::format_guest(a, kFormat, 6));
+    put(kFormat, "[%s] [%s] [%.3s] [%*d]");
+    a.r[6] = 0, a.r[7] = 0x00000010u, a.r[8] = kText, a.r[9] = 6, a.r[10] = 31;
+    note(rp::format_guest(a, kFormat, 6));
+    expect("OSPanic's message: the guest's printf arguments, from registers and the stack",
+           {"-7 42 beef court A  3.14|12  |4294967298 0x80001234 %", "5|9|-1|2345",
+            "[(null)] [(a string at 00000010, outside memory)] [cou] [    31]"});
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1023,6 +1053,7 @@ int main(int argc, char** argv) {
     test_safe_points(c);
     test_calendar(c);
     test_memory_map(c);
+    test_guest_format(c);
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     std::fflush(nullptr);
     std::_Exit(g_failures ? 1 : 0);  // other guest threads are parked on host threads

@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <string>
 
 #include "qilin/rt/system.hpp"
 
@@ -161,6 +162,14 @@ void guest_callback(qilin::rt::Cpu& c, uint32_t fn, uint32_t a0, uint32_t a1);
 // The handler OSSetErrorHandler set for an error (OS_ERROR_*: 16 is the FPU
 // exception), or 0.
 uint32_t os_error_handler(uint32_t error);
+
+// A guest C string for a report, at most `most` bytes: "(null)" for 0, and one outside MEM1 and
+// MEM2 said as such rather than read.
+std::string guest_string(uint32_t address, size_t most);
+// printf's formatting of the guest's format string at `format` with the guest's variable arguments,
+// as the EABI passes them: words from r`first_gpr` on, doubles from f`first_fpr` on, the rest in the
+// caller's parameter area. OSPanic's message, as the console prints it.
+std::string format_guest(const qilin::rt::Cpu& c, uint32_t format, unsigned first_gpr, unsigned first_fpr = 1);
 
 // The extracted disc (boot.cpp sets it).
 const std::filesystem::path& game_folder();

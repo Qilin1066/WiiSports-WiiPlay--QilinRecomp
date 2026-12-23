@@ -87,6 +87,36 @@ int main() {
         g.process(copy.data(), 1);
         check(copy[0] == 5000 && copy[1] == -5000, "a device opened takes the volume at once");
     }
+    // The queue's own rules (AudioQueue): past the cap the oldest sound goes, down to the target,
+    // and the newest stays in order; run dry, it waits for the target's worth before it plays
+    // again (one gap rather than many); a wrap round its ring keeps the order.
+    {
+        AudioQueue q(100, 200);
+        const auto frames = [](int first, int count) {
+            std::vector<int16_t> lr;
+            for (int i = first; i < first + count; ++i) lr.push_back(int16_t(i)), lr.push_back(int16_t(-i));
+            return lr;
+        };
+        auto a = frames(0, 150), b = frames(150, 100);
+        check(q.push(a.data(), 150) == 0 && q.size() == 150, "a queue under its cap keeps everything");
+        check(q.push(b.data(), 100) == 150 && q.size() == 100, "over the cap: trimmed to the target");
+        std::vector<int16_t> out(2 * 80);
+        bool dry = false;
+        check(q.pull(out.data(), 40, dry) == 40 && !dry && out[0] == 150 && out[1] == -150, "what is kept is the newest, oldest first");
+        check(q.pull(out.data(), 80, dry) == 60 && dry && out[0] == 190 && out[2 * 59] == 249, "running dry gives what is left");
+        auto c = frames(250, 50);
+        q.push(c.data(), 50);
+        check(q.pull(out.data(), 40, dry) == 0 && !q.playing(), "after running dry it waits for the target's worth");
+        auto d = frames(300, 60), e = frames(360, 100);
+        q.push(d.data(), 60);
+        bool ordered = q.pull(out.data(), 80, dry) == 80 && !dry;
+        for (int i = 0; i < 80 && ordered; ++i) ordered = out[2 * i] == 250 + i && out[2 * i + 1] == -(250 + i);
+        q.push(e.data(), 100);  // (from frame 110 of a ring of 150: round its end)
+        out.resize(2 * 130);
+        ordered = ordered && q.pull(out.data(), 130, dry) == 130 && !dry;
+        for (int i = 0; i < 130 && ordered; ++i) ordered = out[2 * i] == 330 + i && out[2 * i + 1] == -(330 + i);
+        check(ordered, "then plays on in order, across the ring's end");
+    }
     std::printf("audio_transition_test: %d failures\n", failures);
     return failures ? 1 : 0;
 }

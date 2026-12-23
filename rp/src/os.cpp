@@ -86,9 +86,9 @@ void WriteUARTN(Cpu& c) {                    // (buffer, count) -> 0
 
 void OSRegisterVersion(Cpu& c) { rt::log("%s", reinterpret_cast<const char*>(rt::guest_ptr(c.r[3]))); }
 
-void OSPanic(Cpu& c) {  // OSPanic(file, line, format, ...): the format isn't expanded
-    rt::fatal(&c, "OSPanic in %s:%u: %s", reinterpret_cast<const char*>(rt::guest_ptr(c.r[3])), c.r[4],
-              reinterpret_cast<const char*>(rt::guest_ptr(c.r[5])));
+void OSPanic(Cpu& c) {  // OSPanic(file, line, format, ...): the message as the console would print it
+    const std::string file = guest_string(c.r[3], 256), message = format_guest(c, c.r[5], 6);
+    rt::fatal(&c, "OSPanic in %s:%u: %s", file.c_str(), c.r[4], message.c_str());
 }
 
 // ---- the reset and power buttons: the window's close button will be POWER.
@@ -595,6 +595,12 @@ uint64_t time_base() {
 }
 
 namespace {
+// Lifted mftb/mftbu read the same clock as OSGetTime (set before main: the hook is
+// constant-initialised to null, so this dynamic initialiser always runs after it).
+[[maybe_unused]] const bool g_time_base_hooked = (qilin::rt::g_time_base = &time_base, true);
+}  // namespace
+
+namespace {
 void wake_clock();
 void ask_pause(bool& reason, bool on) {
     bool asked;
@@ -1039,6 +1045,146 @@ void guest_callback(Cpu& c, uint32_t fn, uint32_t a0, uint32_t a1) {
 
 namespace {
 std::filesystem::path g_folder;
+
+// Guest bytes for a report: MEM1, MEM2 or their uncached mirrors, wholly inside; else none (a
+// wild pointer handed to OSPanic mustn't fault while the error is being reported).
+const uint8_t* guest_bytes(uint32_t a, uint32_t n) {
+    const auto inside = [&](uint32_t base, uint32_t size) { return a >= base && a - base <= size && n <= size - (a - base); };
+    if (inside(0xC0000000u, 0x01800000u) || inside(0xD0000000u, 0x04000000u)) a -= 0x40000000u;
+    else if (!inside(0x80000000u, 0x01800000u) && !inside(0x90000000u, 0x04000000u)) return nullptr;
+    return rt::guest_ptr(a);
+}
+uint32_t guest_word(uint32_t a) {
+    const uint8_t* p = guest_bytes(a, 4);
+    return p ? uint32_t{p[0]} << 24 | uint32_t{p[1]} << 16 | uint32_t{p[2]} << 8 | p[3] : 0;
+}
+
+// The EABI's variable arguments, as va_arg takes them: words from r3-r10, a 64-bit integer from
+// the next odd-even pair (r3:r4 ... r9:r10), doubles from f1-f8, and the rest from the caller's
+// parameter area (8 bytes above its stack pointer, which a replacement is entered with), 64-bit
+// values aligned to 8 there.
+struct GuestArgs {
+    const Cpu& c;
+    unsigned gpr, fpr;
+    uint32_t stack;
+    uint32_t word() {
+        if (gpr <= 10) return c.r[gpr++];
+        const uint32_t v = guest_word(stack);
+        stack += 4;
+        return v;
+    }
+    uint64_t dword() {
+        if (!(gpr & 1)) ++gpr;
+        if (gpr <= 9) {
+            const uint64_t v = uint64_t{c.r[gpr]} << 32 | c.r[gpr + 1];
+            gpr += 2;
+            return v;
+        }
+        gpr = 11;
+        stack = (stack + 7) & ~7u;
+        const uint64_t v = uint64_t{guest_word(stack)} << 32 | guest_word(stack + 4);
+        stack += 8;
+        return v;
+    }
+    double real() {
+        if (fpr <= 8) return c.ps0[fpr++];
+        stack = (stack + 7) & ~7u;
+        const uint64_t v = uint64_t{guest_word(stack)} << 32 | guest_word(stack + 4);
+        stack += 8;
+        return std::bit_cast<double>(v);
+    }
+};
+}  // namespace
+
+std::string guest_string(uint32_t a, size_t most) {
+    if (a == 0) return "(null)";
+    std::string s;
+    for (const uint8_t* p; s.size() < most && (p = guest_bytes(a + uint32_t(s.size()), 1)) && *p;) s += char(*p);
+    if (s.empty() && !guest_bytes(a, 1)) {
+        char text[48];
+        std::snprintf(text, sizeof text, "(a string at %08X, outside memory)", a);
+        return text;
+    }
+    return s;
+}
+
+std::string format_guest(const Cpu& c, uint32_t format, unsigned first_gpr, unsigned first_fpr) {
+    const std::string f = guest_string(format, 2048);
+    if (format == 0 || !guest_bytes(format, 1)) return f;
+    GuestArgs args{c, first_gpr, first_fpr, c.r[1] + 8};
+    std::string out;
+    char piece[512];
+    for (size_t i = 0; i < f.size();) {
+        if (f[i] != '%') {
+            out += f[i++];
+            continue;
+        }
+        const size_t start = i++;
+        std::string spec = "%";
+        while (i < f.size() && std::strchr("-+ #0", f[i])) spec += f[i++];
+        // A width or precision of its own, or from the arguments ('*'), kept within what a report needs.
+        const auto number = [&](bool negative_allowed) {
+            int n = 0;
+            if (i < f.size() && f[i] == '*') {
+                ++i;
+                n = static_cast<int32_t>(args.word());
+                if (n < 0 && !negative_allowed) return -1;
+            } else {
+                while (i < f.size() && f[i] >= '0' && f[i] <= '9') n = std::min(n * 10 + (f[i++] - '0'), 1000);
+            }
+            return std::clamp(n, -200, 200);
+        };
+        if (i < f.size() && (f[i] == '*' || (f[i] >= '1' && f[i] <= '9'))) spec += std::to_string(number(true));
+        if (i < f.size() && f[i] == '.') {
+            ++i;
+            if (const int p = number(false); p >= 0) spec += "." + std::to_string(p);
+        }
+        // Lengths: hh, h, l (32 bits here), ll and j (64), z and t (32), L (a double: the compiler's long double).
+        int bits = 32;
+        bool narrow = false, byte = false;
+        while (i < f.size() && std::strchr("hlLjzt", f[i])) {
+            if (f[i] == 'h') (narrow ? byte : narrow) = true;
+            if (f[i] == 'j' || (f[i] == 'l' && i + 1 < f.size() && f[i + 1] == 'l')) bits = 64;
+            i += (f[i] == 'l' && i + 1 < f.size() && f[i + 1] == 'l') ? 2 : 1;
+        }
+        if (i >= f.size()) {
+            out += f.substr(start);
+            break;
+        }
+        const char conv = f[i++];
+        piece[0] = 0;
+        switch (conv) {
+            case 'd': case 'i': {
+                int64_t v = bits == 64 ? static_cast<int64_t>(args.dword()) : static_cast<int32_t>(args.word());
+                if (byte) v = static_cast<int8_t>(v);
+                else if (narrow) v = static_cast<int16_t>(v);
+                std::snprintf(piece, sizeof piece, (spec + "lld").c_str(), static_cast<long long>(v));
+                break;
+            }
+            case 'u': case 'o': case 'x': case 'X': {
+                uint64_t v = bits == 64 ? args.dword() : args.word();
+                if (byte) v = static_cast<uint8_t>(v);
+                else if (narrow) v = static_cast<uint16_t>(v);
+                std::snprintf(piece, sizeof piece, (spec + "ll" + conv).c_str(), static_cast<unsigned long long>(v));
+                break;
+            }
+            case 'c': std::snprintf(piece, sizeof piece, (spec + "c").c_str(), static_cast<int>(static_cast<uint8_t>(args.word()))); break;
+            case 's': {
+                const std::string s = guest_string(args.word(), 1024);
+                std::snprintf(piece, sizeof piece, (spec + "s").c_str(), s.c_str());
+                break;
+            }
+            case 'p': std::snprintf(piece, sizeof piece, "0x%08X", args.word()); break;
+            case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A':
+                std::snprintf(piece, sizeof piece, (spec + conv).c_str(), args.real());
+                break;
+            case 'n': (void)args.word(); break;  // (where printf would store the count: nothing is written to the guest)
+            case '%': out += '%'; break;
+            default: out += f.substr(start, i - start); break;  // not a conversion: as written
+        }
+        out += piece;
+    }
+    return out;
 }
 const std::filesystem::path& game_folder() { return g_folder; }
 void set_game_folder(std::filesystem::path folder) { g_folder = std::move(folder); }

@@ -8,7 +8,9 @@
 // and call stack on the thread it happened on.
 #pragma once
 
+#include <cstdint>
 #include <cstdio>
+#include <string>
 
 namespace qilin::rt {
 
@@ -36,8 +38,26 @@ void report_crash(const char* what);
 // thread"): a string that lives as long as the program.
 void set_thread_role(const char* role);
 // Report crashes the program didn't catch, then end it (exit code 70, as
-// fatal). Also an exception nothing caught (std::terminate).
+// fatal). Also an exception nothing caught (std::terminate). The first thread
+// to crash reports; another crashing meanwhile waits for that report to end
+// the program rather than mixing its lines into it.
 void install_crash_handler();
+// What the program adds to every fatal error's and crash's report, after the
+// guest's registers and call stack: lines of its own, each ending in '\n'
+// (the game's threads and what each waits for, threads.cpp). Called on the
+// thread that failed; nullptr: nothing.
+void set_report_note(std::string (*note)());
+// The name of the guest function starting at an address, for the call stacks
+// of reports ("in 800EEFA8 OSPanic"): the program knows the SDK's, the runtime
+// none. nullptr (or a namer returning it): the address alone.
+void set_function_namer(const char* (*namer)(uint32_t function));
+// The guest address a host pointer stands for, when it lies in the guest's
+// 4 GB address space (a host fault there is a guest pointer gone wrong).
+bool guest_address_of(const void* host, uint32_t& guest);
+// The guest function whose lifted code a host code address lies in, judged
+// as the lifted entry nearest below it (0: none, or before rt::init). A guess
+// when the address is in a helper the lifted code called, which the report says.
+uint32_t lifted_function_near(const void* host_code);
 // On POSIX, a stack of its own for the handler on this thread, so a stack
 // overflow is reported too (the handler can't run on the stack that ran out).
 // Each thread that may overflow calls it once; elsewhere it does nothing.

@@ -37,5 +37,8 @@ void finish_thread(qilin::rt::Cpu& c, uint32_t value);
 // running guest thread, its LR and stack pointer as last written back, and the return addresses
 // on its stack's back chain. Read without a lock: a rough picture, not a consistent one.
 std::string describe_running_thread();
+// For a fatal error's or crash's report (rt::set_report_note, set by init_threads): each guest
+// thread, its priority and state, what it waits on, and whether its stack has overflowed.
+std::string describe_guest_threads();
 
 }  // namespace rp

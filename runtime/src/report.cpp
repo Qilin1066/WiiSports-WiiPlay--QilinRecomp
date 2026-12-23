@@ -1,13 +1,20 @@
 // The crash handler (report.hpp): signals on POSIX, the unhandled-exception
 // filter on Windows, and std::terminate. What it does isn't async-signal-safe
-// (formatting, stdio), but the program is ending either way; SA_RESETHAND
-// means a second fault inside the handler just ends it.
+// (formatting, stdio), but the program is ending either way. A fault on the
+// thread already reporting ends the program at once (the signal is blocked
+// there while its handler runs, or begin_report sees it); one on another
+// thread waits for the first report to end the program.
 #include "qilin/rt/report.hpp"
 
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <string>
+#include <thread>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -19,7 +26,6 @@
 #include <windows.h>
 #else
 #include <csignal>
-#include <cstring>
 #endif
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -28,7 +34,50 @@
 namespace qilin::rt {
 
 namespace {
+// One report at a time. A second thread crashing while the first reports (a fault on the GPU
+// thread as the guest's thread faults on the same bad data) mixed its lines into the first's, or,
+// with the handler reset after one signal, ended the program halfway through the first. It waits
+// now, for as long as a report takes at most, and the first ends the program. A crash inside the
+// report on its own thread ends it at once: the report would only fail again.
+std::atomic<bool> g_reporting{false};
+thread_local bool tl_reporting = false;
+void begin_report() {
+    if (tl_reporting) {
+        std::fputs("(crashed again while reporting a crash)\n", stderr);
+        std::_Exit(70);
+    }
+    tl_reporting = true;
+    if (g_reporting.exchange(true, std::memory_order_acq_rel)) {
+        for (int i = 0; i < 100; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        std::_Exit(70);  // (the first report never finished)
+    }
+}
+
+// Where a fault's address points, after the address: the guest's own address when it lies in the
+// guest's 4 GB (a guest pointer gone wrong; below MEM1, a null or wild one), or nothing.
+void guest_place(const void* address, char* out, size_t n) {
+    uint32_t guest = 0;
+    out[0] = 0;
+    if (!address || !guest_address_of(address, guest)) return;
+    const bool ram = (guest >= 0x80000000u && guest < 0x81800000u) || (guest >= 0x90000000u && guest < 0x94000000u);
+    std::snprintf(out, n, ", the guest's address %08X%s", guest,
+                  ram                         ? ""
+                  : guest < 0x80000000u       ? ": nothing is there (a null or stray guest pointer)"
+                  : guest >= 0xCC000000u && guest < 0xCD010000u ? ": a hardware register, reached without the hooks"
+                                              : ": nothing is there");
+}
+
+// The guest function a crash in lifted code was in: ", in the lifted code of guest function
+// 8012ABC0 (judged by the nearest lifted entry below)", else nothing. The guest's registers in the
+// report are as that function last wrote them back, so the function itself is the better clue.
+void lifted_place(const void* code, char* out, size_t n) {
+    out[0] = 0;
+    if (const uint32_t f = lifted_function_near(code))
+        std::snprintf(out, n, ", in the lifted code of guest function %08X (judged by the nearest lifted entry below)", f);
+}
+
 [[noreturn]] void on_terminate() {
+    begin_report();
     const char* what = "an error nothing caught (std::terminate)";
     std::string text;
     if (const std::exception_ptr e = std::current_exception()) {
@@ -46,32 +95,154 @@ namespace {
 }
 
 #if defined(_WIN32)
+// A code address as module+offset ("game.exe+0x1A2B3C"): the modules load at a different base each
+// run (ASLR), so the bare address said nothing a map file or debugger could look up.
+void host_place(const void* address, char* out, size_t n) {
+    HMODULE module = nullptr;
+    char path[MAX_PATH];
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           static_cast<LPCSTR>(address), &module) &&
+        module && GetModuleFileNameA(module, path, sizeof path) > 0) {
+        const char* name = path;
+        for (const char* p = path; *p; ++p)
+            if (*p == '\\' || *p == '/') name = p + 1;
+        std::snprintf(out, n, "%s+0x%llX (%p)", name,
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(module)), address);
+    } else {
+        std::snprintf(out, n, "%p", address);
+    }
+}
+
+// An MSVC C++ exception nothing caught (code E06D7363): this filter takes the place of the runtime
+// library's, which would have called std::terminate, so it was reported as a bare code. Its record
+// holds a magic number, the object thrown, its ThrowInfo and (64-bit) the module the ThrowInfo's
+// offsets count from: the type's decorated name, and the message when it derives from
+// std::exception without a virtual base.
+bool cxx_exception(const EXCEPTION_RECORD& r, char* out, size_t n) {
+    if (r.ExceptionCode != 0xE06D7363u || r.NumberParameters < 4) return false;
+    const ULONG_PTR magic = r.ExceptionInformation[0];
+    if (magic != 0x19930520u && magic != 0x19930521u && magic != 0x19930522u) return false;
+    const auto* object = reinterpret_cast<const char*>(r.ExceptionInformation[1]);
+    const auto* info = reinterpret_cast<const int*>(r.ExceptionInformation[2]);
+    const auto* image = reinterpret_cast<const char*>(r.ExceptionInformation[3]);
+    if (!info || !image) return false;
+    const auto* types = reinterpret_cast<const int*>(image + info[3]);  // ThrowInfo: attributes, unwind, forward, types
+    const char* name = nullptr;
+    const char* message = nullptr;
+    for (int i = 0; i < types[0] && i < 64; ++i) {
+        // CatchableType: properties, type, this-displacement (member, virtual base, its offset), size, copy.
+        const auto* type = reinterpret_cast<const int*>(image + types[1 + i]);
+        const char* decorated = image + type[1] + 2 * sizeof(void*);  // TypeDescriptor: vtable, spare, name
+        if (!name) name = decorated;
+        if (object && type[3] == -1 && std::strcmp(decorated, ".?AVexception@std@@") == 0)
+            message = reinterpret_cast<const std::exception*>(object + type[2])->what();
+    }
+    if (!name) return false;
+    std::snprintf(out, n, "an exception nothing caught (%s)%s%s", name, message ? ": " : "", message ? message : "");
+    return true;
+}
+
 LONG WINAPI on_exception(EXCEPTION_POINTERS* e) {
+    begin_report();
     const EXCEPTION_RECORD& r = *e->ExceptionRecord;
-    const char* kind = r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION        ? "an access violation"
-                       : r.ExceptionCode == EXCEPTION_STACK_OVERFLOW        ? "a stack overflow"
-                       : r.ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION   ? "an illegal instruction"
-                       : r.ExceptionCode == EXCEPTION_INT_DIVIDE_BY_ZERO    ? "an integer division by zero"
-                       : r.ExceptionCode == EXCEPTION_IN_PAGE_ERROR         ? "a page that couldn't be read in"
-                                                                            : "an exception";
-    char what[160];
-    if (r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r.NumberParameters >= 2)
-        std::snprintf(what, sizeof what, "%s (%s address %p) at %p", kind, r.ExceptionInformation[0] == 1 ? "writing" : "reading",
-                      reinterpret_cast<void*>(r.ExceptionInformation[1]), r.ExceptionAddress);
-    else
-        std::snprintf(what, sizeof what, "%s (code %08lX) at %p", kind, static_cast<unsigned long>(r.ExceptionCode), r.ExceptionAddress);
+    const char* kind;
+    switch (r.ExceptionCode) {
+        case EXCEPTION_ACCESS_VIOLATION: kind = "an access violation"; break;
+        case EXCEPTION_STACK_OVERFLOW: kind = "a stack overflow"; break;
+        case EXCEPTION_ILLEGAL_INSTRUCTION: kind = "an illegal instruction (a CPU without an instruction set this build uses?)"; break;
+        case EXCEPTION_PRIV_INSTRUCTION: kind = "a privileged instruction"; break;
+        case EXCEPTION_INT_DIVIDE_BY_ZERO: kind = "an integer division by zero"; break;
+        case EXCEPTION_INT_OVERFLOW: kind = "an integer overflow"; break;
+        case EXCEPTION_FLT_DIVIDE_BY_ZERO: kind = "a floating-point division by zero"; break;
+        case EXCEPTION_FLT_INVALID_OPERATION: kind = "an invalid floating-point operation"; break;
+        case EXCEPTION_FLT_OVERFLOW: kind = "a floating-point overflow"; break;
+        case EXCEPTION_FLT_UNDERFLOW: kind = "a floating-point underflow"; break;
+        case EXCEPTION_FLT_DENORMAL_OPERAND: case EXCEPTION_FLT_INEXACT_RESULT: case EXCEPTION_FLT_STACK_CHECK:
+            kind = "a floating-point exception";
+            break;
+        case EXCEPTION_DATATYPE_MISALIGNMENT: kind = "a misaligned access"; break;
+        case EXCEPTION_ARRAY_BOUNDS_EXCEEDED: kind = "an array bounds check"; break;
+        case EXCEPTION_GUARD_PAGE: kind = "a guard page touched"; break;
+        case EXCEPTION_IN_PAGE_ERROR: kind = "a page that couldn't be read in (the program's file on a drive that went away?)"; break;
+        case EXCEPTION_NONCONTINUABLE_EXCEPTION: case EXCEPTION_INVALID_DISPOSITION: kind = "an exception handler gone wrong"; break;
+        default: kind = "an exception"; break;
+    }
+    char where[384], what[640], lifted[128];
+    host_place(r.ExceptionAddress, where, sizeof where);
+    lifted_place(r.ExceptionAddress, lifted, sizeof lifted);
+    std::strncat(where, lifted, sizeof where - std::strlen(where) - 1);
+    if (cxx_exception(r, what, sizeof what)) {
+        // (the address is the runtime library's RaiseException, where every throw ends)
+    } else if ((r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION || r.ExceptionCode == EXCEPTION_IN_PAGE_ERROR) && r.NumberParameters >= 2) {
+        const void* address = reinterpret_cast<const void*>(r.ExceptionInformation[1]);
+        const ULONG_PTR access = r.ExceptionInformation[0];
+        char guest[128];
+        guest_place(address, guest, sizeof guest);
+        std::snprintf(what, sizeof what, "%s (%s address %p%s) at %s", kind, access == 1 ? "writing" : access == 8 ? "executing" : "reading", address,
+                      guest, where);
+    } else {
+        std::snprintf(what, sizeof what, "%s (code %08lX) at %s", kind, static_cast<unsigned long>(r.ExceptionCode), where);
+    }
     report_crash(what);
     std::_Exit(70);
 }
 #else
-void on_signal(int sig, siginfo_t* info, void*) {
+// What si_code adds to the signal: for a fault on memory, whether nothing was mapped there or the
+// mapping refused the access, which tell a stray pointer from a write to read-only data.
+const char* signal_detail(int sig, int code) {
+    switch (sig) {
+        case SIGSEGV:
+            return code == SEGV_MAPERR ? "nothing mapped there" : code == SEGV_ACCERR ? "the mapping refuses that access" : nullptr;
+        case SIGBUS:
+            return code == BUS_ADRALN   ? "a misaligned address"
+                   : code == BUS_ADRERR ? "no such physical address"
+                   : code == BUS_OBJERR ? "the object behind the mapping failed (a mapped file cut short?)"
+                                        : nullptr;
+        case SIGILL:
+            return code == ILL_ILLOPC || code == ILL_ILLOPN ? "an instruction this CPU hasn't got (a build for a newer CPU?)"
+                   : code == ILL_PRVOPC                    ? "a privileged instruction"
+                                                           : nullptr;
+        case SIGFPE:
+            return code == FPE_INTDIV   ? "an integer division by zero"
+                   : code == FPE_INTOVF ? "an integer overflow"
+                   : code == FPE_FLTDIV ? "a floating-point division by zero"
+                   : code == FPE_FLTINV ? "an invalid floating-point operation"
+                                        : nullptr;
+        default: return nullptr;
+    }
+}
+// The instruction that faulted, from the signal's context where this platform's layout is known
+// (Linux and Android on x86-64 and ARM64, macOS on x86-64), else nullptr.
+const void* fault_pc(const void* context) {
+    if (!context) return nullptr;
+    const auto* uc = static_cast<const ucontext_t*>(context);
+#if defined(__linux__) && defined(__x86_64__)
+    return reinterpret_cast<const void*>(uc->uc_mcontext.gregs[REG_RIP]);
+#elif defined(__linux__) && defined(__aarch64__)
+    return reinterpret_cast<const void*>(uc->uc_mcontext.pc);
+#elif defined(__APPLE__) && defined(__x86_64__)
+    return reinterpret_cast<const void*>(uc->uc_mcontext->__ss.__rip);
+#else
+    (void)uc;
+    return nullptr;
+#endif
+}
+void on_signal(int sig, siginfo_t* info, void* context) {
+    begin_report();
     const char* kind = sig == SIGSEGV ? "a segmentation fault"
                        : sig == SIGBUS ? "a bus error"
                        : sig == SIGILL ? "an illegal instruction"
                        : sig == SIGFPE ? "an arithmetic fault"
                                        : "an abort";
-    char what[128];
-    std::snprintf(what, sizeof what, "%s (address %p)", kind, info ? info->si_addr : nullptr);
+    const char* detail = info && sig != SIGABRT ? signal_detail(sig, info->si_code) : nullptr;
+    char guest[128] = "";
+    if (info && (sig == SIGSEGV || sig == SIGBUS)) guest_place(info->si_addr, guest, sizeof guest);
+    const void* pc = sig == SIGABRT ? nullptr : fault_pc(context);
+    char lifted[128];
+    lifted_place(pc, lifted, sizeof lifted);
+    char what[512];
+    std::snprintf(what, sizeof what, "%s (%s%saddress %p%s) at %p%s", kind, detail ? detail : "", detail ? ", " : "", info ? info->si_addr : nullptr,
+                  guest, pc, lifted);
     report_crash(what);
     std::_Exit(70);
 }
@@ -86,7 +257,10 @@ void install_crash_handler() {
     struct sigaction sa;
     std::memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = on_signal;
-    sa.sa_flags = SA_SIGINFO | SA_RESETHAND | SA_ONSTACK;  // (on prepare_crash_stack's stack where the thread has one)
+    // Not reset after the first: another thread crashing meanwhile must reach begin_report and wait,
+    // not end the program halfway through the first report. (The same signal again on the
+    // reporting thread is blocked there, which ends the program.)
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;  // (on prepare_crash_stack's stack where the thread has one)
     sigemptyset(&sa.sa_mask);
     for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) sigaction(sig, &sa, nullptr);
 #endif

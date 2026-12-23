@@ -202,17 +202,34 @@ bool in_ram(uint32_t a, uint32_t n) {
     return (a >= kMem1 && a - kMem1 + n <= kMem1Size) || (a >= kMem2 && a - kMem2 + n <= kMem2Size);
 }
 
+std::atomic<const char* (*)(uint32_t)> g_function_namer{nullptr};
+// " OSPanic" for a function the program can name, else "".
+const char* name_of(uint32_t function, char (&space)[96]) {
+    space[0] = 0;
+    if (const char* (*const namer)(uint32_t) = g_function_namer.load(std::memory_order_acquire); namer && function)
+        if (const char* name = namer(function)) std::snprintf(space, sizeof space, " %s", name);
+    return space;
+}
+
 // The guest's call stack from its back chain: each frame's first word points
 // to the caller's frame, whose second word holds the saved LR.
 void backtrace(const Cpu& c) {
-    emit("  r1=%08X lr=%08X (in %08X) r3=%08X r4=%08X r5=%08X\n", c.r[1], c.lr,
-                 function_containing(c.lr), c.r[3], c.r[4], c.r[5]);
+    char name[96];
+    emit("  r1=%08X lr=%08X (in %08X%s) r3=%08X r4=%08X r5=%08X\n", c.r[1], c.lr,
+                 function_containing(c.lr), name_of(function_containing(c.lr), name), c.r[3], c.r[4], c.r[5]);
+    // All of them, for an error found in a register the line above leaves out (a pointer in r28, a
+    // count in ctr). As last written back: lifted code keeps them in the host's registers between
+    // calls, so a crash inside a lifted function shows them as they were at its last call.
+    for (unsigned i = 0; i < 32; i += 8)
+        emit("  r%-2u-r%-2u %08X %08X %08X %08X  %08X %08X %08X %08X\n", i, i + 7, c.r[i], c.r[i + 1], c.r[i + 2], c.r[i + 3],
+             c.r[i + 4], c.r[i + 5], c.r[i + 6], c.r[i + 7]);
+    emit("  cr=%08X ctr=%08X xer=%08X fpscr=%08X f1=%g f2=%g\n", c.cr, c.ctr, c.xer(), c.fpscr, c.ps0[1], c.ps0[2]);
     uint32_t sp = c.r[1];
     for (int depth = 0; depth < 48 && in_ram(sp, 8); ++depth) {
         const uint32_t back = peek32(sp);
         if (back == 0xFFFFFFFFu || back == 0 || !in_ram(back, 8) || back <= sp) break;
         const uint32_t lr = peek32(back + 4);
-        emit("  #%-2d %08X (in %08X)\n", depth, lr, function_containing(lr));
+        emit("  #%-2d %08X (in %08X%s)\n", depth, lr, function_containing(lr), name_of(function_containing(lr), name));
         sp = back;
     }
 }
@@ -352,6 +369,42 @@ void set_thread_role(const char* role) {
 #endif
 }
 
+namespace {
+std::atomic<std::string (*)()> g_report_note{nullptr};
+void emit_note() {
+    if (std::string (*const note)() = g_report_note.load(std::memory_order_acquire)) {
+        const std::string text = note();
+        if (!text.empty()) emit("%s", text.c_str());
+    }
+}
+}  // namespace
+
+void set_function_namer(const char* (*namer)(uint32_t)) { g_function_namer.store(namer, std::memory_order_release); }
+void set_report_note(std::string (*note)()) { g_report_note.store(note, std::memory_order_release); }
+
+bool guest_address_of(const void* host, uint32_t& guest) {
+    if (!g || !g->memory.base()) return false;
+    const auto base = reinterpret_cast<uintptr_t>(g->memory.base()), at = reinterpret_cast<uintptr_t>(host);
+    if (at < base || at - base > uintptr_t{0xFFFFFFFFu}) return false;
+    guest = static_cast<uint32_t>(at - base);
+    return true;
+}
+
+uint32_t lifted_function_near(const void* host_code) {
+    if (!g || !host_code) return 0;
+    const auto pc = reinterpret_cast<uintptr_t>(host_code);
+    uintptr_t best = 0;
+    uint32_t address = 0;
+    // (A scan, not a search: the table is sorted by guest address, and the compiler placed the
+    // host functions in an order of its own. Once, at a crash.)
+    for (const FunctionEntry& e : g->program.functions) {
+        const auto fn = reinterpret_cast<uintptr_t>(e.fn);
+        if (fn <= pc && fn > best) best = fn, address = e.address;
+    }
+    // Further than a megabyte from any entry: not lifted code at all (the runtime, a library).
+    return best && pc - best < (uintptr_t{1} << 20) ? address : 0;
+}
+
 void report_crash(const char* what) {
     tl_last_words = true;
     emit("%s: crashed: %s\n", g_program_name, what);
@@ -361,6 +414,7 @@ void report_crash(const char* what) {
     } else {
         emit("  (not on a guest thread: on %s)\n", tl_role ? tl_role : "a host thread of its own");
     }
+    emit_note();
     if (const char* build = g_build.load(std::memory_order_acquire)) emit("  build: %s\n", build);
     if (!g_log_path.empty()) emit("  this is in the log: %s\n", g_log_path.c_str());
     flush_all();
@@ -388,6 +442,7 @@ void fatal(Cpu* c, const char* format, ...) {
     vreport(c, format, args);
     va_end(args);
     if (!c && tl_role) emit("  (on %s)\n", tl_role);
+    emit_note();
     if (const char* build = g_build.load(std::memory_order_acquire)) emit("  build: %s\n", build);
     if (!g_log_path.empty()) emit("  this is in the log: %s\n", g_log_path.c_str());
     std::fflush(nullptr);

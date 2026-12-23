@@ -81,7 +81,7 @@ void report() {
             static_cast<unsigned long long>(a.voices - a_last.voices), static_cast<unsigned long long>(a.mails_in - a_last.mails_in),
             static_cast<unsigned long long>(a.mails_out - a_last.mails_out));
     a_last = a;
-    for (int r = 0; r < 2; ++r) {
+    for (int r = 0; r < 4; ++r) {  // (all four: players 3 and 4's were never said, and counted on for good)
         uint64_t blocks, loud;
         g_speakers[r].take_counts(blocks, loud);
         if (loud) rt::log("  the Wii Remote %d's speaker: %llu blocks of sound, %llu of them not silent", r + 1, static_cast<unsigned long long>(blocks),

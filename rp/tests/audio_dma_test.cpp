@@ -105,6 +105,36 @@ int main() {
     }
     check(same_playback, "muted remote playback advances to the same sample as audible playback");
 
+    // A remote's speaker starts only with two blocks in hand (so the next arrives before the first
+    // has played), and holds four at most: a burst past that keeps the newest sound, dropping the
+    // oldest, and the decoder's state goes on unbroken.
+    {
+        rp::Speaker speaker;
+        speaker.set_volume(127);
+        std::array<int32_t, 64> mono{};
+        speaker.send(block.data(), 20);
+        speaker.mix(mono.data(), mono.size(), 32000, true);
+        check(speaker.queued() == 40 && std::ranges::all_of(mono, [](int32_t v) { return v == 0; }),
+              "one block queued: the speaker waits for a second before it plays");
+        speaker.send(block.data() + 20, 20);
+        speaker.mix(mono.data(), mono.size(), 32000, true);
+        check(speaker.queued() < 80 && std::ranges::any_of(mono, [](int32_t v) { return v != 0; }), "two blocks queued: it plays");
+        rp::Speaker burst;
+        burst.set_volume(127);
+        rp::SpeakerDecoder decoder;
+        int16_t decoded[400];
+        for (int i = 0; i < 5; ++i) {
+            burst.send(block.data(), 40);
+            decoder.decode(block.data(), 40, decoded + 80 * i);
+        }
+        check(burst.queued() == rp::Speaker::kMost, "a burst past four blocks is held to four");
+        // At the speaker's own rate each output is a sample: after the ramp in from silence, the
+        // first of the newest four blocks, not the first sent.
+        std::array<int32_t, 2> first{};
+        burst.mix(first.data(), first.size(), rp::Speaker::kRate, true);
+        check(first[0] == 0 && first[1] == decoded[400 - rp::Speaker::kMost], "and what is kept is the newest sound");
+    }
+
     rt::init({{}, {}});
     auto c = rt::new_cpu();
     rp::init_audio();

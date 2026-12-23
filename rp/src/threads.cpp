@@ -219,7 +219,7 @@ void block(Cpu& c, bool leaving = false) {
         bool exact;
         const uint64_t deadline = next_timer_deadline(exact);
         if (deadline == UINT64_MAX && !has_pending_interrupts())
-            rt::fatal(&c, "every guest thread is waiting, and nothing is left to wake one (deadlock)");
+            rt::fatal(&c, "every guest thread is waiting, and nothing is left to wake one (deadlock): what each waits on is below");
         const uint64_t now = time_base();
         if (deadline > now)  // (a second at most: no deadline, only an interrupt pending, mustn't overflow the product)
             idle_sleep(std::min<uint64_t>(deadline - now, kTimerHz) * 1000000000 / kTimerHz, exact && deadline - now <= kTimerHz);
@@ -931,6 +931,14 @@ void init_threads(Cpu& main_cpu) {
     rt::poke32(kActiveTail, t);
     store(th.get());
     g_threads[t] = std::move(th);
+    rt::set_report_note(describe_guest_threads);  // (each fatal error's and crash's report: who waits on what)
+    // The SDK functions a report's call stack passes through, by name (sdk_symbols.inc's: the ones
+    // the runtime knows, replaced or lifted), where they were bare addresses.
+    rt::set_function_namer([](uint32_t function) -> const char* {
+        for (const auto& symbol : sdk_detail::kSymbols)
+            if (sdk_address(symbol.name) == function) return symbol.name;
+        return nullptr;
+    });
     add_timer_source(poll_alarms, [] { return alarm_deadline(false); }, true);  // (a thread sleeping until then)
     add_timer_source([] {}, [] { return alarm_deadline(true); });              // (polled with the others)
 }
@@ -1019,6 +1027,81 @@ void finish_thread(Cpu& c, uint32_t value) {
     block(c, true);  // the guest CPU belongs to another thread now; this host thread ends
 }
 
+namespace {
+bool in_ram(uint32_t a) { return (a >= 0x80000000u && a <= 0x81800000u - 4) || (a >= 0x90000000u && a <= 0x94000000u - 4); }
+
+// Whether a thread's stack has run past its end: the guard word OSCreateThread (and
+// __OSThreadInit, for the main thread) puts at the end overwritten, or its stack pointer below the
+// end. A guest stack overflow writes over whatever lies below the stack, and is otherwise seen
+// only later, as a crash or corrupt data somewhere else. Empty when it hasn't.
+std::string stack_note(const Thread& t) {
+    const uint32_t end = rt::peek32(t.guest + kStackEnd), top = rt::peek32(t.guest + kStackBase);
+    if (!in_ram(end) || !in_ram(top - 4) || end >= top) return {};
+    char text[160];
+    const uint32_t guard = rt::peek32(end), sp = t.cpu ? t.cpu->r[1] : top;
+    if (guard != 0xDEADBABEu)
+        std::snprintf(text, sizeof text, "; ITS STACK HAS OVERFLOWED (%08X-%08X: the guard word at its end reads %08X)", end, top, guard);
+    else if (t.started && sp < end && sp != 0)
+        std::snprintf(text, sizeof text, "; ITS STACK HAS OVERFLOWED (%08X-%08X: r1 is %08X)", end, top, sp);
+    else
+        return {};
+    return text;
+}
+}  // namespace
+
+// Every guest thread for a report (rt::set_report_note): its OSThread, priority, state, what it
+// waits on, and its stack's guard. The deadlock's fatal error ("every guest thread is waiting")
+// said nothing of who waited on what; now each waiter's queue, a mutex's owner, a join's thread or
+// a sleep's time left is said. Read in full only on a guest thread, the others then parked (one
+// runs at a time); elsewhere (the GPU thread failing) only the running one, as the guest may be
+// changing the rest.
+std::string describe_guest_threads() {
+    if (!g_current) return {};
+    std::string s = "  the game's threads (OSThread, priority, state; * running):\n";
+    const uint64_t now = time_base();
+    const bool whole = rt::thread_cpu() != nullptr;  // (else the guest's containers may be changing: not looked in)
+    const auto line = [&](const Thread& t) {
+        char text[256];
+        const char* state = &t == g_current               ? "running"
+                            : t.state == kMoribund        ? "ended"
+                            : t.state == 0                ? "ended and let go"
+                            : t.state == kWaiting         ? (t.suspend ? "waiting, and suspended" : "waiting")
+                            : !t.started                  ? (t.suspend ? "created, not resumed yet" : "ready to start")
+                            : t.suspend                   ? "suspended"
+                                                          : "ready";
+        std::snprintf(text, sizeof text, "  %c %08X priority %d (its own %d), %s", &t == g_current ? '*' : ' ', t.guest, t.priority, t.base, state);
+        s += text;
+        if (whole && t.state == kWaiting && t.waiting_on) {
+            const uint32_t q = t.waiting_on;
+            if (g_owned.contains(q)) {
+                std::snprintf(text, sizeof text, " for mutex %08X, held by %08X", q, rt::peek32(q + 8));
+            } else if (const auto joined = g_threads.find(q - kQueueJoin); joined != g_threads.end()) {
+                std::snprintf(text, sizeof text, " for thread %08X to end", joined->first);
+            } else if (q < 0x80000000u) {
+                std::snprintf(text, sizeof text, " on %08X (the runtime's own: the retrace, a device)", q);
+            } else {
+                std::snprintf(text, sizeof text, " on queue %08X", q);
+            }
+            s += text;
+        }
+        if (whole)
+            for (const Wake& w : g_sleepers)
+                if (w.thread == t.guest && t.sleep_generation == w.generation) {
+                    std::snprintf(text, sizeof text, ", sleeping (OSSleepTicks) %.1f ms more",
+                                  w.at > now ? double(w.at - now) * 1000.0 / double(kTimerHz) : 0.0);
+                    s += text;
+                }
+        s += stack_note(t);
+        s += '\n';
+    };
+    if (whole) {
+        for (const auto& [address, t] : g_threads) line(*t);
+    } else {
+        line(*g_current);
+    }
+    return s;
+}
+
 std::string describe_running_thread() {
     const Thread* t = g_current;
     if (!t || !t->cpu) return "no guest thread running";
@@ -1043,7 +1126,7 @@ std::string describe_running_thread() {
         s += text;
         sp = next;
     }
-    return s;
+    return s + stack_note(*t);
 }
 
 }  // namespace rp
