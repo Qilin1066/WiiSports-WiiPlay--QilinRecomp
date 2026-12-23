@@ -52,6 +52,7 @@ private:
         uint32_t button;    // a pad button
         uint32_t controls;  // or a Wii Remote control (bit(Control))
         uint8_t stick = 0;  // or a pad's stick pushed all the way: 1 to 8, the left's up, down, left, right, then the right's
+        int scene = -1;     // `at` counts from the moment the game last began this scene (-1: from the start)
     };
     struct Point {
         double at;
@@ -117,6 +118,7 @@ private:
     bool focused_ = true;  // the window had the input focus at the last update
     bool sideways_scene_ = false;  // the scene's preset holds the remote sideways (Charge!, Wakeboarding)
     int scene_ = -1;       // the game's scene at the last update (logged as it changes)
+    std::array<double, 64> scene_began_{};  // the game time each scene (below 64) last began at, -1 before it has (Press::scene)
     bool nunchuk_ = false;   // the Nunchuk plugged in at the last update (logged as it changes)
     int chosen_sport_ = -1;  // Wii Sports Resort's sport chosen in its menu at the last update (logged as it changes)
     int home_open_ = -2;   // the HOME Button Menu open at the last update (controls.cpp's home_menu_open; logged)

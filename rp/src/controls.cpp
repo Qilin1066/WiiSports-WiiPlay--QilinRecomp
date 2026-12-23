@@ -248,8 +248,11 @@ constexpr double kStillRate = 0.05, kStillForce = 0.03, kStillSeconds = 1.5;
 }  // namespace
 
 Controls::Controls() {
+    scene_began_.fill(-1);
     // RP_INPUT="A@12,Start@20.5": each pad button held for a fifth of a second at that many seconds of game time;
-    // "B@12+1.5" holds it a second and a half. A Wii Remote control by its settings name ("swing_up@14+0.3",
+    // "B@12+1.5" holds it a second and a half. "A@s12:3" presses it 3 s after the game last began scene 12 (its scene
+    // manager's ID, as logged): a sport's play scripted from its start, where the menus before it take longer one
+    // run than the next (loads, first-time questions) and fixed times went astray. A Wii Remote control by its settings name ("swing_up@14+0.3",
     // "thrust@20", "sideways@3") is held as if its binding were: a stroke drawn back while held, struck when let go.
     const auto presses = [](const char* variable) {
         static constexpr struct {
@@ -270,9 +273,20 @@ Controls::Controls() {
             const size_t sep = item.find('@');
             if (sep == std::string::npos) rt::fatal(nullptr, "%s: expected name@seconds at \"%s\"", variable, item.c_str());
             const std::string name = item.substr(0, sep);
-            const auto timing = rt::parse_press_timing(std::string_view(item).substr(sep + 1));
+            std::string_view when = std::string_view(item).substr(sep + 1);
+            int scene = -1;
+            if (!when.empty() && when[0] == 's') {
+                const size_t colon = when.find(':');
+                const auto number = colon == std::string_view::npos ? std::nullopt : rt::parse_integer<int>(when.substr(1, colon - 1));
+                if (!number || *number < 0 || *number >= 64)
+                    rt::fatal(nullptr, "%s: expected s<scene 0-63>:<seconds> in \"%s\"", variable, item.c_str());
+                scene = *number;
+                when.remove_prefix(colon + 1);
+            }
+            const auto timing = rt::parse_press_timing(when);
             if (!timing) rt::fatal(nullptr, "%s: invalid press start or duration in \"%s\"", variable, item.c_str());
             Press p{timing->start, timing->duration, 0, 0};
+            p.scene = scene;
             for (const auto& n : kNames)
                 if (name == n.name) p.button = n.bit;
             // (A stick pushed all the way: the sports steered, aimed or pedalled with one could not be scripted.)
@@ -447,6 +461,7 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
             rt::log("scene %d (0x%X)%s%s", now_scene, static_cast<unsigned>(now_scene), named ? ": " : "", named ? named->name : "");
         }
         scene_ = now_scene;
+        if (now_scene >= 0 && now_scene < int(scene_began_.size())) scene_began_[size_t(now_scene)] = seconds;
         // (A new scene: the HOME Button Menu left by its Reset or Wii Menu, the game's own controls again.)
         for (Player& p : players_) p.home_pointer = false, p.centre_since = -1;
     }
@@ -562,8 +577,10 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         if (nunchuk || stick_holds || stick_aims || stick_bars) pad &= ~ps.stick_buttons;
         uint32_t scripted = 0;
         if (i < 2)
-            for (const Press& p : presses_[i])
-                if (seconds >= p.at && seconds < p.at + p.length) {
+            for (const Press& p : presses_[i]) {
+                const double from = p.scene < 0 ? 0.0 : scene_began_[size_t(p.scene)];
+                if (from < 0) continue;  // (that scene not begun yet)
+                if (seconds >= from + p.at && seconds < from + p.at + p.length) {
                     pad |= p.button, scripted |= p.controls;
                     if (p.stick) {
                         float& x = p.stick <= 4 ? ps.left_x : ps.right_x;
