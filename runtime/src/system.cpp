@@ -456,15 +456,15 @@ void fatal(Cpu* c, const char* format, ...) {
         std::vsnprintf(text, sizeof text, format, again);
         va_end(again);
     }
-    {
-        const std::lock_guard hold(g_fatal_report);
-        vreport(c, format, args);
-        if (!c && tl_role) emit("  (on %s)\n", tl_role);
-        emit_note();
-        if (const char* build = g_build.load(std::memory_order_acquire)) emit("  build: %s\n", build);
-        if (!g_log_path.empty()) emit("  this is in the log: %s\n", g_log_path.c_str());
-        std::fflush(nullptr);
-    }
+    // Held until the program ends: a second thread's fatal error meanwhile waits here and never
+    // writes a second report after the first (with no message box to show, nothing else held it).
+    const std::lock_guard hold(g_fatal_report);
+    vreport(c, format, args);
+    if (!c && tl_role) emit("  (on %s)\n", tl_role);
+    emit_note();
+    if (const char* build = g_build.load(std::memory_order_acquire)) emit("  build: %s\n", build);
+    if (!g_log_path.empty()) emit("  this is in the log: %s\n", g_log_path.c_str());
+    std::fflush(nullptr);
     va_end(args);
     if (show) {
         if (!g_fatal_shown.exchange(true, std::memory_order_acq_rel)) {
