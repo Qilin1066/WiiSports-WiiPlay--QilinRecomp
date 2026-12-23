@@ -12,6 +12,8 @@ namespace {
 uint32_t bit(unsigned r) { return 1u << r; }
 
 bool decrements_ctr(const Insn& in) { return !(in.rd() & 4); }  // BO bit 2 clear: CTR is decremented
+// The CR field a conditional branch tests, as a mask (none when BO says branch whatever CR holds).
+uint32_t tested_field(const Insn& in) { return (in.rd() & 0x10) ? 0 : bit(in.ra() >> 2); }
 }  // namespace
 
 bool simple_effects(const Insn& in, RegEffects& e) {
@@ -25,6 +27,9 @@ bool simple_effects(const Insn& in, RegEffects& e) {
             return false;
         default: break;
     }
+    // The overflow-enable forms set XER's sticky SO, which every later record form and compare
+    // copies: a value carried between passes like the carry.
+    if ((s.flags & ppc::kOe) && in.oe()) return false;
     // The carry chain reads XER: a value carried between passes.
     if (n.starts_with("adde") || n.starts_with("addze") || n.starts_with("addme") || n.starts_with("subfe") ||
         n.starts_with("subfze") || n.starts_with("subfme"))
@@ -55,6 +60,23 @@ bool simple_effects(const Insn& in, RegEffects& e) {
         }
         first = false;
     }
+    // The CR fields: compares and record forms write one; the CR logical instructions merge a bit
+    // into one (reading it too); mcrf copies one; mfcr reads them all.
+    switch (in.op) {
+        case Op::cmp: case Op::cmpi: case Op::cmpl: case Op::cmpli: e.cr_writes |= bit(in.crfd()); break;
+        case Op::mcrf:
+            e.cr_reads |= bit(in.crfs());
+            e.cr_writes |= bit(in.crfd());
+            break;
+        case Op::mfcr: e.cr_reads |= 0xFFu; break;
+        case Op::crand: case Op::crandc: case Op::creqv: case Op::crnand:
+        case Op::crnor: case Op::cror: case Op::crorc: case Op::crxor:
+            e.cr_reads |= bit(in.rd() >> 2) | bit(in.ra() >> 2) | bit(in.rb() >> 2);
+            e.cr_writes |= bit(in.rd() >> 2);
+            break;
+        default:
+            if (((s.flags & ppc::kRc) && in.rc()) || n.ends_with(".")) e.cr_writes |= bit(0);
+    }
     // rlwimi merges into rA: it reads it as well as writing it (a value carried between passes in it was missed).
     if (in.op == Op::rlwimi) e.reads |= bit(in.ra());
     if ((s.flags & ppc::kLoad) && (n.ends_with("u") || n.ends_with("ux"))) {  // update forms write the base
@@ -72,16 +94,18 @@ bool pure_function(uint32_t start, const FunctionInsns& insns, RegEffects& e, in
     // `written`: registers written on every path so far, whose later reads are the function's own. Only
     // up to its first branch within itself: past it a write may be skipped (bc skip; li r3,0; skip: use r3
     // reads the caller's r3), so later writes no longer hide reads.
-    uint32_t written = 0, all_written = 0;
+    uint32_t written = 0, all_written = 0, cr_written = 0, all_cr_written = 0;
     bool branched = false;
     for (const auto& [a, in] : code) {
         RegEffects x;
         switch (in.op) {
             case Op::bclr:
                 if (in.lk()) return false;
+                e.cr_reads |= tested_field(in) & ~cr_written;
                 continue;  // (a return: what follows runs only where it wasn't taken, after the same writes)
             case Op::b: case Op::bc: {
                 if (in.lk() || (in.op == Op::bc && decrements_ctr(in))) return false;
+                if (in.op == Op::bc) e.cr_reads |= tested_field(in) & ~cr_written;
                 const uint32_t t = in.branch_target(a);
                 if (t >= lo && t <= hi) {
                     branched = true;
@@ -93,12 +117,22 @@ bool pure_function(uint32_t start, const FunctionInsns& insns, RegEffects& e, in
             }
             default:
                 if (!simple_effects(in, x)) return false;
+                // (Without a frame of its own, which simple_effects doesn't allow, a function's
+                // r1 slots are its caller's: a store there is a store into the caller's frame,
+                // a load there may read what the caller's last pass left.)
+                if (x.stack_load != RegEffects::kNone || x.stack_store != RegEffects::kNone) return false;
         }
         e.reads |= x.reads & ~written;
+        e.cr_reads |= x.cr_reads & ~cr_written;
         all_written |= x.writes;
-        if (!branched) written |= x.writes;
+        all_cr_written |= x.cr_writes;
+        if (!branched) {
+            written |= x.writes;
+            cr_written |= x.cr_writes;
+        }
     }
     e.writes |= all_written;
+    e.cr_writes |= all_cr_written;
     return true;
 }
 
@@ -111,7 +145,7 @@ bool poll_loop(std::span<const std::pair<uint32_t, Insn>> insns, uint32_t target
         RegEffects fx;
     };
     std::vector<Step> body;
-    uint32_t expect = target, all_writes = 0;
+    uint32_t expect = target, all_writes = 0, all_cr_writes = 0;
     std::set<int32_t> slots_stored;
     bool reads_memory = false;
     for (const auto& [a, in] : insns) {
@@ -122,9 +156,11 @@ bool poll_loop(std::span<const std::pair<uint32_t, Insn>> insns, uint32_t target
         switch (in.op) {
             case Op::bclr:
                 if (in.lk()) return false;
+                x.cr_reads = tested_field(in);
                 break;  // a return: leaves the loop
             case Op::b: case Op::bc: {
                 if (in.op == Op::bc && decrements_ctr(in)) return false;
+                if (in.op == Op::bc) x.cr_reads = tested_field(in);
                 if (in.lk()) {
                     if (!pure_call(in.branch_target(a), x)) return false;
                     reads_memory = true;
@@ -140,6 +176,7 @@ bool poll_loop(std::span<const std::pair<uint32_t, Insn>> insns, uint32_t target
         }
         body.push_back({a, &in, x});
         all_writes |= x.writes;
+        all_cr_writes |= x.cr_writes;
         if (x.stack_store != RegEffects::kNone) slots_stored.insert(x.stack_store);
     }
     if (expect != pc + 4 || !reads_memory) return false;
@@ -150,7 +187,7 @@ bool poll_loop(std::span<const std::pair<uint32_t, Insn>> insns, uint32_t target
     // walk in address order is the whole dataflow.
     struct Defined {
         bool reached = false;
-        uint32_t regs = 0;
+        uint32_t regs = 0, crs = 0;
         std::set<int32_t> slots;
     };
     std::vector<Defined> in_state(body.size());
@@ -164,6 +201,7 @@ bool poll_loop(std::span<const std::pair<uint32_t, Insn>> insns, uint32_t target
             return;
         }
         s.regs &= d.regs;
+        s.crs &= d.crs;
         std::set<int32_t> both;
         for (int32_t k : s.slots)
             if (d.slots.contains(k)) both.insert(k);
@@ -174,9 +212,11 @@ bool poll_loop(std::span<const std::pair<uint32_t, Insn>> insns, uint32_t target
         const Step& st = body[i];
         Defined d = in_state[i];
         if (st.fx.reads & all_writes & ~d.regs) return false;
+        if (st.fx.cr_reads & all_cr_writes & ~d.crs) return false;
         if (st.fx.stack_load != RegEffects::kNone && slots_stored.contains(st.fx.stack_load) && !d.slots.contains(st.fx.stack_load))
             return false;
         d.regs |= st.fx.writes;
+        d.crs |= st.fx.cr_writes;
         if (st.fx.stack_store != RegEffects::kNone) d.slots.insert(st.fx.stack_store);
         const Insn& in = *st.in;
         bool falls_through = true;

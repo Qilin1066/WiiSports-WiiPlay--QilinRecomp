@@ -50,7 +50,7 @@ const rt::CpuHooks kHooks{slow_read, slow_write, on_call, on_trap, on_replaced, 
 
 bool memory_op(ppc::Op op) {
     const auto f = ppc::spec(op).flags;
-    return (f & (ppc::kLoad | ppc::kStore)) || op == ppc::Op::dcbz || op == ppc::Op::lwarx || op == ppc::Op::stwcx_rc;
+    return (f & (ppc::kLoad | ppc::kStore)) || op == ppc::Op::dcbz || op == ppc::Op::dcbz_l || op == ppc::Op::lwarx || op == ppc::Op::stwcx_rc;
 }
 bool indexed(ppc::Op op) {
     for (ppc::Opnd o : ppc::spec(op).operands)
@@ -126,7 +126,7 @@ int main() {
             for (uint32_t& r : c.r) r = value();
             if (t.kind == 0 && memory_op(in.op)) {
                 const uint32_t addr = kWin + 0x900 + (rng() % 0x2600);  // room for d (+-512, psq +-2048), an index (< 0x400) and lmw
-                if (!indexed(in.op)) {
+                if (!indexed(in.op) || in.op == ppc::Op::lswi || in.op == ppc::Op::stswi) {  // (lswi's rB field is a count)
                     c.r[in.ra()] = addr;
                 } else if (in.ra() == 0) {
                     c.r[in.rb()] = addr;
@@ -137,6 +137,10 @@ int main() {
             }
             c.cr = static_cast<uint32_t>(rng());
             c.set_xer(static_cast<uint32_t>(rng()));
+            // The FPSCR: what the game runs with (round to nearest, no exception enabled, NI either
+            // way) seven times in eight, so its writes mostly go through; anything the rest.
+            c.fpscr = static_cast<uint32_t>(rng());
+            if (rng() % 8) c.fpscr &= ~0xFBu;
             c.lr = value();
             c.ctr = t.kind ? (rng() % 2 ? rng() % 3 : value()) : value();
             // GQRs: a valid type (float, u8, u16, s8, s16) in both halves 15 times in 16,
@@ -174,6 +178,7 @@ int main() {
             s.xer = c.xer();
             s.lr = c.lr;
             s.ctr = c.ctr;
+            s.fpscr = c.fpscr;
             std::memcpy(s.gqr, c.gqr, sizeof s.gqr);
             std::memcpy(s.ps0, f0, sizeof f0);
             std::memcpy(s.ps1, f1, sizeof f1);
@@ -228,6 +233,7 @@ int main() {
             if (c.xer() != (s.xer & 0xE000007Fu)) diffs.push_back(std::format("xer {:08X} vs {:08X}", c.xer(), s.xer & 0xE000007Fu));
             if (c.lr != s.lr) diffs.push_back(std::format("lr {:08X} vs {:08X}", c.lr, s.lr));
             if (c.ctr != s.ctr) diffs.push_back(std::format("ctr {:08X} vs {:08X}", c.ctr, s.ctr));
+            if (c.fpscr != s.fpscr) diffs.push_back(std::format("fpscr {:08X} vs {:08X}", c.fpscr, s.fpscr));
             for (unsigned n = 0; n < 32; ++n) {
                 const uint64_t x0 = std::bit_cast<uint64_t>(c.ps0[n]), x1 = std::bit_cast<uint64_t>(c.ps1[n]);
                 if (x0 != s.ps0[n]) diffs.push_back(std::format("f{}.ps0 {:016X} vs {:016X}", n, x0, s.ps0[n]));

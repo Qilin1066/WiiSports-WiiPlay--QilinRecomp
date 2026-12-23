@@ -16,7 +16,7 @@ std::string fn_name(uint32_t address) { return std::format("fn_{:08X}", address)
 
 namespace {
 
-constexpr unsigned kXer = 1, kLr = 8, kCtr = 9, kGqr0 = 912;
+constexpr unsigned kXer = 1, kLr = 8, kCtr = 9, kTbl = 268, kTbu = 269, kGqr0 = 912;
 
 // The mask rlwinm and friends build from MB and ME (IBM bit numbering).
 uint32_t rot_mask(unsigned mb, unsigned me) {
@@ -26,6 +26,13 @@ uint32_t rot_mask(unsigned mb, unsigned me) {
 }
 
 std::string hex(uint32_t v) { return std::format("0x{:08X}u", v); }
+
+bool fpscr_access(Op op) {
+    switch (op) {
+    case Op::mffs: case Op::mtfsf: case Op::mtfsfi: case Op::mtfsb0: case Op::mtfsb1: case Op::mcrfs: return true;
+    default: return false;
+    }
+}
 
 // `x` rotated left by n and masked, as the plainest expression: a shift where the mask
 // leaves out the bits the rotation brought round, no mask where it keeps everything.
@@ -54,23 +61,18 @@ bool in_slice(const Insn& in, std::string* why) {
     if (!in.valid()) return no(std::format("an invalid word ({:08X})", in.word));
     const ppc::Spec& s = ppc::spec(in.op);
     if (s.flags & ppc::kPaired) {
-        if (in.op == Op::dcbz_l) return no("locked cache (dcbz_l)");
-        if ((s.flags & ppc::kRc) && in.rc()) return no(std::format("paired-single record form ({}.)", s.name));
+        if (in.op != Op::dcbz_l && (s.flags & ppc::kRc) && in.rc()) return no(std::format("paired-single record form ({}.)", s.name));
     }
-    if (s.flags & ppc::kFloat) {
-        switch (in.op) {
-        case Op::mffs: case Op::mtfsf: case Op::mtfsfi: case Op::mtfsb0: case Op::mtfsb1: case Op::mcrfs:
-            return no(std::format("FPSCR access ({})", s.name));
-        default: break;
-        }
-        if ((s.flags & ppc::kRc) && in.rc()) return no(std::format("floating-point record form ({}.)", s.name));
-    }
+    // (The FPSCR's own instructions are lifted with their record forms, which copy FPSCR[0-3]
+    // to CR1; the arithmetic's would need the exception flags it doesn't keep.)
+    if ((s.flags & ppc::kFloat) && !fpscr_access(in.op) && (s.flags & ppc::kRc) && in.rc())
+        return no(std::format("floating-point record form ({}.)", s.name));
     if (s.flags & ppc::kPrivileged) return no(std::format("privileged ({})", s.name));
-    if ((s.flags & ppc::kOe) && in.oe()) return no(std::format("overflow-enable form ({}o)", s.name));
     switch (in.op) {
-    case Op::lswi: case Op::lswx: case Op::stswi: case Op::stswx: return no("string load/store");
     case Op::sc: return no("system call");
-    case Op::mftb: return no("time base");
+    case Op::mftb:
+        if (in.spr() != kTbl && in.spr() != kTbu) return no(std::format("time-base register {}", in.spr()));
+        return true;
     case Op::eciwx: case Op::ecowx: return no("external control");
     case Op::mfspr: case Op::mtspr: {
         const unsigned n = in.spr();
@@ -1345,6 +1347,40 @@ private:
         };
         auto ea_d = [&]() { return a ? R(a) + plus(in.simm()) : std::format("{}u", static_cast<uint32_t>(in.simm())); };
         auto ea_x = [&]() { return std::format("{} + {}", RA0(a), R(b)); };
+        // An overflow-enable form ("o"): the operands as added (rA's complement for subf and its
+        // kin) go in temporaries first, as rD may be one of them; then the result, XER[OV] (by
+        // default the signed sum's overflow) and the sticky SO, then the record form, which
+        // copies the new SO.
+        if ((ppc::spec(in.op).flags & ppc::kOe) && in.oe()) {
+            auto with_ov = [&](const std::string& x, const std::string& y, const std::string& expr, std::string ov = {}) {
+                const std::string rd = R(d);
+                if (ov.empty()) ov = std::format("add_overflow(x, y, {})", rd);
+                std::string t = std::format("{{ const uint32_t x = {}, y = {}; {} = {}; {} = {}; {} |= {};", x, y, rd, expr, OV(), ov, SO(), OV());
+                if (record_form) t += std::format(" {} = record({}, {});", CR(0), rd, SO());
+                line(t + " }");
+                return true;
+            };
+            const std::string carry = std::format("add_carry(x, y, {0}, {0})", CA());
+            switch (in.op) {
+            case Op::add: return with_ov(R(a), R(b), "x + y");
+            case Op::addc: return with_ov(R(a), R(b), std::format("add_carry(x, y, 0u, {})", CA()));
+            case Op::adde: return with_ov(R(a), R(b), carry);
+            case Op::addme: return with_ov(R(a), "0xFFFFFFFFu", carry);
+            case Op::addze: return with_ov(R(a), "0u", carry);
+            case Op::subf: return with_ov("~" + R(a), R(b), "x + y + 1u");
+            case Op::subfc: return with_ov("~" + R(a), R(b), std::format("add_carry(x, y, 1u, {})", CA()));
+            case Op::subfe: return with_ov("~" + R(a), R(b), carry);
+            case Op::subfme: return with_ov("~" + R(a), "0xFFFFFFFFu", carry);
+            case Op::subfze: return with_ov("~" + R(a), "0u", carry);
+            case Op::neg: return with_ov("~" + R(a), "0u", "x + y + 1u");
+            case Op::mullw: return with_ov(R(a), R(b), "x * y", "mullw_overflow(x, y)");
+            case Op::divw: return with_ov(R(a), R(b), "divw(x, y)", "divw_overflow(x, y)");
+            case Op::divwu: return with_ov(R(a), R(b), "divwu(x, y)", "static_cast<uint32_t>(y == 0u)");
+            default:
+                error_ = std::format("{}o isn't handled by the lifter", ppc::spec(in.op).name);
+                return false;
+            }
+        }
         switch (in.op) {
         // ---------------------------------------------------------------- integer arithmetic
         case Op::addi: arith(d, a ? R(a) + plus(in.simm()) : std::format("{}u", static_cast<uint32_t>(in.simm()))); return true;
@@ -1449,7 +1485,7 @@ private:
             const bool x = in.op == Op::stbux || in.op == Op::sthux || in.op == Op::stwux;
             const std::string ea = x ? std::format("{} + {}", R(a), R(b)) : R(a) + plus(in.simm());
             const char* w = (in.op == Op::stbu || in.op == Op::stbux) ? "write8" : (in.op == Op::sthu || in.op == Op::sthux) ? "write16" : "write32";
-            line(std::format("{{ const uint32_t ea = {}; {}(c, ea, {}); {} = ea; }}", ea, w, R(d), R(a)));
+            line(std::format("{{ const uint32_t ea = {}; {}(m, ea, {}); {} = ea; }}", ea, w, R(d), R(a)));
             return true;
         }
         // One check for all the words (cpu.hpp, is_slow_n); the slow way goes through the Cpu's registers.
@@ -1464,6 +1500,33 @@ private:
             line(std::format("{{ const uint32_t ea = {}; if (is_slow_n(ea, {}u)) [[unlikely]] {{{} }} else {{{} }} }}", ea_d(), 4 * (32 - d), slow, fast));
             return true;
         }
+        // The string forms: lswi's count is the instruction's (0 means 32), lswx's XER[BC]'s (at most
+        // 127 bytes); the registers from rD on, round past r31 to r0, four bytes each.
+        case Op::lswi: case Op::stswi: {
+            const bool load = in.op == Op::lswi;
+            const unsigned n = b ? b : 32;
+            std::string t = std::format("{{ const uint32_t ea = {};", RA0(a));
+            for (unsigned k = 0; k < n; k += 4) {
+                const unsigned r = (d + k / 4) & 31, left = n - k;
+                const std::string at = k ? std::format("ea + {}u", k) : std::string("ea");
+                if (load) t += left >= 4 ? std::format(" {} = read32(m, {});", R(r), at) : std::format(" {} = string_word(m, {}, {}u);", R(r), at, left);
+                else t += left >= 4 ? std::format(" write32(m, {}, {});", at, R(r)) : std::format(" string_put(m, {}, {}, {}u);", at, R(r), left);
+            }
+            line(t + " }");
+            return true;
+        }
+        case Op::lswx: case Op::stswx: {
+            const bool load = in.op == Op::lswx;
+            std::string t = std::format("{{ const uint32_t ea = {}; const uint32_t n = c.xer_bc & 0x7Fu;", ea_x());
+            for (unsigned k = 0; k < 128; k += 4) {
+                const unsigned r = (d + k / 4) & 31;
+                const std::string at = k ? std::format("ea + {}u", k) : std::string("ea"), left = k ? std::format("n - {}u", k) : std::string("n");
+                t += load ? std::format(" if (n > {}u) {} = string_word(m, {}, {});", k, R(r), at, left)
+                          : std::format(" if (n > {}u) string_put(m, {}, {}, {});", k, at, R(r), left);
+            }
+            line(t + " }");
+            return true;
+        }
         case Op::lwarx:
             line(std::format("{{ const uint32_t ea = {}; {} = read32(m, ea); c.reserve = 1; c.reserved = ea; }}", ea_x(), R(d)));
             return true;
@@ -1473,6 +1536,9 @@ private:
                              ea_x(), R(d), CR(0), SO()));
             return true;
         case Op::dcbz: line(std::format("zero_block(m, {});", ea_x())); return true;
+        case Op::dcbz_l:  // (the locked cache's lines only: cpu.hpp, zero_locked_line)
+            line(std::format("if (!zero_locked_line(m, {})) [[unlikely]] {{ {} }}", ea_x(), trap(pc, "dcbz_l outside the locked cache")));
+            return true;
         case Op::dcbf: case Op::dcbst: case Op::dcbt: case Op::dcbtst: case Op::icbi:
         case Op::sync: case Op::isync: case Op::eieio:
             line("/* cache or ordering hint: nothing to do on a coherent host */");
@@ -1518,6 +1584,10 @@ private:
             return true;
         }
         // ---------------------------------------------------------------- special-purpose registers
+        case Op::mftb:
+            line(std::format("if (!::qilin::rt::g_time_base) [[unlikely]] {{ {} }} {} = static_cast<uint32_t>(::qilin::rt::g_time_base(){});",
+                             trap(pc, "time base read with no clock set"), R(d), in.spr() == kTbu ? " >> 32" : ""));
+            return true;
         case Op::mfspr: {
             const unsigned n = in.spr();
             if (n == kLr) line(std::format("{} = {};", R(d), LR()));
@@ -1669,6 +1739,36 @@ private:
         case Op::fctiw: line(std::format("{} = fp::to_int({}, false);", F(d), F(b))); return true;
         case Op::fctiwz: line(std::format("{} = fp::to_int({}, true);", F(d), F(b))); return true;
         case Op::fmr: line(d == b ? std::string("/* fmr to itself */") : std::format("{} = {};", F(d), F(b))); return true;
+        // The FPSCR (cpu.hpp, write_fpscr): a write the lifted arithmetic can't honour (another
+        // rounding direction, an exception enabled) stops with the trap hook, the FPSCR as it was.
+        case Op::mffs: case Op::mtfsf: case Op::mtfsfi: case Op::mtfsb0: case Op::mtfsb1: case Op::mcrfs: {
+            std::string t;
+            if (in.op == Op::mcrfs) {
+                t = std::format("{} = fp::move_fpscr_field(c, {}u);", CR(in.crfd()), in.crfs());
+            } else if (in.op == Op::mffs) {
+                t = std::format("{} = fp::from_bits(0xFFF8000000000000ull | c.fpscr);", F(d));
+            } else {
+                uint32_t mask = 0;
+                std::string value;
+                if (in.op == Op::mtfsf) {
+                    for (unsigned field = 0; field < 8; ++field)  // (FM's high bit is field 0, FPSCR[0-3])
+                        if (in.fm() & (0x80u >> field)) mask |= 0xF0000000u >> (4 * field);
+                    value = std::format("static_cast<uint32_t>(fp::bits({}))", F(b));
+                } else if (in.op == Op::mtfsfi) {
+                    const unsigned shift = 28 - 4 * in.crfd();
+                    mask = 15u << shift;
+                    value = hex(((in.word >> 12) & 15u) << shift);
+                } else {
+                    mask = 0x80000000u >> d;
+                    value = hex(in.op == Op::mtfsb1 ? mask : 0u);
+                }
+                t = std::format("if (!fp::write_fpscr(c, {}, {}, {})) [[unlikely]] {{ {} }}", value, hex(mask), in.op == Op::mtfsb1,
+                                trap(pc, "FPSCR rounding direction or exception enable not supported"));
+            }
+            if (record_form) t += std::format(" {} = c.fpscr >> 28;", CR(1));
+            line(t);
+            return true;
+        }
         case Op::fneg: line(std::format("{} = fp::from_bits(fp::bits({}) ^ fp::kSign);", F(d), F(b))); return true;
         case Op::fabs: line(std::format("{} = fp::from_bits(fp::bits({}) & ~fp::kSign);", F(d), F(b))); return true;
         case Op::fnabs: line(std::format("{} = fp::from_bits(fp::bits({}) | fp::kSign);", F(d), F(b))); return true;

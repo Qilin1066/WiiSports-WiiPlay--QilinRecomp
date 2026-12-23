@@ -19,6 +19,7 @@ struct State {
     uint32_t gpr[32] = {};
     uint32_t cr = 0, xer = 0, lr = 0, ctr = 0;
     uint32_t gqr[8] = {};
+    uint32_t fpscr = 0;
     uint64_t ps0[32] = {}, ps1[32] = {};  // FPRs as bit patterns
     bool reserve = false;
     uint32_t reserve_addr = 0;

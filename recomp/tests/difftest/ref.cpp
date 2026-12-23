@@ -68,6 +68,27 @@ uint32_t mask(unsigned mb, unsigned me) {
     return m;
 }
 
+// The FPSCR after a write, as the manual has it: FEX (bit 1) and VX (bit 2) can't be written,
+// VX is the OR of the invalid-operation bits (7-12, 21-23) and FEX of the enabled exceptions,
+// none here, as a write enabling one is refused. Bit 20 is reserved. False: refused, as is any
+// rounding but to nearest (RN, bits 30-31) and any enable (VE, OE, UE, ZE, XE: bits 24-28).
+uint32_t fpscr_bit(unsigned n) { return 0x80000000u >> n; }
+uint32_t summarised(uint32_t v) {
+    v &= ~(fpscr_bit(1) | fpscr_bit(2) | fpscr_bit(20));
+    for (unsigned n : {7u, 8u, 9u, 10u, 11u, 12u, 21u, 22u, 23u})
+        if (v & fpscr_bit(n)) v |= fpscr_bit(2);
+    return v;
+}
+bool set_fpscr(State& s, uint32_t v) {
+    if (v & (fpscr_bit(24) | fpscr_bit(25) | fpscr_bit(26) | fpscr_bit(27) | fpscr_bit(28) | fpscr_bit(30) | fpscr_bit(31))) {
+        s.trapped = true;
+        return false;
+    }
+    s.fpscr = summarised(v);
+    return true;
+}
+bool exception_bit(unsigned n) { return (n >= 3 && n <= 12) || (n >= 21 && n <= 23); }
+
 }  // namespace
 
 // Paired singles (Broadway's extension): both halves, each a single-precision
@@ -191,6 +212,36 @@ bool step_float(State& s, const ppc::Insn& in) {
     case Op::fnabs: s.ps0[D] = s.ps0[B] | 0x8000000000000000ull; return true;
     case Op::fsel: s.ps0[D] = (a >= -0.0) ? s.ps0[C] : s.ps0[B]; return true;
     case Op::fcmpu: case Op::fcmpo: set_crf(s, bits(w, 6, 8), fp::compare(a, b)); return true;
+    // The FPSCR's own instructions; the record forms copy FPSCR[0-3] (FX, FEX, VX, OX) to CR1.
+    case Op::mffs: case Op::mtfsf: case Op::mtfsfi: case Op::mtfsb0: case Op::mtfsb1: case Op::mcrfs: {
+        bool done = true;
+        if (in.op == Op::mffs) {
+            s.ps0[D] = 0xFFF8000000000000ull | s.fpscr;
+        } else if (in.op == Op::mtfsf) {
+            const unsigned fm = bits(w, 7, 14);
+            uint32_t m = 0;
+            for (unsigned n = 0; n < 8; ++n)
+                if (fm & (0x80u >> n)) m |= 0xF0000000u >> (4 * n);
+            done = set_fpscr(s, (static_cast<uint32_t>(s.ps0[B]) & m) | (s.fpscr & ~m));
+        } else if (in.op == Op::mtfsfi) {
+            const unsigned shift = 28 - 4 * bits(w, 6, 8);
+            done = set_fpscr(s, (s.fpscr & ~(15u << shift)) | (bits(w, 16, 19) << shift));
+        } else if (in.op == Op::mcrfs) {
+            const unsigned f = bits(w, 11, 13), shift = 28 - 4 * f;
+            set_crf(s, bits(w, 6, 8), s.fpscr >> shift);
+            uint32_t v = s.fpscr;
+            for (unsigned n = 4 * f; n < 4 * f + 4; ++n)
+                if (n == 0 || exception_bit(n)) v &= ~fpscr_bit(n);
+            s.fpscr = summarised(v);  // (mcrfs changes no control bit: never refused)
+        } else {
+            const uint32_t m = 0x80000000u >> D;
+            uint32_t v = in.op == Op::mtfsb1 ? s.fpscr | m : s.fpscr & ~m;
+            if (in.op == Op::mtfsb1 && exception_bit(D) && !(s.fpscr & m)) v |= 0x80000000u;  // FX: a new exception
+            done = set_fpscr(s, v);
+        }
+        if (done && (w & 1)) set_crf(s, 1, s.fpscr >> 28);
+        return true;
+    }
     case Op::lfs: case Op::lfsx: case Op::lfsu: case Op::lfsux: {
         const bool x = in.op == Op::lfsx || in.op == Op::lfsux, u = in.op == Op::lfsu || in.op == Op::lfsux;
         const uint32_t ea = (u ? r[A] : base) + (x ? r[B] : simm);
@@ -254,6 +305,30 @@ bool step(State& s, const ppc::Insn& in, uint32_t pc) {
         return static_cast<uint32_t>(t);
     };
     auto cmp_s = [&](int64_t x, int64_t y) { return (x < y ? 8u : x > y ? 4u : 2u) | so(s); };
+    // The overflow-enable forms: XER[OV] when the exact signed result doesn't fit in 32 bits (or
+    // the division has none), and SO with it, before the result and its record form below.
+    if ((ppc::spec(in.op).flags & ppc::kOe) && (w & 0x400)) {
+        const int64_t x = static_cast<int32_t>(r[A]), y = static_cast<int32_t>(r[B]), c = ca(s), nx = -x - 1;  // nx: ~rA
+        int64_t exact = 0;
+        bool ov = false;
+        switch (in.op) {
+        case Op::add: case Op::addc: exact = x + y; break;
+        case Op::adde: exact = x + y + c; break;
+        case Op::addme: exact = x - 1 + c; break;
+        case Op::addze: exact = x + c; break;
+        case Op::subf: case Op::subfc: exact = y - x; break;
+        case Op::subfe: exact = nx + y + c; break;
+        case Op::subfme: exact = nx - 1 + c; break;
+        case Op::subfze: exact = nx + c; break;
+        case Op::neg: exact = -x; break;
+        case Op::mullw: exact = x * y; break;
+        case Op::divw: ov = y == 0 || (x == INT32_MIN && y == -1); break;
+        case Op::divwu: ov = r[B] == 0; break;
+        default: return false;
+        }
+        if (in.op != Op::divw && in.op != Op::divwu) ov = exact < INT32_MIN || exact > INT32_MAX;
+        s.xer = (s.xer & ~0x40000000u) | (ov ? 0xC0000000u : 0u);
+    }
     switch (in.op) {
     case Op::addi: r[D] = a0 + simm; return true;
     case Op::addis: r[D] = a0 + (uimm << 16); return true;
@@ -375,6 +450,24 @@ bool step(State& s, const ppc::Insn& in, uint32_t pc) {
     }
     case Op::lmw: for (unsigned k = D, ea = ea_d; k < 32; ++k, ea += 4) r[k] = load(s, ea, 4); return true;
     case Op::stmw: for (unsigned k = D, ea = ea_d; k < 32; ++k, ea += 4) store(s, ea, r[k], 4); return true;
+    // The string instructions: bytes into registers from rD on (round past r31 to r0), each
+    // filled from its high byte, the last one's unfilled bytes zero.
+    case Op::lswi: case Op::lswx: case Op::stswi: case Op::stswx: {
+        const bool ld = in.op == Op::lswi || in.op == Op::lswx, imm = in.op == Op::lswi || in.op == Op::stswi;
+        const uint32_t ea = imm ? a0 : ea_x;
+        const unsigned n = imm ? (B ? B : 32) : (s.xer & 0x7F);
+        for (unsigned i = 0, reg = D; i < n; ++i) {
+            if (i && i % 4 == 0) reg = (reg + 1) % 32;
+            const unsigned shift = 24 - 8 * (i % 4);
+            if (ld) {
+                if (i % 4 == 0) r[reg] = 0;
+                r[reg] |= load(s, ea + i, 1) << shift;
+            } else {
+                store(s, ea + i, r[reg] >> shift, 1);
+            }
+        }
+        return true;
+    }
     case Op::lwarx: r[D] = load(s, ea_x, 4); s.reserve = true; s.reserve_addr = ea_x; return true;
     case Op::stwcx_rc: {
         const bool ok = s.reserve && s.reserve_addr == ea_x;
@@ -384,6 +477,15 @@ bool step(State& s, const ppc::Insn& in, uint32_t pc) {
         return true;
     }
     case Op::dcbz: { const uint32_t ea = ea_x & ~31u; for (unsigned k = 0; k < 32; k += 4) store(s, ea + k, 0, 4); return true; }
+    case Op::dcbz_l: {  // a line of the locked cache (0xE0000000, 16 KB); anywhere else the runtime traps
+        const uint32_t ea = ea_x & ~31u;
+        if (ea < 0xE0000000u || ea >= 0xE0004000u) {
+            s.trapped = true;
+            return true;
+        }
+        for (unsigned k = 0; k < 32; k += 4) store(s, ea + k, 0, 4);
+        return true;
+    }
     case Op::dcbf: case Op::dcbst: case Op::dcbt: case Op::dcbtst: case Op::icbi:
     case Op::sync: case Op::isync: case Op::eieio: return true;
     // Condition register.

@@ -31,8 +31,10 @@ constexpr uint32_t kBlr = 0x4E800020u;
 
 bool memory_op(Op op) {
     const auto f = ppc::spec(op).flags;
-    return (f & (ppc::kLoad | ppc::kStore)) || op == Op::dcbz || op == Op::lwarx || op == Op::stwcx_rc;
+    return (f & (ppc::kLoad | ppc::kStore)) || op == Op::dcbz || op == Op::dcbz_l || op == Op::lwarx || op == Op::stwcx_rc;
 }
+// lswi and stswi: rA (or 0), then a byte count in the rB field, not a register.
+bool string_immediate(Op op) { return op == Op::lswi || op == Op::stswi; }
 bool indexed(const ppc::Spec& s) {
     for (ppc::Opnd o : s.operands)
         if (o == ppc::Opnd::d_rA0 || o == ppc::Opnd::psq_d_rA0) return false;
@@ -85,6 +87,7 @@ int main(int argc, char** argv) {
             uint32_t w = s.match;
             for (ppc::Opnd o : s.operands) w |= rng() & ppc::field_mask(o);
             if (s.flags & ppc::kRc) w |= rng() & 1;
+            if (s.flags & ppc::kOe) w |= rng() & 0x400;  // the overflow-enable forms, half the time
             if (s.op == Op::mfspr || s.op == Op::mtspr) {
                 static const unsigned sprs[] = {1, 8, 9, 912, 913, 914, 915, 916, 917, 918, 919};
                 const unsigned n = sprs[rng() % std::size(sprs)];
@@ -101,6 +104,8 @@ int main(int argc, char** argv) {
                         w = (w & 0xFFFF0000u) | (static_cast<uint32_t>(static_cast<int32_t>(rng() % 1024) - 512) & 0xFFFF);
                         if (ppc::decode(w).op != s.op) continue;
                     }
+                } else if (string_immediate(s.op) && in.ra() == 0) {
+                    continue;  // the address would be 0
                 } else if (in.ra() == in.rb()) {
                     continue;  // base and index the same register: no one value serves as both
                 }

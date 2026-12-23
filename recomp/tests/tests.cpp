@@ -836,6 +836,8 @@ void test_identify() {
         d.header("sys/boot.bin", "R7PZ01", 0, "Fixture");
         CHECK(identify(d.dir, "", none).title == "Fixture!! (Europe)");
         d.header("sys/boot.bin", "R7PQ01", 0, "Fixture");
+        CHECK(identify(d.dir, "", none).title == "Fixture!! (Korea, in Japanese)");
+        d.header("sys/boot.bin", "R7PG01", 0, "Fixture");
         CHECK(identify(d.dir, "", none).title == "Fixture!! (another region)");
         d.header("sys/boot.bin", "R7PE01", 0, "Fixture");
 
@@ -1658,19 +1660,17 @@ void test_lift() {
     CHECK(fl.ok && fl.code.contains("f1 = fp::flush(fp::add(f1, f2));"));
     CHECK(fl.code.contains("fp::single(fp::mul(f4, fp::round25(f2)))") && fl.code.contains("p3 = t;"));
     // Outside the slice: the reason, and where.
-    LiftInput ps;
-    ps.start = 0x80003000;
-    ps.insns = {{0x80003000, ppc::decode(0x100327ECu)}, {0x80003004, ppc::decode(0x4E800020u)}};  // dcbz_l r3,r4; blr
-    const Lifted no = lift(ps);
-    CHECK(!no.ok && no.why == "locked cache (dcbz_l)" && no.why_at == 0x80003000);
+    LiftInput sys;
+    sys.start = 0x80003000;
+    sys.insns = {{0x80003000, ppc::decode(0x60000000u)}, {0x80003004, ppc::decode(0x44000002u)}, {0x80003008, ppc::decode(0x4E800020u)}};  // nop; sc; blr
+    const Lifted no = lift(sys);
+    CHECK(!no.ok && no.why == "system call" && no.why_at == 0x80003004);
     // Paired singles: both halves from the old values, then written.
     LiftInput pa;
     pa.start = 0x80003000;
     pa.insns = {{0x80003000, ppc::decode(0x1021102Au)}, {0x80003004, ppc::decode(0x4E800020u)}};  // ps_add f1,f1,f2; blr
     const Lifted pl = lift(pa);
     CHECK(pl.ok && pl.code.contains("const double t0 = fp::single(fp::add(f1, f2)); const double t1 = fp::single(fp::add(p1, p2)); f1 = t0; p1 = t1;"));
-    std::string why;
-    CHECK(!in_slice(ppc::decode(0x7C632614u), &why) && why.contains("overflow-enable"));  // addo r3,r3,r4
     // Single mode with fmr to itself (a no-op, naming no register): it isn't a read of the
     // register, which would check a float the function never declares (qilin_seqtest found it).
     LiftInput self;
@@ -1680,6 +1680,123 @@ void test_lift() {
                   {0x80003008, ppc::decode(0x4E800020u)}};  // blr
     const Lifted sl = lift(self);
     CHECK(sl.ok && sl.code.contains("fp::add_s(f2, f3)") && !sl.code.contains("c.ps0[5]"));
+}
+
+// What the slice gained (each also run against the reference by qilin_difftest): the
+// overflow-enable forms, the string instructions, the FPSCR's own instructions, dcbz_l and mftb.
+void test_lift_more() {
+    auto one = [](std::initializer_list<uint32_t> words) {
+        LiftInput in;
+        in.start = 0x80003000;
+        uint32_t a = in.start;
+        for (uint32_t w : words) in.insns.emplace_back(a, ppc::decode(w)), a += 4;
+        return lift(in);
+    };
+    constexpr uint32_t kBlr = 0x4E800020u;
+    // addo. r3,r3,r4: the operands first (rD is one of them), OV and the sticky SO, then CR0 with the new SO.
+    const Lifted addo = one({0x7C632615u, kBlr});
+    CHECK(addo.ok && addo.code.contains("{ const uint32_t x = r3, y = r4; r3 = x + y; ov = add_overflow(x, y, r3); so |= ov; cr0 = record(r3, so); }"));
+    // divwuo r5,r6,r7 and nego r3,r4.
+    CHECK(one({0x7CA63F96u, kBlr}).code.contains("r5 = divwu(x, y); ov = static_cast<uint32_t>(y == 0u); so |= ov;"));
+    CHECK(one({0x7C6404D0u, kBlr}).code.contains("{ const uint32_t x = ~r4, y = 0u; r3 = x + y + 1u; ov = add_overflow(x, y, r3);"));
+    CHECK(rt::add_overflow(0x7FFFFFFFu, 1u, 0x80000000u) == 1 && rt::add_overflow(0xFFFFFFFFu, 1u, 0u) == 0);
+    CHECK(rt::add_overflow(~0x80000000u, 0u, ~0x80000000u + 1u) == 1);  // neg of INT_MIN
+    CHECK(rt::mullw_overflow(0x10000u, 0x10000u) == 1 && rt::mullw_overflow(0xFFFFFFFFu, 0x80000000u) == 1 && rt::mullw_overflow(0xFFFFFFFFu, 0x7FFFFFFFu) == 0);
+    CHECK(rt::divw_overflow(0x80000000u, 0xFFFFFFFFu) == 1 && rt::divw_overflow(5u, 0u) == 1 && rt::divw_overflow(0x80000000u, 1u) == 0);
+    // lswi r5,r3,6: a whole word into r5, then two bytes into r6's top half.
+    CHECK(one({0x7CA334AAu, kBlr}).code.contains("{ const uint32_t ea = r3; r5 = read32(m, ea); r6 = string_word(m, ea + 4u, 2u); }"));
+    // lswx r30,0,r4: XER[BC]'s count, the registers round past r31 to r0.
+    const Lifted lswx = one({0x7FC0242Au, kBlr});
+    CHECK(lswx.ok && lswx.code.contains("const uint32_t n = c.xer_bc & 0x7Fu; if (n > 0u) r30 = string_word(m, ea, n); if (n > 4u) r31 = string_word(m, ea + 4u, n - 4u); "
+                                        "if (n > 8u) r0 = string_word(m, ea + 8u, n - 8u);"));
+    // mffs f1; mtfsb1 29 (NI, what the game sets); mtfsf. 0xFF,f2; mcrfs cr2,3: the FPSCR in the Cpu, CR1 from it.
+    const Lifted fpscr = one({0xFC20048Eu, 0xFFA0004Cu, 0xFDFE158Fu, 0xFD0C0080u, kBlr});
+    CHECK(fpscr.ok && fpscr.code.contains("f1 = fp::from_bits(0xFFF8000000000000ull | c.fpscr);"));
+    CHECK(fpscr.code.contains("if (!fp::write_fpscr(c, 0x00000004u, 0x00000004u, true)) [[unlikely]] {"));
+    CHECK(fpscr.code.contains("if (!fp::write_fpscr(c, static_cast<uint32_t>(fp::bits(f2)), 0xFFFFFFFFu, false)) [[unlikely]] {"));
+    CHECK(fpscr.code.contains(" cr1 = c.fpscr >> 28;") && fpscr.code.contains("cr2 = fp::move_fpscr_field(c, 3u);"));
+    // dcbz_l r3,r4 zeroes a locked-cache line; mftb r3 and mftbu r4 read the runtime's clock.
+    CHECK(one({0x100327ECu, kBlr}).code.contains("if (!zero_locked_line(m, r3 + r4)) [[unlikely]] {"));
+    const Lifted tb = one({0x7C6C42E6u, 0x7C8D42E6u, kBlr});
+    CHECK(tb.ok && tb.code.contains("r3 = static_cast<uint32_t>(::qilin::rt::g_time_base());") &&
+          tb.code.contains("r4 = static_cast<uint32_t>(::qilin::rt::g_time_base() >> 32);"));
+    std::string why;
+    CHECK(!in_slice(ppc::decode(0x7C6E42E6u), &why) && why == "time-base register 270");  // mftb r3,270
+
+    // The runtime's side: the strings' short last share, dcbz_l's range, the FPSCR's summaries.
+    qilin::rt::GuestMemory memory;
+    if (!memory.reserve() || !memory.commit(0x80000000u, 0x10000u) || !memory.commit(0xE0000000u, 0x4000u)) {
+        CHECK(!"guest memory for the string test");
+        return;
+    }
+    rt::Cpu c;
+    c.mem = memory.base();
+    const rt::Mem m{c.mem, c};
+    for (uint32_t k = 0; k < 8; ++k) c.mem[0x80000100u + k] = static_cast<uint8_t>(0xA1 + k);
+    CHECK(rt::string_word(m, 0x80000100u, 4) == 0xA1A2A3A4u && rt::string_word(m, 0x80000104u, 3) == 0xA5A6A700u &&
+          rt::string_word(m, 0x80000107u, 1) == 0xA8000000u);
+    rt::string_put(m, 0x80000200u, 0x11223344u, 2);
+    CHECK(c.mem[0x80000200u] == 0x11 && c.mem[0x80000201u] == 0x22 && c.mem[0x80000202u] == 0);
+    c.mem[0xE0000040u] = 7;
+    CHECK(rt::zero_locked_line(m, 0xE000005Cu) && c.mem[0xE0000040u] == 0 && !rt::zero_locked_line(m, 0x80000100u) &&
+          !rt::zero_locked_line(m, 0xE0004000u) && c.mem[0x80000100u] == 0xA1);
+    namespace fp = rt::fp;
+    c.fpscr = 0;
+    CHECK(fp::write_fpscr(c, 0x4u, 0x4u) && c.fpscr == 0x4u);                          // NI
+    CHECK(!fp::write_fpscr(c, 0x1u, 0x1u) && c.fpscr == 0x4u);                         // round toward zero: refused
+    CHECK(!fp::write_fpscr(c, 0x80u, 0xFFu) && c.fpscr == 0x4u);                       // VE: refused
+    CHECK(fp::write_fpscr(c, 0x01000000u, 0x01000000u, true) && c.fpscr == 0xA1000004u);  // VXSNAN: FX and VX with it
+    CHECK(fp::write_fpscr(c, 0x60000000u, 0x60000000u) && c.fpscr == 0xA1000004u);     // FEX and VX aren't written
+    CHECK(fp::move_fpscr_field(c, 0) == 0xAu && c.fpscr == 0x21000004u);              // FX cleared, VX stays
+    CHECK(fp::move_fpscr_field(c, 1) == 0x1u && c.fpscr == 0x4u);                     // VXSNAN cleared, VX with it
+}
+
+// The bound check's proof (cfg.cpp, resolve_table): the exit must leave the straight line, and
+// the CR field it tests must still hold the bound's compare.
+void test_cfg_switch_bounds() {
+    using P = Program;
+    const uint32_t blr = 0x4E800020, mtctr_r0 = 0x7C0903A6, bctr = 0x4E800420;
+    auto switch_with = [&](uint32_t between, uint32_t exit_to) {
+        return SwitchCase{{{0x80003260, 0x28030001},                           // cmplwi r3,1
+                           {0x80003264, between},
+                           {0x80003268, P::bc(0x80003268, 12, 1, exit_to)},   // bgt
+                           {0x8000326C, 0x3C808000},                           // lis r4,0x8000
+                           {0x80003270, 0x5460103A},                           // slwi r0,r3,2
+                           {0x80003274, 0x38845040},                           // addi r4,r4,0x5040
+                           {0x80003278, 0x7C04002E},                           // lwzx r0,r4,r0
+                           {0x8000327C, mtctr_r0},
+                           {0x80003280, bctr},
+                           {0x80003284, P::li(3, 0)},
+                           {0x80003288, blr},
+                           {0x8000328C, P::li(3, 1)},
+                           {0x80003290, blr}},
+                          {0x80003284, 0x8000328C}};
+    };
+    const auto unproven = [](const std::optional<Function>& f) { return f && (f->jtabs.empty() || !f->jtabs[0].proven); };
+    CHECK(proven_two(run_switch(switch_with(0x60000000, 0x80003288)), 0x80003284, 0x8000328C));  // nop between: proven
+    CHECK(unproven(run_switch(switch_with(0x2C050000, 0x80003288))));  // cmpwi r5,0 rewrites cr0 between the check and the bgt
+    CHECK(unproven(run_switch(switch_with(0x7CA50379, 0x80003288))));  // or. r5,r5,r0 likewise (a record form)
+    CHECK(proven_two(run_switch(switch_with(0x2C850000, 0x80003288)), 0x80003284, 0x8000328C));  // cmpwi cr1,r5,0: another field
+    // cmplwi r3,1; lis r4,0x8000; bgt over the li r5,0 below it; ...: an index past the bound
+    // reaches the bctr all the same.
+    auto skip_to = [&](uint32_t exit_to) {
+        return SwitchCase{{{0x80003260, 0x28030001},
+                           {0x80003264, 0x3C808000},
+                           {0x80003268, P::bc(0x80003268, 12, 1, exit_to)},
+                           {0x8000326C, P::li(5, 0)},
+                           {0x80003270, 0x5460103A},
+                           {0x80003274, 0x38845040},
+                           {0x80003278, 0x7C04002E},
+                           {0x8000327C, mtctr_r0},
+                           {0x80003280, bctr},
+                           {0x80003284, P::li(3, 0)},
+                           {0x80003288, blr},
+                           {0x8000328C, P::li(3, 1)},
+                           {0x80003290, blr}},
+                          {0x80003284, 0x8000328C}};
+    };
+    CHECK(proven_two(run_switch(skip_to(0x80003288)), 0x80003284, 0x8000328C));
+    CHECK(unproven(run_switch(skip_to(0x80003270))));
 }
 
 // The floating-point primitives lifted code and the differential test's
@@ -2395,6 +2512,36 @@ void test_poll_loops() {
     CHECK(!loop({0x2C1F0000, 0x4082000C, 0x38600001, 0x48000014, 0x80630000, 0x2C030000, 0x4082FFE8}));
     // bdnz counts down CTR: a delay loop, not a poll.
     CHECK(!loop({0x800DC7B8, 0x4200FFF8}));
+    // A CR field carried between passes: lwz r0,-14408(r13); beq cr1,+8; cmpwi cr1,r0,0; cmpwi r0,0;
+    // beq back. The first beq tests what the last pass's compare left in cr1.
+    CHECK(!loop({0x800DC7B8, 0x41860008, 0x2C800000, 0x2C000000, 0x4182FFF0}));
+    // ... where a compare into cr1 in the same pass, before its test, is a poll as before.
+    CHECK(loop({0x800DC7B8, 0x2C800000, 0x4186FFF8}));
+    // addo. carries XER's sticky SO into the record form's CR0: lwz; addo. r3,r0,r0; beq back.
+    CHECK(!loop({0x800DC7B8, 0x7C600615, 0x4182FFF8}));
+
+    // A call in a poll loop is to a pure function, which may not touch its caller's frame: with no
+    // frame of its own (simple_effects refuses stwu), r1 is the caller's.
+    const auto program = [](uint32_t start) {
+        std::vector<std::pair<uint32_t, ppc::Insn>> v;
+        const auto put = [&](std::initializer_list<uint32_t> words) {
+            uint32_t a = start;
+            for (uint32_t w : words) v.emplace_back(a, ppc::decode(w)), a += 4;
+        };
+        if (start == 0x80002000) put({0x80630000, 0x4E800020});  // lwz r3,0(r3); blr
+        if (start == 0x80002100) put({0x90610008, 0x4E800020});  // stw r3,8(r1); blr
+        if (start == 0x80002200) put({0x80610008, 0x4E800020});  // lwz r3,8(r1); blr
+        if (start == 0x80002300) put({0x2C030000, 0x4D820020, 0x38600001, 0x4E800020});  // cmpwi r3,0; beqlr; li r3,1; blr
+        if (start == 0x80002400) put({0x4D820020, 0x38600001, 0x4E800020});  // beqlr; li r3,1; blr: tests its caller's cr0
+        return v;
+    };
+    RegEffects e;
+    CHECK(pure_function(0x80002000, program, e) && e.reads == 8u && e.writes == 8u);
+    RegEffects store, load;
+    CHECK(!pure_function(0x80002100, program, store) && !pure_function(0x80002200, program, load));
+    RegEffects own, callers;
+    CHECK(pure_function(0x80002300, program, own) && own.cr_reads == 0 && own.cr_writes == 1u);
+    CHECK(pure_function(0x80002400, program, callers) && callers.cr_reads == 1u);
 }
 
 // Single mode's psq_l and psq_st (rt::psq_load_s, psq_store_s) at a GQR other than GQR0, inline
@@ -2637,7 +2784,9 @@ int main(int argc, char** argv) {
     test_cfg_ori_table_address();
     test_cfg_loop_callback();
     test_cfg_switches();
+    test_cfg_switch_bounds();
     test_lift();
+    test_lift_more();
     test_fp();
     test_fp_single_mode();
     test_poll_loops();

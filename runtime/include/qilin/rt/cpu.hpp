@@ -414,6 +414,43 @@ QILIN_INLINE uint32_t mulhw(uint32_t a, uint32_t b) {
 }
 QILIN_INLINE uint32_t mulhwu(uint32_t a, uint32_t b) { return static_cast<uint32_t>((uint64_t{a} * b) >> 32); }
 
+// The overflow-enable forms ("addo", "subfo." and the rest) set XER[OV] and with it the sticky
+// XER[SO]. x + y (+ a carry of 0 or 1) overflows as a signed sum when x and y share a sign and
+// the 32-bit result r has the other; subf and its kin add rA's complement, so the same test holds.
+QILIN_INLINE uint32_t add_overflow(uint32_t x, uint32_t y, uint32_t r) { return (~(x ^ y) & (x ^ r)) >> 31; }
+QILIN_INLINE uint32_t mullw_overflow(uint32_t a, uint32_t b) {
+    const int64_t p = int64_t{static_cast<int32_t>(a)} * static_cast<int32_t>(b);
+    return p < INT32_MIN || p > INT32_MAX;
+}
+QILIN_INLINE uint32_t divw_overflow(uint32_t a, uint32_t b) { return b == 0 || (a == 0x80000000u && b == 0xFFFFFFFFu); }
+
+// lswi, lswx, stswi and stswx move a string a register at a time: n bytes at a (four or more:
+// the whole word) into the register's high bytes first. A short last share clears the
+// register's low bytes, and its store writes only the bytes it has.
+QILIN_INLINE uint32_t string_word(Mem m, uint32_t a, uint32_t n) {
+    if (n >= 4) return read32(m, a);
+    uint32_t v = 0;
+    for (uint32_t k = 0; k < n; ++k) v |= read8(m, a + k) << (24 - 8 * k);
+    return v;
+}
+QILIN_INLINE void string_put(Mem m, uint32_t a, uint32_t v, uint32_t n) {
+    if (n >= 4) return write32(m, a, v);
+    for (uint32_t k = 0; k < n; ++k) write8(m, a + k, static_cast<uint8_t>(v >> (24 - 8 * k)));
+}
+
+// dcbz_l: zero a line of the locked cache (0xE0000000, 16 KB), which is plain memory here. Any
+// other address would allocate a locked line over ordinary memory, which isn't modelled: false.
+QILIN_INLINE bool zero_locked_line(Mem m, uint32_t a) {
+    a &= ~31u;
+    if (a - 0xE0000000u >= 0x4000u) return false;
+    std::memset(m.base + a, 0, 32);
+    return true;
+}
+
+// The time base (mftb), at 60.75 MHz: the runtime's clock, which it sets on start-up. Unset
+// (a test, a tool), mftb stops with the trap hook.
+inline uint64_t (*g_time_base)() = nullptr;
+
 // ---------------------------------------------------------------- floating point
 //
 // Broadway's floating-point results, bit for bit, as Dolphin's interpreter
@@ -421,7 +458,7 @@ QILIN_INLINE uint32_t mulhwu(uint32_t a, uint32_t b) { return static_cast<uint32
 // Interpreter_FPUtils.h, Common/FloatUtils.cpp; written here from those rules).
 // The game runs with FPSCR[NI] set (OSInit calls PPCSetFpNonIEEEMode), round
 // to nearest, and every exception disabled, so those are fixed here; the FPSCR
-// flags themselves aren't kept (only the replaced OS reads them).
+// flags are only what guest code writes there itself (write_fpscr).
 namespace fp {
 
 constexpr uint64_t kSign = 0x8000000000000000ull, kExp = 0x7FF0000000000000ull, kFrac = 0x000FFFFFFFFFFFFFull;
@@ -429,6 +466,35 @@ constexpr uint64_t kQuiet = 0x0008000000000000ull, kDefaultNan = 0x7FF8000000000
 
 QILIN_INLINE uint64_t bits(double d) { return std::bit_cast<uint64_t>(d); }
 QILIN_INLINE double from_bits(uint64_t b) { return std::bit_cast<double>(b); }
+
+// The FPSCR as guest code reads and writes it (mffs, mtfsf, mtfsfi, mtfsb0, mtfsb1, mcrfs): a
+// saved and restored copy, and the flags code sets or clears itself (arithmetic doesn't set
+// them here). FEX and VX are summaries, never written directly: VX is the OR of the invalid
+// operation causes, and FEX stays clear because no exception may be enabled. A write that
+// would enable an exception or pick another rounding direction is refused (false, the FPSCR
+// as it was): the lifted arithmetic rounds to nearest only. mtfsb1 of a cause also sets FX.
+constexpr uint32_t kFpscrInvalid = 0x01F80700u;                // VXSNAN ... VXVC, VXSOFT, VXSQRT, VXCVI
+constexpr uint32_t kFpscrCauses = kFpscrInvalid | 0x1E000000u;  // and OX, UX, ZX, XX
+constexpr uint32_t kFpscrUnmodelled = 0x000000FBu;             // VE, OE, UE, ZE, XE and RN (NI is what the game runs with)
+inline uint32_t fpscr_summaries(uint32_t v) {
+    v &= ~0x60000800u;  // FEX, VX and the reserved bit 20
+    return (v & kFpscrInvalid) ? v | 0x20000000u : v;
+}
+inline bool write_fpscr(Cpu& c, uint32_t value, uint32_t mask, bool sets_fx = false) {
+    uint32_t next = (c.fpscr & ~mask) | (value & mask);
+    if (next & kFpscrUnmodelled) return false;
+    if (sets_fx && (next & ~c.fpscr & kFpscrCauses)) next |= 0x80000000u;
+    c.fpscr = fpscr_summaries(next);
+    return true;
+}
+// mcrfs: FPSCR field `field` (0-7) for a CR field. The exception bits it copied are cleared
+// (FX and the causes; FEX and VX are worked out again), the rest stay.
+inline uint32_t move_fpscr_field(Cpu& c, unsigned field) {
+    const unsigned shift = 28 - 4 * field;
+    const uint32_t value = (c.fpscr >> shift) & 15u;
+    c.fpscr = fpscr_summaries(c.fpscr & ~((15u << shift) & (0x80000000u | kFpscrCauses)));
+    return value;
+}
 // (Compares, not bit tests, wherever the two say the same: MSVC takes a double's bits through memory.)
 QILIN_INLINE bool is_nan(double d) { return d != d; }
 QILIN_INLINE double quiet(double d) { return from_bits(bits(d) | kQuiet); }
