@@ -27,6 +27,7 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
@@ -372,10 +373,10 @@ public final class BuildService extends Service {
                         throw new IOException(String.format(Locale.ROOT,
                             "The disc's files need %.1f GB free on this device and %.1f GB are free. Free some space, then add the disc again.",
                             (needed + (1L << 30)) / 1e9, free / 1e9));
-                    copied = copy(resolver, uri, discFiles.id, filesFolder, copied, Set.of(), copied + needed, progress);
+                    copied = copy(resolver, uri, discFiles.id, filesFolder, copied, Collections.emptySet(), copied + needed, progress);
                 }
                 // (Another layout's files folder, not the disc's: copied too, as before.)
-                if (files != null && discFiles != files) copy(resolver, uri, files.id, new File(temporary, "files"), copied, Set.of(), 0, progress);
+                if (files != null && discFiles != files) copy(resolver, uri, files.id, new File(temporary, "files"), copied, Collections.emptySet(), 0, progress);
                 File inside = new File(temporary, "DATA");
                 if (!LauncherActivity.complete(temporary) && !LauncherActivity.complete(inside))
                     throw new IOException("This folder isn't a whole extracted disc: it needs sys/main.dol, sys/boot.bin, "

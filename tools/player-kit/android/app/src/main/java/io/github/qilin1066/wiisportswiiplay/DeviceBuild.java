@@ -20,6 +20,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.Arrays;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -328,7 +329,7 @@ final class DeviceBuild {
     static void extract(Context context, File image, File out) throws IOException, InterruptedException {
         Path root = root(context);
         Path answer = root.resolve("extract.txt");
-        int code = start(context, root, "Disc image", List.of(tool(context, "qilin_lift").getPath(), "extract",
+        int code = start(context, root, "Disc image", Arrays.asList(tool(context, "qilin_lift").getPath(), "extract",
             image.getPath(), "--out", out.getPath()), answer.toFile());
         String text = Files.exists(answer) ? readText(answer).trim() : "";
         Files.deleteIfExists(answer);
@@ -550,14 +551,14 @@ final class DeviceBuild {
             Path object = stage.resolve("chunk-" + i + ".o"), partial = stage.resolve("chunk-" + i + ".o.part");
             objects.add(object.toString());
             if (presentFile(object)) continue;
-            List<String> compile = new ArrayList<>(List.of(clang, "clang", "--target=" + PLATFORM,
+            List<String> compile = new ArrayList<>(Arrays.asList(clang, "clang", "--target=" + PLATFORM,
                 "-std=c++23", "-O2", "-DNDEBUG", "-fPIC", "-ffp-contract=off", "-w", "-nostdinc",
                 "-isystem", include.resolve("c++/v1").toString(),
                 "-isystem", kit.resolve("clang/include").toString(),
                 "-isystem", include.resolve(TRIPLE).toString(), "-isystem", include.toString(),
                 "-I", kit.resolve("include").toString(), "-I", generated.toString()));
             compile.addAll(DeviceRecipe.compilerFlags());
-            compile.addAll(List.of("-c", source.toString(), "-o", partial.toString()));
+            compile.addAll(Arrays.asList("-c", source.toString(), "-o", partial.toString()));
             compiles.add(compile);
             outputs.add(new Path[] { partial, object });
         }
@@ -614,13 +615,13 @@ final class DeviceBuild {
         Path abiLib = kit.resolve("sysroot/usr/lib").resolve(TRIPLE);
         Path apiLib = abiLib.resolve("33");
         Path output = stage.resolve("libmain.so");
-        List<String> link = new ArrayList<>(List.of(clang, "ld.lld", "-m", X86_64 ? "elf_x86_64" : "aarch64linux",
+        List<String> link = new ArrayList<>(Arrays.asList(clang, "ld.lld", "-m", X86_64 ? "elf_x86_64" : "aarch64linux",
             "-shared", "--no-undefined", "--eh-frame-hdr"));
         if (!X86_64) link.add("--fix-cortex-a53-843419");
-        link.addAll(List.of("-z", "now", "-z", "relro", "-z", "max-page-size=16384", "-soname", "libmain.so",
+        link.addAll(Arrays.asList("-z", "now", "-z", "relro", "-z", "max-page-size=16384", "-soname", "libmain.so",
             "-o", output.toString(), apiLib.resolve("crtbegin_so.o").toString()));
         link.addAll(objects);
-        link.addAll(List.of("--whole-archive", kit.resolve("games").resolve(game + ".a").toString(), kit.resolve("runtime.a").toString(),
+        link.addAll(Arrays.asList("--whole-archive", kit.resolve("games").resolve(game + ".a").toString(), kit.resolve("runtime.a").toString(),
             "--no-whole-archive", "-L" + apiLib, "-L" + abiLib,
             "-landroid", "-llog", "-lOpenSLES", "--start-group", "-l:libc++_static.a",
             "-l:libc++abi.a", "-l:libunwind.a", kit.resolve("builtins.a").toString(),
@@ -641,7 +642,7 @@ final class DeviceBuild {
             try (BuildJob job = new BuildJob(root.resolve("selftest"))) {
                 // The compiler on its own first, from this app's process (Android's system call
                 // filter applies to it, not to a debugging shell's).
-                run(context, job.stage, "Self-test compiler version", List.of(tool(context, "qilin_clang").getPath(), "version"));
+                run(context, job.stage, "Self-test compiler version", Arrays.asList(tool(context, "qilin_clang").getPath(), "version"));
                 Path generated = Files.createDirectory(job.stage.resolve("generated"));
                 DeviceRecipe.selfTest(context, job.stage, generated);
                 Path output = compileAndLink(context, root.resolve("kit"), job.stage, generated,

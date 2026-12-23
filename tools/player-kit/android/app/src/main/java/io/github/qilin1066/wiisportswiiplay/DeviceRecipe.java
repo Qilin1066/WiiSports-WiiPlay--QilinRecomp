@@ -7,6 +7,8 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Collections;
+import java.util.Arrays;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -46,7 +48,7 @@ final class DeviceRecipe {
     // The games this app holds, in the desktop launcher's order; a personal APK built on a PC is
     // its own game's only.
     static List<String> games(Context context) {
-        if (!DeviceBuild.installed(context)) return List.of(context.getString(R.string.qilin_game));
+        if (!DeviceBuild.installed(context)) return Arrays.asList(context.getString(R.string.qilin_game));
         List<String> games = new ArrayList<>();
         for (Build build : BUILDS) games.add(build.game);
         return games;
@@ -91,7 +93,7 @@ final class DeviceRecipe {
 
     static File input(Context context, String game) { return LauncherActivity.gameFolder(context, game); }
     static File identityFile(Context context, String game) { return new File(input(context, game), "sys/main.dol"); }
-    static List<String> compilerFlags() { return List.of(); }
+    static List<String> compilerFlags() { return Collections.emptyList(); }
 
     private static final class Answer {
         final int code;
@@ -103,7 +105,7 @@ final class DeviceRecipe {
     // message for the player (what the disc is and what's needed).
     private static Answer identify(Context context, Path work, File disc, Build build) throws IOException, InterruptedException {
         Path answer = work.resolve("identify.json");
-        int code = DeviceBuild.start(context, work, "Disc check: " + build.name, List.of(
+        int code = DeviceBuild.start(context, work, "Disc check: " + build.name, Arrays.asList(
             DeviceBuild.tool(context, "qilin_lift").getPath(), "identify", disc.getPath(), "--json", "--build", build.title),
             answer.toFile());
         String text = new String(Files.readAllBytes(answer), StandardCharsets.UTF_8);
@@ -140,7 +142,7 @@ final class DeviceRecipe {
     static void generate(Context context, String game, File disc, Path kit, Path stage, Path output)
             throws IOException, InterruptedException {
         Build build = chosen(game);
-        DeviceBuild.run(context, stage, "Game recompiler", List.of(DeviceBuild.tool(context, "qilin_lift").getPath(),
+        DeviceBuild.run(context, stage, "Game recompiler", Arrays.asList(DeviceBuild.tool(context, "qilin_lift").getPath(),
             "lift", new File(disc, "sys/main.dol").getPath(), "-o", output.toString(), "--plans",
             kit.resolve("plans").toString(), "--files", build.files));
     }
@@ -158,7 +160,7 @@ final class DeviceRecipe {
         for (int at = 0x108; at < 0x120; at += 4) dol.putInt(at, 0x60000000);  // nop
         Path program = stage.resolve("main.dol");
         Files.write(program, dol.array());
-        DeviceBuild.run(context, stage, "Self-test recompiler", List.of(DeviceBuild.tool(context, "qilin_lift").getPath(),
+        DeviceBuild.run(context, stage, "Self-test recompiler", Arrays.asList(DeviceBuild.tool(context, "qilin_lift").getPath(),
             "lift", program.toString(), "-o", output.toString(), "--files", "2"));
     }
 }

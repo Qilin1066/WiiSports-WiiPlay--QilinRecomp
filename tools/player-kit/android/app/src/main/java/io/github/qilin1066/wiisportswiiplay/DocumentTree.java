@@ -12,6 +12,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
+import java.util.Collections;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -57,7 +58,7 @@ final class DocumentTree {
 
     static long copy(ContentResolver resolver, Uri tree, String parent, File target, long copied, boolean ignoreHidden,
                      long interval, LongConsumer progress) throws IOException {
-        return copy(resolver, tree, parent, target, copied, ignoreHidden, interval, progress, Set.of());
+        return copy(resolver, tree, parent, target, copied, ignoreHidden, interval, progress, Collections.emptySet());
     }
 
     // The same, leaving out the folders whose document ids are in `skip` (copied later, on their own).

@@ -181,7 +181,7 @@ int main() {
     {
         // Noise (no matches, filters of every kind) and a single pixel decode back to the same.
         std::mt19937 noise(7);
-        for (const auto [nw, nh] : {std::pair<uint32_t, uint32_t>{97, 61}, {1, 1}, {3, 1}}) {
+        for (const auto& [nw, nh] : {std::pair<uint32_t, uint32_t>{97, 61}, {1, 1}, {3, 1}}) {
             std::vector<uint8_t> px(size_t{nw} * nh * 4);
             for (uint8_t& v : px) v = uint8_t(noise());
             const std::vector<uint8_t> p = png_rgb(px, nw, nh);
