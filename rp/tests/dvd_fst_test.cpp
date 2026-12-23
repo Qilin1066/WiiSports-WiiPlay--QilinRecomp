@@ -25,6 +25,16 @@ bool enabled = true, called_enabled = true;  // the interrupts, and as the last 
 bool interrupts_enabled() { return enabled; }
 void set_interrupts_enabled(bool on) { enabled = on; }
 void guest_callback(rt::Cpu&, uint32_t fn, uint32_t a0, uint32_t) { called.emplace_back(fn, static_cast<int32_t>(a0)); called_enabled = enabled; }
+// Reads beside the game (the reader thread) only where the test asks: the rest read on its thread.
+bool replay_mode = true;
+bool replay() { return replay_mode; }
+std::function<void()> timer_poll;
+void add_timer_source(std::function<void()> poll, std::function<uint64_t()>, bool) { timer_poll = std::move(poll); }
+uint64_t time_base() { return 0; }
+void wake_idle() {}
+void wait_on(rt::Cpu&, uint32_t) {}
+void wake_all(rt::Cpu&, uint32_t) {}
+bool can_wait() { return false; }
 }
 int main(int argc, char** argv) {
     if (argc != 2) return 2;
@@ -283,6 +293,45 @@ int main(int argc, char** argv) {
             ++failures;
         }
         fs::remove(folder/"files"/qilin::native_path("caf\xC3\xA9\xE2\x82\xAC.dat"));
+    }
+    // A read beside the game (the reader thread): nothing lands in memory, and the block stays busy,
+    // until the game's thread hands the finished read to its interrupt; then the bytes, the count and
+    // the callback. One cancelled meanwhile leaves memory as it was.
+    {
+        check(fixture("file.dat"), true, "file for the reads beside");
+        { std::ofstream file(folder/"files"/"file.dat",std::ios::binary|std::ios::trunc); file.write("WXYZ",4); }
+        rp::replay_mode = false;
+        rp::posted.clear(), rp::called.clear();
+        qilin::rt::poke32(fi + 0x30, 0);
+        std::memset(qilin::rt::guest_ptr(buffer), 0xEE, 8);
+        cpu.r[3] = fi, cpu.r[4] = buffer, cpu.r[5] = 4, cpu.r[6] = 0, cpu.r[7] = 0x555, cpu.r[8] = 2;
+        rp::DVDReadAsyncPrio(cpu);
+        const bool untouched = *qilin::rt::guest_ptr(buffer) == 0xEE && qilin::rt::peek32(fi + 0x0C) == 1;
+        for (int wait = 0; wait < 2000 && rp::posted.empty(); ++wait) {
+            if (rp::timer_poll) rp::timer_poll();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        for (auto& work : rp::posted) work(cpu);
+        rp::posted.clear();
+        if (!untouched || rp::called != std::vector<std::pair<uint32_t, int32_t>>{{0x555, 4}} ||
+            std::memcmp(qilin::rt::guest_ptr(buffer), "WXYZ", 4) != 0 || qilin::rt::peek32(fi + 0x20) != 4) {
+            std::fprintf(stderr, "FAIL a read beside the game: written early, or not completed by its interrupt\n");
+            ++failures;
+        }
+        rp::called.clear();
+        std::memset(qilin::rt::guest_ptr(buffer), 0xEE, 8);
+        cpu.r[3] = fi, cpu.r[4] = buffer, cpu.r[5] = 4, cpu.r[6] = 0, cpu.r[7] = 0x666, cpu.r[8] = 2;
+        rp::DVDReadAsyncPrio(cpu);
+        cpu.r[3] = fi, cpu.r[4] = 0; rp::DVDCancelAsync(cpu);
+        for (int wait = 0; wait < 2000 && rp::g_in_flight.load() > 0; ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (rp::timer_poll) rp::timer_poll();
+        for (size_t i = 0; i < rp::posted.size(); ++i) rp::posted[i](cpu);
+        rp::posted.clear();
+        if (*qilin::rt::guest_ptr(buffer) != 0xEE || rp::called != std::vector<std::pair<uint32_t, int32_t>>{{0x666, -3}}) {
+            std::fprintf(stderr, "FAIL a cancelled read beside the game still wrote memory or completed\n");
+            ++failures;
+        }
+        rp::replay_mode = true;
     }
     return failures ? 1 : 0;
 }

@@ -16,6 +16,9 @@ std::span<const qilin::rt::Provided> thread_replacements();
 // Sleep the running thread on a queue (a guest OSThreadQueue's address, or a
 // key of the runtime's own below 0x80000000), and wake every thread on one.
 void wait_on(qilin::rt::Cpu& c, uint32_t queue);
+// Whether the running thread may sleep now: not from an interrupt's work, with interrupts or the
+// scheduler off, nor before the threads are set up (io_wait's rule).
+bool can_wait();
 void wake_all(qilin::rt::Cpu& c, uint32_t queue);
 
 // A synchronous call into IOS (a NAND write) that the runtime has already done: the running

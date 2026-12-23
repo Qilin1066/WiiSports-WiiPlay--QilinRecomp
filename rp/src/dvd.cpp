@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <set>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <system_error>
@@ -16,7 +17,11 @@
 #include <cctype>
 #include <cerrno>
 #include <cstdio>
+#include <cstring>
+#include <condition_variable>
+#include <deque>
 #include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -28,7 +33,11 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
 #endif
+#include <memory>
 
 #include "boot.hpp"
 #include "qilin/disc_assets.hpp"
@@ -36,6 +45,7 @@
 #include "qilin/rt/file.hpp"
 #include "os.hpp"
 #include "sdk.hpp"
+#include "threads.hpp"
 
 namespace rp {
 namespace rt = qilin::rt;
@@ -204,6 +214,79 @@ int32_t path_to_entry(std::string_view path) {
     return static_cast<int32_t>(dir);
 }
 
+// A disc file opened for positional reads, the C runtime's FILE and its buffer left out: one open,
+// then each read at its offset straight into the host's buffer (no seek, no 4 KB staging copy), and
+// copied into guest memory from there (read_file_to_guest's reason: write-protected texture pages).
+// On Windows it is opened shared for writing and deletion as well, so a launcher replacing or
+// re-extracting the disc folder, or a backup or antivirus program, isn't refused for the moment a
+// read holds the file (_wfopen's default share mode doesn't allow deletion). Closed as the read ends:
+// nothing is held between reads, so the folder can be renamed or removed while the game runs.
+class DiscFile {
+public:
+    explicit DiscFile(const std::filesystem::path& path) {
+        if (!rt::valid_file_path(path)) return;
+#if defined(_WIN32)
+        h_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (h_ == INVALID_HANDLE_VALUE) h_ = nullptr;
+#else
+        do fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        while (fd_ < 0 && errno == EINTR);
+#endif
+    }
+    ~DiscFile() {
+#if defined(_WIN32)
+        if (h_) CloseHandle(h_);
+#else
+        if (fd_ >= 0) ::close(fd_);
+#endif
+    }
+    DiscFile(const DiscFile&) = delete;
+    DiscFile& operator=(const DiscFile&) = delete;
+    bool is_open() const {
+#if defined(_WIN32)
+        return h_ != nullptr;
+#else
+        return fd_ >= 0;
+#endif
+    }
+    // `bytes` at `offset` into `out` (guest memory); how many were read (fewer: the file ends, or an error).
+    size_t read_to_guest(uint64_t offset, uint8_t* out, size_t bytes) {
+        constexpr size_t kChunk = size_t(1) << 20;
+        thread_local std::unique_ptr<uint8_t[]> buffer;
+        if (!buffer) buffer.reset(new uint8_t[kChunk]);
+        size_t done = 0;
+        while (done < bytes) {
+            const size_t want = std::min(kChunk, bytes - done);
+            size_t got = 0;
+#if defined(_WIN32)
+            OVERLAPPED at{};
+            at.Offset = static_cast<DWORD>(offset + done), at.OffsetHigh = static_cast<DWORD>((offset + done) >> 32);
+            DWORD n = 0;
+            if (!ReadFile(h_, buffer.get(), static_cast<DWORD>(want), &n, &at) && GetLastError() != ERROR_HANDLE_EOF) return done;
+            got = n;
+#else
+            ssize_t n;
+            do n = ::pread(fd_, buffer.get(), want, static_cast<off_t>(offset + done));
+            while (n < 0 && errno == EINTR);
+            if (n < 0) return done;
+            got = static_cast<size_t>(n);
+#endif
+            std::memcpy(out + done, buffer.get(), got);
+            done += got;
+            if (got < want) break;
+        }
+        return done;
+    }
+
+private:
+#if defined(_WIN32)
+    HANDLE h_ = nullptr;
+#else
+    int fd_ = -1;
+#endif
+};
+
 // Disc bytes [at, at + count) after a file's end, into out (guest memory): the next files' bytes
 // where they lie (the disc packs files 4 bytes apart, so a read rounded up to the drive's 32 bytes
 // reaches into the next one), zeros between them. A file that can't be read leaves its part zero.
@@ -217,11 +300,9 @@ void read_following(uint64_t at, uint8_t* out, uint32_t count) {
         const Entry& f = g_fst[it->second];
         const uint64_t lo = std::max(at, uint64_t{f.start} << 2), hi = std::min(at + count, (uint64_t{f.start} << 2) + f.size);
         if (lo >= hi) continue;
-        if (FILE* h = rt::open_file(disc_file(f.host), "rb")) {
-            if (rt::seek_file(h, static_cast<int64_t>(lo - (uint64_t{f.start} << 2)), SEEK_SET))
-                if (rt::read_file_to_guest(h, out + (lo - at), static_cast<size_t>(hi - lo)) != hi - lo) std::memset(out + (lo - at), 0, static_cast<size_t>(hi - lo));
-            std::fclose(h);
-        }
+        DiscFile h(disc_file(f.host));
+        if (h.is_open() && h.read_to_guest(lo - (uint64_t{f.start} << 2), out + (lo - at), static_cast<size_t>(hi - lo)) != hi - lo)
+            std::memset(out + (lo - at), 0, static_cast<size_t>(hi - lo));
     }
 }
 
@@ -242,8 +323,9 @@ bool file_missing(const std::filesystem::path& path) {
 #endif
 }
 
-// Read from the file whose FST start is `start`: what the drive would return.
-int32_t read_file(Cpu& c, uint32_t start, uint32_t addr, uint32_t length, uint32_t offset) {
+// The file whose FST start is `start`, for a read of `length` bytes at `offset`, checked as the SDK
+// checks it (on the game's thread, so a wrong read stops there with the game's registers).
+const Entry& entry_for_read(Cpu& c, uint32_t start, uint32_t length, uint32_t offset) {
     const auto it = g_by_start.find(start);
     if (it == g_by_start.end()) rt::fatal(&c, "DVD read from %09llX, which starts no file",
                                              static_cast<unsigned long long>(uint64_t{start} << 2));  // (past 4 GB on a Wii disc)
@@ -253,61 +335,72 @@ int32_t read_file(Cpu& c, uint32_t start, uint32_t addr, uint32_t length, uint32
     // console, the drive returning what follows the file, where this stopped the game.
     if (uint64_t{offset} + length >= uint64_t{e.size} + 32)
         rt::fatal(&c, "DVD read past the end of %s (%u bytes at %u)", e.path.c_str(), length, offset);
-    if (length == 0) return 0;
+    return e;
+}
+
+// What the drive returns for `length` bytes of `e` at `offset`, into `out` (guest memory, or a host
+// buffer the game's thread copies in later): any thread. False with `failure` said when it can't be
+// read; the caller stops the game with it, on the game's thread.
+bool read_bytes(const Entry& e, uint8_t* out, uint32_t length, uint32_t offset, std::string& failure) {
+    if (length == 0) return true;
     const auto host = disc_file(e.host);
     const uint32_t data_size = offset < e.size ? std::min(length, e.size - offset) : 0;
     const auto read_tail = [&] {
-        if (data_size < length)
-            read_following((uint64_t{e.start} << 2) + offset + data_size, rt::guest_ptr(addr + data_size), length - data_size);
+        if (data_size < length) read_following((uint64_t{e.start} << 2) + offset + data_size, out + data_size, length - data_size);
     };
     if (data_size == 0) {
         read_tail();
-        return static_cast<int32_t>(length);
+        return true;
     }
     // Read only the bytes owned by this file. Sector padding comes from the
     // following disc ranges and must not depend on bytes outside this file.
     const auto read = [&](const char*& why) {
-        FILE* f = rt::open_file(host, "rb");
-        if (!f) {
+        DiscFile f(host);
+        if (!f.is_open()) {
             why = "it can't be opened";
             return false;
         }
-        const bool sought = rt::seek_file(f, offset, SEEK_SET);
-        const size_t got = sought ? rt::read_file_to_guest(f, rt::guest_ptr(addr), data_size) : 0;
-        const bool complete = got == data_size && std::ferror(f) == 0;
-        std::fclose(f);
-        why = sought ? "a short read" : "it can't be seeked";
+        const bool complete = f.read_to_guest(offset, out, data_size) == data_size;
+        why = "a short read";
         if (!complete) return false;
         read_tail();
         return true;
     };
     const char* why = "";
+    const auto read_began = std::chrono::steady_clock::now();
     bool ok = read(why);
+    // A slow read (a drive spinning up, a file scanned as it opens) is said, with what was read.
+    if (const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - read_began).count(); ok && ms >= 100)
+        rt::log("DVD: reading %u bytes of %s took %lld ms", data_size, e.path.c_str(), static_cast<long long>(ms));
     if (!ok && file_missing(host)) {
         // Development, with part of a disc: RP_DEV_MISSING_FILES=<list> reads a missing file
         // as zeros and adds its name to the list (once), to find what a scene needs.
         if (const char* list = std::getenv("RP_DEV_MISSING_FILES")) {
+            static std::mutex said_lock;
             static std::set<std::string> said;
+            const std::lock_guard l(said_lock);
             if (!said.contains(e.path))
-                if (FILE* out = std::fopen(list, "a")) {
-                    const bool written = std::fprintf(out, "%s\n", e.path.c_str()) >= 0;
-                    const bool closed = std::fclose(out) == 0;
+                if (FILE* out_list = std::fopen(list, "a")) {
+                    const bool written = std::fprintf(out_list, "%s\n", e.path.c_str()) >= 0;
+                    const bool closed = std::fclose(out_list) == 0;
                     if (written && closed) said.insert(e.path);
                 }
-            std::memset(rt::guest_ptr(addr), 0, length);
-            return static_cast<int32_t>(length);
+            std::memset(out, 0, length);
+            return true;
         }
-        rt::fatal(&c, "the game reads %s, which isn't there: extract the whole disc (files/ next to sys/)",
-                  qilin::utf8_path(host).c_str());
+        failure = "the game reads " + qilin::utf8_path(host) + ", which isn't there: extract the whole disc (files/ next to sys/)";
+        return false;
     }
     // A file shorter than the disc says (an extraction or a copy cut short) is said at once: waiting
     // for it, and calling it a drive that stopped answering, helped nobody.
     if (!ok) {
         std::error_code size_error;
         const uint64_t on_disk = std::filesystem::file_size(host, size_error);
-        if (!size_error && on_disk < e.size)
-            rt::fatal(&c, "%s is %llu bytes, but the disc says %u: the disc's extraction or copy was cut short. Extract the disc again",
-                      qilin::utf8_path(host).c_str(), static_cast<unsigned long long>(on_disk), e.size);
+        if (!size_error && on_disk < e.size) {
+            failure = qilin::utf8_path(host) + " is " + std::to_string(on_disk) + " bytes, but the disc says " + std::to_string(e.size) +
+                      ": the disc's extraction or copy was cut short. Extract the disc again";
+            return false;
+        }
     }
     // A read that fails from a file that is there is tried again for a few seconds: a folder on a
     // network or USB drive can stop answering for a moment (a drive spinning up, a network hiccup).
@@ -318,10 +411,96 @@ int32_t read_file(Cpu& c, uint32_t start, uint32_t addr, uint32_t length, uint32
         std::this_thread::sleep_for(std::chrono::milliseconds(100u << attempt));  // 0.1 s, then twice as long: 6.3 s in all
         ok = read(why);
     }
-    if (!ok)
-        rt::fatal(&c, "DVD read from %s: %s (the folder was removed, or the drive it is on stopped answering)",
-                  qilin::utf8_path(host).c_str(), why);
+    if (!ok) failure = "DVD read from " + qilin::utf8_path(host) + ": " + why + " (the folder was removed, or the drive it is on stopped answering)";
+    return ok;
+}
+
+// Read from the file whose FST start is `start` into guest memory, on the game's thread: what the
+// drive would return.
+int32_t read_file(Cpu& c, uint32_t start, uint32_t addr, uint32_t length, uint32_t offset) {
+    const Entry& e = entry_for_read(c, start, length, offset);
+    std::string failure;
+    if (!read_bytes(e, rt::guest_ptr(addr), length, offset, failure)) rt::fatal(&c, "%s", failure.c_str());
     return static_cast<int32_t>(length);
+}
+
+// ---- reads beside the game, as the console's drive reads
+// The host's file reads take time the console's drive takes beside the game (60 to 160 ms each
+// for an archive or a sound bank as a scene starts, longer on a slow or network drive). Made on
+// the game's thread, they held every guest thread up for that long, its sound thread with it: the
+// audio fell behind and skipped at each scene's start. A read now goes to a host thread of its
+// own, into a buffer there; the game's thread copies it in and completes the read at its next
+// safe point after (a DVDReadAsync's callback, a DVDRead's thread woken), while the game's other
+// threads run. One at a time, in order, as one drive reads them. (RP_REPLAY: on the game's thread,
+// for runs the same every time.)
+struct ReadJob {
+    uint32_t block = 0;   // the DVDFileInfo
+    uint64_t id = 0;      // g_pending_reads' id (async), or the sleeping thread's queue key (sync)
+    uint32_t addr = 0, length = 0;
+    bool sync = false;
+    const Entry* entry = nullptr;
+    uint32_t offset = 0;
+    std::vector<uint8_t> bytes;
+    std::string failure;  // not empty: it couldn't be read
+    bool done = false;    // (sync: the game's thread has copied it in)
+};
+std::mutex g_jobs_lock;
+std::condition_variable g_jobs_cv;
+std::deque<std::shared_ptr<ReadJob>> g_jobs_waiting;  // for the reader
+std::deque<std::shared_ptr<ReadJob>> g_jobs_read;     // for the game's thread
+std::atomic<bool> g_any_read{false};
+std::atomic<int> g_in_flight{0};  // started and not yet handed to the game's thread
+bool g_reader_started = false;
+
+void reader_thread() {
+    for (;;) {
+        std::shared_ptr<ReadJob> job;
+        {
+            std::unique_lock l(g_jobs_lock);
+            g_jobs_cv.wait(l, [] { return !g_jobs_waiting.empty(); });
+            job = g_jobs_waiting.front();
+        }
+        job->bytes.resize(job->length);
+        if (!read_bytes(*job->entry, job->bytes.data(), job->length, job->offset, job->failure) && job->failure.empty())
+            job->failure = "DVD read failed";
+        {
+            const std::lock_guard l(g_jobs_lock);
+            g_jobs_waiting.pop_front();
+            g_jobs_read.push_back(job);
+            g_any_read.store(true, std::memory_order_release);
+            g_in_flight.fetch_sub(1, std::memory_order_relaxed);
+        }
+        wake_idle();
+    }
+}
+
+bool reads_beside() { return !replay(); }
+
+void complete_read(Cpu& c, ReadJob& job);
+void start_read(std::shared_ptr<ReadJob> job) {
+    const std::lock_guard l(g_jobs_lock);
+    if (!g_reader_started) {
+        g_reader_started = true;
+        std::thread(reader_thread).detach();  // (runs until the process exits)
+        add_timer_source(
+            [] {  // the game's thread, at each safe point: hand finished reads to their interrupts
+                if (!g_any_read.load(std::memory_order_acquire)) return;
+                std::deque<std::shared_ptr<ReadJob>> read;
+                {
+                    const std::lock_guard l2(g_jobs_lock);
+                    read.swap(g_jobs_read);
+                    g_any_read.store(false, std::memory_order_relaxed);
+                }
+                for (auto& j : read) post_interrupt([j](Cpu& cc) { complete_read(cc, *j); });
+            },
+            [] {  // (a read under way: looked for each millisecond too, and never a deadlock while one is)
+                if (g_any_read.load(std::memory_order_acquire)) return uint64_t{0};
+                return g_in_flight.load(std::memory_order_relaxed) > 0 ? time_base() + kTimerHz / 1000 : UINT64_MAX;
+            });
+    }
+    g_in_flight.fetch_add(1, std::memory_order_relaxed);
+    g_jobs_waiting.push_back(std::move(job));
+    g_jobs_cv.notify_one();
 }
 
 constexpr uint32_t kCanceled = 10;  // DVD_STATE_CANCELED
@@ -371,16 +550,66 @@ void DVDOpen(Cpu& c) {  // (path, fileInfo) -> TRUE, or FALSE if there's no such
     DVDFastOpen(c);
 }
 
+// A read the reader has finished, on the game's thread (an interrupt's work): its bytes copied in
+// (through the CPU's stores: write-protected texture pages see them) and the read completed, unless
+// it was taken back meanwhile (DVDCancel, the block opened or read again).
+void complete_read(Cpu& c, ReadJob& job) {
+    if (!job.failure.empty()) rt::fatal(&c, "%s", job.failure.c_str());
+    if (job.sync) {
+        if (job.length) std::memcpy(rt::guest_ptr(job.addr), job.bytes.data(), job.length);
+        job.done = true;
+        wake_all(c, static_cast<uint32_t>(job.id));
+        return;
+    }
+    const auto it = g_pending_reads.find(job.block);
+    if (it == g_pending_reads.end() || it->second.id != job.id) return;
+    const uint32_t completed = it->second.callback;
+    g_pending_reads.erase(it);
+    if (job.length) std::memcpy(rt::guest_ptr(job.addr), job.bytes.data(), job.length);
+    finish(c, job.block, static_cast<int32_t>(job.length));
+    if (completed) guest_callback(c, completed, job.length, job.block);
+}
+
 void DVDReadPrio(Cpu& c) {  // (fileInfo, addr, length, offset, prio) -> bytes read
     const uint32_t fi = c.r[3];
     g_pending_reads.erase(fi);
-    const int32_t n = read_file(c, rt::peek32(fi + 0x30), c.r[4], c.r[5], c.r[6]);
-    finish(c, fi, n);
-    c.r[3] = static_cast<uint32_t>(n);
+    if (!reads_beside() || c.r[5] == 0 || !can_wait()) {
+        const int32_t n = read_file(c, rt::peek32(fi + 0x30), c.r[4], c.r[5], c.r[6]);
+        finish(c, fi, n);
+        c.r[3] = static_cast<uint32_t>(n);
+        return;
+    }
+    // The SDK's DVDRead sleeps the thread until the drive's interrupt: so does this one, the game's
+    // other threads running meanwhile, on a queue key of the runtime's own (below 0x80000000).
+    static uint32_t next_key = 0;
+    auto job = std::make_shared<ReadJob>();
+    job->block = fi, job->addr = c.r[4], job->length = c.r[5], job->offset = c.r[6], job->sync = true;
+    job->entry = &entry_for_read(c, rt::peek32(fi + 0x30), job->length, job->offset);
+    job->id = 0x7D000000u | (next_key++ & 0x00FFFFFFu);
+    const uint32_t addr = fi, length = job->length;
+    rt::put32(rt::Mem{rt::guest_base(), c}, fi + 0x0C, 1);  // busy
+    start_read(job);
+    while (!job->done) wait_on(c, static_cast<uint32_t>(job->id));
+    finish(c, addr, static_cast<int32_t>(length));
+    c.r[3] = length;
 }
 
 void DVDReadAsyncPrio(Cpu& c) {  // (fileInfo, addr, length, offset, callback, prio) -> TRUE
     const uint32_t fi = c.r[3], callback = c.r[7];
+    if (reads_beside() && c.r[5] != 0) {
+        auto job = std::make_shared<ReadJob>();
+        job->block = fi, job->addr = c.r[4], job->length = c.r[5], job->offset = c.r[6];
+        job->entry = &entry_for_read(c, rt::peek32(fi + 0x30), job->length, job->offset);
+        const rt::Mem memory{rt::guest_base(), c};
+        rt::put32(memory, fi + 0x20, 0);
+        rt::put32(memory, fi + 0x38, callback);
+        rt::put32(memory, fi + 0x0C, 1);  // busy until the "interrupt" says it's done
+        job->id = ++g_next_read_id;
+        g_pending_reads[fi] = {job->id, callback};
+        start_read(std::move(job));
+        c.r[3] = 1;
+        return;
+    }
     const int32_t n = read_file(c, rt::peek32(fi + 0x30), c.r[4], c.r[5], c.r[6]);
     const rt::Mem memory{rt::guest_base(), c};
     rt::put32(memory, fi + 0x20, 0);
@@ -481,7 +710,7 @@ void DVDGetCommandBlockStatus(Cpu& c) {
 // polling it with interrupts off waits for good.
 void DVDGetDriveStatus(Cpu& c) {
     deliver_interrupts(c);
-    c.r[3] = g_pending_reads.empty() && !g_canceling ? 0u : 1u;
+    c.r[3] = g_pending_reads.empty() && !g_canceling && g_in_flight.load(std::memory_order_relaxed) == 0 ? 0u : 1u;
 }
 
 void DVDSetAutoInvalidation(Cpu& c) {

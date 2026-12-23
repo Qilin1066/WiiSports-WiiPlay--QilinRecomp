@@ -962,6 +962,7 @@ void io_wait(Cpu& c, uint64_t ticks) {
 }
 
 void wait_on(Cpu& c, uint32_t queue) { sleep_on(c, queue); }
+bool can_wait() { return g_current && !in_interrupt() && interrupts_enabled() && g_scheduler_off == 0; }
 
 void run_on_host_thread(void (*fn)(void*), void* arg) {
     struct Start {

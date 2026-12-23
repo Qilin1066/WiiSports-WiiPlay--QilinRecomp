@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+- Disc reads now run beside the game, as the console's drive does: a scene's start no longer holds every game thread up for the read (60 to 160 ms each for Wii Play's and Wii Sports' archives and sound banks), so the music and sound no longer skip as a sport or minigame loads. Disc files are opened shared, so a launcher or backup program can replace or move them while the game reads.
+
 - Closing the window, choosing Quit, Ctrl+C or a system shut-down now powers the game off as the console's POWER button does, so a save in progress finishes first (at most 10 s; close again to quit at once). A new settings button presses the console's RESET button.
 - Wii Sports Resort on a standard controller: Archery and Canoeing hold the remote upright (Z draws the bow, the sticks lean and stroke the paddle), Golf and Bowling have the assisted swing and delivery, Cycling and Power Cruising steer like handlebars, Table Tennis angles the paddle, Basketball and Frisbee have presets, and pushing the right stick up jumps in Charge! and Wakeboarding.
 - On a pad, the right stick swings the remote in Tennis, Baseball, Swordplay, Table Tennis, Frisbee, Basketball and Canoeing, in eight directions; a new Sticks setting and a Next stick style control (M) change what the sticks do. After HOME, the right stick points in the HOME Button Menu in every sport; a settings button opens it for pads whose Guide button the system keeps.
