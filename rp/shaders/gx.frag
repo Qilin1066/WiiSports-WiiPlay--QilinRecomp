@@ -176,6 +176,12 @@ layout(location = 1) in vec4 colors_1;
 layout(location = 2) in vec3 tex[8];
 layout(set = 1, binding = 0) uniform sampler2D samp[8];
 layout(location = 0) out vec4 ocol0;
+// The second source of dual-source blending (renderer.cpp's with_dual_source moves it to
+// location 0, index 1, where the device has dualSrcBlend): the colour with the TEV's alpha,
+// which the blend's colour factors read (SRC1_ALPHA) while ocol0's alpha is the constant
+// destination alpha (BP 0x42) the frame buffer keeps. Without the feature it stays at
+// location 1, which has no attachment, and the write goes nowhere.
+layout(location = 1) out vec4 ocol1;
 
 #ifdef COVERAGE
 // Multisampling (renderer.cpp's samples > 1), for draws whose alpha test can fail: the test made
@@ -575,16 +581,7 @@ void main() {
 #endif
     if (TevResult.a == 1) TevResult.a = 0;  // passes the test, does nothing in blending
 
-    // The EFB with alpha has six bits a channel, dithered if the game asks. In
-    // true colour (pc.flags bit 8, the "true colour" setting) all eight bits
-    // are kept and nothing is dithered.
-    bool rgba6 = bits(bp(0x43u), 0u, 3u) == 1u && (pc.flags & 0x100u) == 0u;
-    if (rgba6 && bits(bp(0x41u), 2u, 1u) != 0u) {  // dither, 2x2 Bayer
-        ivec2 d = ivec2(gl_FragCoord.xy / pc.scale) & 1;
-        TevResult.rgb = (TevResult.rgb - (TevResult.rgb >> 6)) + (d.x ^ d.y) * 2 + d.y;
-    }
-
-    // Fog.
+    // Fog (the TEV's last unit, before the pixel engine).
     uint f3 = bp(0xF1u);
     uint fog_function = bits(f3, 21u, 3u);
     if (fog_function != 0u) {
@@ -593,12 +590,18 @@ void main() {
             ze = (S.fog[0].x * 16777216.0) / float(S.misc[0].x - (zCoord >> S.misc[0].y));
         else
             ze = S.fog[0].x * float(zCoord) / 16777216.0;
+        // Range adjustment (BP 0xE8-0xED): the eye's distance grows towards the picture's sides,
+        // and GXInitFogAdjTable writes that growth, 1/cos of the angle times 256, for the
+        // points 32, 64 ... 320 EFB pixels from the centre (S.fog[0].z, in EFB pixels). Between
+        // them it is read as a line through those points, from 1 at the centre; past the last,
+        // the last. (Read as Dolphin's guess, sqrt(x^2 + k^2) / k of the table over 64, a
+        // picture's edge was adjusted by a few hundredths where the table asks for 40%.)
         if (bits(bp(0xE8u), 10u, 1u) != 0u) {
-            float offset = (2.0 * ((gl_FragCoord.x / pc.scale) / S.fog[0].w)) - 1.0 - S.fog[0].z;
-            float floatindex = clamp(9.0 - abs(offset) * 9.0, 0.0, 9.0);
-            uint lo = uint(floatindex), hi = lo + 1u;
-            float k = mix(S.fog_range[lo >> 2u][lo & 3u], S.fog_range[hi >> 2u][hi & 3u], fract(floatindex));
-            ze *= sqrt(offset * offset + k * k) / k;
+            float at = clamp(abs(gl_FragCoord.x / pc.scale - S.fog[0].z) / 32.0, 0.0, 10.0);
+            uint i = min(uint(at), 9u);
+            float lo = i == 0u ? 1.0 : S.fog_range[(i - 1u) >> 2u][(i - 1u) & 3u];
+            float hi = S.fog_range[i >> 2u][i & 3u];
+            ze *= mix(lo, hi, at - float(i));
         }
         float fog = clamp(ze - S.fog[0].y, 0.0, 1.0);
         if (fog_function == 4u) fog = 1.0 - exp2(-8.0 * fog);
@@ -609,12 +612,28 @@ void main() {
         TevResult.rgb = (TevResult.rgb * (256 - ifog) + S.misc[1].rgb * ifog) >> 8;
     }
 
+    // The EFB with alpha has six bits a channel, dithered if the game asks. In
+    // true colour (pc.flags bit 8, the "true colour" setting) all eight bits
+    // are kept and nothing is dithered. Dithering is the pixel engine's (BP 0x41), on
+    // the colour the TEV hands it, fogged: dithered before the fog, the fog's blend
+    // smeared the pattern's steps and a fogged surface lost its dither.
+    bool rgba6 = bits(bp(0x43u), 0u, 3u) == 1u && (pc.flags & 0x100u) == 0u;
+    if (rgba6 && bits(bp(0x41u), 2u, 1u) != 0u) {  // dither, 2x2 Bayer
+        ivec2 d = ivec2(gl_FragCoord.xy / pc.scale) & 1;
+        TevResult.rgb = (TevResult.rgb - (TevResult.rgb >> 6)) + (d.x ^ d.y) * 2 + d.y;
+    }
+
     if (rgba6) ocol0.rgb = vec3(TevResult.rgb >> 2) / 63.0;
     else ocol0.rgb = vec3(TevResult.rgb) / 255.0;
+    float tev_alpha = rgba6 ? float(TevResult.a >> 2) / 63.0 : float(TevResult.a) / 255.0;
     uint dstalpha = bp(0x42u);
+    // Constant destination alpha: the frame buffer's alpha is the constant. Where the blend
+    // reads the source's alpha (pc.flags bit 0: no second source to give it from) the TEV's
+    // alpha has to stay, and the constant is lost.
     if ((dstalpha & 0x100u) != 0u && (pc.flags & 1u) == 0u)
         ocol0.a = rgba6 ? float(bits(dstalpha, 0u, 8u) >> 2) / 63.0 : float(bits(dstalpha, 0u, 8u)) / 255.0;
-    else ocol0.a = rgba6 ? float(TevResult.a >> 2) / 63.0 : float(TevResult.a) / 255.0;
+    else ocol0.a = tev_alpha;
+    ocol1 = vec4(ocol0.rgb, tev_alpha);
 
     // A logic op on a GPU without them, as blending: some need the output
     // forced or inverted (Dolphin's ApproximateLogicOpWithBlending).

@@ -467,6 +467,29 @@ void logic_ops(Target& t, Gx& g, bool exact_only, const char* how) {
     }
 }
 
+// Constant destination alpha (BP 0x42) under a blend by the source's alpha: the colour blends by
+// the TEV's alpha (half red over black) while the frame buffer's alpha is the constant (255),
+// which a second quad adding green by the destination's alpha shows. Without dual-source
+// blending the colour still blends by the TEV's alpha and the frame buffer keeps it (half green).
+void constant_dst_alpha(Target& t, Gx& g, bool dual_source, const char* how) {
+    g.BP(0x43, 1);  // RGBA6_Z24
+    g.BP(0x40, 0);  // no Z
+    g.BP(0x42, (1u << 8) | 255u);
+    g.BP(0x41, 1u | (1u << 3) | (1u << 4) | (5u << 5) | (4u << 8));  // src alpha, 1 - src alpha; colour and alpha
+    draw(g, 0x80, {{0, 0, -0.5f, 255, 0, 0, 128}, {640, 0, -0.5f, 255, 0, 0, 128}, {640, 528, -0.5f, 255, 0, 0, 128},
+                   {0, 528, -0.5f, 255, 0, 0, 128}});
+    g.BP(0x42, 0);
+    g.BP(0x41, 1u | (1u << 3) | (1u << 5) | (6u << 8));  // dst alpha, one; colour only
+    draw(g, 0x80, {{0, 0, -0.5f, 0, 255, 0, 255}, {640, 0, -0.5f, 0, 255, 0, 255}, {640, 528, -0.5f, 0, 255, 0, 255},
+                   {0, 528, -0.5f, 0, 255, 0, 255}});
+    g.BP(0x41, 1u << 3);
+    g.BP(0x40, 1u | (3u << 1) | (1u << 4));
+    g.BP(0x43, 0);
+    const auto px = t.finish(g);
+    const uint8_t* p = at(px, 320, 264);
+    check(near(p, 130, dual_source ? 255 : 130, 0, 8), std::string("constant destination alpha (") + how + "): " + rgb(p));
+}
+
 void lines_and_points(Target& t, Gx& g, bool wide, const char* how) {
     g.BP(0x22, 36u | (60u << 8));                        // lines 6 pixels wide, points 10 pixels
     draw(g, 0xA8, {{100.0f, 200.0f, -0.5f, 255, 255, 255, 255}, {540.0f, 200.0f, -0.5f, 255, 255, 255, 255}});
@@ -621,6 +644,34 @@ void lod_bias(Target& t, Gx& g) {
     check(got[0] == 255 && got[1] == 0 && got[2] == 0, "a LOD bias of +1, the game's or the player's, samples the next mip level (once): " +
                                                        std::to_string(got[0]) + " without, " + std::to_string(got[1]) + " the game's, " +
                                                        std::to_string(got[2]) + " the player's");
+}
+
+// A texture without mipmaps drawn at half its size (two texels a pixel, its LOD 1) takes GX's
+// minification filter, not its magnification one: nearest where the game asks for it there (an
+// odd column's white, whole), linear where it asks for that (each pixel's centre a quarter texel
+// past an edge: three quarters white, a quarter black). Vulkan's maxLod of 0 gave the reverse.
+void min_filter(Target& t, Gx& g) {
+    constexpr uint32_t kStripes = 0x00381000u;
+    uint8_t* tile = rt::guest_ptr(0x80000000u | kStripes);
+    for (int i = 0; i < 32; ++i) tile[i] = (i & 1) ? 0xFF : 0x00;  // I8 8x4: black and white columns
+    int got[2] = {};
+    for (int pass = 0; pass < 2; ++pass) {  // magnifying linear and minifying nearest; then the reverse
+        g.texture(kStripes, 8, 4, 1);
+        g.BP(0x80, 1u | (1u << 2) | (pass == 0 ? 1u << 4 : 1u << 7));  // repeat; no mipmaps
+        g.color_from(8, 5);                                             // the texture's colour
+        constexpr float s0 = 1.0f / 32.0f;                              // (a quarter of a texel)
+        draw(g, 0x80,
+             {{0, 0, -0.5f, 255, 255, 255, 255, s0, 0}, {16, 0, -0.5f, 255, 255, 255, 255, s0 + 4, 0},
+              {16, 8, -0.5f, 255, 255, 255, 255, s0 + 4, 4}, {0, 8, -0.5f, 255, 255, 255, 255, s0, 4}},
+             true);
+        got[pass] = at(t.finish(g), 5, 4)[0];  // (off the quad's diagonal, as lod_bias's)
+    }
+    g.no_texture();
+    // (Linear: a blend of the two columns, neither whole; where between depends on the driver's
+    // texel snapping, so only that it isn't one column, as nearest would give, is checked.)
+    check(got[0] >= 253 && got[1] >= 96 && got[1] <= 245,
+          "a texture drawn smaller without mipmaps takes the minification filter: " + std::to_string(got[0]) +
+              " nearest (255), " + std::to_string(got[1]) + " linear (between)");
 }
 
 void depth_copy(Target& t, Gx& g) {
@@ -1278,6 +1329,46 @@ int pack_test() {
     check(frame.composites.size() == 1 && frame.composites[0].count == 1 && patch_is(frame.composites[0].first, rgb, 0, 0, 8, 8, 0, 0) &&
               frame.patches[frame.composites[0].first].from == 4 && frame.patches[frame.composites[0].first].to == 3,
           "copies: an RGB565 copy under an IA8 texture is read as IA8");
+    // A C8 texture over an I8 copy (a palette effect drawn into a copy): a patch read as C8, with
+    // the TLUT's colours as a palette texture of the frame (decoded, 256 a row) released with it.
+    {
+        constexpr uint32_t kIndexed = 0x00730000, kPal = 0x00500000, kTmem = 0x60000;
+        frame.clear();
+        std::memset(rt::guest_ptr(0x80000000u | kIndexed), 0, 64);
+        const int32_t drawn = gx::texture_from_copy(kIndexed, 8, 4, 8, frame, 32);
+        uint8_t* pal = rt::guest_ptr(0x80000000u | kPal);
+        std::memset(pal, 0, 512);
+        pal[0] = 0xFC, pal[1] = 0x00;  // entry 0: RGB5A3 opaque red
+        gx::load_tlut(kPal, kTmem, 512);
+        bp[0x80] = 0, bp[0x84] = 0;
+        bp[0x88] = 7 | (3 << 10) | (9u << 20), bp[0x94] = kIndexed >> 5, bp[0x98] = (kTmem >> 9) | 2u << 10;
+        gx::texture_for(bp, 0, frame, w, h);
+        const gx::Texture* palette = nullptr;
+        if (frame.composites.size() == 1)
+            for (const gx::Texture& x : frame.textures)
+                if (x.id == frame.composites[0].palette) palette = &x;
+        check(frame.composites.size() == 1 && frame.composites[0].count == 1 && patch_is(frame.composites[0].first, drawn, 0, 0, 8, 4, 0, 0) &&
+                  frame.patches[frame.composites[0].first].from == 1 && frame.patches[frame.composites[0].first].to == 9 && palette &&
+                  palette->width == 256 && palette->height == 1 && near(palette->rgba.data(), 255, 0, 0, 0) && palette->rgba[3] == 255 &&
+                  std::find(frame.released.begin(), frame.released.end(), palette->id) != frame.released.end(),
+              "copies: an I8 copy under a C8 texture is read through the texture's palette");
+        frame.clear();
+    }
+    // A copy at a texture's second mip level (a half-scale copy made into it): a patch over that
+    // level, the composite as many levels as the texture.
+    {
+        constexpr uint32_t kMipped = 0x00740000;
+        frame.clear();
+        std::memset(rt::guest_ptr(0x80000000u | kMipped), 0x22, 256);
+        const int32_t half = gx::texture_from_copy(kMipped + 128, 8, 4, 8, frame, 32);  // after level 0's 16x8 I8 bytes
+        bp[0x80] = 6u << 5, bp[0x84] = 16u << 8;                                          // mipmapped, max LOD 1
+        bp[0x88] = 15 | (7 << 10) | (1u << 20), bp[0x94] = kMipped >> 5;
+        gx::texture_for(bp, 0, frame, w, h);
+        check(frame.composites.size() == 1 && frame.composites[0].levels == 2 && frame.composites[0].count == 1 &&
+                  patch_is(frame.composites[0].first, half, 0, 0, 8, 4, 0, 0) && frame.patches[frame.composites[0].first].level == 1,
+              "copies: a copy into a texture's second level is a patch over that level");
+        frame.clear();
+    }
     // A texture format GX hasn't (7) is drawn as none, not the end of the game.
     map_atlas(7, 8, 8);
     check(gx::texture_for(bp, 0, frame, w, h) == -1, "textures: format 7 is drawn as none");
@@ -1322,12 +1413,14 @@ int main(int argc, char** argv) {
         multisampling(t, g);
         copy_filter(t, g);
         if (gpu.logic_op) logic_ops(t, g, false, "the GPU's");
+        constant_dst_alpha(t, g, gpu.dual_source, gpu.dual_source ? "dual-source" : "approximated");
         lines_and_points(t, g, gpu.wide_lines && gpu.large_points, "the GPU's");
         clear_after_lines(t, g);
         wild_viewports(t, g);
         strips_and_lists(t, g);
         z_textures(t, g);
         lod_bias(t, g);
+        min_filter(t, g);
         many_textures(t, g);
         depth_copy(t, g);
         copy_memory_rewritten(t, g);
@@ -1344,13 +1437,14 @@ int main(int argc, char** argv) {
     {
         // As on a GPU without the optional features (Apple's, through MoltenVK).
         host::Gpu without = gpu;
-        without.logic_op = without.wide_lines = without.large_points = false;
+        without.logic_op = without.wide_lines = without.large_points = without.dual_source = false;
         without.max_line_width = without.max_point_size = 1.0f;
         Target t(without);
         Gx g;
         g.scratch = 0x00700000u;
         g.setup();
         logic_ops(t, g, true, "approximated");
+        constant_dst_alpha(t, g, false, "approximated");
         lines_and_points(t, g, false, "fallback");
         t.finish(g, false);
     }

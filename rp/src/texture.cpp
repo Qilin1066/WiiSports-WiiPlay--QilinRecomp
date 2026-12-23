@@ -875,17 +875,26 @@ uint64_t g_copy_serial = 0;
 // The last answer for each texture map: draws mostly reuse their textures,
 // and the answer can only change with the map's registers, or when what
 // texture_for reads may have changed: a cache invalidation (BP 0x66), a
-// palette load, an EFB copy, a new frame. Any of those clears it.
+// palette load, an EFB copy, a new frame. A cache invalidation or a new frame
+// clears them all; an EFB copy only those whose memory (all their levels) it
+// lies over, and a palette load only those whose palette it loads over: the
+// copies a frame makes (shadows, the Mii faces, a bloom chain) and its palette
+// loads had every map looked up again, its memory hashed again, after each.
 struct Memo {
     uint32_t regs[5];  // mode0, mode1, image0, image3, tlut
     int32_t id;
     uint32_t w, h;
+    uint32_t at, bytes;               // its memory (physical): bytes 0 where no copy can matter
+    uint32_t palette_at, palette_end;  // its palette in TMEM (palette formats; else both 0)
     bool valid;
 };
 Memo g_memo[8];
 void forget_memo() {
     for (Memo& m : g_memo) m.valid = false;
 }
+// The memory the last texture_lookup read the texture from, all its levels (0 bytes where it gave
+// up before that: no copy could change its answer).
+uint32_t g_lookup_bytes = 0;
 int32_t g_next_id = 1;
 uint64_t g_frame = 0;
 
@@ -1715,7 +1724,8 @@ void load_tlut(uint32_t source, uint32_t tmem_address, uint32_t bytes) {
     if (tmem_address + bytes > sizeof g_tmem) rt::fatal(nullptr, "a palette load runs past TMEM (%u bytes at %X)", bytes, tmem_address);
     std::memcpy(g_tmem + tmem_address, guest(source, bytes), bytes);
     g_palette_hash_valid = 0;
-    forget_memo();
+    for (Memo& m : g_memo)
+        if (m.palette_at < tmem_address + bytes && tmem_address < m.palette_end) m.valid = false;
     if (g_dff_use) [[unlikely]] dff_use_memory(source, bytes);
 }
 
@@ -1730,9 +1740,17 @@ int32_t texture_for(const uint32_t* bp, unsigned map, Frame& frame, uint32_t& w,
         w = memo.w, h = memo.h;
         return memo.id;
     }
+    g_lookup_bytes = 0;
     const int32_t id = texture_lookup(bp, map, frame, w, h, mode0, mode1, image0, image3, tlut);
     std::memcpy(memo.regs, regs, sizeof regs);
     memo.id = id, memo.w = w, memo.h = h, memo.valid = true;
+    memo.at = (image3 & 0xFFFFFF) << 5, memo.bytes = g_lookup_bytes;
+    const unsigned format = (image0 >> 20) & 15;
+    memo.palette_at = memo.palette_end = 0;
+    if (format >= 8 && format <= 10) {  // (C4 16 entries, C8 256, C14X2 16384, two bytes each)
+        memo.palette_at = (tlut & 0x3FF) << 9;
+        memo.palette_end = memo.palette_at + (format == 8 ? 16u : format == 9 ? 256u : 16384u) * 2;
+    }
     return id;
 }
 
@@ -1762,13 +1780,37 @@ static int32_t texture_lookup(const uint32_t*, unsigned, Frame& frame, uint32_t&
         return -1;
     }
 
-    // EFB copies over the texture's memory, while memory holds what each left there, oldest first.
+    // Mip levels: as many as the sampler can reach, each where it starts in memory (texels back
+    // to back, the largest first).
+    uint32_t levels = 1;
+    if (((mode0 >> 5) & 3) != 0) {
+        const uint32_t max_lod = (mode1 >> 8) & 0xFF;
+        levels = std::min<uint32_t>((max_lod + 15) / 16 + 1, std::bit_width(std::max(w, h)));  // (3.5: blends levels 3 and 4)
+    }
+    constexpr uint32_t kMostLevels = 11;  // (1024 a side: 11 levels)
+    uint32_t level_at[kMostLevels] = {0};
+    uint32_t bytes = base_bytes;
+    for (uint32_t l = 1, lw = w, lh = h; l < levels; ++l) {
+        lw = std::max(1u, lw / 2);
+        lh = std::max(1u, lh / 2);
+        const uint32_t more = texture_bytes(format, lw, lh);
+        if (in_memory(address, bytes + more) < bytes + more) {
+            levels = l;  // (the rest would be past the end of memory)
+            break;
+        }
+        level_at[l] = bytes;
+        bytes += more;
+    }
+    g_lookup_bytes = bytes;
+
+    // EFB copies over the texture's memory (any of its levels), while memory holds what each left
+    // there, oldest first.
     thread_local std::vector<CopyEntry*> over;
     over.clear();
     CopyEntry* same_place = nullptr;  // the newest copy of the texture's size at its address (of any format)
     if (!g_copies.empty()) {
         const uint32_t from = address > g_copy_span_most ? address - g_copy_span_most : 0;
-        for (auto it = g_copies.lower_bound(from), end = g_copies.lower_bound(address + base_bytes); it != end; ++it) {
+        for (auto it = g_copies.lower_bound(from), end = g_copies.lower_bound(address + bytes); it != end; ++it) {
             CopyEntry& c = it->second;
             if (it->first + c.span <= address || c.ram != copy_hash(it->first, c.row, c.rows, c.stride)) continue;
             over.push_back(&c);
@@ -1794,23 +1836,28 @@ static int32_t texture_lookup(const uint32_t*, unsigned, Frame& frame, uint32_t&
         }
     }
     // The patches: each copy whose texels are the texture's size in memory, read as the texture's
-    // format (not a palette's, nor CMPR), as rectangles of its picture over the texture's, tile row
-    // by tile row where its rows land in the texture's memory.
+    // format (a palette format's through its palette; not CMPR), as rectangles of its picture over
+    // the texture's level the copy's memory starts in, tile row by tile row where its rows land.
     thread_local std::vector<Patch> patches;
     patches.clear();
     uint64_t copies_mix = 0;
-    if (format <= 6) {
-        const uint32_t tw = (w + tiles.w - 1) / tiles.w, th = (h + tiles.h - 1) / tiles.h;
-        const int64_t total_tiles = int64_t(tw) * th;
+    if (format <= 10 && bits != 0) {
         constexpr size_t kMostPatches = 1024;
         for (size_t i = first_seen; i < over.size() && patches.size() < kMostPatches; ++i) {
             CopyEntry& c = *over[i];
-            const int64_t delta = int64_t(c.address) - int64_t(address);
+            int64_t delta = int64_t(c.address) - int64_t(address);
             if (c.bits != bits || c.natural > 6 || delta % tiles.bytes != 0 || c.stride % tiles.bytes != 0) continue;
+            // The level the copy starts in (one starting before the texture: the first).
+            uint32_t level = 0;
+            while (level + 1 < levels && delta >= int64_t(level_at[level + 1])) ++level;
+            delta -= int64_t(level_at[level]);
+            const uint32_t lw = std::max(1u, w >> level), lh = std::max(1u, h >> level);
+            const uint32_t tw = (lw + tiles.w - 1) / tiles.w, th = (lh + tiles.h - 1) / tiles.h;
+            const int64_t total_tiles = int64_t(tw) * th;
             const uint32_t cw = (c.width + tiles.w - 1) / tiles.w, ch = (c.height + tiles.h - 1) / tiles.h;
             const size_t before = patches.size();
             for (uint32_t ty = 0; ty < ch && patches.size() < kMostPatches; ++ty) {
-                const int64_t j0 = (delta + int64_t(ty) * c.stride) / tiles.bytes;  // the texture's tile the row starts at
+                const int64_t j0 = (delta + int64_t(ty) * c.stride) / tiles.bytes;  // the level's tile the row starts at
                 for (uint32_t tx = j0 < 0 ? uint32_t(std::min<int64_t>(cw, -j0)) : 0; tx < cw && patches.size() < kMostPatches;) {
                     const int64_t j = j0 + tx;
                     if (j >= total_tiles) break;
@@ -1820,9 +1867,10 @@ static int32_t texture_lookup(const uint32_t*, unsigned, Frame& frame, uint32_t&
                     p.copy = c.id;
                     p.src[0] = tx * tiles.w, p.src[1] = ty * tiles.h;
                     p.dst[0] = col * tiles.w, p.dst[1] = row * tiles.h;
-                    p.src[2] = std::min({n * tiles.w, c.width - p.src[0], w - p.dst[0]});
-                    p.src[3] = std::min({tiles.h, c.height - p.src[1], h - p.dst[1]});
+                    p.src[2] = std::min({n * tiles.w, c.width - p.src[0], lw - p.dst[0]});
+                    p.src[3] = std::min({tiles.h, c.height - p.src[1], lh - p.dst[1]});
                     p.from = uint8_t(c.natural), p.to = uint8_t(format);
+                    p.level = uint8_t(level);
                     tx += n;
                     // (The same columns a tile row on in both: the rectangle above made taller.)
                     if (patches.size() > before) {
@@ -1852,23 +1900,6 @@ static int32_t texture_lookup(const uint32_t*, unsigned, Frame& frame, uint32_t&
     if (patches.empty() && same_place) {
         same_place->used = g_frame;
         return same_place->id;
-    }
-    // Mip levels: as many as the sampler can reach.
-    uint32_t levels = 1;
-    if (((mode0 >> 5) & 3) != 0) {
-        const uint32_t max_lod = (mode1 >> 8) & 0xFF;
-        levels = std::min<uint32_t>((max_lod + 15) / 16 + 1, std::bit_width(std::max(w, h)));  // (3.5: blends levels 3 and 4)
-    }
-    uint32_t bytes = base_bytes;
-    for (uint32_t l = 1, lw = w, lh = h; l < levels; ++l) {
-        lw = std::max(1u, lw / 2);
-        lh = std::max(1u, lh / 2);
-        const uint32_t more = texture_bytes(format, lw, lh);
-        if (in_memory(address, bytes + more) < bytes + more) {
-            levels = l;  // (the rest would be past the end of memory)
-            break;
-        }
-        bytes += more;
     }
     const uint8_t* src = guest(address, bytes);
     if (g_dff_use) [[unlikely]] dff_use_memory(address, bytes);
@@ -1942,7 +1973,25 @@ static int32_t texture_lookup(const uint32_t*, unsigned, Frame& frame, uint32_t&
     g_cache_bytes += entry.bytes;
     frame.textures.push_back(std::move(t));
     if (!patches.empty()) {
-        frame.composites.push_back({id, w, h, uint32_t(frame.patches.size()), uint32_t(patches.size())});
+        // A palette format's colours for the patches' indices (copy.frag), 256 a row: a texture of
+        // this frame, released with it (the composite keeps none of it).
+        int32_t palette_id = -1;
+        if (palette) {
+            Texture pal;
+            pal.id = palette_id = g_next_id++;
+            const uint32_t entries = palette_bytes / 2;
+            pal.width = std::min(entries, 256u);
+            pal.height = (entries + 255) / 256;
+            pal.levels = 1;
+            pal.rgba.resize(size_t(pal.width) * pal.height * 4);
+            for (uint32_t i = 0; i < entries; ++i) gx::palette(pal.rgba.data() + size_t(i) * 4, palette, i, tf);
+            frame.textures.push_back(std::move(pal));
+            frame.released.push_back(palette_id);
+        }
+        Composite comp{id, w, h, uint32_t(frame.patches.size()), uint32_t(patches.size())};
+        comp.levels = levels;
+        comp.palette = palette_id;
+        frame.composites.push_back(comp);
         frame.patches.insert(frame.patches.end(), patches.begin(), patches.end());
         frame.packets.push_back({Packet::kCompose, uint32_t(frame.composites.size() - 1)});
     }
@@ -1950,7 +1999,6 @@ static int32_t texture_lookup(const uint32_t*, unsigned, Frame& frame, uint32_t&
 }
 
 int32_t texture_from_copy(uint32_t address, uint32_t w, uint32_t h, uint32_t format, Frame& frame, uint32_t stride) {
-    forget_memo();
     address &= 0x1FFFFFFFu;
     const uint32_t bits = copy_bits(format);
     const TileShape tiles = tile_shape(bits ? bits : 32);
@@ -1958,6 +2006,10 @@ int32_t texture_from_copy(uint32_t address, uint32_t w, uint32_t h, uint32_t for
     // (A stride under the copy's own row, 0 when the game never set one: its rows back to back.)
     if (stride < row) stride = row;
     const uint32_t span = rows ? (rows - 1) * stride + row : 0;
+    // The maps whose memory it lies over look again (the copies it removes below are at its
+    // address, so under it too); the others' answers stand.
+    for (Memo& m : g_memo)
+        if (m.bytes && m.at < address + span && address < m.at + m.bytes) m.valid = false;
     // Copies this one writes over wholly go: at its address, its rows apart, none wider or taller.
     for (auto [it, end] = g_copies.equal_range(address); it != end;) {
         const CopyEntry& c = it->second;
@@ -2057,18 +2109,24 @@ void textures_end_frame(Frame& frame) {
     // what it did (the game wrote over it: it can never be found again); otherwise it stays, and is
     // looked at again a sweep later. Wii Sports makes each player's Mii face (eyes, eyebrows and
     // mouth: a copy) as the game starts, then shows it at "Play with this Mii" a minute later.
+    // (The largest span is found again from those that stay: it only grew, so one large copy made
+    // once, a full-screen one, had every lookup after it search that far below each texture.)
+    uint32_t span_most = 0;
     for (auto it = g_copies.begin(); it != g_copies.end();) {
         const uint64_t age = g_frame - it->second.used;
         if (age <= kKeep) {
             until_sweep = std::min(until_sweep, kKeep + 1 - age);
+            span_most = std::max(span_most, it->second.span);
             ++it;
         } else if (it->second.ram != copy_hash(it->first, it->second.row, it->second.rows, it->second.stride)) {
             frame.released.push_back(it->second.id);
             it = g_copies.erase(it);
         } else {
+            span_most = std::max(span_most, it->second.span);
             ++it;  // (checked again at the next sweep, at most kKeep + 1 frames on)
         }
     }
+    g_copy_span_most = span_most;
 }
 
 }  // namespace rp::gx

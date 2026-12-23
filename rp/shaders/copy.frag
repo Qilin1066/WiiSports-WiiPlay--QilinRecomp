@@ -5,6 +5,9 @@
 layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 ocol0;
 layout(set = 0, binding = 0) uniform sampler2D efb;
+// A palette (reinterpret's C4, C8 and C14X2): its colours decoded, 256 a row (renderer.cpp's
+// bind_copy; a white texel when nothing needs one).
+layout(set = 0, binding = 1) uniform sampler2D palette;
 layout(push_constant) uniform Push {
     vec4 src;
     vec4 color;
@@ -99,6 +102,14 @@ bool reinterpret() {
     default: bits = 0u; break;
     }
     uvec4 o;
+    // A palette format (C4, C8, C14X2) over a copy of its texel size: the bits the copy wrote
+    // are indices, looked up in the palette the draw's TLUT names (texture.cpp's patches over
+    // C4 and C8 textures, the game's own palette effects drawn into an I4 or I8 copy).
+    if (to >= 8u && to <= 10u) {
+        uint index = bits & (to == 8u ? 15u : to == 9u ? 255u : 0x3FFFu);
+        ocol0 = texelFetch(palette, ivec2(index & 255u, index >> 8), 0);
+        return true;
+    }
     switch (to) {
     case 0u: o = uvec4((bits & 15u) * 17u); break;
     case 1u: o = uvec4(bits & 255u); break;

@@ -236,13 +236,18 @@ struct Copy {
 struct Patch {
     int32_t copy;           // the copy's texture id
     uint32_t src[4];        // x, y, width, height in the copy's texels
-    uint32_t dst[2];        // x, y in the texture's texels
-    uint8_t from, to;       // the copy's texture format as it reads back (I4 ... RGBA8), the texture's
+    uint32_t dst[2];        // x, y in the texture's texels (of its mip level `level`)
+    uint8_t from, to;       // the copy's texture format as it reads back (I4 ... RGBA8), the texture's (I4 ... C14X2)
+    uint8_t level = 0;      // the texture's mip level the copy's memory is in (a half-scale copy into a mip level)
 };
 struct Composite {
     int32_t texture;        // the texture (made this frame, in Frame::textures) the patches go over
     uint32_t width, height;
     uint32_t first, count;  // its patches in Frame::patches
+    uint32_t levels = 1;    // the texture's mip levels, each made from its own and the patches in it
+    // A palette format's colours (C4, C8, C14X2), decoded with the texture's TLUT format, 256 a row:
+    // a texture made this frame (and released with it); -1 for the other formats.
+    int32_t palette = -1;
 };
 
 // A texture decoded from guest memory, mip levels one after another.

@@ -92,6 +92,9 @@ size_t g_dl_call_at = 0;          // RP_DFF: where in the commands the call to i
 
 std::vector<uint8_t> g_fifo;  // bytes written to the pipe, not yet a whole command
 size_t g_fifo_at = 0;
+// What consume is decoding from the pipe (the batch itself, or g_fifo), whose first byte is at
+// g_stream_base in the stream; null otherwise (a display list, a FIFO log replayed).
+const uint8_t* g_decoding = nullptr;
 
 // Tags for position-matrix loads (gpu.hpp's load_position_matrix, tag_matrix_at; Mario Kart's):
 // the guest's side says where in the stream of bytes sent to the decoder a load
@@ -111,7 +114,7 @@ std::atomic<uint64_t> g_tags_written{0}, g_tags_read{0};
 std::atomic<uint64_t> g_forwarded{0};  // bytes sent on to the decoder (the guest's side; whole bursts)
 // Bytes handed to the GPU thread (the guest's side), and decoded by it: equal when it has caught up.
 std::atomic<uint64_t> g_handed_over{0}, g_decoded{0};
-uint64_t g_stream_base = 0;           // the stream offset of g_fifo's first byte (the decoder's side)
+uint64_t g_stream_base = 0;           // the stream offset of g_decoding's first byte, and g_fifo's (the decoder's side)
 
 // What the guest is drawing under (gx.hpp's kContext...): set by a wrapper on the game's drawing
 // thread, the only one that loads matrices.
@@ -207,10 +210,15 @@ struct PeEvent {
 };
 std::vector<PeEvent> g_pe_events;  // the GPU thread adds, the guest's timer polls them
 std::mutex g_pe_lock;
+// How many g_pe_events holds (changed under g_pe_lock): the timer polls, at every poll point,
+// look at this before they take the lock, which they took twice a poll with nothing queued (a
+// frame has one draw-done and a few tokens; the polls come thousands of times a second).
+std::atomic<uint32_t> g_pe_queued{0};
 
 void hand_over();
 void poll_pe() {
     hand_over();  // what the guest has written reaches the GPU before the guest can wait on it
+    if (g_pe_queued.load(std::memory_order_acquire) == 0) return;
     const uint64_t now = time_base();
     std::lock_guard l(g_pe_lock);
     for (size_t i = 0; i < g_pe_events.size();) {
@@ -220,6 +228,7 @@ void poll_pe() {
             continue;
         }
         g_pe_events.erase(g_pe_events.begin() + static_cast<long>(i));
+        g_pe_queued.store(uint32_t(g_pe_events.size()), std::memory_order_release);
         // Each interrupt is a level (its status bit) until GX acknowledges it, as on the console:
         // draw-dones or tokens that arrive before then make one interrupt, whose handler reads the
         // last token, not one each that all read it and call the game's callback again.
@@ -236,6 +245,7 @@ void poll_pe() {
     }
 }
 uint64_t pe_deadline() {
+    if (g_pe_queued.load(std::memory_order_acquire) == 0) return UINT64_MAX;
     std::lock_guard l(g_pe_lock);
     uint64_t t = UINT64_MAX;
     for (const auto& e : g_pe_events) t = std::min(t, e.at);
@@ -247,6 +257,7 @@ void pe_finish() {
     {
         std::lock_guard l(g_pe_lock);
         g_pe_events.push_back({time_base() + kGpuLatency, true, 0, false});
+        g_pe_queued.store(uint32_t(g_pe_events.size()), std::memory_order_release);
     }
     wake_idle();  // a guest thread may be asleep waiting for it
 }
@@ -255,6 +266,7 @@ void pe_token(uint16_t token, bool interrupt) {
     {
         std::lock_guard l(g_pe_lock);
         g_pe_events.push_back({time_base() + kGpuLatency, false, token, interrupt});
+        g_pe_queued.store(uint32_t(g_pe_events.size()), std::memory_order_release);
     }
     wake_idle();
 }
@@ -285,7 +297,15 @@ void on_bp(Cpu& c, uint32_t reg, uint32_t value) {
     case 0x43:                                                      // the EFB's pixel format
         if ((before & 7) != (g_bp[reg] & 7)) gx::record_pixel_format(before & 7, g_bp[reg] & 7);
         break;
-    case 0x45: pe_finish(); break;                                  // draw done
+    case 0x45:  // draw done: GXSetDrawDone writes 2 there (libogc's 0x45000002); another value is no draw done
+        if ((g_bp[reg] & 0xFF) == 0x02) {
+            pe_finish();
+        } else {
+            static bool said = false;
+            if (!said) rt::log("GX: BP 45 written with %06X, not a draw done (02): no interrupt", g_bp[reg]);
+            said = true;
+        }
+        break;
     case 0x47: pe_token(static_cast<uint16_t>(value), false); break;  // token
     case 0x48: pe_token(static_cast<uint16_t>(value), true); break;   // token with interrupt
     case 0x52:                                                      // EFB copy
@@ -781,7 +801,7 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
             if (changed || addr < 120) gx::xf_changed(addr, count);
             if (addr < 120 && count == 12) {  // a position matrix: with its tag, if the loader gave one
                 MatrixTag tag;
-                const MatrixTag* t = !in_display_list && data == g_fifo.data() && take_tag(g_stream_base + used, tag) ? &tag : nullptr;
+                const MatrixTag* t = !in_display_list && data == g_decoding && take_tag(g_stream_base + used, tag) ? &tag : nullptr;
                 gx::matrix_loaded(addr, &g_xf[addr], t ? t->tag : 0, t ? t->view : nullptr, t ? t->id : 0, t ? t->context : uint8_t(0));
             }
             n = 5 + 4 * count;
@@ -1032,23 +1052,38 @@ void hand_over() {
 // The GPU's side of the FIFO: decode what has arrived (the GPU thread, or the
 // guest's own with RP_GPU_THREAD=0).
 void consume(Cpu& c, const uint8_t* bytes, size_t n) {
-    g_fifo.insert(g_fifo.end(), bytes, bytes + n);
     g_stats.fifo_bytes += n;
-    {  // (timed here, a batch at a time, less any wait for the main thread inside)
-        auto& st = gx::recorder_stats();
-        const uint64_t t0 = gx::now_ns(), w0 = st.wait_ns.load(std::memory_order_relaxed);
+    auto& st = gx::recorder_stats();
+    const uint64_t t0 = gx::now_ns(), w0 = st.wait_ns.load(std::memory_order_relaxed);
+    // (Timed here, a batch at a time, less any wait for the main thread inside.)
+    if (g_fifo.empty()) {
+        // Nothing left over from before: the batch decoded where it lies, and only a command it
+        // ends part way through kept for the next. (Every batch, up to 16 KB, was copied into
+        // g_fifo first: all of a frame's commands copied once more for nothing.)
+        size_t used = 0;
+        g_decoding = bytes;
+        decode(c, bytes, n, used, false);
+        g_stream_base += used;
+        if (used < n) g_fifo.assign(bytes + used, bytes + n), g_fifo_at = 0;
+    } else {
+        g_fifo.insert(g_fifo.end(), bytes, bytes + n);
+        g_decoding = g_fifo.data();
         decode(c, g_fifo.data(), g_fifo.size(), g_fifo_at, false);
-        st.record_ns.fetch_add(gx::now_ns() - t0 - (st.wait_ns.load(std::memory_order_relaxed) - w0), std::memory_order_relaxed);
+        if (g_fifo_at == g_fifo.size()) {
+            g_stream_base += g_fifo.size();
+            g_fifo.clear();
+            g_fifo_at = 0;
+        } else if (g_fifo_at > 65536) {
+            g_stream_base += g_fifo_at;
+            g_fifo.erase(g_fifo.begin(), g_fifo.begin() + static_cast<long>(g_fifo_at));
+            g_fifo_at = 0;
+        }
     }
-    if (g_fifo_at == g_fifo.size()) {
-        g_stream_base += g_fifo.size();
-        g_fifo.clear();
-        g_fifo_at = 0;
-    } else if (g_fifo_at > 65536) {
-        g_stream_base += g_fifo_at;
-        g_fifo.erase(g_fifo.begin(), g_fifo.begin() + static_cast<long>(g_fifo_at));
-        g_fifo_at = 0;
-    }
+    g_decoding = nullptr;
+    st.record_ns.fetch_add(gx::now_ns() - t0 - (st.wait_ns.load(std::memory_order_relaxed) - w0), std::memory_order_relaxed);
+    // The other threads' copy of the counters: only with the GPU thread (gpu_stats reads g_stats
+    // itself without one, where this ran under a lock for every 32-byte burst).
+    if (!g_gpu_threaded) return;
     std::lock_guard l(g_stats_lock);
     g_stats_seen = g_stats;
 }

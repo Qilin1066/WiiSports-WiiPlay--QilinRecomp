@@ -1093,9 +1093,8 @@ void build_bp(const Registers& r, State& s) {
     for (int i = 0; i < 256; ++i) s.bp[i / 4][i % 4] = r.bp[i];
     build_bp_derived(r, s);
 }
-// What the shaders take from BP registers worked out (and the fog's part of the viewport).
+// What the shaders take from BP registers worked out.
 void build_bp_derived(const Registers& r, State& s) {
-    const uint32_t* xf = r.xf;
     for (unsigned m2 = 0; m2 < 8; ++m2) {
         const uint32_t image0 = r.bp[(m2 < 4 ? 0x88 : 0xA8) + m2 % 4];
         s.texdims[m2][0] = int32_t((image0 & 0x3FF) + 1);
@@ -1128,15 +1127,17 @@ void build_bp_derived(const Registers& r, State& s) {
     s.misc[0][0] = int32_t(b_mag);
     s.misc[0][1] = int32_t(b_shf);
     for (int k = 0; k < 3; ++k) s.misc[1][k] = int32_t((r.bp[0xF2] >> (16 - 8 * k)) & 255);
-    // Fog's range adjustment: the screen's centre in -1..1, and the K table (scaled by 4 / 256).
+    // Fog's range adjustment: the centre in EFB pixels (BP 0xE8 counts in the scissor's
+    // coordinates, the offset BP 0x59 gives them), and the table GXInitFogAdjTable writes: the
+    // factor the eye's distance grows by, 32, 64 ... 320 pixels out, times 256.
     const uint32_t range = r.bp[0xE8];
-    const float wd2 = 2.0f * as_float(xf[0x101A]);
-    s.fog[0][2] = ((float(int(range & 0x3FF)) - 342.0f) / wd2) * 2.0f - 1.0f;
-    s.fog[0][3] = wd2;
+    const int x_off = int(r.bp[0x59] & 0x3FF) << 1;
+    s.fog[0][2] = float(int(range & 0x3FF) - x_off);
+    s.fog[0][3] = 0.0f;
     for (int i = 0; i < 5; ++i) {
         const uint32_t k = r.bp[0xE9 + i];
-        s.fog_range[(2 * i) / 4][(2 * i) % 4] = float(k & 0xFFF) / 64.0f;
-        s.fog_range[(2 * i + 1) / 4][(2 * i + 1) % 4] = float((k >> 12) & 0xFFF) / 64.0f;
+        s.fog_range[(2 * i) / 4][(2 * i) % 4] = float(k & 0xFFF) / 256.0f;
+        s.fog_range[(2 * i + 1) / 4][(2 * i + 1) % 4] = float((k >> 12) & 0xFFF) / 256.0f;
     }
     // Z texture bias.
     s.misc[2][0] = int32_t(r.bp[0xF4] & 0xFFFFFF);
@@ -1176,7 +1177,16 @@ PipelineKey pipeline_key(const uint32_t* bp, bool& alpha_target) {
             const unsigned da = d == 2 ? 4 : d == 3 ? 5 : d;
             src_a = kSrcFactor[sa];
             dst_a = kDstFactor[da];
-            if (constant_alpha) src_a = 1, dst_a = 0;
+            if (constant_alpha) {
+                // The frame buffer's alpha is the constant (BP 0x42), while the colour still blends
+                // by the TEV's alpha: that alpha from dual-source blending's second source (gx.frag's
+                // ocol1; renderer.cpp's single_source where the device has none).
+                src_a = 1, dst_a = 0;
+                const auto second = [](uint8_t f) {
+                    return f == 6 ? uint8_t(17) : f == 7 ? uint8_t(18) : f;  // SRC_ALPHA, ONE_MINUS_SRC_ALPHA: their SRC1 forms
+                };
+                src = second(src), dst = second(dst);
+            }
         }
     } else if ((blend >> 1) & 1) {
         const unsigned op = (blend >> 12) & 15;
@@ -1200,6 +1210,23 @@ bool alpha_test_can_fail(uint32_t at) {
 }
 
 void viewport_and_scissor(const Registers& r, Draw& d) {
+    // The answer depends on these nine registers alone, and a frame's draws mostly share one
+    // viewport and scissor: the last answer is kept with its registers (the search below, 81 ways
+    // of reading the scissor, ran for every draw that wasn't joined to the one before).
+    struct Last {
+        uint32_t regs[9];
+        float viewport[6];
+        int32_t scissor[4];
+        bool valid = false;
+    };
+    thread_local Last last;
+    const uint32_t regs[9] = {r.xf[0x101A], r.xf[0x101B], r.xf[0x101C], r.xf[0x101D], r.xf[0x101E],
+                              r.xf[0x101F], r.bp[0x20],   r.bp[0x21],   r.bp[0x59]};
+    if (last.valid && std::memcmp(last.regs, regs, sizeof regs) == 0) {
+        std::memcpy(d.viewport, last.viewport, sizeof d.viewport);
+        std::memcpy(d.scissor, last.scissor, sizeof d.scissor);
+        return;
+    }
     const float wd = as_float(r.xf[0x101A]), ht = as_float(r.xf[0x101B]), z_range = as_float(r.xf[0x101C]);
     const float x_orig = as_float(r.xf[0x101D]), y_orig = as_float(r.xf[0x101E]), far_z = as_float(r.xf[0x101F]);
     const uint32_t tl = r.bp[0x20], br = r.bp[0x21], off = r.bp[0x59];
@@ -1250,6 +1277,10 @@ void viewport_and_scissor(const Registers& r, Draw& d) {
     d.viewport[0] = x, d.viewport[1] = y, d.viewport[2] = w, d.viewport[3] = h;
     d.viewport[4] = max_depth;  // Vulkan's minDepth: depth at the near plane (reversed range)
     d.viewport[5] = min_depth;
+    std::memcpy(last.regs, regs, sizeof regs);
+    std::memcpy(last.viewport, d.viewport, sizeof d.viewport);
+    std::memcpy(last.scissor, d.scissor, sizeof d.scissor);
+    last.valid = true;
 }
 
 // ---- textures for a draw
@@ -1736,11 +1767,15 @@ static void record_copy_timed(const Registers& r, uint32_t command) {
     if (!alpha_target) c.clear_rgba[3] = 255;
     c.clear_z = r.bp[0x51] & 0xFFFFFF;
     if (c.to_xfb) {
-        // The frame buffer's height after vertical scaling (BP 0x4E: 256 / scale).
-        const uint32_t yscale = r.bp[0x4E] & 0x1FF;
-        const float scale = ((command >> 10) & 1) && yscale ? 256.0f / float(yscale) : 1.0f;
+        // The frame buffer's height after vertical scaling (BP 0x4E: 256 / scale, in 1/256ths):
+        // the scaler steps that far through the EFB for each line it writes, from the first
+        // line to the last, so an EFB of h lines makes (h - 1) * 256 / step + 1 of them, at most
+        // 1024 (GXGetNumXfbLines). Rounding h times the scale made one line too many: 456 from
+        // the 228 lines of a half-height EFB, where the console writes 455.
+        const uint32_t step = r.bp[0x4E] & 0x1FF;
         c.dest_width = uint32_t(c.src[2]);
-        c.dest_height = uint32_t(std::lround(float(c.src[3]) * scale));
+        c.dest_height = uint32_t(c.src[3]);
+        if (((command >> 10) & 1) && step) c.dest_height = std::min((c.dest_height - 1) * 256 / step + 1, 1024u);
         c.texture = -1;
     } else {
         c.format = ((command >> 3) & 15) / 2 + (((command >> 3) & 1) * 8) + (((command >> 15) & 1) ? 0x100 : 0);  // + intensity flag

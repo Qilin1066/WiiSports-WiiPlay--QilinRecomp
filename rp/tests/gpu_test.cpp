@@ -619,6 +619,41 @@ int main(int argc, char** argv) {
     vi("VIFlush")(c);
     check(shown() == kFbB, "until it is flushed");
 
+    // The texture maps' last answers: kept over an EFB copy or a palette load elsewhere, looked up
+    // again after one over the texture's memory or its palette (the decoder is idle: its recorder's
+    // texture cache is this thread's to use now).
+    rp::catch_up_gpu();
+    {
+        constexpr uint32_t kTexA = 0x80420000u, kTexB = 0x80421000u, kTexC = 0x80422000u, kPal = 0x80423000u;
+        for (uint32_t i = 0; i < 32; ++i) rt::poke8(kTexA + i, uint8_t(0x40 + i)), rt::poke8(kTexB + i, uint8_t(0x60 + i));
+        for (uint32_t i = 0; i < 32; ++i) rt::poke8(kTexC + i, uint8_t(i));
+        for (uint32_t i = 0; i < 512; ++i) rt::poke8(kPal + i, uint8_t(i * 7));
+        gx::Frame frame;
+        gx::textures_invalidated();
+        const int32_t a = watch::lookup(kTexA, frame);
+        const size_t decoded = frame.textures.size();
+        gx::texture_from_copy(kTexB & 0x1FFFFFFFu, 8, 4, 1, frame);  // an I8 copy over the other texture
+        check(watch::lookup(kTexA, frame) == a && frame.textures.size() == decoded, "a texture is held over an EFB copy elsewhere");
+        const int32_t copy = gx::texture_from_copy(kTexA & 0x1FFFFFFFu, 8, 4, 1, frame);
+        check(watch::lookup(kTexA, frame) == copy, "an EFB copy over a texture's memory is seen at once (the map's answer is dropped)");
+
+        const auto c8 = [&] {  // C8 8x4 at kTexC, its palette at TMEM 0x40000, texture map 1
+            uint32_t regs[256] = {};
+            regs[0x89] = 7u | (3u << 10) | (9u << 20);
+            regs[0x95] = (kTexC & 0x1FFFFFFFu) >> 5;
+            regs[0x99] = 0x200u;  // (512-byte units)
+            uint32_t w = 0, h = 0;
+            return gx::texture_for(regs, 1, frame, w, h);
+        };
+        gx::load_tlut(kPal & 0x1FFFFFFFu, 0x40000, 512);
+        const int32_t p1 = c8();
+        gx::load_tlut(kPal & 0x1FFFFFFFu, 0x60000, 512);
+        check(c8() == p1, "a palette texture is held over a palette load elsewhere in TMEM");
+        for (uint32_t i = 0; i < 512; ++i) rt::poke8(kPal + i, uint8_t(255 - i));
+        gx::load_tlut(kPal & 0x1FFFFFFFu, 0x40000, 512);
+        check(c8() != p1, "a palette load over a texture's palette has it looked up again, in its new colours");
+    }
+
     stop.store(true);
     later.join();
     renderer.join();

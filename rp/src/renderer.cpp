@@ -162,6 +162,7 @@ unsigned slot_count() {
 
 struct CopyDescriptor {
     VkDescriptorImageInfo image;
+    VkImageView palette;  // (copy.frag's binding 1)
     VkDescriptorSet set;
 };
 
@@ -185,6 +186,7 @@ struct Slot {
     std::vector<VkImageMemoryBarrier2> upload_barriers;  // reusable host scratch for this slot's uploads
     std::vector<VkBufferImageCopy> upload_regions;  // initialized mip templates reused by this slot
     std::vector<Spare> garbage;  // images this frame stopped using: spare once its fence has passed
+    std::vector<VkImageView> views;  // views of one mip level this frame made (compose): destroyed once its fence has passed
     uint32_t staging_quiet = 0;  // frames in a row whose uploads needed under a quarter of a large staging
 };
 
@@ -303,6 +305,43 @@ std::vector<uint32_t> with_early_tests(std::vector<uint32_t> spv) {
     const uint32_t mode[3] = {(3u << 16) | 16u, entry, 9u};  // OpExecutionMode %entry EarlyFragmentTests
     spv.insert(spv.begin() + long(at), mode, mode + 3);
     return spv;
+}
+
+// gx.frag's second output (ocol1, at location 1, where no attachment is) made dual-source
+// blending's second source: location 0, index 1 (SPIR-V's Location 0 and Index 1), for a device
+// with dualSrcBlend. Constant destination alpha (BP 0x42) with a blend that reads the source's
+// alpha then writes the constant to the frame buffer's alpha, as the console does, while the
+// colour blends by the TEV's alpha (the factors SRC1_ALPHA: recorder.cpp's pipeline_key). One
+// decoration changed and one added, rather than another copy of every module in shaders.inc.
+std::vector<uint32_t> with_dual_source(std::vector<uint32_t> spv) {
+    std::set<uint32_t> outputs;
+    size_t location = 0;
+    for (size_t i = 5; i < spv.size() && (spv[i] >> 16);) {
+        const uint32_t op = spv[i] & 0xFFFFu, words = spv[i] >> 16;
+        if (op == 59 && words >= 4 && i + 3 < spv.size() && spv[i + 3] == 3) outputs.insert(spv[i + 2]);  // OpVariable, Output
+        i += words;
+    }
+    for (size_t i = 5; i < spv.size() && (spv[i] >> 16);) {
+        const uint32_t op = spv[i] & 0xFFFFu, words = spv[i] >> 16;
+        if (op == 71 && words == 4 && spv[i + 2] == 30 && spv[i + 3] == 1 && outputs.contains(spv[i + 1])) location = i;  // Location 1
+        i += words;
+    }
+    if (!location) rt::fatal(nullptr, "render: a pixel shader with no second output for dual-source blending");
+    const uint32_t id = spv[location + 1];
+    spv[location + 3] = 0;
+    const uint32_t index[4] = {(4u << 16) | 71u, id, 32u, 1u};  // OpDecorate %id Index 1
+    spv.insert(spv.begin() + long(location + 4), index, index + 4);
+    return spv;
+}
+
+// Dual-source blending's factors as the plain ones (a device without dualSrcBlend: the shader's
+// second source is never read, and the blend takes the TEV's alpha from the first).
+constexpr uint8_t single_source(uint8_t f) {
+    return f == VK_BLEND_FACTOR_SRC1_COLOR             ? uint8_t(VK_BLEND_FACTOR_SRC_COLOR)
+           : f == VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR ? uint8_t(VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR)
+           : f == VK_BLEND_FACTOR_SRC1_ALPHA           ? uint8_t(VK_BLEND_FACTOR_SRC_ALPHA)
+           : f == VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA ? uint8_t(VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA)
+                                                       : f;
 }
 
 VkShaderModule module(VkDevice dev, const uint32_t* code, size_t bytes) {
@@ -681,6 +720,8 @@ struct Renderer::Impl {
     }
     // A frame's garbage, its fence passed: spare now. Old spares go.
     void recycle(Slot& s) {
+        for (VkImageView v : s.views) vkDestroyImageView(gpu.device, v, nullptr);
+        s.views.clear();
         // The cap: at least a frame's worth of what comes back. A fight makes
         // ~75 EFB copies a frame, each replacing last frame's image; capping
         // below that destroyed images every frame only to make them again.
@@ -819,18 +860,24 @@ struct Renderer::Impl {
             s.allocation.pSetLayouts = &s.allocation_layout;
         }
         gx_vert = module(gpu.device, kGxVert, sizeof kGxVert);
-        gx_frag = module(gpu.device, kGxFrag, sizeof kGxFrag);
-        gx_frag_depth = module(gpu.device, kGxFragDepth, sizeof kGxFragDepth);
+        // Every GX pixel shader: as built, with centroid inputs (multisampled draws), with the
+        // depth tests before it (depth_out 2); and where the device blends with two sources,
+        // its second output made the second source (with_dual_source).
+        const auto frag = [&](const uint32_t* code, size_t bytes, bool ms, bool early_tests) {
+            std::vector<uint32_t> spv = ms ? with_centroid(code, bytes) : std::vector<uint32_t>(code, code + bytes / 4);
+            if (early_tests) spv = with_early_tests(std::move(spv));
+            if (gpu.dual_source) spv = with_dual_source(std::move(spv));
+            return module(gpu.device, spv.data(), spv.size() * 4);
+        };
+        gx_frag = frag(kGxFrag, sizeof kGxFrag, false, false);
+        gx_frag_depth = frag(kGxFragDepth, sizeof kGxFragDepth, false, false);
         static constexpr struct {
             const uint32_t* code;
             size_t bytes;
         } kStages[16] = {{kGxFragStages1, sizeof kGxFragStages1}, {kGxFragStages2, sizeof kGxFragStages2}, {kGxFragStages3, sizeof kGxFragStages3}, {kGxFragStages4, sizeof kGxFragStages4}, {kGxFragStages5, sizeof kGxFragStages5}, {kGxFragStages6, sizeof kGxFragStages6}, {kGxFragStages7, sizeof kGxFragStages7}, {kGxFragStages8, sizeof kGxFragStages8}, {kGxFragStages9, sizeof kGxFragStages9}, {kGxFragStages10, sizeof kGxFragStages10}, {kGxFragStages11, sizeof kGxFragStages11}, {kGxFragStages12, sizeof kGxFragStages12}, {kGxFragStages13, sizeof kGxFragStages13}, {kGxFragStages14, sizeof kGxFragStages14}, {kGxFragStages15, sizeof kGxFragStages15}, {kGxFragStages16, sizeof kGxFragStages16}};
-        for (unsigned i = 0; i < 16; ++i) gx_frag_stages[i] = module(gpu.device, kStages[i].code, kStages[i].bytes);
+        for (unsigned i = 0; i < 16; ++i) gx_frag_stages[i] = frag(kStages[i].code, kStages[i].bytes, false, false);
         // With centroid inputs (with_centroid): for multisampled draws; the cover modules are only ever that.
-        const auto centroid = [&](const uint32_t* code, size_t bytes) {
-            const std::vector<uint32_t> spv = with_centroid(code, bytes);
-            return module(gpu.device, spv.data(), spv.size() * 4);
-        };
+        const auto centroid = [&](const uint32_t* code, size_t bytes) { return frag(code, bytes, true, false); };
         gx_frag_ms = centroid(kGxFrag, sizeof kGxFrag);
         gx_frag_depth_ms = centroid(kGxFragDepth, sizeof kGxFragDepth);
         for (unsigned i = 0; i < 16; ++i) gx_frag_stages_ms[i] = centroid(kStages[i].code, kStages[i].bytes);
@@ -841,10 +888,7 @@ struct Renderer::Impl {
         } kCover[kCoverStages] = {{kGxFragCoverStages1, sizeof kGxFragCoverStages1}, {kGxFragCoverStages2, sizeof kGxFragCoverStages2},
                                   {kGxFragCoverStages3, sizeof kGxFragCoverStages3}, {kGxFragCoverStages4, sizeof kGxFragCoverStages4}};
         for (unsigned i = 0; i < kCoverStages; ++i) gx_frag_cover_stages[i] = centroid(kCover[i].code, kCover[i].bytes);
-        const auto early = [&](const uint32_t* code, size_t bytes, bool ms) {
-            const std::vector<uint32_t> spv = with_early_tests(ms ? with_centroid(code, bytes) : std::vector<uint32_t>(code, code + bytes / 4));
-            return module(gpu.device, spv.data(), spv.size() * 4);
-        };
+        const auto early = [&](const uint32_t* code, size_t bytes, bool ms) { return frag(code, bytes, ms, true); };
         early_frag = early(kGxFrag, sizeof kGxFrag, false);
         early_ms = early(kGxFrag, sizeof kGxFrag, true);
         for (unsigned i = 0; i < 16; ++i) early_stages[i] = early(kStages[i].code, kStages[i].bytes, false);
@@ -863,8 +907,11 @@ struct Renderer::Impl {
         VkDescriptorSetLayoutBinding b1{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
         li.pBindings = &b1;
         check(vkCreateDescriptorSetLayout(gpu.device, &li, nullptr, &textures_layout), "vkCreateDescriptorSetLayout");
-        VkDescriptorSetLayoutBinding b2{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-        li.pBindings = &b2;
+        // The copy shader's: what it reads, and a palette (copy.frag's C4, C8 and C14X2 over a copy).
+        const VkDescriptorSetLayoutBinding b2[2] = {{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                                    {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+        li.bindingCount = 2;
+        li.pBindings = b2;
         check(vkCreateDescriptorSetLayout(gpu.device, &li, nullptr, &copy_set_layout), "vkCreateDescriptorSetLayout");
         const VkDescriptorSetLayout gx_sets[] = {states_layout, textures_layout};
         VkPushConstantRange pr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Push)};
@@ -1037,6 +1084,21 @@ struct Renderer::Impl {
         b.dstAlphaBlendFactor = VkBlendFactor(k.dst_alpha);
         b.alphaBlendOp = VkBlendOp(k.op_alpha);
         b.colorWriteMask = k.write_mask;
+        if (!gpu.dual_source) {
+            // (The TEV's alpha is then the first source's, and constant destination alpha is
+            // lost under such a blend: gx.frag's flag 1, draw_flags. Said once.)
+            const auto plain = [](VkBlendFactor& f) {
+                const uint8_t was = uint8_t(f);
+                f = VkBlendFactor(single_source(was));
+                return f != VkBlendFactor(was);
+            };
+            const bool src_changed = plain(b.srcColorBlendFactor);
+            const bool dst_changed = plain(b.dstColorBlendFactor);
+            if ((src_changed || dst_changed) && b.blendEnable) {
+                static bool said = false;
+                approximated(said, "constant destination alpha under a blend that reads the source's alpha keeps the source's: this GPU has no dual-source blending");
+            }
+        }
         logic = -1;
         if (k.logic) {
             const unsigned op = k.logic - 1u;
@@ -1081,6 +1143,22 @@ struct Renderer::Impl {
             vkCmdSetLogicOpEnableEXT(cmd, logic >= 0);
             if (logic >= 0) vkCmdSetLogicOpEXT(cmd, VkLogicOp(logic));
         }
+    }
+
+    // gx.frag's flags for a draw (its Push): 1 the blend reads the first source's alpha, so the
+    // TEV's alpha is written there and not constant destination alpha (with dual-source blending
+    // the blend reads the second source's, and the constant is kept); a logic op's help where
+    // it is approximated by blending; true colour.
+    uint32_t draw_flags(const gx::Draw& d) const {
+        uint32_t flags = 0;
+        const auto reads_src_alpha = [this](uint8_t factor) {
+            if (!gpu.dual_source) factor = single_source(factor);
+            return factor == VK_BLEND_FACTOR_SRC_ALPHA || factor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        };
+        if (d.pipeline.blend && (reads_src_alpha(d.pipeline.src) || reads_src_alpha(d.pipeline.dst))) flags |= 1u;
+        if (d.pipeline.logic && !gpu.logic_op) flags |= kLogicBlend[d.pipeline.logic - 1u].help << 4;
+        if (true_color) flags |= 0x100u;
+        return flags;
     }
 
     // A GX pipeline: the ubershader's, or specialised to `shape`, drawing `n` samples a pixel (thread-safe).
@@ -1158,7 +1236,7 @@ struct Renderer::Impl {
             // A record cut short (the program stopped, or the disk full, mid-append) puts every one
             // appended after it out of step: its fields would index the tables here (kTopology,
             // kLogicBlend) and reach Vulkan as invalid enums. Stop there, keeping what came before.
-            const auto factor = [](uint8_t f) { return f <= VK_BLEND_FACTOR_SRC_ALPHA_SATURATE; };
+            const auto factor = [](uint8_t f) { return f <= VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA; };  // (SRC1: constant destination alpha)
             if (k.topology >= 3 || k.blend > 1 || !factor(k.src) || !factor(k.dst) || !factor(k.src_alpha) || !factor(k.dst_alpha) ||
                 k.op > VK_BLEND_OP_MAX || k.op_alpha > VK_BLEND_OP_MAX || k.write_mask > 15 || k.logic > 16 || k.depth_out > 2 ||
                 k.small_vertices > 1)
@@ -1556,6 +1634,15 @@ struct Renderer::Impl {
         // own reaches -4, past the 2 a device may stop at).
         const float most = gpu.properties.limits.maxSamplerLodBias;
         sci.mipLodBias = s.mip ? std::clamp(float(s.lod_bias) / 32.0f + lod_bias, -most, most) : 0.0f;
+        // Without mipmaps GX still picks its minification filter where the texture shrinks (its
+        // LOD above 0, the game's bias in it), but Vulkan clamps the LOD to maxLod before it
+        // chooses, so a maxLod of 0 drew every shrunk texture with the magnification filter
+        // (a point-sampled minify filtered, or the reverse). A quarter of a level lets the LOD
+        // past 0, and nearest mipmapping still reads level 0 only (the spec's own way of it).
+        if (!s.mip) {
+            sci.maxLod = 0.25f;
+            sci.mipLodBias = std::clamp(float(s.lod_bias) / 32.0f, -most, most);
+        }
         // Anisotropic filtering: the game's own (GX filters up to 4x, a floor
         // at a grazing angle relies on it), or more as an enhancement. Linear
         // filtering throughout while it's on, as Dolphin has it.
@@ -1703,7 +1790,7 @@ struct Renderer::Impl {
 
     VkDescriptorPool descriptor_pool() const {
         const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4},
-                                              {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8 * 4096 + 256}};
+                                              {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8 * 4096 + 2 * 260}};  // (a copy's set has two)
         VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         dpi.maxSets = 4096 + 260;
         dpi.poolSizeCount = 2;
@@ -1775,8 +1862,10 @@ struct Renderer::Impl {
         begin_efb(cmd);
     }
 
-    // The copy shader bound to read `ii` (inside the copy's rendering, into `n` samples a pixel).
-    void bind_copy(VkCommandBuffer cmd, Slot& s, const VkDescriptorImageInfo& ii, uint32_t n = 1) {
+    // The copy shader bound to read `ii` (inside the copy's rendering, into `n` samples a pixel),
+    // and `palette` (a C4, C8 or C14X2 patch's colours; none: the white texture).
+    void bind_copy(VkCommandBuffer cmd, Slot& s, const VkDescriptorImageInfo& ii, uint32_t n = 1, VkImageView palette = VK_NULL_HANDLE) {
+        if (!palette) palette = white.view;
         VkPipeline& copy_pipeline = copy_pipelines[n];
         if (!copy_pipeline) {
             VkPipelineColorBlendAttachmentState b{};
@@ -1790,20 +1879,24 @@ struct Renderer::Impl {
         // fence has passed and reset_descriptors() resets the pool.
         const auto found = std::find_if(s.copy_descriptors.begin(), s.copy_descriptors.end(), [&](const CopyDescriptor& cached) {
             return cached.image.sampler == ii.sampler && cached.image.imageView == ii.imageView &&
-                   cached.image.imageLayout == ii.imageLayout;
+                   cached.image.imageLayout == ii.imageLayout && cached.palette == palette;
         });
         VkDescriptorSet set;
         if (found != s.copy_descriptors.end()) {
             set = found->set;
         } else {
             set = allocate(s, copy_set_layout);
-            VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            wr.dstSet = set;
-            wr.descriptorCount = 1;
-            wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            wr.pImageInfo = &ii;
-            vkUpdateDescriptorSets(gpu.device, 1, &wr, 0, nullptr);
-            s.copy_descriptors.push_back({ii, set});
+            const VkDescriptorImageInfo pi{efb_depth_sampler, palette, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkWriteDescriptorSet wr[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+            for (uint32_t b = 0; b < 2; ++b) {
+                wr[b].dstSet = set;
+                wr[b].dstBinding = b;
+                wr[b].descriptorCount = 1;
+                wr[b].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                wr[b].pImageInfo = b ? &pi : &ii;
+            }
+            vkUpdateDescriptorSets(gpu.device, 2, wr, 0, nullptr);
+            s.copy_descriptors.push_back({ii, palette, set});
         }
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, copy_layout, 0, 1, &set, 0, nullptr);
     }
@@ -1891,61 +1984,91 @@ struct Renderer::Impl {
     // A texture with EFB copies over it (gx::Packet::kCompose, texture.cpp's texture_lookup): its
     // picture from memory (uploaded as the frame began) drawn at the internal scale, as the
     // copies are, texel for texel (nearest), and each patch's rectangle of a copy drawn over it by
-    // the copy shader, read as the texture's format; newest last. It is that texture from then on
-    // (its first level: the copies have no others). In the middle of the EFB's rendering, like a copy.
+    // the copy shader, read as the texture's format (a palette format's through its palette);
+    // newest last. Each mip level is made so, from the texture's own level and the patches in it
+    // (a half-scale copy the game made into a level). It is that texture from then on. In the
+    // middle of the EFB's rendering, like a copy.
     void compose(VkCommandBuffer cmd, Slot& s, const gx::Frame& f, const gx::Composite& c) {
         const auto base = textures.find(c.texture);
         if (base == textures.end()) return;
         vkCmdEndRendering(cmd);
         barrier(cmd);
+        const Image& from = base->second.image;
+        // (Its levels as uploaded: a texture pack's replacement is never composited.)
+        const uint32_t levels = std::clamp(std::min(c.levels, from.levels), 1u, uint32_t(std::bit_width(std::max(c.width, c.height) * scale)));
         const uint32_t w = std::max(1u, c.width * scale), h = std::max(1u, c.height * scale);
-        Image im = obtain(w, h, 1, kCopied);
+        Image im = obtain(w, h, levels, kCopied);
         host::transition(cmd, im.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-        VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-        color.imageView = im.view;
-        color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
-        ri.renderArea = {{0, 0}, {w, h}};
-        ri.layerCount = 1;
-        ri.colorAttachmentCount = 1;
-        ri.pColorAttachments = &color;
-        vkCmdBeginRendering(cmd, &ri);
-        // (Format 0x200 from and to the same: the picture as it is.)
-        const auto draw = [&](const Image& from, const uint32_t src[4], const uint32_t dst[2], float from_scale, uint32_t format) {
-            if (!from.width || !from.height) return;
-            bind_copy(cmd, s, VkDescriptorImageInfo{efb_depth_sampler, from.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
-            FullscreenPush q{};
-            q.src[0] = float(src[0]) * from_scale / float(from.width), q.src[1] = float(src[1]) * from_scale / float(from.height);
-            q.src[2] = float(src[2]) * from_scale / float(from.width), q.src[3] = float(src[3]) * from_scale / float(from.height);
-            q.format = format;
-            q.gamma = 1.0f;
-            q.filter[1] = 64;
-            vkCmdPushConstants(cmd, copy_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof q, &q);
-            const VkViewport vp{float(dst[0] * scale), float(dst[1] * scale), float(src[2] * scale), float(src[3] * scale), 0, 1};
-            VkRect2D sc{{int32_t(dst[0] * scale), int32_t(dst[1] * scale)}, {src[2] * scale, src[3] * scale}};
-            sc.extent.width = std::min(sc.extent.width, w - std::min(w, uint32_t(sc.offset.x)));
-            sc.extent.height = std::min(sc.extent.height, h - std::min(h, uint32_t(sc.offset.y)));
-            if (!sc.extent.width || !sc.extent.height) return;
-            vkCmdSetViewport(cmd, 0, 1, &vp);
-            vkCmdSetScissor(cmd, 0, 1, &sc);
-            vkCmdDraw(cmd, 3, 1, 0, 0);
+        VkImageView palette = VK_NULL_HANDLE;
+        if (c.palette >= 0)
+            if (auto it = textures.find(c.palette); it != textures.end()) palette = it->second.image.view;
+        // A view of one level (the image's own where it has one), kept until the slot's fence passes.
+        const auto level_view = [&](const Image& of, uint32_t level) {
+            if (of.levels == 1) return of.view;
+            VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            vci.image = of.image;
+            vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vci.format = of.format;
+            vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, level, 1, 0, 1};
+            VkImageView v;
+            check(vkCreateImageView(gpu.device, &vci, nullptr, &v), "vkCreateImageView");
+            s.views.push_back(v);
+            return v;
         };
-        {
-            const Image& from = base->second.image;
-            const uint32_t whole[4] = {0, 0, c.width, c.height}, origin[2] = {0, 0};
-            // (A texture pack's replacement is bigger than the texture: it is read whole all the same.)
-            draw(from, whole, origin, c.width ? float(from.width) / float(c.width) : 1.0f, 0x200u);
+        for (uint32_t level = 0; level < levels; ++level) {
+            const uint32_t lw = std::max(1u, w >> level), lh = std::max(1u, h >> level);    // this level's pixels
+            const uint32_t gw = std::max(1u, c.width >> level), gh = std::max(1u, c.height >> level);  // ... and texels
+            const float sx = float(lw) / float(gw), sy = float(lh) / float(gh);
+            VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            color.imageView = level_view(im, level);
+            color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+            ri.renderArea = {{0, 0}, {lw, lh}};
+            ri.layerCount = 1;
+            ri.colorAttachmentCount = 1;
+            ri.pColorAttachments = &color;
+            vkCmdBeginRendering(cmd, &ri);
+            // `src` in texels of an image `fw` x `fh` texels big whose view is `view`; drawn at `dst`
+            // (this level's texels). (Format 0x200 from and to the same: the picture as it is.)
+            const auto draw = [&](VkImageView view, float fw, float fh, const uint32_t src[4], const uint32_t dst[2], uint32_t format) {
+                if (fw <= 0.0f || fh <= 0.0f) return;
+                bind_copy(cmd, s, VkDescriptorImageInfo{efb_depth_sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, 1, palette);
+                FullscreenPush q{};
+                q.src[0] = float(src[0]) / fw, q.src[1] = float(src[1]) / fh;
+                q.src[2] = float(src[2]) / fw, q.src[3] = float(src[3]) / fh;
+                q.format = format;
+                q.gamma = 1.0f;
+                q.filter[1] = 64;
+                vkCmdPushConstants(cmd, copy_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof q, &q);
+                const VkViewport vp{float(dst[0]) * sx, float(dst[1]) * sy, float(src[2]) * sx, float(src[3]) * sy, 0, 1};
+                VkRect2D sc{{int32_t(std::lround(vp.x)), int32_t(std::lround(vp.y))},
+                            {uint32_t(std::lround(vp.width)), uint32_t(std::lround(vp.height))}};
+                sc.extent.width = std::min(sc.extent.width, lw - std::min(lw, uint32_t(sc.offset.x)));
+                sc.extent.height = std::min(sc.extent.height, lh - std::min(lh, uint32_t(sc.offset.y)));
+                if (!sc.extent.width || !sc.extent.height) return;
+                vkCmdSetViewport(cmd, 0, 1, &vp);
+                vkCmdSetScissor(cmd, 0, 1, &sc);
+                vkCmdDraw(cmd, 3, 1, 0, 0);
+            };
+            {
+                const uint32_t whole[4] = {0, 0, gw, gh}, origin[2] = {0, 0};
+                // (The uploaded level's own size: a texel of it to a texel here.)
+                draw(level_view(from, level), float(gw), float(gh), whole, origin, 0x200u);
+            }
+            for (uint32_t i = 0; i < c.count && c.first + i < f.patches.size(); ++i) {
+                const gx::Patch& p = f.patches[c.first + i];
+                if (p.level != level) continue;
+                const auto copy_it = textures.find(p.copy);
+                if (copy_it == textures.end() || !p.src[2] || !p.src[3]) continue;  // (a copy this renderer never made)
+                // (copy.frag: the copy's picture read as the texture's format; the copy is at the internal scale)
+                const Image& copy_image = copy_it->second.image;
+                draw(copy_image.view, float(copy_image.width) / float(scale), float(copy_image.height) / float(scale), p.src, p.dst,
+                     0x200u | (uint32_t(p.from) << 4) | p.to);
+            }
+            vkCmdEndRendering(cmd);
         }
-        for (uint32_t i = 0; i < c.count && c.first + i < f.patches.size(); ++i) {
-            const gx::Patch& p = f.patches[c.first + i];
-            const auto copy_it = textures.find(p.copy);
-            if (copy_it == textures.end() || !p.src[2] || !p.src[3]) continue;  // (a copy this renderer never made)
-            // (copy.frag: the copy's picture read as the texture's format)
-            draw(copy_it->second.image, p.src, p.dst, float(scale), 0x200u | (uint32_t(p.from) << 4) | p.to);
-        }
-        vkCmdEndRendering(cmd);
         host::transition(cmd, im.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         s.garbage.push_back(base->second);
         base->second = {im, kCopied, 0, 0};
@@ -2295,6 +2418,7 @@ struct Renderer::Impl {
         VkViewport last_viewport{};
         VkRect2D last_scissor{};
         uint8_t last_cull = 0, last_depth_test = 0, last_depth_write = 0, last_depth_func = 0;
+        Push last_push{};
         // The topology, dynamic within its class: strips and lists share pipelines.
         VkPrimitiveTopology last_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
         bool topology_valid = false;
@@ -2474,12 +2598,13 @@ struct Renderer::Impl {
                     approximated(said, "points are one pixel: this GPU has no large points");
                 }
             }
-            Push push{d.state, d.has, 0u, sc, point};
-            const auto reads_src_alpha = [](uint8_t factor) { return factor == VK_BLEND_FACTOR_SRC_ALPHA || factor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA; };
-            if (d.pipeline.blend && (reads_src_alpha(d.pipeline.src) || reads_src_alpha(d.pipeline.dst))) push.flags |= 1u;
-            if (d.pipeline.logic && !gpu.logic_op) push.flags |= kLogicBlend[d.pipeline.logic - 1u].help << 4;
-            if (true_color) push.flags |= 0x100u;
-            vkCmdPushConstants(cmd, gx_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
+            // (Pushed only when they change: a state's draws one after another push the same
+            // twenty bytes, and every GX pipeline has the one layout, so what was pushed stays.)
+            const Push push{d.state, d.has, draw_flags(d), sc, point};
+            if (!same_valid || std::memcmp(&push, &last_push, sizeof push) != 0) {
+                vkCmdPushConstants(cmd, gx_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
+                last_push = push;
+            }
             if (d.direct) {
                 // Lists and strips need no indices: the topology says which.
                 static constexpr VkPrimitiveTopology kList[3] = {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
@@ -3186,7 +3311,13 @@ struct Renderer::Impl {
         gx::PipelineKey blend_key{};
         uint8_t bound_small = 0;
         const float sc = float(scale);
-        const auto reads_src_alpha = [](uint8_t factor) { return factor == VK_BLEND_FACTOR_SRC_ALPHA || factor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA; };
+        // What the draw before set (valid unless fresh), as the frame's own loop keeps: the
+        // picture between frames set all of it again for every draw, seven calls and a push each.
+        VkViewport last_vp{};
+        VkRect2D last_r{};
+        uint8_t last_cull = 0, last_depth_test = 0, last_depth_write = 0, last_depth_func = 0;
+        Push last_push{};
+        VkPrimitiveTopology last_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
         for (size_t pi = 0; pi < f.packets.size(); ++pi) {
             const gx::Packet& pk = f.packets[pi];
             if (pk.kind != gx::Packet::kDraw && samples > 1) efb_resolve = held_resolve_need[pi + 1];  // (for the pass it begins, if it ends one)
@@ -3224,26 +3355,28 @@ struct Renderer::Impl {
             }
             if (rp.textures != bound_textures)
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gx_layout, 1, 1, &rp.textures, 0, nullptr), bound_textures = rp.textures;
-            // (The dynamic state is set for every draw here.)
+            // (The dynamic state set where it differs from the draw before's.)
             const VkViewport vp{d.viewport[0] * sc, d.viewport[1] * sc, d.viewport[2] * sc, d.viewport[3] * sc,
                                 std::clamp(d.viewport[4], 0.0f, 1.0f), std::clamp(d.viewport[5], 0.0f, 1.0f)};
-            vkCmdSetViewport(cmd, 0, 1, &vp);
-            vkCmdSetScissor(cmd, 0, 1, &r);
-            vkCmdSetCullMode(cmd, VkCullModeFlags(d.cull));
-            vkCmdSetDepthTestEnable(cmd, d.depth_test);
-            vkCmdSetDepthWriteEnable(cmd, d.depth_write);
-            vkCmdSetDepthCompareOp(cmd, VkCompareOp(d.depth_func));
+            if (fresh || std::memcmp(&vp, &last_vp, sizeof vp) != 0) vkCmdSetViewport(cmd, 0, 1, &vp), last_vp = vp;
+            if (fresh || std::memcmp(&r, &last_r, sizeof r) != 0) vkCmdSetScissor(cmd, 0, 1, &r), last_r = r;
+            if (fresh || d.cull != last_cull) vkCmdSetCullMode(cmd, VkCullModeFlags(d.cull)), last_cull = d.cull;
+            if (fresh || d.depth_test != last_depth_test) vkCmdSetDepthTestEnable(cmd, d.depth_test), last_depth_test = d.depth_test;
+            if (fresh || d.depth_write != last_depth_write) vkCmdSetDepthWriteEnable(cmd, d.depth_write), last_depth_write = d.depth_write;
+            if (fresh || d.depth_func != last_depth_func) vkCmdSetDepthCompareOp(cmd, VkCompareOp(d.depth_func)), last_depth_func = d.depth_func;
             float point = 1.0f;
+            // (Always: only line pipelines have it dynamic, so another pipeline between forgets it.)
             if (d.pipeline.topology == 1 && gpu.wide_lines) vkCmdSetLineWidth(cmd, std::clamp(float(d.line_width) / 6.0f * sc, 1.0f, gpu.max_line_width));
             else if (d.pipeline.topology == 2) point = std::clamp(float(d.point_size) / 6.0f * sc, 1.0f, gpu.max_point_size);
-            Push push{d.state, d.has, 0u, sc, point};
-            if (d.pipeline.blend && (reads_src_alpha(d.pipeline.src) || reads_src_alpha(d.pipeline.dst))) push.flags |= 1u;
-            if (d.pipeline.logic && !gpu.logic_op) push.flags |= kLogicBlend[d.pipeline.logic - 1u].help << 4;
-            if (true_color) push.flags |= 0x100u;
-            vkCmdPushConstants(cmd, gx_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
+            const Push push{d.state, d.has, draw_flags(d), sc, point};
+            if (fresh || std::memcmp(&push, &last_push, sizeof push) != 0) {
+                vkCmdPushConstants(cmd, gx_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
+                last_push = push;
+            }
             static constexpr VkPrimitiveTopology kStrip[3] = {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,
                                                               VK_PRIMITIVE_TOPOLOGY_POINT_LIST};
-            vkCmdSetPrimitiveTopology(cmd, d.direct == 2 ? kStrip[d.pipeline.topology] : kTopologyLists[d.pipeline.topology]);
+            const VkPrimitiveTopology t = d.direct == 2 ? kStrip[d.pipeline.topology] : kTopologyLists[d.pipeline.topology];
+            if (fresh || t != last_topology) vkCmdSetPrimitiveTopology(cmd, t), last_topology = t;
             if (d.direct) vkCmdDraw(cmd, d.index_count, 1, d.first_index, 0);
             else vkCmdDrawIndexed(cmd, d.index_count, 1, d.first_index, 0, 0);
             fresh = false;
@@ -3287,6 +3420,7 @@ struct Renderer::Impl {
         for (Slot* each : {&slots[0], &slots[1], &slots[2], &between[0], &between[1]}) {
             Slot& s = *each;
             for (Spare& g : s.garbage) g.image.destroy(gpu);
+            for (VkImageView v : s.views) vkDestroyImageView(gpu.device, v, nullptr);
             s.vertices.destroy(gpu);
             s.indices.destroy(gpu);
             s.states.destroy(gpu);
