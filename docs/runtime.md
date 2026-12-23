@@ -155,7 +155,7 @@ Replacements take arguments in `r3`–`r10` and return in `r3` (with `r4` for 64
   - **Callbacks:** run on a fresh frame below the interrupted thread's stack, with every register restored afterwards.
 - **DVD** (`dvd.cpp`):
   - **Lookups:** the disc's file table comes from `sys/fst.bin`. Paths resolve as the SDK does: relative to the current directory, `.` and `..`, without case.
-  - **Reads:** data is read from `files/`. Synchronous reads return at once. Asynchronous reads complete as an interrupt (command block busy until then, then the callback). A read from a file that isn't there stops the runtime, naming it.
+  - **Reads:** data is read from `files/` on a reader thread of its own, one read at a time in order, as the console's drive reads beside the game. An asynchronous read keeps its command block busy until the game's thread, at a safe point after the read ends, copies the bytes in and completes it as an interrupt (then the callback); one cancelled meanwhile leaves memory as it was. A synchronous read sleeps its thread until then, the game's other threads (its sound among them) running meanwhile; from an interrupt, with interrupts or the scheduler off, or under `RP_REPLAY`, a read is made on the game's thread. Files are opened for each read and closed after it (shared for deletion on Windows), so the disc folder can be moved while the game runs. A read from a file that isn't there stops the runtime, naming it; a read over 100 ms is said in the log.
 - **VI** (`vi.cpp`):
   - **The retrace:** a timed interrupt at 60 Hz (NTSC) from the host clock. It runs the pre- and post-retrace callbacks and wakes the threads in `VIWaitForRetrace`.
   - **Frame buffers:** `VISetNextFrameBuffer` is recorded for the renderer.
