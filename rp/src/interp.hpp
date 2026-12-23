@@ -39,6 +39,12 @@ bool installed();
 
 namespace rp::interp {
 
+// The view a load tagged by its call site alone is given (mtxtag.cpp): the camera stays in the
+// load's own matrix, and the pairing treats such loads as camera and model in one (interp.cpp's
+// combined loads). A half turn about the view's axis: no game's camera is exactly that, and
+// blended against itself it changes nothing, bit for bit.
+inline constexpr float kCombinedView[12] = {-1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0};
+
 // ---- pacing (main.cpp)
 
 // Pictures between frames can be offered: the tagged matrix loader is in the

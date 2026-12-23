@@ -141,8 +141,18 @@ public:
     // FSR 1 needs compute shaders on the queue that draws.
     bool fsr_available() const;
 
-    // The picture's settings, from the next present.
+    // The picture's settings, from the next present (in full screen, a change of what its mode is
+    // chosen by chooses it again at once).
     void set_picture(const Picture& p);
+    // Where the picture last presented is in the window, in the window's pixels (SDL's pixel size,
+    // not its points: a mouse position times SDL_GetWindowPixelDensity): for a pointer that maps a
+    // point in the window to the game's (rp's hud.hpp window_to_screen). False headless or before
+    // the first present.
+    bool picture_rect(float& x, float& y, float& w, float& h) const;
+    // A vblank's time and the refresh period, on the steady clock (ns), from when the last present
+    // waited for reached the screen (VK_KHR_present_wait with vsync), for a system that doesn't say
+    // when its vblanks are (Windows' DWM does: priority.cpp). False without one in the last second.
+    bool vblank_estimate(uint64_t& vblank_ns, uint64_t& period_ns) const;
     const Picture& picture() const;
     bool fullscreen() const;
     void set_fullscreen(bool on);

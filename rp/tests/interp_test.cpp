@@ -154,6 +154,66 @@ void widened_interpolation() {
     widening = 1;
     hud::set_widening_source(nullptr);
 }
+// A camera drawing a Mii's head for a texture beside the scene's: the frame is widened, but not
+// that camera, nor its place in the frame's views, so its model still moves between frames.
+void portrait_camera() {
+    hud::set_widening_source([] { return widening; });
+    hud::set_place(hud::Place::edges);
+    widening = 4.0f / 3.0f;
+    gx::Frame prev, cur;
+    for (gx::Frame* f : {&prev, &cur}) {
+        const float x = f == &cur ? 0.5f : 0.0f;
+        add_view(*f), add_view(*f);
+        add_model(*f, 0, x), add_model(*f, 1, x);
+        gx::Draw& portrait = f->draws[1];
+        portrait.viewport[2] = 300, portrait.viewport[3] = 240;
+        portrait.scissor[2] = 300, portrait.scissor[3] = 240;
+        gx::Copy c{};
+        c.src[2] = 320, c.src[3] = 256;
+        f->packets.push_back({gx::Packet::kCopy, uint32_t(f->copies.size())});
+        f->copies.push_back(c);
+        hud::place(*f);
+    }
+    check(cur.widening == widening, "a frame with a scene and a portrait is widened");
+    check(std::fabs(cur.views[0].projection[0] - 2.0f / widening) < 1e-6f && cur.views[1].projection[0] == 2.0f,
+          "only the scene's camera is widened in the frame's views");
+    interp::Blender b;
+    if (b.pair(prev, cur)) {
+        std::vector<gx::State> out(cur.states.size());
+        b.states(cur, 0.5f, out.data());
+        check(std::fabs(out[cur.draws[1].state].posmtx[0][3] - 0.25f) < 1e-5f, "the portrait's model moves halfway between frames");
+    } else {
+        check(false, "a frame with a portrait pairs");
+    }
+    widening = 1;
+    hud::set_widening_source(nullptr);
+}
+// Loads tagged by call site alone (no camera of their own: interp::kCombinedView): the camera's turn
+// moves a distant thing far in a tick, and that is still blended; a step beyond that, or the matrix
+// turning past 20 degrees, is a cut.
+void combined_loads() {
+    const auto pair_of = [](float x0, float x1, float turn) {
+        gx::Frame prev, cur;
+        for (gx::Frame* f : {&prev, &cur}) {
+            add_view(*f);
+            std::memcpy(f->views[0].m, interp::kCombinedView, sizeof interp::kCombinedView);
+            add_model(*f, 0, f == &cur ? x1 : x0);
+        }
+        const float c = std::cos(turn), s = std::sin(turn);
+        cur.loads[0].mv[0] = c, cur.loads[0].mv[2] = s, cur.loads[0].mv[8] = -s, cur.loads[0].mv[10] = c;
+        interp::Blender b;
+        b.pair(prev, cur);
+        return b.counts();
+    };
+    const auto turning = pair_of(80, 100, 0);
+    check(turning.paired == 1 && turning.jumped == 0, "combined: a thing 100 away moving 20 in a tick (the camera turning) is blended");
+    const auto cut = pair_of(50, 100, 0);
+    check(cut.paired == 0 && cut.jumped == 1, "combined: moving half its distance in a tick is a cut");
+    const auto spun = pair_of(100, 100, 0.6f);
+    check(spun.paired == 0 && spun.jumped == 1, "combined: turning 34 degrees in a tick is a cut");
+    const auto slow = pair_of(100, 100, 0.1f);
+    check(slow.paired == 1, "combined: turning 6 degrees is blended");
+}
 void independent_views() {
     // One of view 0's two identically tagged objects disappears. View 1's object must still
     // pair, whatever the other view's visibility.
@@ -377,6 +437,8 @@ void thirty_a_second() {
 
 int main() {
     widened_interpolation();
+    portrait_camera();
+    combined_loads();
     independent_views();
     texture_materials();
     recorded_shape();

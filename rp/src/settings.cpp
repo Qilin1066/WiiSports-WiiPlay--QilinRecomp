@@ -258,15 +258,33 @@ void set_original_display(Settings& s, bool original) {
     s.draw_distance = enhanced->draw_distance;
 }
 
-// Expand preset keys from older settings files.
-static bool read_legacy_preset(Settings& s, const std::string& name) {
+namespace {
+uint32_t g_guest_hz = 60;  // set_guest_rate: the running game's frame rate
+}  // namespace
+
+void set_guest_rate(uint32_t hz) { g_guest_hz = hz == 50 ? 50u : 60u; }
+
+// The roadmap's presets (docs/roadmap-and-design-targets.md, "Settings, not platform branches"):
+// every enhancement's value set, so a preset gives the same picture whatever was chosen before.
+// They left the shape, the frame rate, FSR 3 and the draw distance as they were (a "low-end" file
+// kept a 32:9 picture with pictures between frames and FSR 3), and the menu had none.
+bool apply_preset(Settings& s, const std::string& name) {
     if (name == "original" || name == "low-end") {  // the console's picture: 1x, its filtering (a Pi 4 does exactly this)
         // No SMAA (a full-screen pass of three, each reading the picture again) and no FSR (two more).
         s.scale = 1, s.anisotropy = 1, s.msaa = 1, s.vsync = true, s.smaa = false, s.fsr = false;
         s.true_color = name == "low-end";  // original: the console's 18-bit colour and its dither; low-end: 24 bits (no cost)
+        // The console's shape and frame rate, as the roadmap's low-end has them; nothing over frames.
+        s.aspect_w = s.aspect_h = 0, s.aspect_auto = false;
+        s.frame_rate = FrameRate::original;
+        s.fsr3 = Fsr3::off, s.fsr3_frame_generation = false;
+        s.draw_distance = 1, s.lod_bias = 0;
     } else if (name == "desktop") {  // a desktop GPU: 3x (1920x1584 frame buffer), 16x anisotropic, 4x MSAA
         s.scale = 0, s.anisotropy = 16, s.msaa = 4, s.vsync = true;  // scale: auto (the screen's height)
         s.true_color = true;
+        // Widescreen, at the screen's own shape, and a picture for each refresh of a faster display.
+        s.widescreen = true, s.aspect_w = s.aspect_h = 0, s.aspect_auto = true;
+        s.frame_rate = FrameRate::display;
+        s.fsr3 = Fsr3::off, s.fsr3_frame_generation = false;
     } else {
         return false;
     }
@@ -286,6 +304,7 @@ host::Picture picture_of(const Settings& s) {
     p.vsync = s.vsync;
     p.low_latency = s.low_latency;
     p.match_refresh = false;  // the game's fullscreen setting uses the desktop mode
+    p.guest_hz = g_guest_hz;
     p.variable_refresh = s.variable_refresh;
     return p;
 }
@@ -441,7 +460,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         }
         if (section == "display") {
             if (name == "preset") {
-                if (!read_legacy_preset(s, v)) return fail("the presets are original, low-end and desktop");
+                if (!apply_preset(s, v)) return fail("the presets are original, low-end and desktop");
             } else if (name == "fullscreen") {
                 if (!boolean(s.fullscreen)) return false;
             } else if (name == "monitor") {

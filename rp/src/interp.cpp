@@ -247,6 +247,14 @@ Probe* const g_probe = [] () -> Probe* {
 constexpr float kCutTurn = 0.9848078f;   // the quaternions' dot at a turn of 20 degrees
 constexpr float kCutStep = 1.0f / 256.0f;
 constexpr float kJump = 1.0f / 128.0f;
+// Combined loads (mtxtag.cpp's tagging by call site, under kCombinedView): the camera is in each
+// matrix, so the camera's own motion is the model's. Turning, it moves a thing at distance d about
+// d times the angle: under 20 degrees a tick (a chord of 0.35 d) is the camera turning; more, or a
+// turn of the matrix itself over 20 degrees, is a cut (or something swapped in the draw order), drawn
+// as the newer frame has it. A fifth of the far distance moved in a tick is a cut too.
+constexpr float kCombinedTurnStep = 0.35f;
+constexpr float kCombinedJump = 1.0f / 5.0f;
+bool combined_view(const float m[12]) { return std::memcmp(m, kCombinedView, sizeof kCombinedView) == 0; }
 
 bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
     counts_ = {};
@@ -367,10 +375,22 @@ bool Blender::pair(const gx::Frame& prev, const gx::Frame& cur) {
                 // A jump (a rescue, a cannon, an item changing hands): more than a fiftieth of the
                 // view's depth in a tick. It keeps its new place.
                 const float far_z = vp.has_projection && vp.projection[1][4] != 0 ? std::fabs(vp.projection[1][5] / vp.projection[1][4]) : 0.0f;
-                float moved = 0;
-                for (int k = 0; k < 3; ++k) moved += (m1[4 * k + 3] - m0[4 * k + 3]) * (m1[4 * k + 3] - m0[4 * k + 3]);
+                float moved = 0, distance = 0;
+                for (int k = 0; k < 3; ++k) {
+                    moved += (m1[4 * k + 3] - m0[4 * k + 3]) * (m1[4 * k + 3] - m0[4 * k + 3]);
+                    distance += m1[4 * k + 3] * m1[4 * k + 3];
+                }
                 if (g_probe && far_z > 0) ++g_probe->model_move[Probe::bucket(std::sqrt(moved) / far_z)];
-                if (far_z > 0 && std::sqrt(moved) > kJump * far_z) {
+                bool jumped = far_z > 0 && std::sqrt(moved) > kJump * far_z;
+                if (combined_view(cur.views[l1.view].m)) {  // combined: the camera's turn is in it
+                    const float step = std::sqrt(moved);
+                    jumped = (far_z > 0 && step > kCombinedJump * far_z) || step > std::max(kCombinedTurnStep * std::sqrt(distance), far_z > 0 ? kJump * far_z : 0.0f);
+                    if (!jumped) {
+                        const PoseParts a = parts_of(m0), b = parts_of(m1);
+                        jumped = a.rigid && b.rigid && std::fabs(a.q[0] * b.q[0] + a.q[1] * b.q[1] + a.q[2] * b.q[2] + a.q[3] * b.q[3]) < kCutTurn;
+                    }
+                }
+                if (jumped) {
                     ++counts_.jumped;
                     if (g_probe) ++g_probe->jumped, ++g_probe->tags[l1.tag].jumped;
                 } else {

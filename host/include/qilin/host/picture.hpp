@@ -29,9 +29,12 @@ struct Picture {
     // (VK_KHR_present_wait): at most one frame waiting behind the one shown.
     bool low_latency = true;
     // Fullscreen on a display whose refresh isn't a whole multiple of 60 Hz
-    // (75, 144, 165 Hz): switch to the highest mode at the same resolution
+    // (75, 144, 165 Hz; of 50 Hz for guest_hz 50): switch to the highest mode at the same resolution
     // that is (120 Hz on a 144 Hz monitor), so every frame is shown alike.
     bool match_refresh = true;
+    // The game's own frame rate, which match_refresh's mode is a multiple of: 60, or 50 (a European
+    // console set to 50 Hz).
+    uint32_t guest_hz = 60;
     // A G-Sync, FreeSync or VRR display with it on in the driver: no mode
     // switch and no locking to the refresh; the display follows the game's
     // 60 Hz. (No program can see the driver's setting, so it's a switch.)

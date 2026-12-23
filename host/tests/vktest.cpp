@@ -241,6 +241,10 @@ int surface_format_test() {
     expect({{VK_FORMAT_B8G8R8A8_UNORM, hdr}, {VK_FORMAT_B8G8R8A8_UNORM, srgb}}, VK_FORMAT_B8G8R8A8_UNORM, "8-bit in two colour spaces");
     expect({{VK_FORMAT_B8G8R8A8_SRGB, srgb}, {VK_FORMAT_R16G16B16A16_SFLOAT, srgb}}, VK_FORMAT_R16G16B16A16_SFLOAT, "sRGB-encoded or float");
     expect({}, VK_FORMAT_UNDEFINED, "none");
+    // A lone UNDEFINED: the surface takes any format. A8B8G8R8 is 8 bits a channel, as good as B8G8R8A8.
+    expect({{VK_FORMAT_UNDEFINED, srgb}}, VK_FORMAT_B8G8R8A8_UNORM, "any format");
+    expect({{VK_FORMAT_A2B10G10R10_UNORM_PACK32, srgb}, {VK_FORMAT_A8B8G8R8_UNORM_PACK32, srgb}}, VK_FORMAT_A8B8G8R8_UNORM_PACK32,
+           "8-bit packed among 10-bit");
     return failures;
 }
 }  // namespace

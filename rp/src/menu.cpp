@@ -615,7 +615,10 @@ void Menu::draw_frame_times() {
         }
         std::array<float, 240> samples;
         const auto recent = t.recent(samples);
-        ImGui::PlotLines("##ft", recent.data(), int(recent.size()), 0, nullptr, 0.0f, 50.0f, ImVec2(240.0f, 48.0f));
+        // The graph's height: three times the average frame (at least 20 ms, at most 100): fixed at 50 ms,
+        // a 144 Hz display's 7 ms frames and their spikes were a flat line along its foot.
+        const float top = float(std::clamp(3.0 * s.average_ms, 20.0, 100.0));
+        ImGui::PlotLines("##ft", recent.data(), int(recent.size()), 0, nullptr, 0.0f, top, ImVec2(240.0f, 48.0f));
     }
     for (const std::string& line : frame_details_) ImGui::TextUnformatted(line.c_str());
     ImGui::End();
@@ -904,6 +907,17 @@ void Menu::display_page() {
             ImGui::TextDisabled("The comparison is drawn at the internal resolution running now (%ux); Original isn't kept for the next start.", running_scale_);
         return;
     }
+    {
+        // The roadmap's presets, as the settings file's preset key has them: every enhancement they cover set at once.
+        ImGui::TextUnformatted("Presets:");
+        ImGui::SameLine();
+        if (ImGui::Button("Low-end")) apply_preset(s_, "low-end");
+        ImGui::SameLine();
+        if (ImGui::Button("Desktop")) apply_preset(s_, "desktop");
+        ImGui::SameLine();
+        ImGui::TextDisabled("(low-end: 1x, the console's shape and frame rate; desktop: auto resolution, 16x filtering, 4x MSAA, the screen's shape, the display's frame rate)");
+        if (s_.scale != running_scale_ && s_.scale != 0) ImGui::TextDisabled("The internal resolution changes at the next start.");
+    }
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // iPadOS and Android: the whole screen, always
     ImGui::SeparatorText("Window");
     bool full = display_.fullscreen();
@@ -972,7 +986,21 @@ void Menu::display_page() {
         }
         static constexpr const char* kHud[] = {"At the screen's edges", "In the middle (as on the console's shape)", "Stretched (as the game draws it)"};
         int hud = int(s_.hud);
+        // Only a picture wider than the console's has a HUD to place: at the console's own shape (or
+        // Auto in a window no wider) the choice did nothing, and said nothing of it.
+        float window_shape = console_aspect(s_);
+        if (auto* w = static_cast<SDL_Window*>(display_.sdl_window())) {
+            int ww = 0, wh = 0;
+            if (SDL_GetWindowSizeInPixels(w, &ww, &wh) && wh > 0) window_shape = float(ww) / float(wh);
+        }
+        const bool wider = aspect_ratio(s_, window_shape) > console_aspect(s_) + 0.001f;
+        ImGui::BeginDisabled(!wider);
         if (ImGui::Combo("HUD (wider than the console's)", &hud, kHud, 3)) s_.hud = Hud(hud);
+        ImGui::EndDisabled();
+        if (!wider) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("(with a shape wider than the console's)");
+        }
         static constexpr const char* kPlacement[] = {"Original", "Custom"};
         int placement = int(s_.hud_placement);
         if (ImGui::Combo("HUD placement", &placement, kPlacement, 2)) s_.hud_placement = HudPlacement(placement);

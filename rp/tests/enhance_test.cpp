@@ -410,7 +410,8 @@ void test_hud() {
               },
               {{0, kLeave, "a draw a copy reads back"}, {1, 0, "a part drawn after the copy"}, {2, 0, "a part drawn over the copied area later"}}, 3);
 
-        // A mark that follows something in the scene keeps its place and loses only the stretch.
+        // A mark that follows something in the scene goes where the widened 3D under it goes: about the
+        // view's middle, as the camera's own picture is narrowed.
         hud::set_follows_world([](const gx::Frame&, const gx::Draw& d) { return d.primitive == 777; });
         scene("a mark over a player", hud::Place::edges, w,
               [](Gx& g) {
@@ -419,8 +420,20 @@ void test_hud() {
                   gx::set_primitive_serial(0);
                   g.quad(40, 300, 80, 320);  // 1: an ordinary part beside it
               },
-              {{0, 60, "a mark at the left"}, {1, 0, "a part at the left"}}, 2);
+              {{0, 320, "a mark at the left"}, {1, 0, "a part at the left"}}, 2);
         hud::set_follows_world(nullptr);
+
+        // The pointer's cursor, drawn last where the remote points: it stays under the aim (placed as
+        // the 3D is), while the HUD beside it keeps its rule; stretched, the HUD is left and the cursor still placed.
+        hud::set_aim(0, 50.0f / 320.0f - 1.0f, 1.0f - 110.0f / 240.0f, true);
+        const auto cursor = [](Gx& g) {
+            g.quad(40, 300, 80, 320);  // 0: a part at the left
+            g.quad(40, 100, 60, 120);  // 1: the cursor, at the aim, last
+        };
+        scene("a cursor at the aim, edges", hud::Place::edges, w, cursor, {{0, 0, "a part at the left"}, {1, 320, "the cursor"}}, 2);
+        scene("a cursor at the aim, stretched", hud::Place::stretched, w, cursor, {{0, kLeave, "a part at the left"}, {1, 320, "the cursor"}}, 2);
+        hud::set_aim(0, 0, 0, false);
+        scene("no aim", hud::Place::edges, w, cursor, {{0, 0, "a part at the left"}, {1, 0, "a part where a cursor was"}}, 2);
 
         // A model drawn into a corner of the EFB for a texture (a small viewport): no camera of the
         // scene's, left as it is.
@@ -483,6 +496,39 @@ void test_hud() {
         gx::recycle_frame(std::move(f));
         gx::recycle_frame(std::move(plain));
     }
+    // Two Mii portraits side by side, drawn in 3D and copied to a texture, then a flat menu: no scene
+    // (the portraits are for the texture), so the frame keeps the console's shape.
+    {
+        hud::set_place(hud::Place::edges);
+        Gx g;
+        g_test_widening = 2.0f;
+        g.setup();
+        g.view(0, 0, 300, 240), g.scissor(0, 0, 300, 240), g.perspective(), g.quad(-0.2f, -0.2f, 0.2f, 0.2f, -1);
+        g.view(320, 0, 300, 240), g.scissor(320, 0, 300, 240), g.perspective(), g.quad(-0.2f, -0.2f, 0.2f, 0.2f, -1);
+        g.copy_texture(0, 0, 620, 240);
+        g.view(0, 0, 640, 480), g.scissor(0, 0, 640, 480), g.ortho(0, 640, 0, 480);
+        g.quad(20, 300, 120, 340);
+        auto f = g.end();
+        check(f && f->widening == 1.0f, "portraits drawn for a texture copy are no scene: the menu keeps the console's shape");
+        gx::recycle_frame(std::move(f));
+        g_test_widening = 1.0f;
+    }
+    // The pointer's mapping from the picture shown to the game's own.
+    {
+        float gx = 0, gy = 0, sx = 0, sy = 0;
+        hud::set_shown(4.0f / 3.0f);
+        hud::picture_to_guest(0.75f, 0.5f, gx, gy);
+        check(close(gx, 1.0f) && gy == 0.5f, "a point three quarters out on a 21:9 picture is the game's own edge");
+        hud::picture_to_screen(-0.75f, 1.0f, sx, sy);
+        check(close(sx, 0.0f) && close(sy, 0.0f), "... in the game's 640x480, its top left corner");
+        hud::set_shown(1.0f);
+        check(hud::window_to_screen(240 + 400, 60 + 300, 240, 60, 800, 600, sx, sy) && close(sx, 320) && close(sy, 240),
+              "a window point at the middle of a letterboxed picture is the middle of the game's screen");
+        check(!hud::window_to_screen(10, 10, 0, 0, 0, 0, sx, sy), "no picture: no point");
+        hud::set_shown(0.5f);
+        check(hud::shown_widening() == 1.0f, "a widening below 1 is taken as none");
+        hud::set_shown(1.0f);
+    }
     // At the console's shape nothing is touched at all.
     {
         Gx g;
@@ -500,7 +546,8 @@ void test_hud() {
     check(hud::anchor_of(hud::Place::edges, 0, 640, 440, 540, false, a) && a == 640, "centre 490: the right edge");
     check(hud::anchor_of(hud::Place::edges, 0, 640, 80, 300, false, a) && a == 320, "centre 190 but reaching the middle: the middle");
     check(hud::anchor_of(hud::Place::edges, 0, 640, 340, 560, false, a) && a == 320, "... and from the right");
-    check(hud::anchor_of(hud::Place::edges, 0, 640, 100, 140, true, a) && a == 120, "a part that follows the scene: its own centre");
+    check(hud::anchor_of(hud::Place::edges, 0, 640, 100, 140, true, a) && a == 320, "a part that follows the scene: the view's middle, as its 3D");
+    check(hud::anchor_of(hud::Place::stretched, 0, 640, 100, 140, true, a) && a == 320, "... with the HUD stretched too");
     check(!hud::anchor_of(hud::Place::edges, 0, 640, 32, 608, false, a), "576 of 640 wide (90%) fills the view");
     check(hud::anchor_of(hud::Place::edges, 0, 640, 33, 607, false, a), "574 of 640 doesn't");
     check(!hud::anchor_of(hud::Place::edges, 0, 640, -200, 800, false, a), "wider than the view fills it");

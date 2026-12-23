@@ -44,6 +44,7 @@
 #include "hw.hpp"
 #include "gx.hpp"
 #include "gpu.hpp"
+#include "hud.hpp"
 #include "controls.hpp"
 #include "input.hpp"
 #include "menu.hpp"
@@ -240,6 +241,29 @@ void match_retrace_to_display(qilin::host::Display& display) {
         rt::log("retraces at %.3f Hz, matching the display's %.3f Hz refresh", double(num) / double(den), display_hz);
 }
 }  // namespace
+
+// F9's pictures at the shape they were shown at: the frame buffer holds the console's 640 pixels
+// across whatever the picture's shape (16:9 shown, or wider still), and a capture of it, written
+// as it is, was squashed sideways (a 16:9 picture saved 4:3). Stretched across to `width` (each
+// row linearly between its two nearest pixels), up to the PNG writer's 16384.
+static void stretch_across(std::vector<uint8_t>& px, uint32_t& width, uint32_t height, float aspect) {
+    if (!width || !height || !(aspect > 0) || px.size() != size_t{width} * height * 4) return;
+    const auto to = uint32_t(std::clamp(std::lround(double(height) * aspect), 1l, 16384l));
+    if (to == width) return;
+    std::vector<uint8_t> out(size_t{to} * height * 4);
+    const double step = double(width) / double(to);
+    for (uint32_t x = 0; x < to; ++x) {
+        const double at = std::clamp((x + 0.5) * step - 0.5, 0.0, double(width - 1));
+        const auto a = uint32_t(at), b = std::min(a + 1, width - 1);
+        const auto t = uint32_t(std::lround((at - a) * 256.0));
+        for (uint32_t y = 0; y < height; ++y) {
+            const uint8_t* row = px.data() + size_t{y} * width * 4;
+            uint8_t* o = out.data() + (size_t{y} * to + x) * 4;
+            for (int c = 0; c < 4; ++c) o[c] = uint8_t((row[a * 4 + c] * (256 - t) + row[b * 4 + c] * t + 128) >> 8);
+        }
+    }
+    px = std::move(out), width = to;
+}
 
 // Passes of the main loop, for the watchdog.
 static std::atomic<uint64_t> g_main_passes{0};
@@ -710,6 +734,7 @@ int main(int argc, char** argv) {
     rp::Settings settings = rp::load_settings(data, &settings_problems);
     rp::set_console(settings.language, settings.widescreen, settings.sound, settings.eurgb60);
     rp::set_retrace_rate(rp::retrace_hz(), 1);  // 50 Hz on a European console set to it, until the display is matched
+    rp::set_guest_rate(rp::retrace_hz());       // (full screen's even mode: multiples of 50 Hz then)
     rp::interp::set_tick_rate(rp::retrace_hz());
     rp::load_game(qilin::native_path(folder));
     rp::nand_init();  // the flash and the shared Miis: the games open NAND files without NANDInit
@@ -911,6 +936,12 @@ int main(int argc, char** argv) {
     // image read back, or the frame drawn on the processor (rgba, until the next).
     const qilin::host::Image* shown_image = nullptr;
     uint32_t shown_w = 0, shown_h = 0;
+    float shown_aspect = console_shape;  // the shape the picture last shown was shown at
+    // The picture shown: its frame's widening for the pointer (hud.hpp), its shape for F9.
+    const auto now_shown = [&](float aspect) {
+        shown_aspect = aspect;
+        rp::hud::set_shown(console_shape > 0 ? aspect / console_shape : 1.0f);
+    };
     if (menu)
         menu->set_frame_source([&](std::vector<uint8_t>& out, uint32_t& width, uint32_t& height) {
             if (shown_image) {
@@ -919,7 +950,9 @@ int main(int argc, char** argv) {
             } else {
                 out = rgba, width = shown_w, height = shown_h;
             }
-            return !out.empty() && out.size() == size_t{width} * height * 4;
+            if (out.empty() || out.size() != size_t{width} * height * 4) return false;
+            stretch_across(out, width, height, shown_aspect);
+            return true;
         });
     if (display) start_watchdog();
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
@@ -1048,6 +1081,18 @@ int main(int argc, char** argv) {
         rp::g_speakers_on = settings.speaker;  // (read by the guest's sound thread: a bool, set from here alone)
         // The players' Wii Remotes (without a display, --headless: the scripted presses and pointer alone).
         if (!rp::replay()) controls.update(settings, display.get(), rp::frame_count() / double(rp::retrace_hz()));  // (game time: see the top)
+        {  // where the remotes point, for the cursor the game draws there (hud.hpp's set_aim)
+            std::array<rp::RemoteInput, rp::kRemotes> aims;
+            {
+                const std::lock_guard l(rp::g_input_lock);
+                aims = rp::g_remote_input;
+            }
+            for (unsigned i = 0; i < rp::kRemotes; ++i) {
+                float gx = 0, gy = 0;
+                rp::hud::picture_to_guest(aims[i].point_x, aims[i].point_y, gx, gy);
+                rp::hud::set_aim(i, gx, gy, aims[i].present && aims[i].pointer_on);
+            }
+        }
         if (!renderer) {  // headless: nothing shows the frames, so they're only waited for, not converted
             if (audio) report_timing(nullptr, nullptr, audio.get(), std::chrono::steady_clock::now());  // (RP_AUDIO: the sound queue's numbers)
             uint32_t xfb, w, h;
@@ -1171,11 +1216,18 @@ int main(int argc, char** argv) {
                 uint64_t vblank = 0, period = 0;
                 // The first vblank from now: DWM's may be one still ahead (priority.cpp), which is that one
                 // itself, not a refresh after it (that put every picture's phase a whole refresh late).
-                if (rp::display_vblank(vblank, period) && period)
+                // Elsewhere (Linux, macOS), the display's own clock from when the last present reached
+                // the screen: the picture's phase was taken as of now, up to a refresh before it's seen.
+                if ((rp::display_vblank(vblank, period) || display->vblank_estimate(vblank, period)) && period)
                     seen = now >= vblank ? vblank + ((now - vblank) / period + 1) * period : vblank - (vblank - now) / period * period;
             } else {
-                // No vsync, or no window: a clock at the display's rate (60 if that isn't known).
-                const uint64_t period = static_cast<uint64_t>(1e9 / (present_hz > 0 ? present_hz : 60.0));
+                // No vsync, or no window: a clock at the display's rate (60 if that isn't known). With
+                // variable refresh, 3% under its fastest: presented at the fastest itself, a picture
+                // now and then came before the display was ready and waited a whole refresh (or tore),
+                // the stutter variable refresh is there to take away.
+                const bool vrr = display->sdl_window() && display->picture().variable_refresh;
+                const double rate = (present_hz > 0 ? present_hz : 60.0) * (vrr ? 0.97 : 1.0);
+                const uint64_t period = static_cast<uint64_t>(1e9 / rate);
                 if (next_present_ns == 0 || now > next_present_ns + 4 * period) next_present_ns = now;  // the start, or after a stall
                 // Until the present: a frame that comes meanwhile is drawn at once (the pass
                 // again, the present still at its time).
@@ -1202,6 +1254,7 @@ int main(int argc, char** argv) {
             renderer->set_shown(x);  // (kept for the menu: renderer.hpp)
             presented = display->present_image(x->image, x->view, x->width, x->height, picture_aspect, vi_h ? vi_h : x->height / renderer_scale, rp::kXfbLayout);
             shown_image = x;
+            if (presented) now_shown(picture_aspect);
             if (menu && presented) menu->frame_shown();  // (F9: a capture takes it)
             if (presented && frame_came) steer_to_vblank();
         } else {
@@ -1212,8 +1265,10 @@ int main(int argc, char** argv) {
             shown_phase = 1.0;
             if (const qilin::host::Image* x = xfb ? renderer->xfb(xfb) : nullptr) {
                 renderer->set_shown(x);  // (kept for the menu: renderer.hpp)
-                presented = display->present_image(x->image, x->view, x->width, x->height, aspect_for(xfb), h, rp::kXfbLayout);
+                const float aspect = aspect_for(xfb);
+                presented = display->present_image(x->image, x->view, x->width, x->height, aspect, h, rp::kXfbLayout);
                 shown_image = x;
+                if (presented) now_shown(aspect);
                 if (menu && presented) menu->frame_shown();  // (F9: a capture takes it)
                 if (presented) steer_to_vblank();
             } else {
@@ -1222,6 +1277,7 @@ int main(int argc, char** argv) {
                     if (renderer) renderer->set_shown(nullptr);
                     presented = display->present(w, h, rgba.data(), console_shape, h);
                     shown_image = nullptr, shown_w = w, shown_h = h;
+                    if (presented) now_shown(console_shape);
                     if (menu && presented) menu->frame_shown();  // (F9: a capture takes it)
                 }
             }

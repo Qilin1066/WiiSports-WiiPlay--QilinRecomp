@@ -330,6 +330,10 @@ struct Display::Impl {
     // the queue (a frame less latency than a full FIFO queue). 0: none yet on
     // this swapchain.
     uint64_t present_id = 0, waitable_id = 0;
+    // When a present last reached the screen (vkWaitForPresentKHR returning for it: at a vblank), on
+    // the steady clock; 0: not seen. Where the system doesn't say when its vblanks are
+    // (vblank_estimate), the display's own clock from here.
+    uint64_t presented_seen_ns = 0;
     PresentStats present_stats;
     uint32_t buttons = 0;
     struct Pad {
@@ -910,11 +914,18 @@ struct Display::Impl {
         formats.resize(n);
         VkSurfaceFormatKHR chosen = choose_surface_format(formats);
         // Keep the overlay format when available to avoid rebuilding its pipeline.
+        // Only in the colour space chosen (else the plain one): the first entry with the format could
+        // be its HDR10 or extended-range one, and the whole picture was shown in the wrong colours.
         if (overlay && swap_format != VK_FORMAT_UNDEFINED && chosen.format != swap_format) {
-            const auto current = std::find_if(formats.begin(), formats.end(), [&](const auto& format) {
-                return format.format == swap_format;
-            });
-            if (current != formats.end()) chosen = *current;
+            for (VkColorSpaceKHR space : {chosen.colorSpace, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}) {
+                const auto current = std::find_if(formats.begin(), formats.end(), [&](const auto& format) {
+                    return format.format == swap_format && format.colorSpace == space;
+                });
+                if (current != formats.end()) {
+                    chosen = *current;
+                    break;
+                }
+            }
         }
         swap_format = chosen.format;
         need_format(gpu, swap_format, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT, "the window's pixel format");
@@ -1083,12 +1094,17 @@ struct Display::Impl {
 };
 
 VkSurfaceFormatKHR choose_surface_format(const std::vector<VkSurfaceFormatKHR>& formats) {
+    // One entry of UNDEFINED: the surface takes any format (as early drivers said it); it was taken
+    // as the format, and the window couldn't be drawn into.
+    if (formats.size() == 1 && formats[0].format == VK_FORMAT_UNDEFINED)
+        return {VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
     const auto rank = [](const VkSurfaceFormatKHR& f) {
-        if (f.colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) return 0;
+        if (f.colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR || f.format == VK_FORMAT_UNDEFINED) return 0;
         switch (f.format) {
-            case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_R8G8B8A8_UNORM: return 4;
+            // (A8B8G8R8 is 8 bits a channel too: it was ranked with the 10 and 16-bit ones.)
+            case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_A8B8G8R8_UNORM_PACK32: return 4;
             case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
-            case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_A8B8G8R8_UNORM_PACK32: return 3;
+            case VK_FORMAT_R16G16B16A16_UNORM: return 3;
             case VK_FORMAT_B8G8R8A8_SRGB: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_A8B8G8R8_SRGB_PACK32: return 1;  // (pale)
             default: return 2;
         }
@@ -1262,10 +1278,19 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         d.last_paths = load_controller_paths(options.controller_history);
         d.open_all_pads();  // those already connected (not only the ones SDL announces later)
         const SDL_DisplayID on = display_named(options.monitor);
+        // The window at its size, or smaller where the display can't hold it (a 1366x768 laptop at
+        // 125% or 150%, whose desktop is 1093x614 or 911x512 in the window's units): it was made
+        // 1280x720 there, its title bar and an edge off the screen. Its shape kept, nine tenths of
+        // what the display has free (less the taskbar or the menu bar) at most.
+        uint32_t window_w = options.width, window_h = options.height;
+        if (SDL_Rect free_area{}; SDL_GetDisplayUsableBounds(on, &free_area) && free_area.w > 0 && free_area.h > 0 && window_w && window_h) {
+            const double fit = std::min({1.0, 0.9 * free_area.w / double(window_w), 0.9 * free_area.h / double(window_h)});
+            window_w = uint32_t(std::max(320.0, std::floor(window_w * fit))), window_h = uint32_t(std::max(180.0, std::floor(window_h * fit)));
+        }
         SDL_PropertiesID props = SDL_CreateProperties();
         SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, options.title);
-        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, options.width);
-        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, options.height);
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, window_w);
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, window_h);
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, SDL_WINDOWPOS_CENTERED_DISPLAY(on));
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, SDL_WINDOWPOS_CENTERED_DISPLAY(on));
 #if defined(QILIN_IOS)
@@ -2017,6 +2042,10 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
             }
             present_timed_out = w == VK_TIMEOUT;
             if (!present_timed_out && w != VK_SUBOPTIMAL_KHR) check(w, "vkWaitForPresentKHR");
+            if (!present_timed_out && std::chrono::steady_clock::now() - waited_from > std::chrono::microseconds(200))
+                // (Waited for it: it reached the screen just now, at a vblank. One already shown when asked says nothing of when.)
+                d.presented_seen_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                   std::chrono::steady_clock::now().time_since_epoch()).count());
         }
         // Bounded too: a compositor that stops releasing images (a covered window on some
         // Wayland ones, a display asleep) drops this picture instead of stopping the game. Once
@@ -2253,7 +2282,41 @@ std::vector<uint8_t> Display::read_back() {
 
 const std::string& Display::device_name() const { return impl_->gpu.name; }
 
-void Display::set_picture(const Picture& p) { impl_->picture = p; }
+void Display::set_picture(const Picture& p) {
+    Impl& d = *impl_;
+    // What fullscreen's mode is chosen by (even_mode): changed while in full screen, the mode is
+    // chosen again (it was only at the next switch into full screen, so Match refresh and Variable
+    // refresh ticked in the menu did nothing until then). Not for vsync alone: the unlimited frame
+    // rate turns it off and on, and a mode switch each time would blank the screen.
+    const bool mode_changed = p.match_refresh != d.picture.match_refresh || p.variable_refresh != d.picture.variable_refresh ||
+                              p.guest_hz != d.picture.guest_hz;
+    d.picture = p;
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+    if (mode_changed && fullscreen()) fullscreen_on(true, SDL_GetDisplayForWindow(d.window));
+#else
+    (void)mode_changed;
+#endif
+}
+
+bool Display::picture_rect(float& x, float& y, float& w, float& h) const {
+    const Impl& d = *impl_;
+    x = d.pic_x, y = d.pic_y, w = d.pic_w, h = d.pic_h;
+    return d.window && w > 0 && h > 0;
+}
+
+bool Display::vblank_estimate(uint64_t& vblank_ns, uint64_t& period_ns) const {
+    const Impl& d = *impl_;
+    if (!d.window || !d.presented_seen_ns || !d.vsync_built) return false;
+    const SDL_DisplayMode* m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(d.window));
+    if (!m) return false;
+    const double hz = display_refresh(m->refresh_rate_numerator, m->refresh_rate_denominator, m->refresh_rate).hz();
+    if (!(hz >= 20.0 && hz <= 1000.0)) return false;
+    const auto now = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    // A second old at most: the display's clock and ours drift apart, and the window may have moved.
+    if (now < d.presented_seen_ns || now - d.presented_seen_ns > 1'000'000'000) return false;
+    vblank_ns = d.presented_seen_ns, period_ns = uint64_t(1e9 / hz);
+    return true;
+}
 const Picture& Display::picture() const { return impl_->picture; }
 
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
@@ -2268,8 +2331,11 @@ bool Display::fullscreen() const { return impl_->window && (SDL_GetWindowFlags(i
 static const SDL_DisplayMode* even_mode(SDL_DisplayID id, const Picture& p, std::string& why) {
     const SDL_DisplayMode* desk = SDL_GetDesktopDisplayMode(id);
     if (!desk || p.variable_refresh || !p.match_refresh || !p.vsync) return nullptr;
-    const auto even = [](const SDL_DisplayMode& m) {  // the same test the retraces lock by (pacing.hpp)
-        return even_refresh(display_refresh(m.refresh_rate_numerator, m.refresh_rate_denominator, m.refresh_rate).hz());
+    // A European disc's console at 50 Hz: multiples of 50 (it looked for 60's, and switched a 100 Hz
+    // desktop to 120, uneven for a 50 Hz game, or left a 60 Hz one alone).
+    const uint32_t guest = p.guest_hz == 50 ? 50u : 60u;
+    const auto even = [guest](const SDL_DisplayMode& m) {  // the same test the retraces lock by (pacing.hpp)
+        return even_refresh(display_refresh(m.refresh_rate_numerator, m.refresh_rate_denominator, m.refresh_rate).hz(), guest);
     };
     if (even(*desk)) return nullptr;
     int n = 0;
@@ -2281,12 +2347,12 @@ static const SDL_DisplayMode* even_mode(SDL_DisplayID id, const Picture& p, std:
             best = modes[i];
     char line[320];
     if (best)
-        std::snprintf(line, sizeof line, "fullscreen at %dx%d %.2f Hz: the desktop's %.2f Hz isn't a multiple of 60 Hz (frames would be uneven)",
-                      best->w, best->h, double(best->refresh_rate), double(desk->refresh_rate));
+        std::snprintf(line, sizeof line, "fullscreen at %dx%d %.2f Hz: the desktop's %.2f Hz isn't a multiple of %u Hz (frames would be uneven)",
+                      best->w, best->h, double(best->refresh_rate), double(desk->refresh_rate), guest);
     else
-        std::snprintf(line, sizeof line, "the desktop's %.2f Hz isn't a multiple of 60 Hz and the display has no mode at %dx%d that is: "
+        std::snprintf(line, sizeof line, "the desktop's %.2f Hz isn't a multiple of %u Hz and the display has no mode at %dx%d that is: "
                       "frames are uneven (variable refresh, if the display has it, shows them evenly)",
-                      double(desk->refresh_rate), desk->w, desk->h);
+                      double(desk->refresh_rate), guest, desk->w, desk->h);
     why = line;
     static SDL_DisplayMode chosen;  // SDL keeps a pointer to the mode it's given only for the call
     if (best) chosen = *best;

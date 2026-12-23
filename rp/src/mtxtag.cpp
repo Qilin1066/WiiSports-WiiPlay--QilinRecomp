@@ -18,8 +18,17 @@
 // register, or a word it points at; none: the n-th load of the site pairs with
 // the n-th, and the jump rule catches any two that swap places) and where the
 // camera's view is. Loads from other sites are left untagged: their draws are
-// never blended. Pictures between frames are offered only when the game's
-// description has the loader and at least one site (interp::supported()).
+// never blended.
+//
+// A description with the loader but no sites (none of the three games has them
+// yet) tags every load by its call site, the matrix's own address telling one
+// thing from another (an engine keeps each model's matrices in its own buffer,
+// at the same place frame after frame; a shared scratch matrix pairs by order),
+// under a view of its own (interp::kCombinedView): the camera stays inside each matrix, and interp.cpp
+// blends the two as one, with rules for a camera that cuts or turns fast made
+// for that (combined loads). Without this, pictures between frames were offered
+// in none of the games. Pictures between frames are offered when the game's
+// description has the loader (interp::supported()).
 #include <atomic>
 #include <bit>
 #include <cstdint>
@@ -48,8 +57,8 @@ void view_of_3x4(uint32_t at, float out[12]) {
     for (unsigned i = 0; i < 12; ++i) out[i] = std::bit_cast<float>(rt::peek32(at + 4 * i));
 }
 
-void load_untagged(Cpu& c) {
-    load_position_matrix(c, c.r[3], c.r[4] << 2, 0, nullptr);
+void load_by_site(Cpu& c) {
+    load_position_matrix(c, c.r[3], c.r[4] << 2, (c.lr & ~3u) | 2u, interp::kCombinedView, c.r[3]);
 }
 
 void load_tagged(Cpu& c) {
@@ -75,11 +84,12 @@ std::span<const rt::Provided> replacements() {
     static rt::Provided loader[1];
     const Program& p = game().main_program();
     if (!p.gx_load_pos_mtx_imm) return {};
-    // The plan replaces the loader in every game: without tagged sites it
-    // loads every matrix untagged, and pictures between frames aren't offered.
+    // The plan replaces the loader in every game: without described sites it tags
+    // each load by its call site (load_by_site).
     const bool tagged = !p.matrix_sites.empty();
-    loader[0] = {p.gx_load_pos_mtx_imm, "GXLoadPosMtxImm", tagged ? load_tagged : load_untagged};
-    g_installed.store(tagged, std::memory_order_relaxed);
+    loader[0] = {p.gx_load_pos_mtx_imm, "GXLoadPosMtxImm", tagged ? load_tagged : load_by_site};
+    if (!tagged) rt::log("pictures between frames: matrix loads paired by their call sites (the game's description has none of its own)");
+    g_installed.store(true, std::memory_order_relaxed);
     return loader;
 }
 bool installed() { return g_installed.load(std::memory_order_relaxed); }

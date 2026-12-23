@@ -150,6 +150,12 @@ struct Settings {
 };
 
 Settings default_settings();
+// A preset by its name (original, low-end, desktop: the settings file's preset key, the menu's
+// buttons): every enhancement it covers set. False for a name that isn't one.
+bool apply_preset(Settings& s, const std::string& name);
+// The running game's frame rate (60, or 50: a European console set to 50 Hz, as it started), for
+// picture_of's full-screen mode choice.
+void set_guest_rate(uint32_t hz);
 void set_original_display(Settings& s, bool original);
 // The picture as the display takes it.
 qilin::host::Picture picture_of(const Settings& s);

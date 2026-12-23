@@ -34,7 +34,7 @@ bool same(const rp::Settings& a, const rp::Settings& b) {
         a.trigger_threshold != b.trigger_threshold || a.pointer_deadzone != b.pointer_deadzone || a.rumble_strength != b.rumble_strength ||
         a.volume != b.volume || a.mute_unfocused != b.mute_unfocused || a.language != b.language || a.widescreen != b.widescreen || a.sound != b.sound || a.eurgb60 != b.eurgb60 ||
         a.aspect_w != b.aspect_w || a.aspect_h != b.aspect_h || a.aspect_auto != b.aspect_auto || a.hud != b.hud || a.sound_device != b.sound_device || a.sound_latency_ms != b.sound_latency_ms || a.hud_placement != b.hud_placement || a.hud_inset_x != b.hud_inset_x || a.hud_inset_y != b.hud_inset_y || a.frame_rate != b.frame_rate ||
-        a.texture_dump != b.texture_dump || a.texture_load != b.texture_load)
+        a.texture_dump != b.texture_dump || a.texture_load != b.texture_load || a.variable_refresh != b.variable_refresh)
         return false;
     for (unsigned c = 0; c < rp::kControlCount; ++c) {
         if (a.controls[c].size() != b.controls[c].size()) return false;
@@ -167,6 +167,24 @@ int main() {
         check(rp::parse_settings("[display]\ninternal_scale = auto\nmatch_refresh = true\nvariable_refresh = true\n", s, e) &&
                   s.scale == 0 && !rp::picture_of(s).match_refresh && s.variable_refresh,
               "auto scale and the refresh switches");
+        rp::set_guest_rate(50);
+        const unsigned pal = rp::picture_of(s).guest_hz;
+        rp::set_guest_rate(60);
+        check(pal == 50 && rp::picture_of(s).guest_hz == 60, "the full-screen mode is chosen for the game's own 50 or 60 Hz");
+    }
+    {
+        // The presets set everything they cover, whatever came before (a wide shape, pictures between frames, FSR 3).
+        rp::Settings s;
+        std::string e;
+        check(rp::parse_settings("[display]\naspect = 32:9\nframe_rate = unlimited\nfsr3 = native\nfsr3_frame_generation = true\n"
+                                 "draw_distance = 8\ntexture_lod_bias = -1\npreset = low-end\n", s, e) &&
+                  s.aspect_w == 0 && s.aspect_h == 0 && !s.aspect_auto && s.frame_rate == rp::FrameRate::original &&
+                  s.fsr3 == rp::Fsr3::off && !s.fsr3_frame_generation && s.draw_distance == 1 && s.lod_bias == 0 && s.scale == 1,
+              "the low-end preset: the console's shape and frame rate, nothing over frames");
+        rp::Settings desk = rp::default_settings();
+        check(rp::apply_preset(desk, "desktop") && desk.aspect_auto && desk.widescreen && desk.frame_rate == rp::FrameRate::display &&
+                  desk.anisotropy == 16 && desk.msaa == 4 && desk.scale == 0 && !rp::apply_preset(desk, "huge"),
+              "the desktop preset: the screen's shape, the display's frame rate; an unknown name refused");
     }
     check(error_of("[video]\nscale = 2\n").rfind("line 1: there's no section [video]", 0) == 0, "v0.17.0's [video] only in the old file");
     {
