@@ -816,7 +816,7 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
             // place in it), which pairs a skinned model's bones frame to frame; the call site's own id
             // (the index) is the same for every model drawn there. Untagged (a display list's, or no
             // site): tagged by where it comes from, under whatever view the last tagged load set.
-            MatrixTag tag;
+            MatrixTag tag{};
             const bool tagged = op == 0x20 && !in_display_list && data == g_decoding && take_tag(g_stream_base + used, tag);
             // Matrices from CP arrays 12-15 into XF memory: index, then size - 1 and the address.
             const uint32_t v = be32(p + 1), index = v >> 16, words = ((v >> 12) & 15) + 1, addr = v & 0xFFF;

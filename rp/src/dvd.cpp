@@ -444,10 +444,13 @@ struct ReadJob {
     std::string failure;  // not empty: it couldn't be read
     bool done = false;    // (sync: the game's thread has copied it in)
 };
-std::mutex g_jobs_lock;
-std::condition_variable g_jobs_cv;
-std::deque<std::shared_ptr<ReadJob>> g_jobs_waiting;  // for the reader
-std::deque<std::shared_ptr<ReadJob>> g_jobs_read;     // for the game's thread
+// Never destroyed: the reader waits on the condition variable to the end, and glibc's
+// pthread_cond_destroy blocks on one with a waiter if anything runs static destructors (a test's
+// return from main).
+std::mutex& g_jobs_lock = *new std::mutex;
+std::condition_variable& g_jobs_cv = *new std::condition_variable;
+std::deque<std::shared_ptr<ReadJob>>& g_jobs_waiting = *new std::deque<std::shared_ptr<ReadJob>>;  // for the reader
+std::deque<std::shared_ptr<ReadJob>>& g_jobs_read = *new std::deque<std::shared_ptr<ReadJob>>;     // for the game's thread
 std::atomic<bool> g_any_read{false};
 std::atomic<int> g_in_flight{0};  // started and not yet handed to the game's thread
 bool g_reader_started = false;
