@@ -28,6 +28,7 @@ constexpr uint8_t kLanguages[] = {1, 2, 3, 4, 5};
 constexpr uint32_t kG3dCameras = 0x8040A120u, kShadowCamera = 0x804BED80u;  // the USA build's 803EFBA0, 804A4800
 constexpr MatrixSite kMatrixSites[] = {
     g3d_site(0x80066984u, kG3dCameras),
+    g3d_site(0x800669C8u, kG3dCameras),  // (its GXLoadPosMtxIndx)
     g3d_site(0x8016D77Cu, kG3dCameras),
     g3d_site(0x8016DC68u, kG3dCameras),
     {.lr = 0x801BFBD0u, .reg = 31, .view = MatrixSite::View::k3x4At, .view_at = kShadowCamera},
@@ -52,10 +53,11 @@ constexpr Program kPrograms[] = {
                  .main = 0x801840A8u, .exit = 0x800F70B8u, .db_init = 0x80138B18u, .os_init = 0x800EC918u},
         .gx_load_pos_mtx_imm = 0x800E337Cu,  // GXLoadPosMtxImm (the USA build's 800E327C)
         .matrix_sites = kMatrixSites,
+        .gx_load_pos_mtx_indx = 0x800E33CCu,  // GXLoadPosMtxIndx (the USA build's 800E32CC)
         // The USA build's 804BF4D8, 804BF4F8, 804BF708, 804BF900 (each read by 15 to 88 instructions there; every
         // counterpart reads the one below) and inside_kpads (8040E158; KPAD's code, and so its layout, is the same).
         .engine = {.scene_manager = 0x804D9A58u, .queued_scene = 0x804D9A78u, .sport_choice = 0x804D9C88u,
-                   .golf_manager = 0x804D9E80u},
+                   .golf_manager = 0x804D9E80u, .home_menu = 0x804D9B28u},  // (and the USA build's 804BF5A8)
         .kpad = {.base = 0x804286D8u, .stride = 1316, .height = 188},
     },
 };

@@ -52,6 +52,7 @@ constexpr MatrixSite kMatrixSites[] = {
     g3d_site_from(0x80181F54u, 96, 0x802AA8F0u, kCamera),
     g3d_site_from(0x80181F54u, 96, 0x802AAA20u, kCamera),
     g3d_site(0x80181F54u, kG3dCameras),
+    g3d_site(0x80181F98u, kG3dCameras),  // (its GXLoadPosMtxIndx: skinned shapes, from the view matrix array)
     g3d_site(0x80102FB4u, kG3dCameras),
     g3d_site(0x801034A0u, kG3dCameras),
     camera_site(0x80285638u, kCamera, 28),
@@ -99,6 +100,7 @@ constexpr Program kPrograms[] = {
         .camera_set_perspective = 0x80188E60u,
         .gx_load_pos_mtx_imm = 0x80039AE0u,  // GXLoadPosMtxImm
         .matrix_sites = kMatrixSites,
+        .gx_load_pos_mtx_indx = 0x80039B30u,  // GXLoadPosMtxIndx
         // RPSysSceneMgr's instance (small data, r13 - 0x3488: the scene table's lookup at 0x8022EB78 reads its
         // current scene's ID at +0x18, as Wii Sports' does) and KPAD's channels (read in its code).
         .engine = {.scene_manager = 0x806F4C98u},

@@ -34,7 +34,8 @@ constexpr Program kPrograms[] = {
                  .os_init = 0x800C6454u},       // ogws: OSInit
         .gx_load_pos_mtx_imm = 0x800BCBC0u,     // ogws: GXLoadPosMtxImm
         .engine = {.scene_manager = 0x804DFA50u,   // ogws: spInstance__13RPSysSceneMgr
-                   .queued_scene = 0x804DFA70u},   // ogws: spInstance__16RPSysQueuedScene
+                   .queued_scene = 0x804DFA70u,    // ogws: spInstance__16RPSysQueuedScene
+                   .home_menu = 0x804DFB20u},      // ogws: lbl_804DFB20, revision 1's 804BF5A8 by its neighbours
     },
 };
 

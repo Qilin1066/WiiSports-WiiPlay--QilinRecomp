@@ -114,6 +114,7 @@ private:
     bool focused_ = true;  // the window had the input focus at the last update
     bool sideways_scene_ = false;  // the scene's preset holds the remote sideways (Charge!, Wakeboarding)
     int scene_ = -1;       // the game's scene at the last update (logged as it changes)
+    int home_open_ = -2;   // the HOME Button Menu open at the last update (controls.cpp's home_menu_open; logged)
     // The sticks' style (settings.hpp's Sticks): the settings' at the start and whenever the menu changes it,
     // stepped on by the stick_style control meanwhile.
     unsigned sticks_ = 0;

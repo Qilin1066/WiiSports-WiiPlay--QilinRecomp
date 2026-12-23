@@ -28,6 +28,7 @@ constexpr uint32_t kG3dCameras = 0x803EFBA0u, kRpCamera = 0x804A4508u, kShadowCa
 constexpr uint32_t kDrawGxCamera = 0x8040A8C0u;
 constexpr MatrixSite kMatrixSites[] = {
     g3d_site(0x80066984u, kG3dCameras),
+    g3d_site(0x800669C8u, kG3dCameras),  // (its GXLoadPosMtxIndx: skinned shapes, from the view matrix array)
     g3d_site(0x8016D67Cu, kG3dCameras),
     g3d_site(0x8016DB68u, kG3dCameras),
     {.lr = 0x801BFA04u, .reg = 31, .view = MatrixSite::View::k3x4At, .view_at = kShadowCamera},
@@ -58,10 +59,11 @@ constexpr Program kPrograms[] = {
         .camera_set_perspective = 0x8006CBBCu,
         .gx_load_pos_mtx_imm = 0x800E327Cu,  // GXLoadPosMtxImm
         .matrix_sites = kMatrixSites,
+        .gx_load_pos_mtx_indx = 0x800E32CCu,  // GXLoadPosMtxIndx
         // The ogws map's spInstance__13RPSysSceneMgr and spInstance__16RPSysQueuedScene, two
         // objects in .sbss its map leaves unnamed (read in the game's code), and inside_kpads.
         .engine = {.scene_manager = 0x804BF4D8u, .queued_scene = 0x804BF4F8u, .sport_choice = 0x804BF708u,
-                   .golf_manager = 0x804BF900u},
+                   .golf_manager = 0x804BF900u, .home_menu = 0x804BF5A8u},  // (the map's spInstance__16RPSysHomeMenuMgr)
         .kpad = {.base = 0x8040E158u, .stride = 1316, .height = 188},
     },
 };

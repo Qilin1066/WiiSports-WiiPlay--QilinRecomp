@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+- On a pad, the HOME Button Menu's pointer now follows the menu itself in Wii Sports and Wii Play (read from the game): closing it with its own Close or B, or a HOME the game refuses, gives the sticks back at once, where before they stayed pointing until HOME was pressed again.
+- Pictures between frames: skinned models (Miis' bodies, players and animals drawn from a matrix array) are blended under their scene's camera, each bone paired with itself, in Wii Sports, Wii Play and Resort.
 - With pictures between frames on, a frame where nothing moved (a paused scene, a still menu over a 3D backdrop, a results screen) is shown again instead of being drawn again for each picture between: the same picture at a fraction of the GPU's work.
 - Disc reads now run beside the game, as the console's drive does: a scene's start no longer holds every game thread up for the read (60 to 160 ms each for Wii Play's and Wii Sports' archives and sound banks), so the music and sound no longer skip as a sport or minigame loads. Disc files are opened shared, so a launcher or backup program can replace or move them while the game reads.
 

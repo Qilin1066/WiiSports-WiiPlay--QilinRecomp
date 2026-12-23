@@ -49,6 +49,7 @@
 #include "qilin/rt/options.hpp"
 #include "qilin/rt/report.hpp"
 #include "gx.hpp"
+#include "interp.hpp"
 #include "recorder.hpp"
 #include "sc.hpp"
 #include "texture.hpp"
@@ -57,6 +58,8 @@
 namespace rp {
 namespace rt = qilin::rt;
 using rt::Cpu;
+
+void write_indexed_load(Cpu& c, uint32_t command, uint32_t tag, const float view[12], uint32_t id);
 
 namespace {
 
@@ -808,6 +811,13 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
         } else if (op == 0x20 || op == 0x28 || op == 0x30 || op == 0x38) {  // LOAD_INDX_A-D
             if (left < 5) return;
             ++g_stats.indexed_loads;
+            // A tag at this place: GXLoadPosMtxIndx called from a described site (mtxtag.cpp), its camera
+            // given. Its thing is told by where the matrix comes from (each model's array, each bone's
+            // place in it), which pairs a skinned model's bones frame to frame; the call site's own id
+            // (the index) is the same for every model drawn there. Untagged (a display list's, or no
+            // site): tagged by where it comes from, under whatever view the last tagged load set.
+            MatrixTag tag;
+            const bool tagged = op == 0x20 && !in_display_list && data == g_decoding && take_tag(g_stream_base + used, tag);
             // Matrices from CP arrays 12-15 into XF memory: index, then size - 1 and the address.
             const uint32_t v = be32(p + 1), index = v >> 16, words = ((v >> 12) & 15) + 1, addr = v & 0xFFF;
             const unsigned array = 12 + (op - 0x20) / 8;
@@ -836,7 +846,10 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
                     }
             }
             if (changed || addr < 120) gx::xf_changed(addr, words);
-            if (addr < 120 && words == 12) gx::matrix_loaded(addr, &g_xf[addr], src | 1u, nullptr);  // tagged by where it comes from
+            if (addr < 120 && words == 12) {
+                if (tagged) gx::matrix_loaded(addr, &g_xf[addr], tag.tag, tag.view, src | 1u, tag.context);
+                else gx::matrix_loaded(addr, &g_xf[addr], src | 1u, nullptr);  // tagged by where it comes from
+            }
             }
             n = 5;
         } else if (op == 0x40) {  // CALL_DL: address, size
@@ -1261,6 +1274,7 @@ void init_gpu() {
     map_mmio({0xC8000000u, 0xC8400000u, "the EFB's colour (GXPeekARGB)", peek_color_read, peek_color_write});
     map_mmio({0xC8400000u, 0xC8800000u, "the EFB's depth (GXPeekZ)", peek_z_read, peek_z_write});
     rt::g_pipe_write = pipe_write;  // the stores' direct route (cpu.hpp)
+    mtxtag::set_indexed_load(write_indexed_load);  // (the decoder takes tags at LOAD_INDX_A: decode's 0x20)
     add_timer_source(poll_pe, pe_deadline);
     if (g_gpu_threaded) std::thread(gpu_thread).detach();  // runs until the process exits
 }
@@ -1275,6 +1289,14 @@ void load_position_matrix(Cpu& c, uint32_t matrix, uint32_t xf_address, uint32_t
     pipe_write(c, 0x10, 1);
     pipe_write(c, (11u << 16) | (xf_address & 0xFFFFu), 4);
     for (unsigned i = 0; i < 12; ++i) pipe_write(c, rt::peek32(matrix + 4 * i), 4);
+}
+
+// GXLoadPosMtxIndx's bytes with a tag (interp.hpp's IndexedLoad, mtxtag.cpp): the decoder finds the tag
+// at the command's place, as for load_position_matrix's immediate loads.
+void write_indexed_load(Cpu& c, uint32_t command, uint32_t tag, const float view[12], uint32_t id) {
+    if (linked() && tag != 0 && view) push_tag(g_forwarded.load(std::memory_order_relaxed) + g_gathered, tag, view, id, g_matrix_context);
+    pipe_write(c, 0x20, 1);
+    pipe_write(c, command, 4);
 }
 
 void tag_matrix_at(uint64_t stream_offset, uint32_t tag, const float view[12], uint32_t id, uint8_t context) {

@@ -48,6 +48,7 @@ struct EngineAddresses {
     uint32_t queued_scene = 0;   // RPSysQueuedScene::spInstance (Wii Sports: the scene after the Nunchuk check)
     uint32_t sport_choice = 0;   // Wii Sports: the object whose +4 is the sport chosen, +8 2 from the main menu
     uint32_t golf_manager = 0;   // Wii Sports Golf: the object whose +28 is the club in hand
+    uint32_t home_menu = 0;      // RPSysHomeMenuMgr::spInstance (+0xB the menu taking input, +0xC drawn)
 };
 
 // KPAD's channels (inside_kpads), for the aiming height KPADSetSensorHeight
@@ -180,7 +181,7 @@ struct Program {
     std::span<const MatrixSite> matrix_sites{};
     // GXLoadPosMtxIndx (a matrix of the array GXSetArray gave, by its index), made native beside the
     // loader where the plan replaces it too (mtxtag.cpp): its loads under the same sites' cameras.
-    // 0 (every description for now): the decoder tags indexed loads by where they read from.
+    // 0: the decoder tags indexed loads by where they read from, under the last tagged load's camera.
     uint32_t gx_load_pos_mtx_indx = 0;
     // The SDK's WENC encoder (state, flag, samples, count, out), for
     // --check-speaker.

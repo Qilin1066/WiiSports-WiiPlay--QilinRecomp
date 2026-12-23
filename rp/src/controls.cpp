@@ -74,6 +74,14 @@ bool sports_nunchuk() {
 // backswing (15 degrees), 0.15 to full for 0.6 down to 0.3 s. A held 8 frames still before the club
 // moves (else it starts again), and over 20 frames by the strike (else it is a practice swing).
 bool in_golf() { return is(Family::wii_sports) && scene() == 5; }
+// The RP engine's HOME Button Menu open, from the game's own manager (game.hpp's home_menu: its +0xB
+// taking input, +0xC drawn): 1 or 0; -1 where the build's description doesn't know where it is.
+int home_menu_open() {
+    if (!engine().home_menu) return -1;
+    const uint32_t mgr = rt::peek32(engine().home_menu);
+    if (!guest_pointer(mgr)) return 0;
+    return (rt::peek32(mgr + 8) & 0xFFu) != 0 || (rt::peek32(mgr + 12) >> 24) != 0;
+}
 constexpr double kGolfDown = 80 * kDeg;  // addressing the ball: pointing down
 constexpr double kGolfAddress = 0.2;     // A held still before the backswing
 motion::GestureCommand golf_club() {
@@ -433,6 +441,11 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
     const float bars_twist = want_bars ? preset->twist : 0.0f;
     bool cycle_sticks = false;
     const bool sideways_scene = preset && preset->sideways;
+    const int home_open = home_menu_open();
+    if (home_open != home_open_) {
+        if (home_open >= 0 && home_open_ >= 0) rt::log("HOME Button Menu %s", home_open ? "open" : "closed");
+        home_open_ = home_open;
+    }
     if (sideways_scene != sideways_scene_)
         for (Player& p : players_) p.sideways = sideways_scene;
     sideways_scene_ = sideways_scene;
@@ -584,7 +597,17 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         // screen and its right stick turns it, until HOME again or a new scene (its Reset, its Wii Menu).
         // Held sideways or upright it saw no sensor bar, and where the right stick swings (Swordplay,
         // Tennis, Table Tennis, Frisbee) it couldn't be pointed at all: the menu couldn't be used or closed.
-        {
+        // Where the game's description knows the engine's menu manager, the pointer follows the menu
+        // itself: one closed by its own "Close" or B, or refused (the ban icon), left the pad pointing
+        // until HOME was pressed again, the game's controls gone meanwhile.
+        if (home_open >= 0) {
+            if (!wii.present && bool(home_open) != pl.home_pointer) {
+                pl.home_pointer = home_open != 0;
+                if (strokes || sideways_scene || (preset && preset->upright))
+                    g_control_requests.notice = pl.home_pointer ? "HOME Button Menu: the right stick points" : "The game's controls again";
+            }
+            pl.home_before = (b & kHome) != 0;
+        } else {
             const bool home = (b & kHome) != 0;
             if (home && !pl.home_before && !wii.present && !wait_release_) {
                 pl.home_pointer = !pl.home_pointer;

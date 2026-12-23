@@ -21,6 +21,7 @@ constexpr uint8_t kLanguages[] = {1, 3, 4};  // English, French, Spanish
 constexpr uint32_t kG3dCameras = 0x80384620u, kDrawGxCamera = 0x8039F340u;
 constexpr MatrixSite kMatrixSites[] = {
     g3d_site(0x800666A0u, kG3dCameras),
+    g3d_site(0x800666E4u, kG3dCameras),  // (its GXLoadPosMtxIndx: skinned shapes, from the view matrix array)
     g3d_site(0x8016D2C4u, kG3dCameras),
     g3d_site(0x8016D7B0u, kG3dCameras),
     drawgx_site(0x80087AC8u, kDrawGxCamera, 36),
@@ -47,8 +48,11 @@ constexpr Program kPrograms[] = {
         .camera_set_perspective = 0x8006C8D8u,
         .gx_load_pos_mtx_imm = 0x800E3004u,  // GXLoadPosMtxImm
         .matrix_sites = kMatrixSites,
+        .gx_load_pos_mtx_indx = 0x800E3054u,  // GXLoadPosMtxIndx
         // RPSysSceneMgr's instance and KPAD's channels (read in the game's code).
-        .engine = {.scene_manager = 0x8043C468u},
+        .engine = {.scene_manager = 0x8043C468u,
+                   // RPSysHomeMenuMgr::spInstance: read by the eleven functions that read Wii Sports' 804BF5A8.
+                   .home_menu = 0x8043C538u},
         .kpad = {.base = 0x803A2BD8u, .stride = 1316, .height = 188},
     },
 };
