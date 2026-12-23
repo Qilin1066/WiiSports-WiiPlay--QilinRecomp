@@ -1158,6 +1158,8 @@ void catch_up_gpu_now() {
     hand_over();
     if (g_decoded.load(std::memory_order_acquire) == g_handed_over.load(std::memory_order_relaxed)) return;
     const auto t0 = std::chrono::steady_clock::now();
+    auto& st = gx::recorder_stats();
+    const uint64_t record0 = st.record_ns.load(std::memory_order_relaxed), wait0 = st.wait_ns.load(std::memory_order_relaxed);
     {
         std::unique_lock l(g_gpu_lock);
         g_guest_waiting_for_gpu = true;
@@ -1166,8 +1168,15 @@ void catch_up_gpu_now() {
         });
         g_guest_waiting_for_gpu = false;
     }
-    g_catch_up_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
-                            std::memory_order_relaxed);
+    const uint64_t waited = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+    g_catch_up_ns.fetch_add(waited, std::memory_order_relaxed);
+    // A long one holds the game (and its sound) up: said, with where the GPU thread's time went meanwhile.
+    if (waited >= 100'000'000u)
+        rt::log("gpu: the game waited %llu ms for the GPU thread to catch up (it recorded for %llu ms and waited %llu ms for the "
+                "renderer meanwhile)",
+                static_cast<unsigned long long>(waited / 1000000),
+                static_cast<unsigned long long>((st.record_ns.load(std::memory_order_relaxed) - record0) / 1000000),
+                static_cast<unsigned long long>((st.wait_ns.load(std::memory_order_relaxed) - wait0) / 1000000));
 }
 
 uint32_t read_reg(Cpu& c, uint32_t a, unsigned size) {
@@ -1295,6 +1304,7 @@ void init_gpu() {
     if (g_gpu_threaded) std::thread(gpu_thread).detach();  // runs until the process exits
 }
 uint64_t fifo_wait_ns() { return g_fifo_wait_ns.load(std::memory_order_relaxed) + g_catch_up_ns.load(std::memory_order_relaxed); }
+uint64_t catch_up_wait_ns() { return g_catch_up_ns.load(std::memory_order_relaxed); }
 void catch_up_gpu() { catch_up_gpu_now(); }
 
 void load_position_matrix(Cpu& c, uint32_t matrix, uint32_t xf_address, uint32_t tag, const float view[12], uint32_t id) {

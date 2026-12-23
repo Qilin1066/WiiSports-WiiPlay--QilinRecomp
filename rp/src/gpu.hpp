@@ -23,6 +23,8 @@ void init_gpu();
 Stats gpu_stats();
 // How long the guest has waited for the GPU thread (for room in its queue, and in catch_up_gpu), in all.
 uint64_t fifo_wait_ns();
+// Of which in catch_up_gpu (a display list begun).
+uint64_t catch_up_wait_ns();
 // The GPU thread decodes everything the guest has sent it before this returns (the guest's
 // thread; the GPU's registers do it as a display list is begun, see gpu.cpp).
 void catch_up_gpu();

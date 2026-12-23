@@ -1218,7 +1218,19 @@ int main(int argc, char** argv) {
                     rp::interp::frame_arrived(arrived_ns);
                     continue;
                 }
-                renderer->render(*f);
+                {
+                    // A frame that takes long to draw holds the GPU thread up (two frames queue at most), and with
+                    // it a game waiting for that thread to catch up, and the game's sound: said, with the GPU's share.
+                    const auto& rs = rp::gx::recorder_stats();
+                    const uint64_t t0 = clock_ns(), gpu0 = rs.gpu_wait_ns.load(std::memory_order_relaxed),
+                                   images0 = rs.images_made.load(std::memory_order_relaxed);
+                    renderer->render(*f);
+                    if (const uint64_t took = clock_ns() - t0; took >= 100'000'000u)
+                        rt::log("renderer: a frame took %llu ms to draw (%llu of them waiting for the GPU; %llu images made)",
+                                static_cast<unsigned long long>(took / 1000000),
+                                static_cast<unsigned long long>((rs.gpu_wait_ns.load(std::memory_order_relaxed) - gpu0) / 1000000),
+                                static_cast<unsigned long long>(rs.images_made.load(std::memory_order_relaxed) - images0));
+                }
                 if (hashes && display) {  // RP_PICTURE_HASHES: each frame's own picture (its last copy to an XFB)
                     const rp::gx::Copy* last = nullptr;
                     for (const auto& c : f->copies)

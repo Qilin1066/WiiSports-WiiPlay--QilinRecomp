@@ -37,6 +37,7 @@
 #endif
 
 #include "audio.hpp"
+#include "gpu.hpp"
 #include "speaker.hpp"
 #include "hw.hpp"
 #include "os.hpp"
@@ -327,7 +328,13 @@ void change_dma_rate(unsigned rate) {
     g_dma_rate = rate;
 }
 
+// The guest's waits for the GPU thread as of the last poll: a stall's share of them (said with the skip).
+uint64_t g_gpu_waited_ns = 0, g_gpu_caught_up_ns = 0;
+
 void poll() {
+    const uint64_t gpu_waited = fifo_wait_ns(), gpu_wait = gpu_waited - g_gpu_waited_ns;
+    const uint64_t caught_up = catch_up_wait_ns(), catch_up = caught_up - g_gpu_caught_up_ns;
+    g_gpu_waited_ns = gpu_waited, g_gpu_caught_up_ns = caught_up;
     if (active() && !g_line_posted) {  // raised while the OS had it masked
         const uint32_t mask = interrupt_mask();
         for (uint16_t flag : {kAid, kAram, kDspFlag})
@@ -345,7 +352,12 @@ void poll() {
     // and put off the interrupt that queues the next.)
     const bool stalled = now - end >= kDmaStall;
     if (stalled) {
-        rt::log("audio: %llu ms behind, skipping ahead", static_cast<unsigned long long>((now - end) * 1000 / kTimerHz));
+        // (With what held the game up meanwhile, where it is known: it reaches no safe point, where the sound's
+        // interrupt runs, while it waits for the GPU thread.)
+        rt::log("audio: %llu ms behind, skipping ahead (since the last safe point the game waited %llu ms for the GPU thread, "
+                "%llu of them for it to catch up)",
+                static_cast<unsigned long long>((now - end) * 1000 / kTimerHz), static_cast<unsigned long long>(gpu_wait / 1000000),
+                static_cast<unsigned long long>(catch_up / 1000000));
         discard_speaker_audio();
     } else {
         ++g_stats.dma_periods;

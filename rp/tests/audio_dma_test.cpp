@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "audio.hpp"
+#include "gpu.hpp"
 #include "hw.hpp"
 #include "os.hpp"
 #include "speaker.hpp"
@@ -67,6 +68,8 @@ uint64_t time_base() { return now; }
 uint64_t register_change = UINT64_MAX;  // the soonest note_register_change since the test cleared it
 void note_register_change(uint64_t t) { register_change = std::min(register_change, t); }
 uint32_t interrupt_mask() { return 0; }
+uint64_t fifo_wait_ns() { return 0; }  // (no GPU here)
+uint64_t catch_up_wait_ns() { return 0; }
 bool call_interrupt_handler(rt::Cpu& c, uint32_t n) {
     check(n == 5, "audio DMA uses interrupt 5");
     ++interrupts;
