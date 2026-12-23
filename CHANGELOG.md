@@ -11,6 +11,22 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+- Closing the window, choosing Quit, Ctrl+C or a system shut-down now powers the game off as the console's POWER button does, so a save in progress finishes first (at most 10 s; close again to quit at once). A new settings button presses the console's RESET button.
+- Wii Sports Resort on a standard controller: Archery and Canoeing hold the remote upright (Z draws the bow, the sticks lean and stroke the paddle), Golf and Bowling have the assisted swing and delivery, Cycling and Power Cruising steer like handlebars, Table Tennis angles the paddle, Basketball and Frisbee have presets, and pushing the right stick up jumps in Charge! and Wakeboarding.
+- On a pad, the right stick swings the remote in Tennis, Baseball, Swordplay, Table Tennis, Frisbee, Basketball and Canoeing, in eight directions; a new Sticks setting and a Next stick style control (M) change what the sticks do. After HOME, the right stick points in the HOME Button Menu in every sport; a settings button opens it for pads whose Guide button the system keeps.
+- Settings: sensor bar position and IR sensitivity entries; Resort keeps the HOME Button Menu's volume and rumble too.
+- Pictures between frames now blend models, Miis, particles, shadows and the sports' own drawing under each game's real camera (Wii Sports, also Europe, Wii Play and Resort), and keep blending when a player joins or leaves.
+- Constant destination alpha works with blending on GPUs with dual-source blending; palette textures show what the game draws into EFB copies; copied textures keep their mipmaps; fog thickens towards the sides as on the console; textures drawn smaller use the game's minification filter.
+- Less CPU per frame: commands decoded in place, texture lookups kept across unrelated copies, fewer state changes, and no memory allocation on interrupts, thread switches and waits; with vsync off, pacing spins less.
+- Sound: pitched voices are resampled with a built-in 4-tap filter when there is no dsp_coef.bin; a bad voice or voice list no longer ends or freezes the game.
+- Wii Message Board letters from the games are kept in the data folder with their Mii; the games' own console messages appear in the log; Resort no longer restarts on first start for the MotionPlus movie.
+- Crash reports cover Apple Silicon Macs, 32-bit ARM, traps and, on Windows, abort, bad C-library arguments and pure virtual calls; two errors at once give one report.
+- Vsync can be switched without blanking the picture where the driver allows; full screen follows a change of display or refresh rate; a window moved to a smaller display is resized to fit.
+- Saves and settings written through a symbolic link update their target and keep their permissions; on a nearly full disk the oldest save backup makes room; the data folder is found without LOCALAPPDATA or HOME.
+- Miis: create-ID twins in an imported database are told apart, empty-slot .mii files are refused, a looping hidden list is repaired, and the Miis page can restore earlier copies and picks up changes made elsewhere.
+- F9 captures are compressed PNGs (a few tens of KB a frame instead of megabytes); the system font draws accented capitals, € and £.
+- Android: choose a .rvz or .wia disc image directly; folders that aren't discs and encrypted images are refused before copying; the touch stick is labelled Steer or Angle; touch controls hide while a controller is used and are off without a touchscreen; a build Android stopped is reported.
+- Windows and Linux/macOS scripts take .rvz and .wia images (or sys/main.dol), check free space, re-run themselves after an update, clear stale git locks, and refuse a too-old compiler or a game that is still running.
 - Draw Mii faces and other textures the games build from several EFB copies (face atlases, partial copies, copies read as another format), and honour each copy's stride.
 - Fix indirect texturing with 5-, 4- and 3-bit offsets, TEV alpha rounding, Z16 depth copies, depth writes of alpha-tested cut-outs, and cleared backgrounds in the six-bit EFB format.
 - Pass over bad textures, frame buffers, display lists, vertex arrays and TMEM preloads with a log line instead of stopping the game.
