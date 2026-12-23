@@ -28,11 +28,15 @@ namespace rp {
 // draining the texture dumps, and the first to finish ended the process under the other. A second
 // caller waits for the first to finish, then goes on to end the program itself.
 inline void (*g_before_exit)() = nullptr;
+// The NAND's queued file work (nand.cpp), finished first: a save the game closed just before it left
+// is on the disk before the program ends.
+inline void (*g_nand_before_exit)() = nullptr;
 inline void before_exit() {
     static std::recursive_mutex& lock = *new std::recursive_mutex;  // never destroyed (as the others: see gpu.cpp)
     static bool done = false;
     const std::lock_guard l(lock);
     if (std::exchange(done, true)) return;
+    if (g_nand_before_exit) g_nand_before_exit();
     if (g_before_exit) g_before_exit();
 }
 

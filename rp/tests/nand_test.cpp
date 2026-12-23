@@ -14,6 +14,7 @@
 #include <vector>
 #include <utility>
 #include <chrono>
+#include <thread>
 #if !defined(_WIN32)
 #include <sys/resource.h>
 #include <csignal>
@@ -38,6 +39,30 @@ void io_wait(rt::Cpu&, uint64_t ticks) { waited += ticks; }
 void note_host_wait(HostWait, uint64_t) {}
 HostWaitTimer::HostWaitTimer(HostWait kind) : kind_(kind), began_(0) {}
 HostWaitTimer::~HostWaitTimer() { note_host_wait(kind_, began_); }
+// The NAND's thread beside the game: off (calls in place) unless a test turns it on. A synchronous
+// call's sleep stands for the game's other threads running: the safe points' timer polls and the
+// interrupts they post, until the call's thread is woken.
+bool replay_mode = true, waits = false;
+std::function<void()> timer_poll;
+unsigned slept = 0;
+bool woken = false;
+bool replay() { return replay_mode; }
+bool can_wait() { return waits; }
+void add_timer_source(std::function<void()> poll, std::function<uint64_t()>, bool) { timer_poll = std::move(poll); }
+uint64_t time_base() { return 0; }
+void wake_idle() {}
+void wake_all(rt::Cpu&, uint32_t) { woken = true; }
+void wait_on(rt::Cpu& c, uint32_t) {
+    ++slept;
+    woken = false;
+    while (!woken) {
+        if (timer_poll) timer_poll();
+        auto work = std::move(pending);
+        pending.clear();
+        for (auto& fn : work) fn(c);
+        std::this_thread::yield();
+    }
+}
 }
 int main() {
     // A data folder named outside the system's code page (Japanese, accents),
@@ -457,6 +482,65 @@ int main() {
               "a name of 13 characters is INVALID");
         std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(path)), "twelve.chars");
         check(call("NANDCreate", path) == 0 && call("NANDDelete", path) == 0, "one of 12 is made");
+    }
+    {
+        // The file work beside the game (nand.cpp's NAND thread): an asynchronous safe save is done
+        // there, its callback only at a safe point after the work, and in the order the calls were made;
+        // a synchronous call sleeps its thread until its own work is done and its result given back.
+        rp::replay_mode = false;
+        const uint32_t beside = info + 0xC0;
+        const auto beside_save = folder / "nand/title/00010000/52484145/data/beside.dat";
+        const auto text_of = [](const fs::path& p) { std::ifstream in(p, std::ios::binary); return std::string(std::istreambuf_iterator<char>(in), {}); };
+        std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(path)), "/title/00010000/52484145/data/beside.dat");
+        pending.clear();
+        callbacks = 0;
+        check(call("NANDCreate", path) == 0 && fs::exists(beside_save), "beside: a synchronous call that can't sleep is made in place");
+        // The safe points after the work: the interrupts the timer poll posts, until `want` callbacks in all.
+        std::vector<uint32_t> results;
+        const auto settle = [&](unsigned want) {
+            for (int i = 0; i < 5000 && callbacks < want; ++i) {
+                if (rp::timer_poll) rp::timer_poll();
+                auto work = std::move(pending);
+                pending.clear();
+                for (auto& fn : work) {
+                    const unsigned had = callbacks;
+                    fn(cpu);
+                    if (callbacks != had) results.push_back(last_callback_result);
+                }
+                if (callbacks < want) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return callbacks == want;
+        };
+        check(call("NANDPrivateSafeOpenAsync", path, beside, 3, buffer, 32, 123, block) == 0 && callbacks == 0 && pending.empty(),
+              "beside: an asynchronous open returns at once, its callback not yet posted");
+        check(settle(1) && results.back() == 0 && rt::peek32(beside) < 15, "beside: its callback comes after the work, the descriptor written");
+        std::memcpy(rt::guest_ptr(buffer + 96), "beside-save", 11);
+        check(call("NANDWriteAsync", beside, buffer + 96, 11, 123, block) == 0 && call("NANDSafeCloseAsync", beside, 123, block) == 0,
+              "beside: a write and a safe close queued one after the other");
+        std::memset(rt::guest_ptr(buffer + 96), 0, 11);  // (copied as the write was made)
+        check(settle(3) && results.size() == 3 && results[1] == 11 && results[2] == 0,
+              "beside: the write's and the close's callbacks come, in order");
+        check(text_of(beside_save) == "beside-save" && rt::peek32(beside) == 0xFFFFFFFFu, "beside: the save is on the disk when the close is told");
+        // A synchronous read on a thread that can sleep: it sleeps, and wakes with the bytes in guest memory.
+        rp::waits = true;
+        rp::slept = 0;
+        check(call("NANDOpen", path, beside, 1) == 0 && rp::slept == 1, "beside: a synchronous open sleeps its thread");
+        std::memset(rt::guest_ptr(buffer + 128), 0, 16);
+        check(call("NANDRead", beside, buffer + 128, 64) == 11 && std::memcmp(rt::guest_ptr(buffer + 128), "beside-save", 11) == 0,
+              "beside: a synchronous read wakes with its bytes in guest memory");
+        rt::poke32(result, 0);
+        check(call("NANDGetLength", beside, result) == 0 && rt::peek32(result) == 11 && call("NANDClose", beside) == 0,
+              "beside: a length given back, and a close");
+        // The program's end waits for what is queued.
+        rp::waits = false;
+        const unsigned told_now = callbacks;
+        check(call("NANDPrivateSafeOpenAsync", path, beside, 3, buffer, 32, 123, block) == 0 && settle(told_now + 1) &&
+                  call("NANDWriteAsync", beside, buffer + 64, 5, 123, block) == 0 && call("NANDSafeCloseAsync", beside, 123, block) == 0,
+              "beside: a save queued as the game leaves");
+        rp::before_exit();
+        check(text_of(beside_save) == "newere-save", "beside: before_exit waits for the queued close");
+        pending.clear();
+        rp::replay_mode = true;
     }
     fs::remove_all(folder);
     return failures ? 1 : 0;
