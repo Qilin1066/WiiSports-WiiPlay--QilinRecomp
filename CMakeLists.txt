@@ -708,7 +708,7 @@ set(rp_runtime_sources rp/src/save_history.cpp rp/src/mii_db.cpp rp/src/main.cpp
     rp/src/threads.cpp rp/src/sc.cpp rp/src/gpu.cpp rp/src/video.cpp rp/src/wpad.cpp rp/src/nand.cpp rp/src/hw.cpp rp/src/dsp.cpp
     rp/src/ax.cpp rp/src/recorder.cpp rp/src/hud.cpp rp/src/enhance.cpp rp/src/interp.cpp rp/src/mtxtag.cpp rp/src/texture.cpp
     rp/src/renderer.cpp rp/src/settings.cpp rp/src/restart.cpp rp/src/profile.cpp rp/src/menu.cpp rp/src/mii_editor.cpp rp/src/priority.cpp
-    rp/src/motion.cpp rp/src/controls.cpp rp/src/rom_font.cpp rp/src/exec.cpp)
+    rp/src/motion.cpp rp/src/controls.cpp rp/src/rom_font.cpp rp/src/exec.cpp rp/src/pipeline_seeds.cpp)
 if(ANDROID)
     list(APPEND rp_runtime_sources rp/src/android_touch.cpp)  # the app's touch controls and their JNI natives
 endif()

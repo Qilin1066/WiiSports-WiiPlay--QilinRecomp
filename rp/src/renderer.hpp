@@ -2,6 +2,7 @@
 // on the main thread.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 
@@ -12,6 +13,12 @@
 namespace rp {
 
 inline constexpr VkImageLayout kXfbLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+// The pipelines this game's build is seeded with (pipelines.keys' records, header first: rp/src/
+// pipeline_seed_<game>.inc through pipeline_seed in game.hpp), queued as the game starts with those
+// built in for every game and those remembered in pipelines.keys, so a first session's scenes find
+// them compiled. Set before the Renderer is made; the bytes must outlive it. None: nothing more.
+void set_pipeline_seed(const uint8_t* data, size_t size);
 
 class Renderer {
 public:

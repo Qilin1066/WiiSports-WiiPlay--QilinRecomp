@@ -905,6 +905,8 @@ int main(int argc, char** argv) {
             rt::log("internal resolution auto: %ux for a screen %d pixels high", scale, h);
         }
         if (scale_override) scale = static_cast<unsigned>(std::clamp(*scale_override, 1, 8));
+        const std::span<const uint8_t> seed = rp::pipeline_seed(rp::game().family);  // (this game's, compiled as it starts)
+        rp::set_pipeline_seed(seed.data(), seed.size());
         renderer = std::make_unique<rp::Renderer>(display->gpu(), scale, settings.anisotropy, settings.msaa);
         renderer->set_fsr3(settings.fsr3, settings.fsr3_frame_generation, float(settings.sharpness) / 100.0f);
         static rp::Renderer* saving = nullptr;  // what was compiled since the last save, kept for next time

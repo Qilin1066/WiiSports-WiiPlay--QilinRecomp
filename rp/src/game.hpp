@@ -225,6 +225,11 @@ struct Game {
 // the game's supported build's.
 const Game& game();
 
+// The pipelines seen while making the builds of a game (rp/src/pipeline_seeds.cpp: pipelines.keys'
+// records from test runs of its scenes, tools/make_pipeline_seed.py): what renderer.hpp's
+// set_pipeline_seed takes. Empty for a game with none yet.
+std::span<const uint8_t> pipeline_seed(Family family);
+
 // Every build's description (rp/games/<id>.cpp), the supported ones first.
 namespace games {
 extern const Game wii_sports;          // RSPE01 revision 1
