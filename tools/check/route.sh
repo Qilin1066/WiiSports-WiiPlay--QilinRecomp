@@ -15,8 +15,8 @@
 #       Wii Play from boot to the Shooting Range (scene 18), firing at the targets (about 45 s)
 #   resort-swordplay, resort-tabletennis
 #       Wii Sports Resort into Swordplay (scene 4), or through Table Tennis's menus (Match, one
-#       player, the first Mii, right-handed) to its Mii confirmation: these need a user folder past
-#       the first start (its skydive and Mii setup) to begin from
+#       player, the first Mii, right-handed, the Mii confirmed) into Table Tennis (scene 11; about
+#       65 s): these need a user folder past the first start (its skydive and Mii setup) to begin from
 #
 # Environment: anything a run takes (RP_DUMP, RP_DFF, RP_PROFILE...) is passed on; EXTRA_INPUT
 # adds presses to the route's (",A@s5:3").
@@ -56,8 +56,8 @@ case $route in
         input="A@5,A@8,A@11,A@14,A@s2:4+0.3,B@s2:4+0.3,A@s2:10,A@s2:17,A@s2:21,A@s3:7,A@s3:13,A@s3:16"
         pointer="0,0;-0.5,0.58@s2:8.5;0.02,0.31@s2:15.5;0.44,-0.46@s2:19.5;-0.42,0.03@s3:5;0.37,-0.46@s3:10" ;;
     resort-tabletennis)
-        input="A@5,A@8,A@11,A@14,A@s2:4+0.3,B@s2:4+0.3,A@s2:10,A@s2:17,A@s2:21,A@s3:7,A@s3:13,A@s3:18,A@s3:22,A@s3:25"
-        pointer="0,0;-0.17,0.11@s2:8.5;0.02,0.31@s2:15.5;0.44,-0.46@s2:19.5;-0.42,0.03@s3:5;-0.54,0.09@s3:10;0.45,0.05@s3:15.5;0,0@s3:20" ;;
+        input="A@5,A@8,A@11,A@14,A@s2:4+0.3,B@s2:4+0.3,A@s2:10,A@s2:17,A@s2:21,A@s3:7,A@s3:13,A@s3:18,A@s3:22,A@s3:25,A@s3:29"
+        pointer="0,0;-0.17,0.11@s2:8.5;0.02,0.31@s2:15.5;0.44,-0.46@s2:19.5;-0.42,0.03@s3:5;-0.54,0.09@s3:10;0.45,0.05@s3:15.5;0,0@s3:20;0.37,-0.46@s3:27" ;;
     *) echo "route.sh: no route $route" >&2; exit 2 ;;
 esac
 
