@@ -15,6 +15,8 @@
 #include "os.hpp"
 #include "speaker.hpp"
 
+#include <cstdlib>
+
 namespace rt = qilin::rt;
 namespace {
 std::vector<rp::MmioRange> ranges;
@@ -97,15 +99,15 @@ int main() {
             rp::Speaker audible;
             audible.send(block.data(), block.size());
             auto silent = audible;
-            std::array<int32_t, 1280> discarded{};
+            std::array<int32_t, 2 * 1280> discarded{};  // (left, right pairs)
             audible.mix(discarded.data(), gap, rate, true);
             silent.mix(nullptr, gap, rate, false);
             audible.send(block.data(), block.size());
             silent.send(block.data(), block.size());
             same_playback &= audible.queued() == silent.queued();
             std::array<int32_t, 256> expected{}, actual{};
-            audible.mix(expected.data(), expected.size(), rate, true);
-            silent.mix(actual.data(), actual.size(), rate, true);
+            audible.mix(expected.data(), expected.size() / 2, rate, true);
+            silent.mix(actual.data(), actual.size() / 2, rate, true);
             same_playback &= expected == actual && audible.queued() == silent.queued();
         }
     }
@@ -117,14 +119,14 @@ int main() {
     {
         rp::Speaker speaker;
         speaker.set_volume(127);
-        std::array<int32_t, 64> mono{};
+        std::array<int32_t, 2 * 64> lr{};
         speaker.send(block.data(), 20);
-        speaker.mix(mono.data(), mono.size(), 32000, true);
-        check(speaker.queued() == 40 && std::ranges::all_of(mono, [](int32_t v) { return v == 0; }),
+        speaker.mix(lr.data(), lr.size() / 2, 32000, true);
+        check(speaker.queued() == 40 && std::ranges::all_of(lr, [](int32_t v) { return v == 0; }),
               "one block queued: the speaker waits for a second before it plays");
         speaker.send(block.data() + 20, 20);
-        speaker.mix(mono.data(), mono.size(), 32000, true);
-        check(speaker.queued() < 80 && std::ranges::any_of(mono, [](int32_t v) { return v != 0; }), "two blocks queued: it plays");
+        speaker.mix(lr.data(), lr.size() / 2, 32000, true);
+        check(speaker.queued() < 80 && std::ranges::any_of(lr, [](int32_t v) { return v != 0; }), "two blocks queued: it plays");
         rp::Speaker burst;
         burst.set_volume(127);
         rp::SpeakerDecoder decoder;
@@ -136,9 +138,31 @@ int main() {
         check(burst.queued() == rp::Speaker::kMost, "a burst past four blocks is held to four");
         // At the speaker's own rate each output is a sample: after the ramp in from silence, the
         // first of the newest four blocks, not the first sent.
-        std::array<int32_t, 2> first{};
-        burst.mix(first.data(), first.size(), rp::Speaker::kRate, true);
-        check(first[0] == 0 && first[1] == decoded[400 - rp::Speaker::kMost], "and what is kept is the newest sound");
+        std::array<int32_t, 4> first{};
+        burst.mix(first.data(), 2, rp::Speaker::kRate, true);
+        check(first[0] == 0 && first[2] == decoded[400 - rp::Speaker::kMost], "and what is kept is the newest sound");
+    }
+
+    // Spread, remote 1 is heard at the left and remote 4 at the right; not spread, both sides alike.
+    {
+        bool placed = true;
+        for (int r : {0, 3}) {
+            for (bool spread : {true, false}) {
+                rp::Speaker one;
+                one.send(block.data(), block.size());
+                one.send(block.data(), block.size());
+                int32_t left, right;
+                rp::speaker_gains(r, spread, left, right);
+                std::array<int32_t, 2 * 64> lr{};
+                one.mix(lr.data(), 64, 32000, true, left, right);
+                int64_t l = 0, rr = 0;
+                for (size_t i = 0; i < 64; ++i) l += std::abs(lr[2 * i]), rr += std::abs(lr[2 * i + 1]);
+                if (!spread) placed &= l == rr && l > 0;
+                else if (r == 0) placed &= l > 3 * rr && rr > 0;
+                else placed &= rr > 3 * l && l > 0;
+            }
+        }
+        check(placed, "spread speakers: remote 1 from the left, remote 4 from the right; not spread, from the middle");
     }
 
     rt::init({{}, {}});

@@ -102,7 +102,8 @@ swings and motion, multi-finger button presses, the Nunchuk stick (Wii
 Sports Resort), controller input, the settings menu, background/resume,
 saving, and reopening the app. The copied disc is in the app's external
 files folder; saves, settings and logs are private app files. Uninstalling
-clears them. Back them up first.
+clears them: Export saves on the start screen puts them in a zip
+file first, and Import saves brings them back.
 
 Source: https://github.com/Qilin1066/WiiSports-WiiPlay--QilinRecomp
 The release's matching source archive/tag includes the runtime and build

@@ -9,7 +9,8 @@
 // (Look at the picture hides the menu until any key or button); the
 // internal resolution and the graphics device wait for the next start.
 //
-// F3 switches the frame times, top left. F9 captures the next frames shown
+// F12 saves the picture shown to the data folder's screenshots/ (unless F12 is a
+// control). F3 switches the frame times, top left. F9 captures the next frames shown
 // for a report: the pictures as PNG, the log and the settings, in one tar in
 // the data folder's captures/ (from Mario Kart: Double Dash!!'s and Ridge
 // Racer 7's).
@@ -71,6 +72,9 @@ public:
     // Said in the hint's place for a while, and in the menu (the settings file's mistakes at start).
     void notify(const std::string& text, uint64_t ms = 20000);
     // The internal resolution the game runs at (a change waits for the next start).
+    // A controller's buttons (qilin::host::kPad*) as the game may see them: Back
+    // and Start held back while they may be the menu's shortcut (menu_shortcut.hpp).
+    uint32_t game_pad_buttons(uint32_t controller, uint32_t buttons);
     void set_running_scale(unsigned scale) { running_scale_ = scale; }
     // Lines under the frame-time graph (where the time goes), from the main loop.
     void set_frame_details(std::vector<std::string> lines) { frame_details_ = std::move(lines); }
@@ -106,6 +110,10 @@ private:
     void bind(const Binding& b);
     bool take_capture_frame();
     void finish_capture(bool exiting = false);
+    bool key_bound(const char* name) const;  // the player has this key as a control
+    void screenshot();                       // F12
+    void open_data_folder();
+    void copy_details();
 
     // What the file worker's jobs (a settings save, an F9 archive) have to say, said by tick() on this
     // thread; shared, so a job finishing after the menu is gone has somewhere to put it.
@@ -137,6 +145,7 @@ private:
     bool wait_release_ = false;  // after a pad button was taken: gamepad navigation back once it's let go
     std::string note_;           // said under the table (what moved where)
     bool restore_pending_ = false;
+    std::string about_note_;     // said under About (the folder, the details for a report)
     std::string restore_note_;   // said under Previous saves (why a restore wasn't queued)
     bool history_loaded_ = false;
     std::vector<std::string> sound_devices_;  // the playback devices, asked once when the page is first shown

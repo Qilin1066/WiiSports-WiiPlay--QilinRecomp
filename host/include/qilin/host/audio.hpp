@@ -26,8 +26,10 @@
 #include <cstdint>
 #include <chrono>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -48,8 +50,20 @@ public:
     void set_limits(size_t target_frames, size_t cap_frames) {
         target_ = std::max(size_t{1}, target_frames);
         cap_ = std::max(cap_frames, target_);
-        if (queued_ > cap_) advance(queued_ - retain_frames());
+        crossfaded_ = false;
+        if (queued_ <= cap_) return;
+        const size_t dropped = queued_ - retain_frames();
+        keep_next(nullptr, 0, dropped);
+        advance(dropped);
+        blend_head();
     }
+    // A drop of the oldest sound (over the cap, or a trim to a shorter one) goes from what would have
+    // played next into what plays now over `frames` (AudioOut: 5 ms), the two crossfaded at equal
+    // power, in place of a jump from one place in the music to another. 0: no crossfade, the jump is
+    // the caller's to bridge. (AV-Flipper's.)
+    void set_crossfade(size_t frames) { fade_ = frames; }
+    // The last drop was crossfaded (no jump is left in the samples).
+    bool crossfaded() const { return crossfaded_; }
 
     // Add sound. Over the cap, the oldest goes, down to the target.
     size_t push(const int16_t* lr, size_t frames) {
@@ -58,6 +72,7 @@ public:
         if (frames > cap_ || queued_ > cap_ - frames) {
             const size_t retain = retain_frames();
             dropped = queued_ + frames - retain;
+            keep_next(lr, frames, dropped);
             if (frames >= retain) {
                 lr += (frames - retain) * 2;
                 frames = retain;
@@ -69,6 +84,7 @@ public:
         const size_t needed = queued_ + frames;
         if (needed > capacity()) {
             grow_and_push(lr, frames, needed);
+            if (dropped) blend_head();
             return dropped;
         }
         const size_t tail = wrap(head_ + queued_);
@@ -76,6 +92,7 @@ public:
         std::memcpy(data_.data() + tail * 2, lr, first * 2 * sizeof(int16_t));
         if (first < frames) std::memcpy(data_.data(), lr + first * 2, (frames - first) * 2 * sizeof(int16_t));
         queued_ = needed;
+        if (dropped) blend_head();
         return dropped;
     }
 
@@ -118,6 +135,34 @@ public:
 
     void clear() { last_request_ = head_ = queued_ = 0, playing_ = false; }
 
+    // The sound queued, made again at another rate (the game's audio DMA went from 32 to 48 kHz or
+    // back): the same time's worth at the same pitch, by a cubic through each four samples (Catmull-
+    // Rom), playing or not as it was. Dropped, it was a gap of the whole queue at every change.
+    // (AV-Flipper's.)
+    void resample(unsigned from, unsigned to) {
+        const size_t n = queued_;
+        if (!n || !from || !to || from == to) return;
+        const size_t m = std::max<size_t>(1, static_cast<size_t>((uint64_t(n) * to + from / 2) / from));
+        std::vector<int16_t> out(m * 2);
+        const auto at = [&](std::ptrdiff_t i, unsigned c) {
+            return float(data_[2 * wrap(head_ + size_t(std::clamp<std::ptrdiff_t>(i, 0, std::ptrdiff_t(n) - 1))) + c]);
+        };
+        const double step = double(from) / double(to);
+        for (size_t j = 0; j < m; ++j) {
+            const double x = double(j) * step;
+            const auto i = static_cast<std::ptrdiff_t>(x);
+            const float t = float(x - double(i));
+            for (unsigned c = 0; c < 2; ++c) {
+                const float p0 = at(i - 1, c), p1 = at(i, c), p2 = at(i + 1, c), p3 = at(i + 2, c);
+                const float v = p1 + 0.5f * t * (p2 - p0 + t * (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3 + t * (3.0f * (p1 - p2) + p3 - p0)));
+                out[2 * j + c] = static_cast<int16_t>(std::lround(std::clamp(v, -32768.0f, 32767.0f)));
+            }
+        }
+        data_.swap(out);
+        head_ = 0;
+        queued_ = m;
+    }
+
 private:
     std::vector<int16_t> data_;
     size_t head_ = 0, queued_ = 0;  // in stereo frames
@@ -129,6 +174,36 @@ private:
         return last_request_ <= cap_ ? std::max(target_, last_request_) : target_;
     }
     bool playing_ = false;
+    size_t fade_ = 0, fading_ = 0;  // the crossfade's length; frames kept in next_ for the drop under way
+    std::vector<int16_t> next_;
+    bool crossfaded_ = false;
+
+    // Before a drop of `dropped` frames: the frames that would have played next (the queue's, then
+    // the batch `lr` being pushed), as many as the crossfade takes and the sound kept after it has.
+    void keep_next(const int16_t* lr, size_t frames, size_t dropped) {
+        crossfaded_ = false;
+        const size_t available = queued_ + frames;
+        fading_ = std::min({fade_, available - std::min(available, dropped), available});
+        next_.resize(fading_ * 2);
+        for (size_t j = 0; j < fading_; ++j)
+            for (unsigned c = 0; c < 2; ++c) next_[2 * j + c] = j < queued_ ? data_[2 * wrap(head_ + j) + c] : lr[2 * (j - queued_) + c];
+    }
+    // After it: the kept frames' first ones faded in from those, which fade out (cos/sin: equal power,
+    // for two pieces of music that don't line up; a linear crossfade dips 3 dB in the middle).
+    void blend_head() {
+        if (!fading_) return;
+        constexpr double quarter_turn = 1.57079632679489661923;
+        for (size_t j = 0; j < fading_; ++j) {
+            const double t = (double(j) + 0.5) / double(fading_) * quarter_turn;
+            const float in = float(std::sin(t)), out = float(std::cos(t));
+            for (unsigned c = 0; c < 2; ++c) {
+                int16_t& s = data_[2 * wrap(head_ + j) + c];
+                s = static_cast<int16_t>(std::lround(std::clamp(float(s) * in + float(next_[2 * j + c]) * out, -32768.0f, 32767.0f)));
+            }
+        }
+        crossfaded_ = true;
+        fading_ = 0;
+    }
 
     size_t capacity() const { return data_.size() / 2; }
     size_t wrap(size_t at) const { return at < capacity() ? at : at - capacity(); }
@@ -179,6 +254,13 @@ public:
         remaining_ = 0;
         last_[0] = last_[1] = 0;
         sounding_ = false;
+    }
+    // The rate changed under sound that goes on (its queue made again at the new rate): the ramp's
+    // length follows, a ramp under way keeping how far it has come. (AV-Flipper's.)
+    void retime(unsigned rate) {
+        const unsigned ramp = std::max(1u, rate / 500);
+        remaining_ = std::min(static_cast<unsigned>((uint64_t(remaining_) * ramp + ramp_ / 2) / ramp_), ramp);
+        ramp_ = ramp;
     }
     bool steady_sound() const { return sounding_ && !remaining_; }
     void remember_last_pair(const int16_t* last) { last_[0] = last[0], last_[1] = last[1]; }
@@ -266,8 +348,56 @@ private:
     float now_ = 1.0f, target_ = 1.0f, step_ = 1.0f / 480;
 };
 
+// More sound queued ahead while the set latency proves too short. A queue that keeps running dry,
+// because the system wakes the threads later than it did (a busy computer, a laptop's power plan),
+// crackled for as long as that lasted; the player had to find the latency setting. Three dry moments
+// within ten seconds add 10 ms, at most 40; a minute without one takes 10 ms off again, and longer
+// each time that proves too soon. (Rhythm Heaven Fever's.)
+class AudioCushion {
+public:
+    static constexpr int kStepMs = 10, kMostMs = 40;
+    static constexpr uint64_t kWindowMs = 10'000, kCalmMs = 60'000, kLongestCalmMs = 16 * kCalmMs;
+    // The game's sound this late is a stall (a load, a window being moved): no cushion covers it.
+    static constexpr double kStallMs = 150;
+
+    // The queue ran dry at `now`, the game's sound having come `waited_ms` after the block before.
+    // True: the cushion grew.
+    bool dry(uint64_t now, double waited_ms) {
+        if (waited_ms > kStallMs) return false;
+        calm_since_ = now;
+        const uint64_t third = at_[1];  // (the dry moment two before this one; +1 as kept)
+        at_[1] = at_[0], at_[0] = now + 1;
+        if (ms_ >= kMostMs || third == 0 || now + 1 - third > kWindowMs) return false;
+        ms_ += kStepMs;
+        at_[0] = at_[1] = 0;
+        if (shrunk_) calm_ = std::min(2 * calm_, kLongestCalmMs), shrunk_ = false;
+        return true;
+    }
+    int ms(uint64_t now) {
+        if (ms_ > 0 && now - calm_since_ >= calm_) ms_ -= kStepMs, calm_since_ = now, shrunk_ = true;
+        return ms_;
+    }
+
+private:
+    int ms_ = 0;
+    bool shrunk_ = false;
+    uint64_t calm_ = kCalmMs, calm_since_ = 0;
+    uint64_t at_[2] = {};  // the last two dry moments, plus 1 (0: none)
+};
+
+// A device's name, numbered where another listed before it has the same: "Name", "Name (2)". The first
+// keeps its plain name, so that a saved setting stays right. (Grabbed by the Ghoulies'.)
+inline std::string numbered_name(const std::string& name, const std::vector<std::string>& before) {
+    std::string numbered = name;
+    for (unsigned n = 2; std::find(before.begin(), before.end(), numbered) != before.end(); ++n)
+        numbered = name + " (" + std::to_string(n) + ")";
+    return numbered;
+}
+
 class AudioOut {
 public:
+    // A drop of queued sound (over the cap, or a trim to a shorter one) crossfades this long (AudioQueue).
+    static constexpr double kCrossfadeMs = 5.0;
     // The sound queued ahead of the device, the latency it adds (settings: sound_latency): 40 ms
     // unless asked otherwise, never under what the device can be kept fed with (audio_limits).
     // (Billy Hatcher's [sound] latency.)
@@ -302,8 +432,15 @@ public:
     double target_ms() const { const std::lock_guard lock(device_mutex_); return target_ms_; }
     // The device's own buffer, played after the queue: a period, the sound it takes at a time (0: not known).
     double device_period_ms() const { const std::lock_guard lock(device_mutex_); return device_period_ms_; }
+    // Of target_ms(), what was added because the queue kept running dry (AudioCushion).
+    int cushion_ms() const { const std::lock_guard lock(device_mutex_); return cushion_ms_; }
+    // SDL removed device `which` (its event watch, any thread): if the stream plays on it, the next push
+    // moves the sound to the system's default.
+    void device_removed(uint32_t which);
+    // Tests: the stream's device, as SDL numbers it.
+    uint32_t device_for_test() const { return stream_device_.load(std::memory_order_relaxed); }
     // Asked for below what the device can be kept fed with: raised to target_ms() (for the log).
-    bool latency_raised() const { const std::lock_guard lock(device_mutex_); return target_ms_ > double(latency_ms_); }
+    bool latency_raised() const { const std::lock_guard lock(device_mutex_); return target_ms_ - cushion_ms_ > double(latency_ms_); }
 
     // Since the last call (any thread): how much was queued on average and at
     // most, the playback speed, how often the queue ran dry, and how often and
@@ -318,17 +455,44 @@ public:
 
 private:
     void feed(SDL_AudioStream* stream, int bytes);
+    // A stream opened, and what came of it: made by open_stream, on the constructor's thread or on one of
+    // its own (opening_), so that nothing of the object but these may be touched there.
+    struct Opened {
+        bool preferred_only = false, prefer_default = false, warned = false;  // asked
+        unsigned rate = 0;
+        SDL_AudioStream* stream = nullptr;  // answered
+        bool started = false;               // SDL's audio was started for it (try_open's)
+        bool named = false, listed = false; // on the settings' device; it is listed
+        std::string error;                  // SDL's words (its errors are each thread's own)
+        std::atomic<bool> done{false};
+    };
+    void open_stream(Opened& asked);
+    void ask_for_stream(bool preferred_only);  // opening_ begun (device_mutex_ held)
+    bool take_opened();                        // what it brought, once done; true: a stream was adopted
+    bool adopt_opened(Opened& opened);
     bool try_open();
-    bool try_preferred_device();
+    void try_preferred_device();
+    void fade_out();  // the playing stream brought to silence before it is stopped (device_mutex_ held)
     SDL_AudioStream* start_shared_stream(uint32_t device, unsigned channels, unsigned rate);
     void adopt_shared_stream(SDL_AudioStream* stream);  // construction or device_mutex_ held; no callback until resume
     void close();     // device_mutex_ held; destroy waits for the callback
     void unavailable(const char* reason);
     void mark_failed(const char* reason);
     void set_device_period(double period_ms);
+    void set_target();
     mutable std::mutex device_mutex_;  // pointer/lifecycle, then SDL stream lock
     std::string device_;                // asked for by name (empty: the default)
     unsigned latency_ms_ = kDefaultLatencyMs;  // asked for (kLeastLatencyMs to kMostLatencyMs)
+    std::unique_ptr<Opened> opening_;  // an open under way on opener_
+    std::thread opener_;
+    // The device the stream plays on (SDL's id; 0 with none). A device chosen by name and unplugged goes on
+    // taking the sound and dropping it (SDL's zombie device), so its callback never stops: SDL says so only
+    // by an event (audio.cpp's removal_watch).
+    std::atomic<uint32_t> stream_device_{0};
+    std::atomic<bool> removed_{false};
+    AudioCushion cushion_;  // the pushing thread's own
+    int cushion_ms_ = 0;
+    uint32_t dry_seen_ = 0;
     bool prefer_default_ = false;  // try the default once after a named device is lost
     bool using_named_device_ = false;
     bool audio_initialized_ = false, warned_ = false, paused_ = false;
@@ -362,6 +526,11 @@ private:
     AudioQueue queue_{0, 0};
     AudioTransitions transitions_;  // the gaps' edges ramped (feed)
     AudioGain gain_ramp_;           // gain_ on the samples (feed)
+    // The fade at a pause and before a playing device is closed (feed; 0 while paused), and whether
+    // feed has brought it to silence (fade_out waits for that, then a period for it to be heard).
+    AudioGain pause_ramp_;
+    std::atomic<bool> pause_faded_{false};
+    std::atomic<uint32_t> dry_{0};  // times the queue ran dry, never reset (the cushion's)
     bool discontinuity_ = false;    // the queue was trimmed: the next feed bridges it
     std::vector<int16_t> feeding_;  // the device thread's own
     std::atomic<uint64_t> sum_us_{0}, dropped_us_{0};

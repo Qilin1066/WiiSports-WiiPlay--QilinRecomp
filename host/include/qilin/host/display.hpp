@@ -31,6 +31,11 @@ public:
     struct Options {
         const char* title = "Wii Play";
         uint32_t width = 1280, height = 720;  // the window's, or the headless target's, size
+        // The window's place on the desktop (its top left corner), as last left; kCentered: centred
+        // on its display. A place no display shows any more (a monitor unplugged) is centred too.
+        static constexpr int kCentered = -32768;
+        int x = kCentered, y = kCentered;
+        bool maximized = false;
         bool headless = false;
         bool fullscreen = false;              // borderless, at the desktop's mode
         std::string monitor;                  // the display's name; empty or missing: the main one
@@ -63,6 +68,9 @@ public:
     int joined_pads() const;
     struct Controller { std::string key, name; uint32_t id; };
     std::vector<Controller> controllers() const;
+    // Linux: the controllers connected that this account may not read (SDL doesn't mention them), by
+    // name, looked at again every 3 seconds at most. Elsewhere none.
+    const std::vector<std::string>& refused_pads();
     void set_player_controllers(const std::string& first, const std::string& second);
     // Up to four players' controllers (empty: automatic, by the order each joined).
     void set_player_controllers(const std::array<std::string, 4>& keys);
@@ -83,6 +91,10 @@ public:
     uint32_t pad_buttons(int place) const;
     // That controller's right stick (as right_stick, which is whichever controller's is pushed furthest).
     void pad_right_stick(int place, float& x, float& y) const;
+    // What pad_state shows of a controller's buttons, by its id (SDL's instance) and what it holds:
+    // the settings menu keeps Back and Start from the game while they may be its shortcut
+    // (menu_shortcut.hpp). The menu's own buttons aren't filtered. None: as they are.
+    void set_pad_filter(std::function<uint32_t(uint32_t id, uint32_t buttons)> filter);
     // A place's controller whole (-1: every controller together, the sticks pushed furthest).
     PadState pad_state(int place) const;
     // -1: the real Wii Remote used last, if there's one (merge_controllers).
@@ -173,11 +185,18 @@ public:
     // For a UI drawn over the picture: the SDL window (SDL_Window*), the
     // window images' format and count. Null and 0 when headless.
     void* sdl_window() const;
+    // The window's place, size and whether it is maximized, to come back to at the next start. False (nothing
+    // changed) without a window, in full screen or minimised; maximized, only that flag is told.
+    bool window_geometry(int& x, int& y, uint32_t& width, uint32_t& height, bool& maximized) const;
     VkFormat swap_format() const;
     uint32_t swap_image_count() const;
     // Called with every SDL event (an SDL_Event*) before the display's own
     // handling; true: taken, the display ignores it.
     void set_event_hook(std::function<bool(const void* sdl_event)> hook);
+    // Called while the window is being moved or resized where the system holds the message pump
+    // meanwhile (Windows: poll doesn't return until the mouse is let go), about every 10 ms, to
+    // keep drawing and presenting then. Never re-entered.
+    void set_live_resize(std::function<void()> step);
     // Called inside each present's drawing (dynamic rendering into the window
     // image, after the picture), to draw over it.
     void set_overlay(std::function<void(VkCommandBuffer)> overlay);
@@ -200,6 +219,10 @@ bool use_controller_db(const char* folder);
 // sRGB's colour space; 8 bits a channel where offered, else 10 or 16 (a display offering only those);
 // failing those, the first in sRGB's colour space, else the first. UNDEFINED if none is offered.
 VkSurfaceFormatKHR choose_surface_format(const std::vector<VkSurfaceFormatKHR>& formats);
+
+// How the window's images are shown, of the modes its surface offers: with vsync the plain queue; without, on a
+// variable-refresh display at once (it follows each picture then), else the newest at each refresh (no tearing), else at once.
+VkPresentModeKHR present_mode(const std::vector<VkPresentModeKHR>& modes, bool vsync, bool variable_refresh);
 
 // A controller's key (controllers() and the settings' choice), from `family` (its kind and serial,
 // or its name where it has none) and a number telling identical ones apart: the number it had when

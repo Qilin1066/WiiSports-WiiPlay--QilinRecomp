@@ -20,9 +20,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-x64-gcc14,   os: avrea-ubuntu-24.04-2-vcpu,     cc: gcc-14,   cxx: g++-14, sweep: true }
-          - { name: linux-x64-clang19, os: avrea-ubuntu-24.04-2-vcpu,     cc: clang-19, cxx: clang++-19 }
-          - { name: linux-arm64-gcc14, os: avrea-ubuntu-24.04-arm-2-vcpu, cc: gcc-14,   cxx: g++-14 }
+          - { name: linux-x64-gcc14,   os: ubuntu-24.04,     cc: gcc-14,   cxx: g++-14, sweep: true }
+          - { name: linux-x64-clang19, os: ubuntu-24.04,     cc: clang-19, cxx: clang++-19 }
+          - { name: linux-arm64-gcc14, os: ubuntu-24.04-arm, cc: gcc-14,   cxx: g++-14 }
           # macOS: the runtime is built for 10.15 (CMakeLists.txt's default), the tools for 13.3, on Apple Silicon and Intel.
           - { name: macos-arm64,       os: macos-15 }
           - { name: macos-x64,         os: macos-15-intel }
@@ -61,6 +61,19 @@ jobs:
             libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl-dev libdrm-dev libgbm-dev \
             libasound2-dev libpulse-dev libudev-dev libdbus-1-dev
           sudo apt-get install -y -qq xvfb xauth libvulkan1 mesa-vulkan-drivers
+      - name: Cache compiled files
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ matrix.name }}-${{ github.sha }}
+          restore-keys: ccache-${{ matrix.name }}-
+      - name: Use the cache
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y -qq ccache
+          { echo "CMAKE_C_COMPILER_LAUNCHER=ccache"; echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"
+            echo "CCACHE_DIR=$HOME/.cache/ccache"; echo "CCACHE_MAXSIZE=600M"; } >> "$GITHUB_ENV"
       - name: Configure
         shell: bash
         run: |
@@ -71,7 +84,7 @@ jobs:
           if [ "${{ runner.os }}" = Windows ]; then
             args+=(-DQILIN_REQUIRE_LAUNCHER_TESTS=ON)   # the downloads' launcher's build test, natively
           fi
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQILIN_WERROR=ON "${args[@]}"
+          bash tools/retry.sh cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQILIN_WERROR=ON "${args[@]}"
       - name: Build
         run: cmake --build build --config Release --parallel ${{ matrix.cxx == 'g++-14' && '1' || '' }}
       - name: Test
@@ -81,9 +94,20 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             # Require a software Vulkan device and a desktop for graphical tests.
-            xvfb-run -a env QILIN_REQUIRE_GRAPHICS=1 ctest --test-dir build -C Release --output-on-failure
+            xvfb-run -a env QILIN_REQUIRE_GRAPHICS=1 ctest --test-dir build -C Release --output-on-failure --timeout 1500
           else
-            ctest --test-dir build -C Release --output-on-failure
+            ctest --test-dir build -C Release --output-on-failure --timeout 1500
+          fi
+      - name: What failed
+        if: failure()
+        shell: bash
+        run: |
+          failed=build/Testing/Temporary/LastTestsFailed.log
+          if [ -s "$failed" ]; then
+            { echo "### Tests that failed: ${{ matrix.name }}"; echo '```'
+              cut -d: -f2- "$failed"
+              grep -hE '^FAIL|^Error|Exception' build/Testing/Temporary/LastTest.log | head -n 40 || true
+              echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           fi
       # The decoder against GNU objdump over a sweep of the encoding space (no game files needed).
       - name: Decoder sweep
@@ -100,13 +124,63 @@ jobs:
           sudo apt-get install -y glslang-tools
           python3 tools/build_shaders.py --check
 
+  # Nothing made from a game is in the repository, in any commit: disc images, DOLs, RELs, game
+  # files, lifted code, or a binary nobody listed. The history is checked too, as a file deleted
+  # by a later commit is still published.
+  no-game-data:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - run: python3 .github/scripts/test_check_no_game_data.py
+      - run: python3 .github/scripts/check_no_game_data.py
+
+  # The Android app's C++ (the games' runtime and qilin, with the NDK), as
+  # tools/player-kit/build-android-apk.sh builds them, on every push: what is
+  # inside `#ifdef __ANDROID__` is compiled nowhere else before a release.
+  android-runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      NDK_VERSION: 29.0.14206865   # android-apk.yml's
+    steps:
+      - uses: actions/checkout@v5
+      - name: Annotate compiler messages
+        run: echo "::add-matcher::.github/matchers/compilers.json"
+      - name: The NDK, ninja and ccache
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build ccache
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null
+      - name: Cache compiled files
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-android-arm64-${{ github.sha }}
+          restore-keys: ccache-android-arm64-
+      - name: Configure
+        run: |
+          bash tools/retry.sh cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/$NDK_VERSION/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-33 -DANDROID_STL=c++_static \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON
+      - name: Build
+        env:
+          CCACHE_DIR: /home/runner/.cache/ccache
+          CCACHE_MAXSIZE: 300M
+        run: |
+          cmake --build build --target wiisports_android_link_check wiiplay_android_link_check wiisportsresort_android_link_check qilin --parallel "$(nproc)"
+          python3 tools/player-kit/check-android-libs.py --ndk "$ANDROID_HOME/ndk/$NDK_VERSION" build/lib*_android_link_check.so
+
   # Every test with AddressSanitizer (and LeakSanitizer) and UndefinedBehaviorSanitizer: GCC 14,
   # the first report fails the run. Graphical tests draw with Mesa's lavapipe under Xvfb, as the
   # build job's do; what the graphics stack and SDL keep until exit is suppressed (tools/check/lsan.supp).
   # (As Mario Kart: Double Dash's job; before, four tests ran under the sanitizers, without the leak check.)
   sanitize:
     name: linux-x64-asan-ubsan
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
@@ -128,7 +202,7 @@ jobs:
           lvp=/usr/lib/x86_64-linux-gnu/libvulkan_lvp.so
           test -f "$lvp"
           # (Warnings are the build job's: GCC's flow warnings under the sanitizers' instrumentation aren't ours.)
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQILIN_SANITIZE=address,undefined \
+          bash tools/retry.sh cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQILIN_SANITIZE=address,undefined \
             -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
             "-DQILIN_GRAPHICS_TEST_ENV=LD_PRELOAD=$(gcc-14 -print-file-name=libasan.so):$lvp"
       - name: Build
@@ -155,7 +229,7 @@ jobs:
       matrix:
         opt: [O2, O3]
     name: lifted-avx2-clang19-${{ matrix.opt }}
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
@@ -166,7 +240,7 @@ jobs:
           sudo apt-get install -y -qq g++-14 clang-19 ninja-build
       - name: Configure
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQILIN_HOST=OFF -DQILIN_WERROR=ON             -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19             -DCMAKE_C_FLAGS=-march=x86-64-v3 -DCMAKE_CXX_FLAGS=-march=x86-64-v3             "-DCMAKE_C_FLAGS_RELEASE=-${{ matrix.opt }} -DNDEBUG" "-DCMAKE_CXX_FLAGS_RELEASE=-${{ matrix.opt }} -DNDEBUG"
+          bash tools/retry.sh cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQILIN_HOST=OFF -DQILIN_WERROR=ON             -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19             -DCMAKE_C_FLAGS=-march=x86-64-v3 -DCMAKE_CXX_FLAGS=-march=x86-64-v3             "-DCMAKE_C_FLAGS_RELEASE=-${{ matrix.opt }} -DNDEBUG" "-DCMAKE_CXX_FLAGS_RELEASE=-${{ matrix.opt }} -DNDEBUG"
       - name: Build
         run: cmake --build build --parallel 4 --target qilin_seqtest qilin_difftest qilin_tests
       - name: Test
@@ -176,7 +250,7 @@ jobs:
   # randomise mmap over more bits than TSan's memory layout allows: lowered for the run.
   tsan:
     name: linux-x64-tsan
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
@@ -187,7 +261,7 @@ jobs:
           sudo sysctl vm.mmap_rnd_bits=28
       - name: Configure
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQILIN_SANITIZE=thread -DQILIN_HOST=OFF \
+          bash tools/retry.sh cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQILIN_SANITIZE=thread -DQILIN_HOST=OFF \
             -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19
       - name: Build
         run: cmake --build build --parallel

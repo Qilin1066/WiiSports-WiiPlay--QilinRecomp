@@ -9,7 +9,8 @@ name: Windows download
 on:
   push:
     branches: ['**']
-    tags: ['v*']
+    tags: ['v*']   # (whatever changed: GitHub applies paths-ignore to branches only)
+    paths-ignore: ['README.md', 'CHANGELOG.md', 'docs/**', '*.bat', 'tools/player-kit/android/**', 'tools/player-kit/*android*']   # in no download
   workflow_dispatch:
 
 permissions:
@@ -29,7 +30,7 @@ concurrency:
 jobs:
   package:
     name: windows
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       PACKAGE: WiiSports-WiiPlay--QilinRecomp
@@ -119,3 +120,24 @@ jobs:
             fi
           }
           attach || { sleep 20; attach; }
+
+  # The unpacked download on Windows itself: the recompiler starts, and the
+  # bundled compiler builds and links a stand-in for each game that starts.
+  check:
+    needs: package
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      PACKAGE: WiiSports-WiiPlay--QilinRecomp
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ env.PACKAGE }}-*-windows-x64
+          merge-multiple: true
+      - name: Smoke test (the unpacked download)
+        shell: bash
+        run: |
+          set -- "$PACKAGE"-*-windows-x64.zip
+          [ $# = 1 ] && [ -f "$1" ] || { echo "expected one $PACKAGE zip, found: $*" >&2; exit 1; }
+          bash tools/player-kit/smoke-windows.sh "$1"

@@ -56,6 +56,7 @@
 #include "sc.hpp"
 #include "texture.hpp"
 #include "video.hpp"
+#include "qilin/rt/needed_thread.hpp"
 
 namespace rp {
 namespace rt = qilin::rt;
@@ -1507,13 +1508,17 @@ void dff_note_memory(uint32_t physical, uint32_t size) {
 namespace {
 // CPU reads of the EFB's depth (GXPeekZ: 0xC8400000 | y << 12 | x << 2, console pixels). Wii
 // Sports Resort reads it after a draw done (802A830C, as the skydive begins: the depth at a
-// light's projected point, for its flare). The EFB is the renderer's, a frame or two behind, so
-// the answer is "far": nothing in front (logged once).
+// light's projected point, for its flare). The EFB is
+// the renderer's, a frame or two behind: the decoder catches up, the read is kept in the frame
+// being recorded for the renderer to make, and the answer is the depth this read found in the
+// latest frame drawn (far until there is one: recorder.hpp's peek_depth).
 uint32_t peek_z_read(Cpu& c, uint32_t a, unsigned size) {
     if (size != 4) rt::fatal(&c, "a %u-byte read of the EFB's depth at %08X", size, a);
+    const uint32_t x = (a >> 2) & 0x3FFu, y = (a >> 12) & 0x3FFu;
     static bool said = false;
-    if (!said) said = true, rt::log("gpu: the game reads the EFB's depth (first at %u,%u): far", (a >> 2) & 0x3FFu, (a >> 12) & 0x3FFu);
-    return 0x00FFFFFFu;
+    if (!said) said = true, rt::log("gpu: the game reads the EFB's depth (first at %u,%u), from the frames drawn", x, y);
+    catch_up_gpu_now();
+    return gx::peek_depth(x, y);
 }
 // A poke (GXPokeZ, GXPokeARGB) changes the renderer's EFB, which isn't the CPU's to reach: left
 // undone and said once, where it stopped the game.
@@ -1521,7 +1526,7 @@ void peek_z_write(Cpu&, uint32_t a, uint32_t v, unsigned size) {
     static bool said = false;
     if (!said) said = true, rt::log("gpu: the game writes the EFB's depth (%u bytes, %08X at %08X): not modelled, left as drawn", size, v, a);
 }
-// CPU reads of the EFB's colour (GXPeekARGB: 0xC8000000 | y << 12 | x << 2): as the depth's, the
+// CPU reads of the EFB's colour (GXPeekARGB: 0xC8000000 | y << 12 | x << 2): the
 // renderer's EFB is a frame or two behind, so the answer is opaque black (logged once). It stopped
 // the game ("nothing is there").
 uint32_t peek_color_read(Cpu& c, uint32_t a, unsigned size) {
@@ -1550,7 +1555,7 @@ void init_gpu() {
     rt::g_pipe_write = pipe_write;  // the stores' direct route (cpu.hpp)
     mtxtag::set_indexed_load(write_indexed_load);  // (the decoder takes tags at LOAD_INDX_A: decode's 0x20)
     add_timer_source(poll_pe, pe_deadline);
-    if (g_gpu_threaded) std::thread(gpu_thread).detach();  // runs until the process exits
+    if (g_gpu_threaded) rt::needed_thread(gpu_thread).detach();  // runs until the process exits
 }
 uint64_t fifo_wait_ns() { return g_fifo_wait_ns.load(std::memory_order_relaxed) + g_catch_up_ns.load(std::memory_order_relaxed); }
 uint64_t catch_up_wait_ns() { return g_catch_up_ns.load(std::memory_order_relaxed); }

@@ -368,11 +368,12 @@ public final class BuildService extends Service {
                     }
                     // Room for it, said before the copy rather than as "no space" gigabytes into it
                     // (with 1 GB to spare: the build needs its own room after, which it checks).
-                    long needed = DocumentTree.size(resolver, uri, discFiles.id), free = temporary.getUsableSpace();
+                    long needed = DocumentTree.size(resolver, uri, discFiles.id), free = DeviceBuild.roomIn(context, temporary);
                     if (needed + (1L << 30) > free)
                         throw new IOException(String.format(Locale.ROOT,
                             "The disc's files need %.1f GB free on this device and %.1f GB are free. Free some space, then add the disc again.",
                             (needed + (1L << 30)) / 1e9, free / 1e9));
+                    DeviceBuild.makeRoom(context, temporary, needed + (1L << 30));
                     copied = copy(resolver, uri, discFiles.id, filesFolder, copied, Collections.emptySet(), copied + needed, progress);
                 }
                 // (Another layout's files folder, not the disc's: copied too, as before.)
@@ -455,11 +456,12 @@ public final class BuildService extends Service {
                         String problem = imageProblem(buffer, got, shown);
                         if (problem != null) throw new IOException(problem);
                         // Room for the image's copy and, past it, what it unpacks to (the build checks its own).
-                        long free = parent != null ? parent.getUsableSpace() : 0;
+                        long free = parent != null ? DeviceBuild.roomIn(context, parent) : 0;
                         if (total > 0 && free > 0 && total + (1L << 30) > free)
                             throw new IOException(String.format(Locale.ROOT,
                                 "%s needs %.1f GB free on this device to be copied in and unpacked, and %.1f GB are free. "
                                 + "Free some space, then choose it again.", shown, (total + (1L << 30)) / 1e9, free / 1e9));
+                        if (total > 0 && free > 0) DeviceBuild.makeRoom(context, parent, total + (1L << 30));
                         try (OutputStream output = Files.newOutputStream(image.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
                             output.write(buffer, 0, got);
                             long copied = got;
@@ -473,6 +475,10 @@ public final class BuildService extends Service {
                                         ? String.format(Locale.ROOT, "Copying the disc image… %d of %d MB", copied >> 20, total >> 20)
                                         : "Copying the disc image… " + (copied >> 20) + " MB copied", copied, total);
                             }
+                            // A folder kept online can end a file early (its download dropped).
+                            if (total > 0 && copied != total)
+                                throw new IOException(shown + " came through cut short (" + (copied >> 20) + " of " + (total >> 20)
+                                    + " MB). Check it is fully downloaded to this device, then try again.");
                         }
                     }
                     DeviceBuild.stopIfCancelled();

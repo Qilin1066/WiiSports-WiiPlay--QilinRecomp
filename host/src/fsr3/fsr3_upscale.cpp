@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "../fsr_constants.hpp"
+#include "device_rules.hpp"
 #include "fsr3_spirv_types.hpp"
 
 // Vulkan structures are zero-initialised by naming only their sType
@@ -737,7 +738,7 @@ void fsr3_upscale_init(const Fsr3UpscaleDevice& device) {
     vkGetPhysicalDeviceMemoryProperties(device.gpu, &g.memory);
 }
 
-bool fsr3_upscale_available() {
+bool fsr3_upscale_available(std::string* why) {
     if (g.available >= 0) return g.available == 1;
     bool ok = g.dev.device && g.dev.storage_without_format;
     for (uint32_t i = 0; ok && i < kResCount; ++i) {
@@ -747,6 +748,18 @@ bool fsr3_upscale_available() {
         if (kRes[i].size != Size::Lut) need |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
         if (kRes[i].format == VK_FORMAT_R32_UINT) need |= VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT;
         ok = (fp.optimalTilingFeatures & need) == need;
+    }
+    if (ok) {
+        const ComputeLimits has = compute_limits(g.dev.gpu);
+        for (const auto& passes : kPasses)
+            for (const PassCode& p : passes) {
+                uint32_t images = 0;
+                for (const Fsr3Binding& b : p.bindings) images += b.kind == fsr3::FSR3_STORAGE_IMAGE;
+                const std::string lacks = ok ? compute_lacks(p.code, images, has.limits, has.subgroup) : std::string{};
+                if (lacks.empty()) continue;
+                ok = false;
+                if (why) *why = "this device has " + lacks;
+            }
     }
     g.available = ok ? 1 : 0;
     return ok;

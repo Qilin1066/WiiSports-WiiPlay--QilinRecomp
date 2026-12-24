@@ -22,6 +22,8 @@ enum PadButton : uint32_t {
     kPadLT = 1u << 14, kPadRT = 1u << 15,  // the triggers, past half way
     kPadL3 = 1u << 16, kPadR3 = 1u << 17,  // the sticks, pressed in
     kPadMouseRight = 1u << 18, kPadMouseMiddle = 1u << 19,  // the mouse's other buttons
+    // The Share, Capture or microphone button, the back paddles (SDL's: right 1, left 1, right 2, left 2) and a touchpad's click.
+    kPadMisc = 1u << 26, kPadP1 = 1u << 27, kPadP2 = 1u << 28, kPadP3 = 1u << 29, kPadP4 = 1u << 30, kPadTouchpad = 1u << 31,
 };
 
 // What a face button is printed with (SDL_GetGamepadButtonLabel).

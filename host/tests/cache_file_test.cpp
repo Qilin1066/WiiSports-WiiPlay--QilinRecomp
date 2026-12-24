@@ -77,6 +77,22 @@ int main() {
     fs::permissions(path, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove, ec);
     check(cache::write(path, "replaced") && read(path) == "replaced", "a read-only cache file is replaced");
     fs::permissions(path, fs::perms::owner_write, fs::perm_options::add, ec);
+    {  // the pipeline cache's seal
+        std::string inside(10'003, '\0');
+        for (size_t i = 0; i < inside.size(); ++i) inside[i] = static_cast<char>(i * 31 + i / 251);
+        check(cache::write_sealed(path, inside), "a sealed file is written");
+        const std::string whole = read(path);
+        check(cache::unsealed(whole) == inside, "and opens as it was");
+        check(cache::unsealed("an earlier version's") == "an earlier version's" && cache::unsealed("") == "", "one without a seal is given as it is");
+        bool refused = !cache::unsealed(std::string_view(whole).substr(0, whole.size() - 1)) && !cache::unsealed(std::string_view(whole).substr(0, 20));
+        for (size_t at = 8; at < whole.size(); at += 97) {
+            if (at >= 24 && at < 32) continue;  // (the seal's eight zero bytes)
+            std::string changed = whole;
+            changed[at] = static_cast<char>(changed[at] ^ 0x10);
+            refused = refused && !cache::unsealed(changed);
+        }
+        check(refused, "one cut short or changed anywhere isn't");
+    }
     fs::remove(path, ec);
     fs::remove(blocked, ec);
     fs::remove(root, ec);

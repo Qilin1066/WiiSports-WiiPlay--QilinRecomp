@@ -45,6 +45,14 @@ void record_pixel_format(uint32_t from, uint32_t to);
 // BP 0x65: a palette load.
 void record_tlut_load(const Registers& r, uint32_t command);
 
+// GXPeekZ at console pixel (x, y), on the guest's side once the decoder has caught up: the
+// renderer draws frames a frame or two behind, so the answer is what this same read gave in the
+// latest frame drawn that made it (the same peek in order, at about the same pixel), else far
+// (0xFFFFFF). The read is kept in the frame being recorded, for the renderer to make.
+uint32_t peek_depth(uint32_t x, uint32_t y);
+// The renderer's side: the depths (24-bit) at a drawn frame's peeks, by its serial.
+void peeks_drawn(uint64_t serial, const Peek* peeks, const uint32_t* depths, size_t count);
+
 // Counters for the five-second stats line, since boot. The main thread
 // writes rendered, render_ns, gpu_wait_ns, gpu_textures, gpu_spares and
 // images_made; the guest's thread the rest.
@@ -68,12 +76,13 @@ struct RecorderStats {
     std::atomic<uint64_t> gpu_ns{0}, gpu_timed{0};    // the GPU's own time on frames (timestamps), and how many were timed
     std::atomic<uint64_t> gpu_textures{0}, gpu_spares{0};  // images the renderer holds now: in use, and kept to reuse
     std::atomic<uint64_t> images_made{0};             // images created since boot (the rest are reused)
+    std::atomic<uint64_t> images_ahead{0};            // ... of which by the recording thread (gx::set_texture_images)
     std::atomic<uint64_t> images_ns{0};               // ... the time creating them took
     std::atomic<uint64_t> textures_made{0}, textures_ns{0};  // ... of them textures (uploaded, never drawn into), and their time
     std::atomic<uint64_t> composites_made{0};         // ... of them textures with EFB copies drawn over them (compose)
     std::atomic<uint64_t> textures_missing{0};        // draws that named a texture the renderer didn't have (drawn without it)
-    std::atomic<uint64_t> gpu_vertices{0};            // vertices left to the GPU to decode (RP_GPU_VERTICES=1), counted as frames end
-    // ... with RP_GPU_VERTICES=1 (the guest's thread, but for the renderer's three at the end):
+    std::atomic<uint64_t> gpu_vertices{0};            // vertices left to the GPU to decode (unless RP_GPU_VERTICES=0), counted as frames end
+    // ... with them decoded there (the guest's thread, but for the renderer's three at the end):
     std::atomic<uint64_t> small_vertices{0};          // compact vertices recorded (counted as frames end)
     std::atomic<uint64_t> gpu_primitives{0};          // primitives left to the GPU
     // ... and of the compact layouts' that could have been, those the CPU decoded: drawn where the HUD's
@@ -97,7 +106,7 @@ struct RecorderStats {
     std::atomic<uint64_t> images_other_size{0};       // ... made while a spare of the same use and levels was there at another size
 };
 RecorderStats& recorder_stats();
-// Vertices decoded on the GPU (gx.hpp's GpuRun): RP_GPU_VERTICES=1 at start, or this (tests).
+// Vertices decoded on the GPU (gx.hpp's GpuRun): on unless RP_GPU_VERTICES=0 at start, or as this says (tests).
 void set_gpu_vertices(bool on);
 // Whether the recorder leaves vertices to the GPU now (the switch, and the device able to).
 bool gpu_vertices_on();
@@ -129,7 +138,7 @@ struct LayoutCount {
 };
 // The counts so far, the most vertices first, and the vertices every layout took (fused or not).
 size_t unfused_layouts(LayoutCount* out, size_t max, uint64_t& all_vertices);
-// The same for the layouts RP_GPU_VERTICES=1's decode pass can't take (not made of its steps, or the
+// The same for the layouts the GPU's decode pass (RP_GPU_VERTICES) can't take (not made of its steps, or the
 // full vertex layout), whichever decoder took them: what is left to the CPU however few the draws
 // the HUD reads.
 size_t gpu_unfit_layouts(LayoutCount* out, size_t max);

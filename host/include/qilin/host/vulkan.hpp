@@ -20,6 +20,10 @@ namespace qilin::host {
 [[noreturn]] void die(const char* format, ...);
 void check(VkResult r, const char* what);  // dies with the call's name and the error, by name
 const char* result_name(VkResult r);       // "VK_ERROR_DEVICE_LOST", or "an unknown result"
+// Waits for `fence`, the GPU's work named by `what` ("the frame's drawing"): said at 5 seconds, and at 30 the
+// program ends with what a player can do (a hung driver, or a Vulkan layer of another program's that holds the
+// queue), instead of a window that never moves again.
+void wait_fence(VkDevice device, VkFence fence, const char* what);
 // Where die's message goes instead of only stderr: the program's own fatal
 // path (its log), which doesn't return. Unset, die writes to stderr and exits.
 void set_fatal_handler(void (*handler)(const char* message));
@@ -58,6 +62,10 @@ struct Gpu {
     VkPhysicalDeviceProperties properties{};
     VkPhysicalDeviceMemoryProperties memory{};
     std::string name;
+    // For the log: the driver's name and version with the Vulkan it gives, and the layers the loader offers
+    // (another program's implicit ones, an overlay or a recorder, load into the game unasked).
+    std::string driver;
+    std::vector<std::string> layers;
     // Optional features, enabled where the device has them (the renderer
     // approximates without them, and says so once): GX's logic ops, its line
     // widths and its point sizes.
@@ -96,12 +104,20 @@ struct Gpu {
     // Set before create.
     static void prefer(const std::string& name);
 
+    // Other programs' overlay and capture layers (Steam's, OBS's, RivaTuner's, ...): whether a layer's name
+    // is one of theirs, and keeping them out of this program (before create; by the loader's filter and the
+    // makers' own switches).
+    static bool overlay_layer(const std::string& name);
+    static void leave_out_overlays();
+    static bool overlays_left_out();
+
     uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags want) const;
     // Whether saved pipeline cache data (vkGetPipelineCacheData's) is this device's and driver's, by its
     // header: Vulkan takes only such data, and some drivers fail badly on another's or a damaged one.
     bool pipeline_cache_fits(const void* data, size_t size) const;
 
 private:
+    VkResult open_device(const VkPhysicalDeviceFeatures& have, VkBool32 shader_demote, bool want_swapchain, bool surface_maintenance);
     uint32_t device_local_types_ = 0;
     uint32_t coherent_host_types_ = 0;
 };
@@ -127,6 +143,9 @@ struct Buffer {
     void* mapped = nullptr;
     VkDeviceSize size = 0;
     static Buffer host_visible(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage);
+    // One the GPU copies into and the processor reads: in cached memory where there is some (the first
+    // host-visible kind is usually write-combined, which the processor reads many times slower).
+    static Buffer readback(const Gpu& gpu, VkDeviceSize size);
     void destroy(const Gpu& gpu);
 };
 struct Image {
@@ -145,7 +164,16 @@ struct Image {
     // copy's); otherwise, and for an image the driver wants alone, memory of its own.
     static Image create(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
                         uint32_t levels = 1, VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT, bool shared = false);
+    // The same, or an empty image (its `image` null, nothing left made) and `failed` set where the GPU has no
+    // room for it, for a caller that can do without: create ends the program there.
+    // QILIN_REFUSE_IMAGES=n refuses the first n of these, to try what a caller does then.
+    static Image try_create(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage, VkResult& failed,
+                            uint32_t levels = 1, VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT, bool shared = false);
     void destroy(const Gpu& gpu);
+
+private:
+    static Image make(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage, uint32_t levels,
+                      VkSampleCountFlagBits samples, bool shared, VkResult& failed, const char*& call);
 };
 
 // Image::create's time since the program began, in nanoseconds, by part: the driver making the image

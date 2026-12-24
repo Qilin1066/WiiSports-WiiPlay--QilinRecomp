@@ -178,10 +178,41 @@ final class DeviceBuild {
         writeText(marker, version);
     }
 
+    // Android ends a program with SIGKILL when memory runs short, and the compiler said nothing itself:
+    // the build failed with a bare "(137)".
+    private static final int KILLED = 128 + 9;
+    static final class KilledException extends IOException {
+        KilledException(String stage) {
+            super(stage + " was ended by Android because the device ran short of memory. Close your other apps, then "
+                + "start the build again: it goes on where it stopped.");
+        }
+    }
+
     static void run(Context context, Path directory, String stage, List<String> args)
             throws IOException, InterruptedException {
         int code = start(context, directory, stage, args, null);
+        if (code == KILLED) throw new KilledException(stage);
         if (code != 0) throw new IOException(stage + " failed (" + code + "). See the build log.");
+    }
+
+    // The free space in a folder's storage, with what Android can free there: other apps' cached data
+    // counts as taken, and a copy or build that fits once it is cleared was refused.
+    static long roomIn(Context context, File folder) {
+        long free = folder.getUsableSpace();
+        android.os.storage.StorageManager storage = context.getSystemService(android.os.storage.StorageManager.class);
+        if (storage == null) return free;
+        try {
+            return Math.max(free, storage.getAllocatableBytes(storage.getUuidForPath(folder)));
+        } catch (IOException | RuntimeException e) {
+            Log.w("QilinImport", "Cannot ask what storage can be freed", e);
+            return free;
+        }
+    }
+    // And that much freed now, where the space isn't there yet.
+    static void makeRoom(Context context, File folder, long needed) throws IOException {
+        if (folder.getUsableSpace() >= needed) return;
+        android.os.storage.StorageManager storage = context.getSystemService(android.os.storage.StorageManager.class);
+        if (storage != null) storage.allocateBytes(storage.getUuidForPath(folder), needed);
     }
 
     static void appendLog(Context context, String text) throws IOException {
@@ -528,6 +559,51 @@ final class DeviceBuild {
         return (int) Math.max(1, Math.min(Math.min(byMemory, cores), Math.min(files, 4)));
     }
 
+    private static void compileAll(Context context, Path stage, List<List<String>> compiles, List<Path[]> outputs, int jobs,
+                                   AtomicInteger finished, int total, Progress progress) throws IOException, InterruptedException {
+        ExecutorService pool = Executors.newFixedThreadPool(jobs);
+        List<Future<Void>> running = new ArrayList<>();
+        try {
+            for (int i = 0; i < compiles.size(); ++i) {
+                List<String> compile = compiles.get(i);
+                Path[] output = outputs.get(i);
+                if (presentFile(output[1])) continue;  // (done before a file beside it was ended)
+                running.add(pool.submit(() -> {
+                    Files.deleteIfExists(output[0]);
+                    run(context, stage, "Native compilation", compile);
+                    Files.move(output[0], output[1], StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                    int done = finished.incrementAndGet();
+                    progress.step("Compiling " + done + " of " + total + " files…", done, total);
+                    return null;
+                }));
+            }
+            for (Future<Void> compile : running) {
+                try {
+                    compile.get();
+                } catch (ExecutionException e) {
+                    Throwable cause = e.getCause();
+                    if (cause instanceof IOException) throw (IOException) cause;
+                    if (cause instanceof InterruptedException) throw (InterruptedException) cause;
+                    if (cause instanceof RuntimeException) throw (RuntimeException) cause;
+                    throw new IOException("Native compilation failed: " + cause, cause);
+                }
+            }
+        } finally {
+            // A compile failed or the build was cancelled: the others are stopped, and waited for
+            // (each kills its compiler and waits for it), so that no compiler outlives the lock.
+            pool.shutdownNow();
+            boolean interrupted = false;
+            while (!pool.isTerminated()) {
+                try {
+                    pool.awaitTermination(1, TimeUnit.MINUTES);
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+            if (interrupted) Thread.currentThread().interrupt();
+        }
+    }
+
     // The generated code compiled and linked with the runtime into libmain.so in the stage folder:
     // the same steps for the game and for the self-test. An object already in the stage folder is a
     // finished one (each is written beside it and renamed when its compiler is done), kept from a
@@ -569,45 +645,14 @@ final class DeviceBuild {
         if (!compiles.isEmpty()) {
             int jobs = compileJobs(context, compiles.size());
             appendLog(context, "\nCompiling " + compiles.size() + " files, " + jobs + " at a time\n");
-            ExecutorService pool = Executors.newFixedThreadPool(jobs);
-            List<Future<Void>> running = new ArrayList<>();
             try {
-                for (int i = 0; i < compiles.size(); ++i) {
-                    List<String> compile = compiles.get(i);
-                    Path[] output = outputs.get(i);
-                    running.add(pool.submit(() -> {
-                        Files.deleteIfExists(output[0]);
-                        run(context, stage, "Native compilation", compile);
-                        Files.move(output[0], output[1], StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-                        int done = finished.incrementAndGet();
-                        progress.step("Compiling " + done + " of " + total + " files…", done, total);
-                        return null;
-                    }));
-                }
-                for (Future<Void> compile : running) {
-                    try {
-                        compile.get();
-                    } catch (ExecutionException e) {
-                        Throwable cause = e.getCause();
-                        if (cause instanceof IOException) throw (IOException) cause;
-                        if (cause instanceof InterruptedException) throw (InterruptedException) cause;
-                        if (cause instanceof RuntimeException) throw (RuntimeException) cause;
-                        throw new IOException("Native compilation failed: " + cause, cause);
-                    }
-                }
-            } finally {
-                // A compile failed or the build was cancelled: the others are stopped, and waited for
-                // (each kills its compiler and waits for it), so that no compiler outlives the lock.
-                pool.shutdownNow();
-                boolean interrupted = false;
-                while (!pool.isTerminated()) {
-                    try {
-                        pool.awaitTermination(1, TimeUnit.MINUTES);
-                    } catch (InterruptedException e) {
-                        interrupted = true;
-                    }
-                }
-                if (interrupted) Thread.currentThread().interrupt();
+                compileAll(context, stage, compiles, outputs, jobs, finished, total, progress);
+            } catch (KilledException e) {
+                if (jobs == 1) throw e;
+                // Too many at once for the memory there is: what is left is compiled with nothing beside it.
+                stopIfCancelled();
+                appendLog(context, "\nThe compiler was ended for want of memory: the rest one at a time\n");
+                compileAll(context, stage, compiles, outputs, 1, finished, total, progress);
             }
         }
         stopIfCancelled();
@@ -709,7 +754,7 @@ final class DeviceBuild {
         // Room for the compiler's files and the build (the desktop downloads' build_space_mb, 2 GB, and the
         // kit's half a gigabyte), checked first: a full phone stopped the build deep into it, as ENOSPC. What
         // a stopped build kept counts towards it.
-        long free = root(context).toFile().getUsableSpace(), need = 5L << 29, kept = resume ? treeSize(stage) : 0;
+        long free = roomIn(context, root(context).toFile()), need = 5L << 29, kept = resume ? treeSize(stage) : 0;
         if (free > 0 && free + kept < need)
             throw new IOException(String.format(java.util.Locale.ROOT,
                 "This phone is out of free space: the build needs about %.1f GB free and there is %.1f GB. Free some, then try again.",

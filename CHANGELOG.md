@@ -11,6 +11,56 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+Carried over from the sister projects, for all three games:
+
+- A sound device chosen by name and unplugged no longer leaves the game silent: the system's own device takes over, and the chosen one again when it is back.
+- Sound that keeps running dry on a busy computer holds a little more, and goes back to less once it has been quiet for a while.
+- A Bluetooth headset waking up no longer holds the picture.
+- No click or gap where sound is dropped, resumed or changes rate.
+- Two sound devices of one name are listed apart.
+- Back+Start opens the menu without Back or Start reaching the game first.
+- Alt+Enter works with the keypad's Enter too.
+- Paddles, the Share button and the touchpad's button can be bound as controls.
+- "Pause when another window has the focus", "Pause when a playing controller is disconnected" and "Pause when the computer has slept" in the settings menu, all off unless chosen.
+- F12 saves a screenshot to the data folder's `screenshots` (unless F12 is a control); on a phone or tablet the button is under About.
+- "Open the data folder" and "Copy details for a report" under About.
+- The hint that says how to open the settings menu is shown at the first start only.
+- "Each remote from its side": each Wii Remote's speaker from its own side of the room, off unless chosen.
+- Linux: a controller that is connected but may not be read is named in the log and the menu, with the package that allows it.
+- Android: Export saves and Import saves on the app's start screen.
+- A crash is told to the player in a message (Windows), not only in the log.
+- Short of memory, the program waits a moment for some instead of ending at once; a thread the system refuses no longer ends the game.
+- Linux and macOS: the game goes on when the program reading its log goes away.
+- After starts that never showed a picture, the next one tries safer picture settings, and says so.
+- The settings file isn't written when nothing changed, and one that is a link stays a link.
+- The log's lines are written by threads of their own, so a console that takes no text no longer holds the game (`QILIN_LOG_DIRECT=1` writes them as before).
+- The log says what the computer is, which settings differ from the defaults, the graphics driver's name and version, and other programs' overlays.
+- Windows: `avrt.dll` is loaded from the system's folder only.
+- A picture or texture the graphics memory has no room for is made smaller instead of ending the game.
+- An internal resolution above the window's is averaged down, not skipped over.
+- Windows: the game goes on while its window is moved or resized.
+- A GPU that stops answering is named in the log, with what it was asked to do.
+- A device below Vulkan 1.3 is told what it has and what it lacks.
+- When the best graphics card's driver won't start, the next card is tried; a software renderer comes last.
+- Vsync off keeps G-Sync and FreeSync working.
+- Uploads, SMAA and FSR no longer wait for the display to give an image back.
+- A window whose surface is gone for up to half a minute (a driver update, a locked screen) is waited out.
+- The first window fits the screen.
+- Android: a landscape window whose surface reports portrait size is drawn the right way round.
+- FSR 3 is off, with the reason, on hardware its passes don't fit.
+- The pipeline cache carries its length and hash, so a damaged one is never given to the driver, and each graphics card keeps its own.
+- The log says when no frame reaches the window, why, and when they do again.
+- New textures' images are made ahead of the drawing thread (`RP_TEXTURES_AHEAD=0` turns it off).
+- A game that reads the depth of a point in the picture gets it from the frames drawn, not a fixed answer.
+- A thread queue or message queue made again where an old one was no longer wakes the old one's threads or uses its size.
+- The recompiler: switch tables with their registers the other way round or a masked index are read; a loop that polls the time base isn't taken for one that waits on memory; the overflow bit and the small-data registers are treated as fixed where the whole program shows they are.
+- A damaged GCZ, WIA, RVZ or CISO image, or file table, is refused in words, not with a hang or no memory.
+- `profile_report.py` names the right function for lifted code.
+- The launcher is new (40): the big files can go to another folder or drive, split disc images are joined, the window speaks German, French, Spanish and Italian, and a stopped download goes on where it was. The first start after this update compiles the games once in full; later updates recompile only what changed.
+- Android: a compiler the system ended for want of memory is said as that, and the rest is compiled one file at a time; space that Android can free counts as free; a disc in an online folder is waited for, and a file cut short is refused; how the last game stopped is said; the device's Vulkan version is named.
+- Downloads made while building are tried again when a server refuses them; the kits are checked for completeness, the Windows download on Windows, the Android libraries for 16 KB pages; CI builds the Android runtime on every push and names the tests that failed.
+- The licence says that nobody may use the work without the owner's written permission.
+
 - Pictures between frames: a model stretched at an angle to its own axes keeps its size as it turns. Its matrix was blended number by number, which shrinks what turns between two of the game's frames (by 1% at 16 degrees, by half at 120); it is now split into a rotation and a stretch, as in Mario Kart: Double Dash, where players saw it on the karts' wheels. Not seen in these games here.
 - The mouse cursor hides after three seconds without the mouse over the game's window, and comes back when it moves, clicks or scrolls, or leaves the window.
 - A draw that names a texture the renderer doesn't have (drawn without it, as a light map so lost leaves what it lights unlit) is now said once in the log, with why: its image given to a later copy of the frame while the draw still samples it, the copy that makes it coming later in the frame, or neither. The stats count such draws. Image memory given back twice to the shared blocks is said once and kept out of use, so two images can't be handed the same memory. A render test makes two light maps again from themselves over 24 frames in flight, with images of other sizes coming and going around them.
@@ -27,18 +77,18 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
   - Bowling: 6.80–6.95 M in place of 7.09–7.29 M (off), 5.31–5.49 M in place of 5.64–5.69 M (on).
   - Resort's title: 7.02–7.19 M in place of 7.23–7.44 M (off), 6.16–6.21 M in place of 6.32–6.40 M (on).
   - The pictures are byte for byte the same.
-- `RP_GPU_VERTICES=1` (still off by default): the GPU's vertex decode pass took 9–11 ms of GPU time a frame on a discrete GPU, because it wrote its vertices word by word into memory on the host's side of the bus. It now writes them into the GPU's own memory and copies them across in bulk: 0.9–1.5 ms on the three captured frames (GTX 1080 Ti). It reads its inputs from copies in the GPU's own memory too. Where the mapped memory is the GPU's own (phones, integrated GPUs) nothing is copied.
+- `RP_GPU_VERTICES`: the GPU's vertex decode pass took 9–11 ms of GPU time a frame on a discrete GPU, because it wrote its vertices word by word into memory on the host's side of the bus. It now writes them into the GPU's own memory and copies them across in bulk: 0.9–1.5 ms on the three captured frames (GTX 1080 Ti). It reads its inputs from copies in the GPU's own memory too. Where the mapped memory is the GPU's own (phones, integrated GPUs) nothing is copied.
 - `--render-dff` and the five-second log give the renderer's side of `RP_GPU_VERTICES=1`: the decode pass's upload time on the CPU and its own time on the GPU (timestamps).
 - `RP_GPU_VERTICES_FROM=<frames>` (development) turns the switch on after that many frames, to compare off and on in one run.
 
-- `RP_GPU_VERTICES=1` (still off by default) now covers Wii Sports Resort:
+- `RP_GPU_VERTICES` now covers Wii Sports Resort:
   - The GPU decodes every layout made of the attribute formats it knows, not only the ones the CPU has a decoder of its own for. Attributes sent as direct data in the vertex (not by an index) are decoded on the GPU too.
   - Resort's title flyover: 85% of its vertices go to the GPU in place of 14%. A captured frame records in 6.30–6.61 M cycles in place of 12.05–12.28 M (fastest CPU time, 3 rounds).
   - The pictures are byte for byte the same.
 - Wii Sports Resort records faster without the switch too: twelve of its common vertex layouts got decoders of their own. The title flyover's captured frame: 7.22–7.59 M cycles in place of 12.06–12.37 M.
 - `--bench-record` also lists the vertex layouts the GPU decode can't take.
 
-- `RP_GPU_VERTICES=1` (still off by default):
+- `RP_GPU_VERTICES`:
   - Baseball now records about 8% faster with it than before: fastest CPU time 4.79–4.87 M cycles in place of 5.19–5.31 M, and 10–11% under the switch off (5.34–5.44 M), 3 rounds on captured frames. Bowling stays about 20% faster (5.53–5.56 M against 6.94–7.25 M).
   - What changed:
     - a display list's index ranges are worked out once while its bytes stay the same (its pages are write-protected; a write starts them again);
@@ -50,7 +100,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
   - The widescreen HUD placement decodes on the CPU any GPU-decoded vertices it measures, so a missed case can't misplace it.
   - The five-second log says, per frame, what the GPU took, what it couldn't and why, the pages copied and the main thread's upload time.
 
-- `RP_GPU_VERTICES=1`, off by default for now: the GPU decodes the vertices of the common layouts.
+- `RP_GPU_VERTICES`: the GPU decodes the vertices of the common layouts.
   - The CPU copies each primitive's raw vertex bytes and the 4 KB pages of guest memory its arrays lie in. A page is copied only when the game has written it since.
   - A compute pass then writes the same compact vertices, word for word, before the frame draws.
   - On captured Wii Sports frames, fastest CPU time over 3 rounds:

@@ -29,10 +29,10 @@ void check(bool ok, const char* what) {
 bool same(const rp::Settings& a, const rp::Settings& b) {
     if (a.scale != b.scale || a.fullscreen != b.fullscreen || a.monitor != b.monitor ||
         a.scaling != b.scaling || a.smooth != b.smooth || a.smaa != b.smaa || a.fsr != b.fsr || a.sharpness != b.sharpness || a.look != b.look || a.scanlines != b.scanlines || a.mask != b.mask ||
-        a.anisotropy != b.anisotropy || a.msaa != b.msaa || a.fsr3 != b.fsr3 || a.fsr3_frame_generation != b.fsr3_frame_generation || a.draw_distance != b.draw_distance || a.lod_bias != b.lod_bias || a.true_color != b.true_color || a.vsync != b.vsync || a.low_latency != b.low_latency || a.gpu != b.gpu || a.rumble != b.rumble || a.second_player != b.second_player || a.speaker != b.speaker ||
+        a.anisotropy != b.anisotropy || a.msaa != b.msaa || a.fsr3 != b.fsr3 || a.fsr3_frame_generation != b.fsr3_frame_generation || a.draw_distance != b.draw_distance || a.lod_bias != b.lod_bias || a.true_color != b.true_color || a.vsync != b.vsync || a.low_latency != b.low_latency || a.gpu != b.gpu || a.rumble != b.rumble || a.second_player != b.second_player || a.speaker != b.speaker || a.speaker_spread != b.speaker_spread ||
         a.controller1 != b.controller1 || a.controller2 != b.controller2 || a.stick_threshold != b.stick_threshold ||
         a.trigger_threshold != b.trigger_threshold || a.pointer_deadzone != b.pointer_deadzone || a.rumble_strength != b.rumble_strength ||
-        a.volume != b.volume || a.mute_unfocused != b.mute_unfocused || a.language != b.language || a.widescreen != b.widescreen || a.sound != b.sound || a.eurgb60 != b.eurgb60 ||
+        a.volume != b.volume || a.mute_unfocused != b.mute_unfocused || a.pause_unfocused != b.pause_unfocused || a.pause_on_disconnect != b.pause_on_disconnect || a.pause_asleep != b.pause_asleep || a.language != b.language || a.widescreen != b.widescreen || a.sound != b.sound || a.eurgb60 != b.eurgb60 ||
         a.aspect_w != b.aspect_w || a.aspect_h != b.aspect_h || a.aspect_auto != b.aspect_auto || a.hud != b.hud || a.sound_device != b.sound_device || a.sound_latency_ms != b.sound_latency_ms || a.hud_placement != b.hud_placement || a.hud_inset_x != b.hud_inset_x || a.hud_inset_y != b.hud_inset_y || a.frame_rate != b.frame_rate ||
         a.texture_dump != b.texture_dump || a.texture_load != b.texture_load || a.variable_refresh != b.variable_refresh ||
         a.sticks != b.sticks || a.nunchuk != b.nunchuk || a.motion_controls != b.motion_controls)
@@ -69,6 +69,14 @@ int main() {
         check(display.scaling == qilin::host::Scaling::fit, "Original keeps the console picture's shape");
         check(display.scale == 1 && display.anisotropy == 1, "Original uses native resolution and filtering");
         check(rp::settings_text(display) == saved, "Original does not change the saved picture settings");
+        // What the log and "Copy details for a report" say of the settings.
+        rp::Settings changed = rp::default_settings();
+        check(rp::changed_settings(changed) == "none", "nothing changed from the defaults");
+        changed.pause_unfocused = true, changed.sound_device = "Somebody's headset";
+        const std::string said = rp::changed_settings(changed);
+        check(said.find("display.pause_unfocused = true") != std::string::npos && said.find("sound_device = (set)") != std::string::npos &&
+                  said.find("Somebody") == std::string::npos,
+              "the changed settings are named, a device's own name is not");
         rp::set_original_display(display, false);
         check(display.scaling == qilin::host::Scaling::stretch, "leaving Original restores stretch scaling");
         check(display.scale == 3 && display.anisotropy == 8, "leaving Original restores the enhanced settings");
@@ -268,10 +276,10 @@ int main() {
         rp::Settings s = d;
         s.fullscreen = true, s.monitor = "DELL U2720Q", s.scaling = qilin::host::Scaling::integer;
         s.smooth = false, s.look = qilin::host::Look::crt, s.scanlines = 80, s.mask = 0, s.scale = 5, s.anisotropy = 8, s.msaa = 8, s.fsr3 = rp::Fsr3::balanced, s.fsr3_frame_generation = true;
-        s.vsync = false, s.gpu = "AMD Radeon RX 6600", s.rumble = false, s.second_player = 1, s.speaker = false, s.language = 3, s.widescreen = false, s.sound = 0, s.eurgb60 = false;
+        s.vsync = false, s.gpu = "AMD Radeon RX 6600", s.rumble = false, s.second_player = 1, s.speaker = false, s.speaker_spread = true, s.language = 3, s.widescreen = false, s.sound = 0, s.eurgb60 = false;
         s.controller1 = "guid:n:70616431:0", s.controller2 = "guid:n:70616432:0";
         s.stick_threshold = 20, s.trigger_threshold = 30, s.pointer_deadzone = 10, s.rumble_strength = 45;
-        s.volume = 65, s.mute_unfocused = true;
+        s.volume = 65, s.mute_unfocused = true, s.pause_unfocused = true, s.pause_on_disconnect = true, s.pause_asleep = true;
         s.smaa = true, s.fsr = true, s.sharpness = 35;
         s.sound_device = "Speakers (High Definition Audio Device)", s.sound_latency_ms = 15;
         s.hud_placement = rp::HudPlacement::custom, s.hud_inset_x = 5, s.hud_inset_y = 25;
@@ -465,6 +473,28 @@ int main() {
             release.join();
             check(saved && rp::load_settings(dir).volume == 37 && !std::filesystem::exists(dir / "wiiplay.ini.tmp"),
                   "a save over wiiplay.ini held for a moment waits for it and is written");
+        }
+        {
+            // Not written when nothing changed; an edit made while the game runs is kept beside the file.
+            const auto file = dir / "wiiplay.ini", edited = dir / "wiiplay.ini.edited";
+            const rp::Settings now = rp::load_settings(dir);
+            const auto old_time = std::filesystem::last_write_time(file) - std::chrono::hours(5);
+            std::filesystem::last_write_time(file, old_time);
+            const auto set_time = std::filesystem::last_write_time(file);
+            check(rp::save_settings(dir, now) && std::filesystem::last_write_time(file) == set_time, "unchanged settings aren't written again");
+            rp::Settings next = now;
+            next.volume = 41;
+            check(rp::save_settings(dir, next) && !std::filesystem::exists(edited), "a change of the game's own leaves no .edited copy");
+            { std::ofstream(file, std::ios::binary | std::ios::app) << "\n# a player's note\n"; }
+            next.volume = 42;
+            std::string kept;
+            {
+                const bool ok = rp::save_settings(dir, next);
+                std::ifstream in(edited, std::ios::binary);
+                kept.assign(std::istreambuf_iterator<char>(in), {});
+                check(ok && kept.find("a player's note") != std::string::npos && rp::load_settings(dir).volume == 42,
+                      "an edit made while the game ran is kept as .edited");
+            }
         }
         std::filesystem::remove_all(dir);
     }

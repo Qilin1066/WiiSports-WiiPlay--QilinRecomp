@@ -52,6 +52,7 @@
 #include "qilin/host/image.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/system.hpp"
+#include "qilin/rt/needed_thread.hpp"
 
 namespace rp::gx {
 namespace rt = qilin::rt;
@@ -1344,7 +1345,7 @@ public:
         Replacement r;
     };
 
-    PackWorker() { std::thread([this] { run(); }).detach(); }
+    PackWorker() { qilin::rt::needed_thread([this] { run(); }).detach(); }
 
     void configure(const std::filesystem::path& load, const std::filesystem::path& dump) {
         std::lock_guard l(lock_);

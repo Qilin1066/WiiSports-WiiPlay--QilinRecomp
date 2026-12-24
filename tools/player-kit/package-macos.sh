@@ -56,12 +56,13 @@ kit="$contents/Resources/kit"
 launcher="Play $TITLE"
 
 # shellcheck disable=SC2086
-cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" \
+bash "$root/tools/retry.sh" cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" \
       -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON ${CMAKE_EXTRA:-}
 # shellcheck disable=SC2046
 cmake --build "$build" --target qilin qilin_launcher wii_kit $(for g in $GAMES; do echo "${g}_kit_link_check"; done) --parallel
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources"
 cmake --install "$build" --component kit --prefix "$contents/Resources"
+python3 "$here/check-kit-includes.py" "$contents/Resources/kit/include"
 # The iOS kit: built for iPadOS and iOS (a CMake build of its own), as it is.
 ios_kit=${IOS_KIT:-}
 if [ -z "$ios_kit" ]; then

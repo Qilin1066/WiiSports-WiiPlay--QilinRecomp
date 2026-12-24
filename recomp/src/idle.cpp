@@ -24,6 +24,9 @@ bool simple_effects(const Insn& in, RegEffects& e) {
         case Op::sc: case Op::tw: case Op::twi: case Op::mtspr: case Op::mfspr: case Op::mtcrf: case Op::mcrxr:
         case Op::lmw: case Op::stmw: case Op::lswi: case Op::lswx: case Op::stswi: case Op::stswx:
         case Op::eciwx: case Op::ecowx:
+        // The time base: a loop waiting on the clock (OSGetTick until a deadline) changes between
+        // passes with no interrupt at all. Taken as a poll loop, each pass slept up to a millisecond.
+        case Op::mftb:
             return false;
         default: break;
     }
@@ -215,6 +218,11 @@ bool poll_loop(std::span<const std::pair<uint32_t, Insn>> insns, uint32_t target
         if (st.fx.cr_reads & all_cr_writes & ~d.crs) return false;
         if (st.fx.stack_load != RegEffects::kNone && slots_stored.contains(st.fx.stack_load) && !d.slots.contains(st.fx.stack_load))
             return false;
+        // A load overlapping a slot stored at another displacement (a halfword of a stored word): the
+        // slots are known by displacement alone, so any such overlap is taken as carried.
+        if (st.fx.stack_load != RegEffects::kNone && !slots_stored.contains(st.fx.stack_load))
+            for (const int32_t stored : slots_stored)
+                if (st.fx.stack_load > stored - 4 && st.fx.stack_load < stored + 4) return false;
         d.regs |= st.fx.writes;
         d.crs |= st.fx.cr_writes;
         if (st.fx.stack_store != RegEffects::kNone) d.slots.insert(st.fx.stack_store);

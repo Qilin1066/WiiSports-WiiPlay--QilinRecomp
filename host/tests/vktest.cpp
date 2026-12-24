@@ -494,6 +494,14 @@ int main() {
             ++failures;
         }
         copied.destroy(g), sampled.destroy(g);
+        // try_create makes what create does, and says nothing failed.
+        VkResult failed = VK_SUCCESS;
+        qilin::host::Image small = qilin::host::Image::try_create(g, 64, 64, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT, failed);
+        if (!small.image || failed != VK_SUCCESS) {
+            std::printf("vktest: try_create refused a small image (%d)\n", int(failed));
+            ++failures;
+        }
+        small.destroy(g);
     }
     return failures ? 1 : 0;
 }

@@ -4,9 +4,12 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -147,10 +150,45 @@ bool replace(const std::filesystem::path& path, Write write_contents) {
 bool put(std::FILE* file, std::string_view bytes) {
     return bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
 }
+
+// The seal: the mark, the length, the hash and eight zero bytes (the bytes after it as aligned as the
+// file's own), in this computer's byte order: the file is only ever this computer's.
+constexpr std::string_view kSeal = "QILSEAL1";
+constexpr size_t kSealBytes = 32;
+
+// Eight bytes at a time (a cache can be 80 MB), each step undoable, so no one changed byte goes unseen.
+uint64_t hash_of(std::string_view bytes) {
+    uint64_t h = 0x9E3779B97F4A7C15u ^ bytes.size();
+    for (size_t at = 0; at < bytes.size(); at += 8) {
+        uint64_t word = 0;
+        std::memcpy(&word, bytes.data() + at, bytes.size() - at < 8 ? bytes.size() - at : 8);
+        h = (h ^ word) * 0x9FB21C651E98DF25u;
+        h ^= h >> 32;
+    }
+    return h;
+}
 }  // namespace
 
 bool write(const std::filesystem::path& path, std::string_view bytes) {
     return replace(path, [&](std::FILE* file) { return put(file, bytes); });
+}
+
+bool write_sealed(const std::filesystem::path& path, std::string_view bytes) {
+    char seal[kSealBytes] = {};
+    const uint64_t numbers[2] = {bytes.size(), hash_of(bytes)};
+    std::memcpy(seal, kSeal.data(), kSeal.size());
+    std::memcpy(seal + kSeal.size(), numbers, sizeof numbers);
+    return replace(path, [&](std::FILE* file) { return put(file, {seal, sizeof seal}) && put(file, bytes); });
+}
+
+std::optional<std::string_view> unsealed(std::string_view file) {
+    if (!file.starts_with(kSeal)) return file;
+    if (file.size() < kSealBytes) return std::nullopt;
+    uint64_t numbers[2];
+    std::memcpy(numbers, file.data() + kSeal.size(), sizeof numbers);
+    const std::string_view bytes = file.substr(kSealBytes);
+    if (numbers[0] != bytes.size() || numbers[1] != hash_of(bytes)) return std::nullopt;
+    return bytes;
 }
 
 // Keep a key journal whole on failure, so the producer can retry every byte

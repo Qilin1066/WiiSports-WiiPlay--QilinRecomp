@@ -28,8 +28,8 @@ import java.util.List;
 // is told which game it is (DeviceRecipe.gameOf) and kept as that game's, with
 // its own build and saves, beside the other games'.
 public final class LauncherActivity extends Activity {
-    private static final int IMPORT = 1, EXPORT_LOG = 2, NOTIFY = 3, IMAGE = 4;
-    private Button choose, image, log, cancel;
+    private static final int IMPORT = 1, EXPORT_LOG = 2, NOTIFY = 3, IMAGE = 4, EXPORT_SAVES = 5, IMPORT_SAVES = 6;
+    private Button choose, image, log, saves, restore, cancel;
     // Each game's Build or Play button (DeviceRecipe.games), shown once its disc is copied in.
     private final List<Button> games = new ArrayList<>();
     // The screen's own short work under way (the start-up's, a game starting, the log's export); a build
@@ -71,10 +71,12 @@ public final class LauncherActivity extends Activity {
         return new File(folder, "sys/main.dol").isFile() && new File(folder, "sys/boot.bin").isFile()
             && new File(folder, "sys/fst.bin").isFile() && new File(folder, "files").isDirectory();
     }
-    private boolean hasVulkan13() {
+    // The Vulkan version the device declares, 0 for none (VulkanSupport).
+    private int vulkanVersion() {
+        int version = 0;
         for (FeatureInfo f : getPackageManager().getSystemAvailableFeatures())
-            if (PackageManager.FEATURE_VULKAN_HARDWARE_VERSION.equals(f.name) && f.version >= 0x00403000) return true;
-        return false;
+            if (PackageManager.FEATURE_VULKAN_HARDWARE_VERSION.equals(f.name)) version = Math.max(version, f.version);
+        return version;
     }
     private String title() { return getString(R.string.app_name); }
     @Override public void onCreate(Bundle state) {
@@ -144,6 +146,22 @@ public final class LauncherActivity extends Activity {
             pick(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
                 .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, logFile().getName()), EXPORT_LOG);
         });
+        // The saves (every game's flash, Miis, save history and settings) in one zip the player keeps where
+        // they like: the app's own folder is private (no backup, no file manager) and goes with the app
+        // when it is uninstalled. And back, over the saves here. (From Punch-Out!! QilinRecomp.)
+        saves = new Button(this); saves.setText("Export saves"); saves.setAllCaps(false); view.addView(saves);
+        saves.setOnClickListener(v -> {
+            if (!dataFolder().isDirectory()) { message("No saves yet", "Play a game first."); return; }
+            pick(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/zip")
+                .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, title() + "-saves.zip"), EXPORT_SAVES);
+        });
+        restore = new Button(this); restore.setText("Import saves"); restore.setAllCaps(false); view.addView(restore);
+        restore.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("Import saves")
+            .setMessage("Replace this phone's saves with those in a saves zip exported by this app? Saves the zip doesn't hold are kept.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Choose zip", (dialog, which) -> pick(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                .setType("*/*").addCategory(Intent.CATEGORY_OPENABLE), IMPORT_SAVES))
+            .show());
         // A build or a copy under way (BuildService) can be stopped; a build carries on where it stopped.
         cancel = new Button(this); cancel.setText("Cancel"); cancel.setAllCaps(false); view.addView(cancel, 3);
         cancel.setOnClickListener(v -> BuildService.cancel(this));
@@ -210,6 +228,8 @@ public final class LauncherActivity extends Activity {
             runOnUiThread(() -> { if (gone()) return; copying = false; update(); status.setText(shown); });
         }, "self-test").start();
     }
+    // The games' data folders (host/src/paths.cpp's user folder): qilin/<game>/.
+    private File dataFolder() { return new File(getFilesDir(), "qilin"); }
     // The newest of the build log and the games' own logs: the one the last "See the build log", or
     // the game last played, meant.
     private File logFile() {
@@ -229,6 +249,23 @@ public final class LauncherActivity extends Activity {
         BuildService.listen(this::refresh);
         refresh();
     }
+    @Override protected void onResume() {
+        super.onResume();
+        // (Android notes a process's end a moment after it.)
+        choose.postDelayed(this::tellGameExit, 1000);
+    }
+    // A game that has just stopped by itself, said once: it left the player on "Ready to play" without a word.
+    private void tellGameExit() {
+        if (gone()) return;
+        List<android.app.ApplicationExitInfo> runs = GameExit.last(this);
+        if (runs.isEmpty()) return;
+        android.app.ApplicationExitInfo run = runs.get(0);
+        android.content.SharedPreferences seen = getSharedPreferences("launcher", MODE_PRIVATE);
+        if (run.getTimestamp() <= seen.getLong("exit", 0)) return;
+        seen.edit().putLong("exit", run.getTimestamp()).apply();
+        String text = GameExit.text(run.getReason(), run.getStatus(), run.getImportance());
+        if (!text.isEmpty() && System.currentTimeMillis() - run.getTimestamp() < 10 * 60 * 1000) message("The game stopped", text);
+    }
     @Override protected void onStop() {
         BuildService.listen(null);
         super.onStop();
@@ -247,9 +284,11 @@ public final class LauncherActivity extends Activity {
     private void update() {
         boolean busy = busy();
         choose.setEnabled(!busy); image.setEnabled(!busy); log.setEnabled(!copying);
+        saves.setEnabled(!copying); restore.setEnabled(!busy);
         cancel.setVisibility(BuildService.running() ? android.view.View.VISIBLE : android.view.View.GONE);
         if (busy) { for (Button play : games) play.setEnabled(false); return; }
-        boolean supported = hasVulkan13();
+        int vulkan = vulkanVersion();
+        boolean supported = VulkanSupport.enough(vulkan);
         int imported = 0, ready = 0;
         for (int i = 0; i < games.size(); ++i) {
             String game = DeviceRecipe.games(this).get(i);
@@ -262,7 +301,7 @@ public final class LauncherActivity extends Activity {
             play.setText((DeviceBuild.installed(this) && !built ? "Build " : "Play ") + DeviceRecipe.title(this, game));
             play.setEnabled(supported && has);
         }
-        status.setText(!supported ? "This device needs a Vulkan 1.3 driver to play."
+        status.setText(!supported ? VulkanSupport.status(vulkan)
             : imported == 0 ? "Choose your game's folder to get started" : ready == imported ? "Ready to play" : "Ready to build your game");
         choose.setText(imported == 0 ? "Choose game folder" : DeviceBuild.installed(this) ? "Add or change a game folder" : "Change game folder");
     }
@@ -339,7 +378,9 @@ public final class LauncherActivity extends Activity {
             return;
         }
         if (busy()) {  // (a folder chosen while a build runs: nothing was said)
-            message(request == IMPORT ? "Could not use this folder" : request == IMAGE ? "Could not use this image" : "Could not save the log",
+            message(request == IMPORT ? "Could not use this folder" : request == IMAGE ? "Could not use this image"
+                    : request == EXPORT_SAVES ? "Could not export the saves" : request == IMPORT_SAVES ? "Could not import the saves"
+                    : "Could not save the log",
                 "The app is busy with a build or a copy. When it is done, try again.");
             return;
         }
@@ -354,6 +395,7 @@ public final class LauncherActivity extends Activity {
             refresh();
             return;
         }
+        if (request == EXPORT_SAVES || request == IMPORT_SAVES) { moveSaves(request == IMPORT_SAVES, uri); return; }
         if (request != EXPORT_LOG) return;
         copying = true; update();
         status.setText("Exporting log…");
@@ -371,5 +413,37 @@ public final class LauncherActivity extends Activity {
                 runOnUiThread(() -> { copying = false; if (!gone()) { refresh(); message("Could not save the log", reason(e)); } });
             }
         }, "log-export").start();
+    }
+    // The game's process ends first (its last saves written): an import under a running game would be
+    // written over by it, an export could catch a save half written.
+    private void moveSaves(boolean in, Uri uri) {
+        copying = true; update();
+        status.setText(in ? "Importing saves…" : "Exporting saves…");
+        File folder = dataFolder();
+        new Thread(() -> {
+            String done;
+            try {
+                if (!DeviceBuild.endGameProcess(this)) throw new IOException("The last game is still closing. Try again in a moment.");
+                if (in) {
+                    try (InputStream zip = getContentResolver().openInputStream(uri)) {
+                        if (zip == null) throw new IOException("Cannot read the saves' file.");
+                        int restored = SaveArchive.restore(zip, folder.toPath().getParent());
+                        done = restored + (restored == 1 ? " file" : " files") + " restored. The games use them the next time they start.";
+                    }
+                } else {
+                    try (OutputStream zip = openNew(uri)) {
+                        if (zip == null) throw new IOException("Cannot write the saves' file.");
+                        SaveArchive.write(folder, zip);
+                    }
+                    done = "The saves are exported.";
+                }
+            } catch (Exception e) {
+                runOnUiThread(() -> { copying = false; if (!gone()) { refresh();
+                    message(in ? "Could not import the saves" : "Could not export the saves", reason(e)); } });
+                return;
+            }
+            String said = done;
+            runOnUiThread(() -> { copying = false; if (!gone()) { refresh(); status.setText(said); } });
+        }, "saves").start();
     }
 }

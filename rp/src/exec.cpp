@@ -28,6 +28,7 @@ void OSExecl(Cpu& c) {
         if (!p.built && std::string("files/") + dol == p.dol) {
             rt::log("OSExecl(%s): the %s program isn't part of this port; the game starts again as after it", dol.c_str(), p.name);
             set_mpls_movie_seen();
+            qilin::rt::flush_log();
             std::fflush(nullptr);
             restart_program();
         }

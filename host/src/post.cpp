@@ -5,6 +5,7 @@
 #include "post.hpp"
 
 #include <array>
+#include <cstdio>
 #include <cstring>
 #include <span>
 #include <vector>
@@ -245,21 +246,37 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
     if (!source || !w || !h) return r;
     const Gpu& gpu = *gpu_;
     fsr = fsr && fsr_upscales(w, h, out_w, out_h);
-    smaa_ = smaa, fsr_ = fsr;
+    // (Not tried again each frame at a size the graphics memory had no room for.)
+    smaa = smaa && !(smaa_refused_[0] == w && smaa_refused_[1] == h);
+    fsr = fsr && !(fsr_refused_[0] == out_w && fsr_refused_[1] == out_h);
     if (!smaa && !fsr) return r;
     make_shared();
     constexpr VkImageLayout read = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     constexpr VkDescriptorType sampled = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     ImageWrites descriptors;
+    // The images for a pass, all of them or none (the graphics memory is full: the pass is left out).
+    const auto make = [&](std::span<Image> images, uint32_t iw, uint32_t ih, VkImageUsageFlags usage, uint32_t (&refused)[2], const char* what) {
+        for (Image& im : images) im.destroy(gpu), im = Image{};
+        for (Image& im : images) {
+            VkResult failed = VK_SUCCESS;
+            im = Image::try_create(gpu, iw, ih, kFormat, usage, failed);
+            if (im.image) continue;
+            for (Image& made : images)
+                if (made.image) made.destroy(gpu), made = Image{};
+            refused[0] = iw, refused[1] = ih;
+            std::fprintf(stderr, "[vulkan] %s is off: no graphics memory for its %ux%u images\n", what, iw, ih);
+            return false;
+        }
+        refused[0] = refused[1] = 0;
+        return true;
+    };
     if (smaa) {
         make_smaa();
-        if (smaa_images_[0].width != w || smaa_images_[0].height != h) {
+        const bool resize = smaa_images_[0].width != w || smaa_images_[0].height != h;
+        smaa = !resize || make(smaa_images_, w, h, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, smaa_refused_, "SMAA");
+        if (smaa && resize) {
             smaa_metrics_[2] = float(w), smaa_metrics_[3] = float(h);
             smaa_metrics_[0] = 1.0f / smaa_metrics_[2], smaa_metrics_[1] = 1.0f / smaa_metrics_[3];
-            for (Image& im : smaa_images_) {
-                im.destroy(gpu);
-                im = Image::create(gpu, w, h, kFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-            }
             // Edge detection and blending read the current picture. All other
             // bindings survive until the intermediate images are recreated.
             descriptors.add(smaa_sets_[1], 0, sampled, linear_, smaa_images_[0].view, read);
@@ -268,18 +285,21 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
             descriptors.add(smaa_sets_[2], 1, sampled, linear_, smaa_images_[1].view, read);
             for (const auto set : smaa_sets_) descriptors.add(set, 2, sampled, nearest_, search_.view, read);
         }
-        descriptors.add(smaa_sets_[0], 0, sampled, linear_, source, read);
-        descriptors.add(smaa_sets_[2], 0, sampled, linear_, source, read);
-        r.view = smaa_images_[2].view;
+        if (smaa) {
+            descriptors.add(smaa_sets_[0], 0, sampled, linear_, source, read);
+            descriptors.add(smaa_sets_[2], 0, sampled, linear_, source, read);
+            r.view = smaa_images_[2].view;
+        }
     }
+    bool resize = false;
     if (fsr) {
         make_fsr();
-        const bool resize = fsr_images_[0].width != out_w || fsr_images_[0].height != out_h;
+        resize = fsr_images_[0].width != out_w || fsr_images_[0].height != out_h;
+        fsr = !resize || make(fsr_images_, out_w, out_h, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, fsr_refused_, "FSR 1");
+    }
+    smaa_ = smaa, fsr_ = fsr;
+    if (fsr) {
         if (resize) {
-            for (Image& im : fsr_images_) {
-                im.destroy(gpu);
-                im = Image::create(gpu, out_w, out_h, kFormat, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-            }
             descriptors.add(fsr_sets_[1], 0, sampled, linear_, fsr_images_[0].view, read);
             for (unsigned pass = 0; pass < 2; ++pass)
                 descriptors.add(fsr_sets_[pass], 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_NULL_HANDLE, fsr_images_[pass].view,
@@ -298,7 +318,7 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
         descriptors.add(fsr_sets_[0], 0, sampled, linear_, r.view, read);
         r = {fsr_images_[1].view, out_w, out_h};
     }
-    vkUpdateDescriptorSets(gpu.device, descriptors.count, descriptors.writes.data(), 0, nullptr);
+    if (descriptors.count) vkUpdateDescriptorSets(gpu.device, descriptors.count, descriptors.writes.data(), 0, nullptr);
     return r;
 }
 

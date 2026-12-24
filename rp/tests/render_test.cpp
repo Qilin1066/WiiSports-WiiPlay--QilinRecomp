@@ -694,6 +694,28 @@ void min_filter(Target& t, Gx& g) {
               " nearest (255), " + std::to_string(got[1]) + " linear (between)");
 }
 
+// The game's EFB depth reads (GXPeekZ, gx::peek_depth): far until a frame that made them is
+// drawn, then the depth each found where it was made in that frame (a draw after the read
+// doesn't count, one after it does), matched in later frames by order, or by a pixel close by.
+void depth_peeks(Target& t, Gx& g) {
+    const auto frame = [&](uint32_t& left, uint32_t& right, uint32_t& moved) {
+        quad(g, 0, 0, 320, 528, -0.3f, 0, 0, 0);
+        quad(g, 320, 0, 640, 528, -0.7f, 0, 0, 0);
+        left = gx::peek_depth(100, 264);
+        right = gx::peek_depth(500, 264);
+        quad(g, 0, 0, 640, 528, -0.1f, 0, 0, 0);  // after the reads: not what they see
+        moved = gx::peek_depth(505, 270);         // a third read, after it
+        t.finish(g);
+    };
+    uint32_t l = 0, r = 0, m = 0;
+    frame(l, r, m);
+    check(l == 0xFFFFFFu && r == 0xFFFFFFu, "a depth read before any frame drawn is far (" + std::to_string(l) + ", " + std::to_string(r) + ")");
+    for (int i = 0; i < 6 && l == 0xFFFFFFu; ++i) frame(l, r, m);
+    const auto near_z = [](uint32_t z, double want) { return std::abs(double(z) / 16777216.0 - want) < 0.002; };
+    check(near_z(l, 0.3) && near_z(r, 0.7), "depth reads give the depth drawn before them in an earlier frame (" + std::to_string(l) + ", " + std::to_string(r) + ")");
+    check(near_z(m, 0.1), "a depth read after a nearer draw sees it (" + std::to_string(m) + ")");
+}
+
 void depth_copy(Target& t, Gx& g) {
     // Depth 0.3 of the way: 0x4CCCCC, so Z8 (the high byte) is 0x4C and Z8M (the
     // middle byte) 0xCC. Z8M is what shows the bytes are split: reading the
@@ -3865,6 +3887,7 @@ int main(int argc, char** argv) {
         min_filter(t, g);
         many_textures(t, g);
         depth_copy(t, g);
+        depth_peeks(t, g);
         copy_memory_rewritten(t, g);
         rg8_gb8(t, g);
         copies_reused_in_frame(t, g);

@@ -14,7 +14,8 @@ name: macOS download
 on:
   push:
     branches: ['**']
-    tags: ['v*']
+    tags: ['v*']   # (whatever changed: GitHub applies paths-ignore to branches only)
+    paths-ignore: ['README.md', 'CHANGELOG.md', 'docs/**', '*.bat', 'tools/player-kit/android/**', 'tools/player-kit/*android*']   # in no download
   workflow_dispatch:
 
 permissions:
@@ -170,7 +171,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [package, check-intel]
     name: release
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5   # the release notes' script

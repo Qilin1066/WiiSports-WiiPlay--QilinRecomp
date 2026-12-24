@@ -263,7 +263,7 @@ void frame_size(const gx::Frame& f, float& width, float& height) {
 }
 
 // The frame's compact vertices for a draw whose extent is read here: any of them left to the GPU to
-// decode (RP_GPU_VERTICES=1; the recorder keeps the draws read here on the CPU, hud_reads, so none
+// decode (unless RP_GPU_VERTICES=0; the recorder keeps the draws read here on the CPU, hud_reads, so none
 // should be) decoded on the CPU first, as the GPU would.
 const gx::SmallVertex* small_of(gx::Frame& f, const gx::Draw& d) {
     if (f.gpu_runs.empty() || d.index_count == 0) return f.small.data();

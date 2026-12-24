@@ -211,10 +211,9 @@ set_target_properties(qilin_compressed PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # downloads' LICENSES folder (libchdr's LICENSE.txt, the LZMA SDK's LICENSE and
 # miniz's notice at the top of miniz.c are in ${libchdr_SOURCE_DIR}).
 set(QILIN_ZSTD_LICENSE "${CMAKE_BINARY_DIR}/_deps/zstd-LICENSE.txt")
-if(NOT EXISTS "${QILIN_ZSTD_LICENSE}")
-    file(DOWNLOAD https://raw.githubusercontent.com/facebook/zstd/v1.5.7/LICENSE "${QILIN_ZSTD_LICENSE}"
-         EXPECTED_HASH SHA256=7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8)
-endif()
+include(cmake/fetch_file.cmake)
+qilin_fetch_file(https://raw.githubusercontent.com/facebook/zstd/v1.5.7/LICENSE "${QILIN_ZSTD_LICENSE}"
+                 7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8)
 
 # ---- Recompiler core ----
 add_library(qilin_core STATIC
@@ -375,7 +374,7 @@ if(QILIN_HOST)
         list(GET pin 0 pin_hash)
         list(GET pin 1 pin_path)
         list(GET pin 2 pin_url)
-        file(DOWNLOAD ${pin_url} ${QILIN_POST_SOURCES}/${pin_path} EXPECTED_HASH SHA256=${pin_hash} TLS_VERIFY ON)
+        qilin_fetch_file(${pin_url} "${QILIN_POST_SOURCES}/${pin_path}" ${pin_hash})
     endforeach()
     add_library(qilin_host STATIC host/src/vulkan.cpp host/src/display.cpp host/src/post.cpp host/src/fsr_constants.cpp
                 host/src/audio.cpp host/src/paths.cpp host/src/image.cpp host/src/capture.cpp host/src/cache_file.cpp
@@ -405,6 +404,9 @@ if(QILIN_HOST)
 
     # The data folder from RP_SAVE_DIR named in Japanese and with accents:
     # created where it says, and a file written and read back there.
+    add_executable(qilin_host_rules_test host/tests/host_rules_test.cpp)
+    target_link_libraries(qilin_host_rules_test PRIVATE qilin_host qilin_warnings)
+    add_test(NAME qilin_host_rules_test COMMAND qilin_host_rules_test)
     add_executable(qilin_paths_test host/tests/paths_test.cpp)
     target_link_libraries(qilin_paths_test PRIVATE qilin_host qilin_rt qilin_warnings)
     add_test(NAME qilin_paths_test COMMAND qilin_paths_test)
@@ -557,6 +559,11 @@ target_include_directories(qilin_capture_test PRIVATE host/include)
 target_link_libraries(qilin_capture_test PRIVATE qilin_warnings)
 qilin_tool(qilin_capture_test)
 add_test(NAME qilin_capture_test COMMAND qilin_capture_test)
+add_executable(qilin_menu_shortcut_test host/tests/menu_shortcut_test.cpp)
+target_include_directories(qilin_menu_shortcut_test PRIVATE host/include)
+target_link_libraries(qilin_menu_shortcut_test PRIVATE qilin_warnings)
+qilin_tool(qilin_menu_shortcut_test)
+add_test(NAME qilin_menu_shortcut_test COMMAND qilin_menu_shortcut_test)
 add_executable(qilin_frame_times_test host/tests/frame_times_test.cpp)
 target_include_directories(qilin_frame_times_test PRIVATE host/include)
 target_link_libraries(qilin_frame_times_test PRIVATE qilin_warnings)
@@ -1066,6 +1073,9 @@ endif()
 if(Python3_FOUND)
     add_test(NAME rp_timing_check_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/timing_check_test.py)
     # tools/shader_build_common.py's generated files: a new one's mode (the umask's, not 0600), the script its messages name.
+    # cmake/fetch_file.cmake against a server of the test's own: refused twice, then right; wrong; gone.
+    add_test(NAME rp_fetch_file_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/fetch_file_test.py --cmake ${CMAKE_COMMAND})
+    add_test(NAME rp_profile_report_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/profile_report_test.py)
     add_test(NAME rp_shader_build_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shader_build_test.py)
     # The Android setup's scripts (downloads, the SDK Manager's prompts, recovery), without downloading anything.
     add_test(NAME rp_android_builder_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_builder_test.py)

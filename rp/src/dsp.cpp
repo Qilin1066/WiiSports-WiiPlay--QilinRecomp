@@ -256,7 +256,7 @@ void discard_speaker_audio() {
 }
 
 template<bool MixSpeakers>
-void convert_dma_samples(const uint8_t* input, int16_t* output, const int32_t* mono, uint32_t frames) {
+void convert_dma_samples(const uint8_t* input, int16_t* output, const int32_t* speakers, uint32_t frames) {
     uint32_t i = 0;
 #if defined(__x86_64__) || defined(_M_X64)
     // Each big-endian right/left pair becomes one host-endian left/right pair.
@@ -266,10 +266,12 @@ void convert_dma_samples(const uint8_t* input, int16_t* output, const int32_t* m
         stereo = _mm_shufflelo_epi16(stereo, _MM_SHUFFLE(2, 3, 0, 1));
         stereo = _mm_shufflehi_epi16(stereo, _MM_SHUFFLE(2, 3, 0, 1));
         if constexpr (MixSpeakers) {
-            const __m128i speaker = _mm_loadu_si128(reinterpret_cast<const __m128i*>(mono + i));
+            // (`speakers` holds left, right pairs, as `stereo` does once widened.)
+            const __m128i first = _mm_loadu_si128(reinterpret_cast<const __m128i*>(speakers + 2 * i));
+            const __m128i second = _mm_loadu_si128(reinterpret_cast<const __m128i*>(speakers + 2 * i + 4));
             const __m128i sign = _mm_srai_epi16(stereo, 15);
-            const __m128i low = _mm_add_epi32(_mm_unpacklo_epi16(stereo, sign), _mm_unpacklo_epi32(speaker, speaker));
-            const __m128i high = _mm_add_epi32(_mm_unpackhi_epi16(stereo, sign), _mm_unpackhi_epi32(speaker, speaker));
+            const __m128i low = _mm_add_epi32(_mm_unpacklo_epi16(stereo, sign), first);
+            const __m128i high = _mm_add_epi32(_mm_unpackhi_epi16(stereo, sign), second);
             stereo = _mm_packs_epi32(low, high);
         }
         _mm_storeu_si128(reinterpret_cast<__m128i*>(output + 2 * i), stereo);
@@ -278,8 +280,8 @@ void convert_dma_samples(const uint8_t* input, int16_t* output, const int32_t* m
     for (; i < frames; ++i) {
         const auto sample = [&](uint32_t k) { return static_cast<int16_t>((input[k] << 8) | input[k + 1]); };
         if constexpr (MixSpeakers) {
-            output[2 * i] = static_cast<int16_t>(std::clamp(int32_t{sample(4 * i + 2)} + mono[i], -32768, 32767));
-            output[2 * i + 1] = static_cast<int16_t>(std::clamp(int32_t{sample(4 * i)} + mono[i], -32768, 32767));
+            output[2 * i] = static_cast<int16_t>(std::clamp(int32_t{sample(4 * i + 2)} + speakers[2 * i], -32768, 32767));
+            output[2 * i + 1] = static_cast<int16_t>(std::clamp(int32_t{sample(4 * i)} + speakers[2 * i + 1], -32768, 32767));
         } else {
             output[2 * i] = sample(4 * i + 2);
             output[2 * i + 1] = sample(4 * i);
@@ -298,7 +300,7 @@ void play_dma_to(uint32_t played) {
         return;
     }
     const uint8_t* p = dsp::physical(nullptr, g_dma_current, g_dma_blocks * 32) + first * 4;
-    static thread_local std::vector<int32_t> mono;
+    static thread_local std::vector<int32_t> speakers;  // (left, right pairs)
     static thread_local std::vector<int16_t> out;
     out.resize(size_t(frames) * 2);
 
@@ -310,9 +312,14 @@ void play_dma_to(uint32_t played) {
                            [](const Speaker& speaker) { return speaker.queued() != 0; })) {
         convert_dma_samples<false>(p, out.data(), nullptr, frames);
     } else {
-        mono.assign(frames, 0);
-        for (Speaker& speaker : g_speakers) speaker.mix(mono.data(), frames, g_dma_active_rate, true);
-        convert_dma_samples<true>(p, out.data(), mono.data(), frames);
+        speakers.assign(size_t(frames) * 2, 0);
+        const bool spread = g_speakers_spread.load(std::memory_order_relaxed);
+        for (int r = 0; r < int(std::size(g_speakers)); ++r) {
+            int32_t left, right;
+            speaker_gains(r, spread, left, right);
+            g_speakers[r].mix(speakers.data(), frames, g_dma_active_rate, true, left, right);
+        }
+        convert_dma_samples<true>(p, out.data(), speakers.data(), frames);
     }
     g_sink(out.data(), frames, g_dma_active_rate, g_sink_user);
 }

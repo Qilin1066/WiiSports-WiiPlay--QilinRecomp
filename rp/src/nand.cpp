@@ -52,6 +52,7 @@
 #include "qilin/host/paths.hpp"
 #include "sdk.hpp"
 #include "threads.hpp"
+#include "qilin/rt/needed_thread.hpp"
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -778,7 +779,7 @@ void start_job(JobPtr job) {
         const std::lock_guard l(g_jobs_lock);
         if (!g_worker_started) {
             g_worker_started = true;
-            std::thread(nand_thread).detach();  // (runs until the process ends; before_exit waits for its queue)
+            rt::needed_thread(nand_thread).detach();  // (runs until the process ends; before_exit waits for its queue)
             g_nand_before_exit = wait_for_queue;
             add_timer_source(
                 [] {  // the game's thread, at each safe point: finished calls to their interrupts, in order

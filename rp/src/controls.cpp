@@ -293,7 +293,8 @@ Controls::Controls() {
                       {"A", host::kPadA},       {"B", host::kPadB},       {"X", host::kPadX},       {"Y", host::kPadY},
                       {"Start", host::kPadStart}, {"Back", host::kPadBack}, {"Guide", host::kPadGuide}, {"LB", host::kPadLB},
                       {"RB", host::kPadRB},     {"LT", host::kPadLT},     {"RT", host::kPadRT},     {"L3", host::kPadL3},
-                      {"R3", host::kPadR3}};
+                      {"R3", host::kPadR3},     {"Misc", host::kPadMisc}, {"P1", host::kPadP1},     {"P2", host::kPadP2},
+                      {"P3", host::kPadP3},     {"P4", host::kPadP4},     {"Touchpad", host::kPadTouchpad}};
         std::vector<Press> out;
         const char* text = std::getenv(variable);
         const std::string all = text ? text : "";

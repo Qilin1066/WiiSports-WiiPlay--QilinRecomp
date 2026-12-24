@@ -6,7 +6,7 @@
 // them: Yamaha's 4-bit ADPCM, the high half of each byte first. Here the
 // remote's side: the decoder, and a short queue per remote that the audio
 // DMA's buffers draw from (dsp.cpp), resampled to their rate and added to
-// both channels.
+// both channels (alike, or each remote from its own side: speaker_gains).
 //
 // The decoder is checked against the game's own encoder (`wiiplay
 // --check-speaker`, main.cpp): after every block the encoder's own idea of
@@ -91,8 +91,9 @@ public:
         }
     }
 
-    // Add a mono contribution; the DMA mixer clips after combining all speakers.
-    void mix(int32_t* mono, size_t frames, unsigned rate, bool on) {
+    // Add its sound to `stereo` (left, right pairs) at the gains left and right (256: whole); the DMA
+    // mixer clips after combining all speakers.
+    void mix(int32_t* stereo, size_t frames, unsigned rate, bool on, int32_t left = 256, int32_t right = 256) {
         if (frames == 0 || rate == 0) return;
         if (!playing_) {
             if (size_ < 2 * kBlock) return;  // a block in hand before it starts, so the next arrives in time
@@ -120,7 +121,9 @@ public:
         for (size_t i = 0; i < frames; ++i) {
             const int32_t a = last, b = queue_[first];
             const int32_t s = a + (((b - a) * static_cast<int32_t>(phase >> 4)) >> 12);
-            mono[i] += s * volume / 127;
+            const int32_t v = s * volume / 127;
+            stereo[2 * i] += v * left / 256;
+            stereo[2 * i + 1] += v * right / 256;
             phase += step;
             const size_t played = phase / one;
             if (played >= remaining) {
@@ -175,5 +178,15 @@ private:
 // plays). All on guest threads, which run one at a time.
 inline Speaker g_speakers[4];  // (one for each remote, wpad.cpp)
 inline std::atomic<bool> g_speakers_on{true};  // the settings': heard at all (the main thread sets it)
+// The settings': each remote's speaker heard from its own place, left to right by player (remote 1 at
+// the left), so that with several players it is heard whose remote made a sound; off, all four in the
+// middle, as from one speaker. (From Wii Party QilinRecomp.)
+inline std::atomic<bool> g_speakers_spread{false};
+// The left and right gains (256: whole) of remote `r` when spread: a balance, the nearer side whole.
+inline void speaker_gains(int r, bool spread, int32_t& left, int32_t& right) {
+    static constexpr int32_t kLeft[4] = {256, 256, 160, 64}, kRight[4] = {64, 160, 256, 256};
+    left = spread ? kLeft[r & 3] : 256;
+    right = spread ? kRight[r & 3] : 256;
+}
 
 }  // namespace rp

@@ -675,6 +675,26 @@ int cmd_lift(const Args& given) {
         const auto it = effects.find(callee);
         return it == effects.end() ? nullptr : &it->second;
     };
+    // XER[SO] and XER[OV] are set only by the overflow-enable forms and mtxer: where no lifted
+    // function has either, both are 0 all along (LiftInput::xer_sticky_zero). And the small data
+    // bases (LiftInput::small_data_fixed): __start's values, which the runtime sets before any lifted
+    // code runs and gives every new thread, where no lifted function writes r2 or r13. The lifted
+    // main checks them once, as it starts. (--full-sync: everything as it was, to measure against.
+    // From Billy Hatcher QilinRecomp.)
+    bool xer_sticky_zero = !a.full_sync;
+    bool small_data_fixed = !a.full_sync && boot.sda_base && boot.sda2_base && boot.main && cfg.functions().contains(boot.main);
+    if (const PlanRange* r = small_data_fixed ? plan_of(boot.main) : nullptr; r && r->plan != "lift") small_data_fixed = false;
+    for (const auto& [start, f] : cfg.functions()) {
+        if (const PlanRange* r = plan_of(start); r && r->plan != "lift") continue;
+        for (const uint32_t at : f.insns) {
+            const ppc::Insn in = cfg.insn(at);
+            if (((ppc::spec(in.op).flags & ppc::kOe) && in.oe()) || (in.op == ppc::Op::mtspr && in.spr() == 1)) xer_sticky_zero = false;
+        }
+        if (const auto it = summaries.find(start); small_data_fixed && it != summaries.end() && (it->second.assigned & (1u << 2 | 1u << 13))) {
+            std::println(stderr, "qilin: {:08X} writes r2 or r13: the small data bases stay registers", start);
+            small_data_fixed = false;
+        }
+    }
     auto flush = [&] {
         if (chunk.empty() && !a.files) return;
         write(std::format("lifted_{:03}.cpp", files++),
@@ -702,6 +722,11 @@ int cmd_lift(const Args& given) {
         input.callee_regs = callee_regs;         // (--full-sync: nothing known, everything goes back and forth)
         const char* native = a.full_sync ? nullptr : native_memory_helper(dol, f);
         if (native) input.native_entry = std::format("    if ({}(c)) return;\n", native);
+        input.xer_sticky_zero = xer_sticky_zero;
+        input.small_data_fixed = small_data_fixed, input.r2_value = boot.sda2_base, input.r13_value = boot.sda_base;
+        if (small_data_fixed && start == boot.main)
+            input.native_entry += std::format("    if (c.r[2] != 0x{:08X}u || c.r[13] != 0x{:08X}u) [[unlikely]] c.hooks->trap(c, 0x{:08X}u, \"r2 or r13 isn't the small data base the program was lifted with\");\n",
+                                              boot.sda2_base, boot.sda_base, start);
         const Lifted l = lift(input);
         if (l.ok) {
             chunk += l.code + "\n";

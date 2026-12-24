@@ -92,6 +92,9 @@ constexpr unsigned kSticksCount = 5;
 const char* sticks_name(Sticks s);   // as the file writes it: "angle and strokes"
 const char* sticks_label(Sticks s);  // as the menu and the notice say it
 
+// Settings::window_x and window_y for a window centred on its display.
+constexpr int kWindowCentered = -32768;
+
 struct Settings {
     // [display]
     std::shared_ptr<const Settings> enhanced_display;  // set only during Original comparison
@@ -129,11 +132,18 @@ struct Settings {
     bool variable_refresh = false;    // a G-Sync/FreeSync/VRR display: no mode switch, no locking to the refresh
     bool texture_dump = false;        // texture packs: every texture the game draws saved to textures/dump in the data folder
     bool texture_load = true;         // ... the replacements in textures/load drawn in their place
+    // The window as last left (main.cpp keeps them): its size (0: the usual), place and whether it was maximized.
+    unsigned window_width = 0, window_height = 0;
+    int window_x = kWindowCentered, window_y = kWindowCentered;
+    bool window_maximized = false;
+    bool pause_unfocused = false;     // the game paused while another window has the focus
     // [controls]
     std::string controller1, controller2, controller3, controller4;  // device identity; empty: automatic assignment
     unsigned stick_threshold = 50, trigger_threshold = 50, pointer_deadzone = 25, rumble_strength = 100;
     unsigned volume = 100;
     bool mute_unfocused = false;
+    bool pause_on_disconnect = false;  // the settings menu opens (pausing) when a playing controller is unplugged
+    bool pause_asleep = false;         // ... and when the computer has slept (sleep_watch.hpp)
     std::string sound_device;  // a playback device by name (Billy Hatcher's); empty: the system's default. From the next start.
     unsigned sound_latency_ms = qilin::host::AudioOut::kDefaultLatencyMs;  // queued ahead of the device, 10-200 (raised to what it can be kept fed with). From the next start.
     bool rumble = true;  // the Wii Remote's rumble on the controller
@@ -148,6 +158,7 @@ struct Settings {
     // A controller with motion sensors moves its Wii Remote (and points with it).
     bool motion_controls = true;
     bool speaker = true;  // the Wii Remote speaker's sounds, from the PC's speakers
+    bool speaker_spread = false;  // each remote's speaker from its own place, left to right by player
     Sticks sticks = Sticks::game;  // what a pad's sticks do (above)
     std::vector<Binding> controls[kControlCount];
     // [console]: what the game reads as the Wii's own settings
@@ -159,6 +170,7 @@ struct Settings {
     // Session state, never written to the INI. A failed recovery must not
     // let a later menu save or autosave discard the original file.
     bool save_allowed = true;
+    bool first_start = false;  // no settings file was there: the menu's hint is shown (Menu)
 };
 
 Settings default_settings();
@@ -201,6 +213,8 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
 // Write it back (through a temporary file, so a failure leaves the old one);
 // false if it can't be written.
 bool save_settings(const std::filesystem::path& folder, const Settings& s);
+// The settings that aren't the defaults', "key = value, ..." ("none"), for the log: devices' names left out.
+std::string changed_settings(const Settings& s);
 std::filesystem::path settings_file(const std::filesystem::path& folder);
 
 }  // namespace rp

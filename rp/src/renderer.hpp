@@ -19,7 +19,7 @@ inline constexpr VkImageLayout kXfbLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPT
 // built in for every game and those remembered in pipelines.keys, so a first session's scenes find
 // them compiled. Set before the Renderer is made; the bytes must outlive it. None: nothing more.
 void set_pipeline_seed(const uint8_t* data, size_t size);
-// Tests: the vertex decode pass (RP_GPU_VERTICES=1) given at most `bytes` a storage buffer, as a device
+// Tests: the vertex decode pass (on unless RP_GPU_VERTICES=0) given at most `bytes` a storage buffer, as a device
 // with a smaller maxStorageBufferRange would (past it, the CPU decodes the frame's runs); 0: the device's.
 void set_decode_range_for_tests(uint64_t bytes);
 
@@ -74,6 +74,7 @@ public:
     // game reads of the EFB (its copies) is the samples resolved. Applied at the next frame's start
     // (the GPU idle, the EFB's picture carried over).
     void set_msaa(unsigned samples);
+    unsigned scale() const;     // the EFB's resolution: the constructor's, or less where the graphics memory had no room for it
     unsigned msaa() const;      // what set_msaa asked for, after the device's limit
     // AMD FSR 3 (docs/enhancements.md, C), in multisampling's place: `mode` where the internal
     // resolution allows it (fsr3_allowed; otherwise off, and multisampling as set), its frame

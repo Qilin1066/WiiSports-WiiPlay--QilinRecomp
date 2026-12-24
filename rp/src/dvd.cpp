@@ -47,6 +47,7 @@
 #include "os.hpp"
 #include "sdk.hpp"
 #include "threads.hpp"
+#include "qilin/rt/needed_thread.hpp"
 
 namespace rp {
 namespace rt = qilin::rt;
@@ -621,7 +622,7 @@ void start_read(std::shared_ptr<ReadJob> job) {
     const std::lock_guard l(g_jobs_lock);
     if (!g_reader_started) {
         g_reader_started = true;
-        std::thread(reader_thread).detach();  // (runs until the process exits)
+        rt::needed_thread(reader_thread).detach();  // (runs until the process exits)
         add_timer_source(
             [] {  // the game's thread, at each safe point: hand finished reads to their interrupts
                 if (!g_any_read.load(std::memory_order_acquire)) return;

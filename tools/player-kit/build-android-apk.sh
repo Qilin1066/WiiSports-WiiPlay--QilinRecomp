@@ -45,7 +45,7 @@ properties=("-PqilinGame=$1" "-PqilinTitle=$DISPLAY_TITLE")
 apk_name="$PACKAGE-$version-android.apk"
 # Gradle's licence, as the PC kit's (player-kit-android.yml)
 gradle_licence() {
-    curl -sSfL --retry 3 https://raw.githubusercontent.com/gradle/gradle/v8.12.0/LICENSE -o "$1/Gradle-LICENSE.txt"
+    curl -sSfL --retry 3 --retry-all-errors https://raw.githubusercontent.com/gradle/gradle/v8.12.0/LICENSE -o "$1/Gradle-LICENSE.txt"
 }
 case $version in
     *[!0-9.]*|"") code=1 ;;  # a development build
@@ -61,12 +61,14 @@ trap 'rm -rf "$stage"' EXIT
 kit() {
     abi=$1; zig=$2
     build=$builds/$abi
-    cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    bash "$root/tools/retry.sh" cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
         -DANDROID_ABI="$abi" -DANDROID_PLATFORM=android-33 -DANDROID_STL=c++_static \
         -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON
     # shellcheck disable=SC2086
     cmake --build "$build" --target $kit_targets --parallel "$(nproc)"
+    # Each game's library as Android will load it: 16 KB pages, only the system's libraries, SDL's entry points.
+    python3 "$here/check-android-libs.py" --ndk "$ANDROID_NDK" --abi "$abi" "$build"/lib*_android_link_check.so
     licences=$stage/licences-$abi
     rm -rf "$licences"
     (. "$here/licenses.sh"; project_licenses "$licences")
@@ -90,7 +92,7 @@ kit() {
 # The APK from the project for an ABI, built with gradle's tasks: apk <abi> <tasks...>
 apk() {
     abi=$1; shift
-    (cd "$stage/project-$abi" && ./gradlew --no-daemon --max-workers 2 -PqilinDeviceBuilder=device-builder \
+    (cd "$stage/project-$abi" && bash "$root/tools/retry.sh" ./gradlew --no-daemon --max-workers 2 -PqilinDeviceBuilder=device-builder \
         ${properties[@]+"${properties[@]}"} -PqilinVersion="$version" -PqilinVersionCode="$code" \
         -PqilinNdk="$ANDROID_NDK" -PqilinAbi="$abi" "$@")
 }

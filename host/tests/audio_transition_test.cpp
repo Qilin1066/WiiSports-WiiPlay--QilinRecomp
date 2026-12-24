@@ -140,6 +140,64 @@ int main() {
         for (int i = 0; i < 360 && kept; ++i) kept = out[2 * i] == i % 180 && out[2 * i + 1] == -(i % 180);
         check(kept, "and plays what it holds in order");
     }
+    // A drop goes from what would have played next into what is kept, crossfaded (AV-Flipper's); across the
+    // ring's end as well.
+    for (const size_t fade : {size_t{0}, size_t{32}}) {
+        AudioQueue q(100, 200);
+        std::vector<int16_t> warm(2 * 130, 0), old(2 * 150, 100), fresh(2 * 100, 1700), out(2 * 100);
+        bool dry = false;
+        q.push(warm.data(), 130);
+        q.pull(out.data(), 100, dry);
+        q.pull(out.data(), 29, dry);
+        q.set_crossfade(fade);
+        q.push(old.data(), 150);
+        q.pull(out.data(), 1, dry);
+        const size_t dropped = q.push(fresh.data(), 100);
+        check(q.pull(out.data(), 100, dry) == 100 && dropped == 150 && q.crossfaded() == (fade != 0), "a drop says whether it was crossfaded");
+        if (fade) check(std::abs(int(out[0]) - 100) < 100 && std::abs(int(out[2 * (fade - 1)]) - 1700) < 60 && out[2 * fade] == 1700,
+                        "it goes over from the next frame into the kept sound, then leaves it as it is");
+        else check(out[0] == 1700, "with no crossfade the drop is a plain jump");
+        AudioQueue trim(100, 200);
+        trim.set_crossfade(fade);
+        trim.push(old.data(), 150);
+        trim.set_limits(20, 60);
+        check(trim.size() == 20 && trim.crossfaded() == (fade != 0), "a trim to a shorter cap crossfades as well");
+    }
+    // The queue made again at another rate: the same time's worth, the same pitch, playing on.
+    {
+        AudioQueue q(100, 4000);
+        std::vector<int16_t> tone;
+        const auto wave = [](double seconds) { return 10000.0 * std::sin(6.283185307179586 * 440.0 * seconds); };
+        for (int i = 0; i < 3200; ++i) tone.push_back(int16_t(std::lround(wave(i / 32000.0)))), tone.push_back(tone.back());
+        q.push(tone.data(), 3200);
+        q.resample(32000, 48000);
+        std::vector<int16_t> out(2 * 4800);
+        bool dry = false;
+        bool good = q.size() == 4800 && q.pull(out.data(), 4800, dry) == 4800;
+        for (int i = 4; i < 4790 && good; ++i) good = std::fabs(double(out[2 * size_t(i)]) - wave(i / 48000.0)) < 120.0;
+        check(good, "a new rate keeps the queue's length in time, its pitch and its shape");
+        q.resample(48000, 32000);
+        check(q.size() == 0, "an empty queue has nothing to make again");
+    }
+    // More is held while the queue keeps running dry, and less again after a calm minute.
+    {
+        AudioCushion c;
+        check(!c.dry(1000, 5) && !c.dry(2000, 5) && c.ms(2000) == 0, "two dry moments are not yet a habit");
+        check(c.dry(3000, 5) && c.ms(3000) == 10, "the third within ten seconds adds 10 ms");
+        check(!c.dry(4000, 400) && c.ms(4000) == 10, "a stall of the game doesn't count");
+        for (int i = 0; i < 30; ++i) c.dry(uint64_t(5000 + i * 100), 5);
+        check(c.ms(8000) == 40, "at most 40 ms");
+        check(c.ms(8000 + 61'000) == 30, "a calm minute takes 10 ms off");
+        AudioCushion rare;
+        for (int i = 0; i < 10; ++i) rare.dry(uint64_t(1 + i * 9000), 5);
+        check(rare.ms(90000) == 0, "a gap now and then adds nothing");
+    }
+    {
+        std::vector<std::string> names;
+        for (const char* name : {"Headset", "Speakers", "Headset", "Headset"}) names.push_back(numbered_name(name, names));
+        check(names[0] == "Headset" && names[1] == "Speakers" && names[2] == "Headset (2)" && names[3] == "Headset (3)",
+              "devices of one name are numbered, the first keeps its plain name");
+    }
     std::printf("audio_transition_test: %d failures\n", failures);
     return failures ? 1 : 0;
 }

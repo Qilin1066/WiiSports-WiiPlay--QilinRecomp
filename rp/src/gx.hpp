@@ -258,6 +258,7 @@ struct Texture {
     uint32_t width, height, levels;
     std::vector<uint8_t> rgba;  // RGBA8
     int8_t lod_shift = 0;  // a texture pack's replacement: its levels above the original's (texture.hpp), which the LOD range moves by
+    uint64_t made = 0;     // the renderer's image made for it ahead (set_texture_images), as its token; 0: none
 };
 
 // kConvert: the EFB's pixel format changed between RGB8 and RGBA6 (BP 0x43), and the
@@ -267,6 +268,14 @@ struct Texture {
 struct Packet {
     enum Kind : uint8_t { kDraw, kCopy, kConvert, kCompose } kind;
     uint32_t index;  // into draws, copies or composites
+};
+
+// A CPU read of the EFB's depth (GXPeekZ) while the frame was recorded: before packet `at`
+// (packets.size() then), at console pixel (x, y). The renderer reads the depth there as it draws
+// the frame and hands it back (peeks_drawn), for the same peek of a later frame.
+struct Peek {
+    uint32_t at;
+    uint16_t x, y;
 };
 
 // A growable array of trivially copyable elements that leaves new elements as they are instead of
@@ -439,7 +448,7 @@ private:
 };
 static_assert(States::kBlocks <= 32, "a block mask is 32 bits");
 
-// ---- vertices decoded on the GPU (RP_GPU_VERTICES=1: recorder.cpp's record_gpu_run, decode.comp)
+// ---- vertices decoded on the GPU (unless RP_GPU_VERTICES=0: recorder.cpp's record_gpu_run, decode.comp)
 //
 // A primitive of one of the recorder's common layouts (every attribute by an index) can leave its
 // SmallVertex slots unwritten: the renderer's compute pass writes them, byte for byte as the CPU's
@@ -494,6 +503,7 @@ struct Frame {
     std::vector<Composite> composites;  // textures with EFB copies drawn over them (Packet::kCompose)
     std::vector<Patch> patches;
     std::vector<int32_t> released;  // texture ids no longer used
+    std::vector<Peek> peeks;        // the game's depth reads, in order
     bool alpha_target = true;       // the EFB has alpha (RGBA6_Z24)
     bool captured = false;          // the frame RP_DFF captured (main.cpp saves our picture of it)
     // How many times wider than the console's own shape the frame is shown (hud.hpp's place: 1, or
@@ -507,7 +517,7 @@ struct Frame {
         vertices.clear(), small.clear(), indices.clear(), states.clear(), draws.clear(), copies.clear(), packets.clear();
         gpu_runs.clear(), gpu_stream.clear(), gpu_page_ids.clear(), gpu_pages.clear();
         state_info.clear(), loads.clear(), views.clear();
-        textures.clear(), released.clear(), composites.clear(), patches.clear();
+        textures.clear(), released.clear(), composites.clear(), patches.clear(), peeks.clear();
         alpha_target = true;
         captured = false;
         widening = 1.0f;
@@ -557,5 +567,16 @@ void wake_frame_waiter();
 void recycle_frame(std::unique_ptr<Frame> frame);
 // The renderer is there to take frames (else they're dropped: --headless).
 void set_rendering(bool on);
+// The renderer's images for new textures, made on the recording thread as a frame is handed over
+// (submit) rather than on the drawing thread as it is drawn; `drop` gives back those of a frame
+// that is never drawn (recycle_frame, or dropped with no renderer). Called under a lock that
+// set_texture_images(nullptr, owner) also takes, so once it returns neither is called again for
+// `owner` (another owner's hooks stay). (From Punch-Out!! QilinRecomp.)
+struct TextureImages {
+    void (*make)(void* owner, Texture& texture);
+    void (*drop)(void* owner, Texture& texture);
+    void* owner;
+};
+void set_texture_images(const TextureImages* hooks, void* owner);
 
 }  // namespace rp::gx

@@ -44,6 +44,7 @@
 #include "qilin/host/display.hpp"
 #include "qilin/rt/cpu.hpp"
 #include "qilin/rt/native_memory.hpp"
+#include "qilin/rt/report.hpp"
 #include "qilin/rt/system.hpp"
 
 namespace rt = qilin::rt;
@@ -430,6 +431,7 @@ int main(int argc, char** argv) {
                              ? rp::bench_recording(argv[2], argc >= 4 ? unsigned(std::max(1, std::atoi(argv[3]))) : 200)
                          : argc >= 4 ? render_dff(argv[2], argv[3], argc >= 5 ? unsigned(std::max(1, std::atoi(argv[4]))) : 1)
                                      : 2;
+        rt::flush_log();
         std::fflush(nullptr);
         std::_Exit(code);  // (the GPU thread is waiting, and exit's destructors would wait for it)
     }
@@ -440,6 +442,7 @@ int main(int argc, char** argv) {
         std::error_code ec;
         std::filesystem::remove_all(watch_folder, ec);
         if (code == 0) std::printf("%s\n", g_failures ? "FAILED" : "all passed");
+        rt::flush_log();
         std::fflush(nullptr);
         std::_Exit(code ? code : g_failures ? 1 : 0);
     }
@@ -458,6 +461,7 @@ int main(int argc, char** argv) {
         rp::catch_up_gpu();
         const rp::Stats now = rp::gpu_stats();
         check(now.display_lists == was.display_lists, "display lists outside memory are passed over, not decoded");
+        rt::flush_log();
         std::fflush(nullptr);
         return g_failures ? 1 : 0;
     }

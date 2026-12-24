@@ -59,7 +59,7 @@ constexpr uint32_t kSleepThread = 0x80208D40u, kWakeupThread = 0x80208D50u, kDis
 // The console's buttons' callbacks, and the try-lock Wii Sports Resort's OS has replaced.
 constexpr uint32_t kSetPowerCallback = 0x80209610u, kSetResetCallback = 0x80209620u, kTryLockMutex = 0x80209630u;
 // The C library's console output on a retail console: the debugger's write (os.cpp).
-constexpr uint32_t kTrkWriteConsole = 0x80209640u;
+constexpr uint32_t kTrkWriteConsole = 0x80209640u, kInitThreadQueue = 0x80209650u;
 
 uint32_t symbol(std::string_view name) {
     static const struct {
@@ -85,7 +85,7 @@ uint32_t symbol(std::string_view name) {
         {"OSSleepThread", kSleepThread}, {"OSWakeupThread", kWakeupThread}, {"OSDisableScheduler", kDisableScheduler},
         {"OSEnableScheduler", kEnableScheduler}, {"OSSetPowerCallback", kSetPowerCallback},
         {"OSSetResetCallback", kSetResetCallback}, {"OSTryLockMutex", kTryLockMutex},
-        {"__TRK_write_console", kTrkWriteConsole},
+        {"__TRK_write_console", kTrkWriteConsole}, {"OSInitThreadQueue", kInitThreadQueue},
     };
     for (const auto& s : kTable)
         if (name == s.name) return s.address;
@@ -140,7 +140,7 @@ constexpr uint32_t kFnResumeA = 0x800040F0u, kFnLoopingHandler = 0x80004100u, kF
 constexpr uint32_t kFnJoiner = 0x80004120u, kFnSelfCancel = 0x80004130u, kFnSleeper = 0x80004140u;
 constexpr uint32_t kFnPeriodic = 0x80004200u, kFnInterrupt = 0x80004210u, kFnWake = 0x80004220u,
                    kFnWhichAlarm = 0x80004230u, kFnPower = 0x80004240u, kFnReset = 0x80004250u, kFnTryLocker = 0x80004260u,
-                   kFnTryExiter = 0x80004270u, kFnBurner = 0x80004280u;
+                   kFnTryExiter = 0x80004270u, kFnBurner = 0x80004280u, kFnQueueSleeper = 0x80004290u;
 
 // A lifted loop as qilin lift emits it: each time round its back edge tests
 // the poll flag and, when it's set, calls the poll hook (a safe point).
@@ -220,6 +220,11 @@ void fn_burner(Cpu&) {
     while (rp::guest_cpu_ns() - start < 100000000ull && std::chrono::steady_clock::now() < give_up)
         for (int i = 0; i < 100000; ++i) spin = spin + 1;
     note(rp::guest_cpu_ns() - start >= 100000000ull ? "burned" : "timed out");
+}
+void fn_queue_sleeper(Cpu& c) {
+    note("asleep");
+    os(c, kSleepThread, kSleepQueue);
+    note("woken");
 }
 void fn_try_locker(Cpu& c) { note("A try " + std::to_string(os(c, kTryLockMutex, kMutex))); }  // main holds it
 void fn_try_exiter(Cpu& c) {  // takes the free mutex by trying, and ends holding it
@@ -338,7 +343,7 @@ const rt::FunctionEntry kFunctions[] = {  // sorted by address
     {kFnJoiner, fn_joiner}, {kFnSelfCancel, fn_self_cancel}, {kFnSleeper, fn_sleeper},
     {kFnPeriodic, fn_periodic}, {kFnInterrupt, fn_interrupt}, {kFnWake, fn_wake},
     {kFnWhichAlarm, fn_which_alarm}, {kFnPower, fn_power}, {kFnReset, fn_reset}, {kFnTryLocker, fn_try_locker},
-    {kFnTryExiter, fn_try_exiter}, {kFnBurner, fn_burner},
+    {kFnTryExiter, fn_try_exiter}, {kFnBurner, fn_burner}, {kFnQueueSleeper, fn_queue_sleeper},
     STUB(kCreateAlarm),
     STUB(kSetAlarm),
     STUB(kSetPeriodicAlarm),
@@ -425,6 +430,24 @@ void test_message_queue(Cpu& c) {
     note(std::to_string(os(c, kReceiveMessage, kQueue, kOut, 0)));  // empty
     expect("message queues keep order, refuse when full, jam to the front",
            {"1", "1", "0", "r1", "1", "r9", "r2", "0"});
+}
+
+// A thread queue made again where an old one was (a stack object's place): the old one's sleeper
+// isn't woken by the new one's wake, and can still be ended.
+void test_queue_made_again(Cpu& c) {
+    os(c, kInitThreadQueue, kSleepQueue);
+    create(c, kThreadA, kFnQueueSleeper, 0, kStackA, 8);
+    os(c, kResumeThread, kThreadA);  // outranks main: sleeps
+    os(c, kInitThreadQueue, kSleepQueue);
+    os(c, kWakeupThread, kSleepQueue);
+    note("made again");
+    os(c, kCancelThread, kThreadA);
+    os(c, kInitThreadQueue, kSleepQueue);
+    create(c, kThreadA, kFnQueueSleeper, 0, kStackA, 8);
+    os(c, kResumeThread, kThreadA);
+    os(c, kWakeupThread, kSleepQueue);
+    os(c, kJoinThread, kThreadA, 0);
+    expect("a thread queue made again forgets the old one's sleepers", {"asleep", "made again", "asleep", "woken"});
 }
 
 void test_mutex_and_condition(Cpu& c) {
@@ -1173,6 +1196,7 @@ int main(int argc, char** argv) {
     }
     test_preemption(c);
     test_message_queue(c);
+    test_queue_made_again(c);
     test_mutex_and_condition(c);
     test_priority_inheritance(c);
     test_yield_and_suspend(c);
@@ -1199,6 +1223,7 @@ int main(int argc, char** argv) {
     test_guest_format(c);
     test_console_output(c);
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
+    rt::flush_log();
     std::fflush(nullptr);
     std::_Exit(g_failures ? 1 : 0);  // other guest threads are parked on host threads
 }

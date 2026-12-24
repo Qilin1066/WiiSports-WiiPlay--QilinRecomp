@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <new>
 #include <string>
 #include <thread>
 
@@ -36,9 +37,10 @@ namespace {
 // One report at a time. A second thread crashing while the first reports (a fault on the GPU
 // thread as the guest's thread faults on the same bad data) mixed its lines into the first's, or,
 // with the handler reset after one signal, ended the program halfway through the first. It waits
-// now, for as long as a report takes at most, and the first ends the program. A crash inside the
+// now, for as long as the first takes (its box may be up: show_stop), and the first ends the program. A crash inside the
 // report on its own thread ends it at once: the report would only fail again.
 std::atomic<bool> g_reporting{false};
+std::atomic<bool> g_box_up{false};
 thread_local bool tl_reporting = false;
 void begin_report() {
     if (tl_reporting) {
@@ -47,9 +49,59 @@ void begin_report() {
     }
     tl_reporting = true;
     if (g_reporting.exchange(true, std::memory_order_acq_rel)) {
-        for (int i = 0; i < 100; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        for (int i = 0; i < 150 || g_box_up.load(std::memory_order_relaxed); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
         std::_Exit(70);  // (the first report never finished)
     }
+}
+
+// The whole of a crash's report, then the program's end.
+[[noreturn]] void report_and_end(const char* what) {
+    report_crash(what);
+    show_stop(what);
+    std::_Exit(70);
+}
+
+// Memory the system refuses is asked for again for up to two seconds before `new` throws: a loaded
+// PC often has some again within a moment (Windows refuses while it makes its page file larger, or
+// until a compiler beside the game ends), and nearly nothing in the game can go on without.
+// Once the two seconds have passed in vain, the next ten don't wait: whoever catches bad_alloc
+// (a texture pack's picture, the settings menu) goes on without, and shouldn't stop the game each time.
+// Nothing is logged here: the log needs memory of its own, and a lock its caller may hold.
+constexpr int kMemoryTries = 40;
+constexpr auto kMemoryPause = std::chrono::milliseconds(50);
+std::atomic<int64_t> g_memory_refused{INT64_MIN};  // when the last wait ended in vain (steady clock, ms)
+std::atomic<unsigned> g_memory_waits{0};
+int64_t steady_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+void wait_for_memory() {
+    thread_local int tries = 0;
+    thread_local int64_t last = 0;
+    const int64_t now = steady_ms(), refused = g_memory_refused.load(std::memory_order_relaxed);
+    if (refused != INT64_MIN && now - refused < 10'000) throw std::bad_alloc();
+    if (now - last > 1000) tries = 0;  // (another request: this one's calls are 50 ms apart)
+    if (++tries > kMemoryTries) {
+        tries = 0;
+        g_memory_refused.store(now, std::memory_order_relaxed);
+        throw std::bad_alloc();
+    }
+    g_memory_waits.fetch_add(1, std::memory_order_relaxed);
+    std::this_thread::sleep_for(kMemoryPause);
+    last = steady_ms();
+}
+// What a crash for want of memory adds: how much the system has left, where that is known.
+void describe_memory(char* text, size_t room) {
+#if defined(_WIN32)
+    MEMORYSTATUSEX m{};
+    m.dwLength = sizeof m;
+    if (GlobalMemoryStatusEx(&m)) {
+        std::snprintf(text, room, "; the PC refused memory with %llu MB left of %llu, the page file's among them (asked again %u times)",
+                      static_cast<unsigned long long>(m.ullAvailPageFile >> 20), static_cast<unsigned long long>(m.ullTotalPageFile >> 20),
+                      g_memory_waits.load(std::memory_order_relaxed));
+        return;
+    }
+#endif
+    std::snprintf(text, room, "; the system refused memory (asked again %u times)", g_memory_waits.load(std::memory_order_relaxed));
 }
 
 // Where a fault's address points, after the address: the guest's own address when it lies in the
@@ -82,6 +134,11 @@ void lifted_place(const void* code, char* out, size_t n) {
     if (const std::exception_ptr e = std::current_exception()) {
         try {
             std::rethrow_exception(e);
+        } catch (const std::bad_alloc& x) {
+            char memory[160], all[400];  // (no memory of its own asked for)
+            describe_memory(memory, sizeof memory);
+            std::snprintf(all, sizeof all, "an exception nothing caught: %s%s", x.what(), memory);
+            report_and_end(all);
         } catch (const std::exception& x) {
             text = std::string("an exception nothing caught: ") + x.what();
             what = text.c_str();
@@ -89,8 +146,7 @@ void lifted_place(const void* code, char* out, size_t n) {
             what = "an exception nothing caught";
         }
     }
-    report_crash(what);
-    std::_Exit(70);
+    report_and_end(what);
 }
 
 #if defined(_WIN32)
@@ -182,24 +238,20 @@ LONG WINAPI on_exception(EXCEPTION_POINTERS* e) {
     } else {
         std::snprintf(what, sizeof what, "%s (code %08lX) at %s", kind, static_cast<unsigned long>(r.ExceptionCode), where);
     }
-    report_crash(what);
-    std::_Exit(70);
+    report_and_end(what);
 }
 
 void __cdecl on_abort_signal(int) {
     begin_report();
-    report_crash("an abort (std::abort: a check in the program or a library failed)");
-    std::_Exit(70);
+    report_and_end("an abort (std::abort: a check in the program or a library failed)");
 }
 void __cdecl on_invalid_parameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned, uintptr_t) {
     begin_report();
-    report_crash("an invalid argument to the C library (a closed or null file, a null format, a size past a buffer)");
-    std::_Exit(70);
+    report_and_end("an invalid argument to the C library (a closed or null file, a null format, a size past a buffer)");
 }
 void __cdecl on_purecall() {
     begin_report();
-    report_crash("a pure virtual function called (an object used while it was being made or destroyed)");
-    std::_Exit(70);
+    report_and_end("a pure virtual function called (an object used while it was being made or destroyed)");
 }
 #else
 // What si_code adds to the signal: for a fault on memory, whether nothing was mapped there or the
@@ -269,8 +321,7 @@ void on_signal(int sig, siginfo_t* info, void* context) {
     char what[512];
     std::snprintf(what, sizeof what, "%s (%s%saddress %p%s) at %p%s", kind, detail ? detail : "", detail ? ", " : "", info ? info->si_addr : nullptr,
                   guest, pc, lifted);
-    report_crash(what);
-    std::_Exit(70);
+    report_and_end(what);
 }
 #endif
 }  // namespace
@@ -292,6 +343,11 @@ void install_crash_handler() {
     // library's bounds check) is a brk instruction, which raises it (x86-64's ud2 is SIGILL), and it
     // ended the program with no report.
     for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP}) sigaction(sig, &sa, nullptr);
+#if !defined(__APPLE__) || !TARGET_OS_IPHONE  // (host/src/ios.cpp has its own way with it)
+    // The terminal or the launcher the log is written to closed: a line there then fails, and nothing
+    // more. The signal's default ended the game, perhaps while it saved.
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
 #endif
 #if defined(_WIN32)
     // What Microsoft's C library does past the exception filter, each of which ended the program
@@ -304,6 +360,7 @@ void install_crash_handler() {
     (void)_set_purecall_handler(on_purecall);
 #endif
     prepare_crash_stack();
+    std::set_new_handler(wait_for_memory);
 }
 
 void prepare_crash_stack() {
@@ -333,6 +390,58 @@ void prepare_crash_stack() {
     };
     thread_local AltStack stack;
     (void)stack;
+#endif
+}
+
+namespace {
+char g_stop_title[128], g_stop_sentence[512];
+std::atomic<bool> g_tell_stops{false};
+#if defined(_WIN32)
+// Whether somebody reads stderr: a file or a pipe (the launcher, a test), or a console that
+// another program has open too (a command prompt; not the one made for this program alone, which
+// closes with it).
+bool stderr_seen() {
+    const HANDLE out = GetStdHandle(STD_ERROR_HANDLE);
+    if (!out || out == INVALID_HANDLE_VALUE) return false;
+    DWORD mode = 0;
+    if (!GetConsoleMode(out, &mode)) return true;
+    DWORD processes[2] = {};
+    return GetConsoleProcessList(processes, 2) > 1;
+}
+DWORD WINAPI stop_box(void* why) {
+    g_box_up = true;
+    // (Fixed room: after a crash the heap may be what broke. Not owned by the game's window, whose
+    // thread may be the one that stopped; above it, as it may fill the screen.)
+    static char text[2048];
+    static wchar_t wide[2048], title[128];
+    std::snprintf(text, sizeof text, "%s\n\n%s\n\n%s", g_stop_sentence, static_cast<const char*>(why), build() ? build() : "");
+    if (!MultiByteToWideChar(CP_UTF8, 0, text, -1, wide, 2048)) wide[2047] = 0;
+    if (!MultiByteToWideChar(CP_UTF8, 0, g_stop_title, -1, title, 128)) title[127] = 0;
+    MessageBoxW(nullptr, wide, title, MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
+    return 0;
+}
+#endif
+}  // namespace
+
+void tell_stops(const char* title, const char* sentence) {
+    std::snprintf(g_stop_title, sizeof g_stop_title, "%s", title);
+    std::snprintf(g_stop_sentence, sizeof g_stop_sentence, "%s", sentence);
+    g_tell_stops.store(true, std::memory_order_release);
+}
+
+void show_stop([[maybe_unused]] const char* why) {
+#if defined(_WIN32)
+    if (!g_tell_stops.load(std::memory_order_acquire) || stderr_seen()) return;
+    static std::atomic<bool> shown{false};
+    if (shown.exchange(true)) Sleep(INFINITE);  // (one box: the first ends the program)
+    // On a thread of its own: a box on the window's thread would run the window's messages, and
+    // with them what has just failed.
+    if (const HANDLE box = CreateThread(nullptr, 0, stop_box, const_cast<char*>(why), 0, nullptr)) {
+        // (A thread can't start while the one that failed holds the system's loader lock: then
+        // there's no box, and the game ends without it.)
+        if (WaitForSingleObject(box, 5000) == WAIT_TIMEOUT && g_box_up) WaitForSingleObject(box, INFINITE);
+        CloseHandle(box);
+    }
 #endif
 }
 
