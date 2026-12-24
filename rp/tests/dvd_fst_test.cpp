@@ -334,10 +334,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "FAIL a cancelled read beside the game still wrote memory or completed\n");
             ++failures;
         }
-        // The reader's queue: a read of higher priority (a stream's block, 1) asked for while a large
-        // load (2) is being read finishes first, the load read a piece at a time around it; reads of
-        // one priority finish in the order asked. The reader keeps a file it reads from open: the
-        // same file read again isn't opened again.
+        // The reader's queue, in the console drive's order: the read under way first (a large load,
+        // 2: never overtaken), then the waiting ones by priority (a stream's block, 1, before a read
+        // of 3 asked for earlier), then in the order asked; reads of one priority finish in the order
+        // asked. The reader keeps a file it reads from open: the same file read again isn't opened again.
         {
             Bytes two = Bytes(3*12 + 18); two[0] = 1; put(two,8,3);
             constexpr uint32_t kBig = 16u << 20;
@@ -364,13 +364,19 @@ int main(int argc, char** argv) {
                 return order;
             };
             const uint64_t opens_before = rp::g_open_files.opens();
-            queue(big_fi, kBig, 2), queue(small_fi, 16, 1);
+            queue(big_fi, kBig, 2);
+            // (Until the reader opens its file: under way. Spinning: a sleep's least is a millisecond or
+            // more on some systems, as long as the 16 MB read from the page cache takes.)
+            for (const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                 rp::g_open_files.opens() == opens_before && std::chrono::steady_clock::now() < give_up;)
+                std::this_thread::yield();
+            queue(big_fi, 16, 3), queue(small_fi, 16, 1);
             const auto ahead = finished();
             queue(big_fi, kBig, 2), queue(small_fi, 16, 2);
             const auto in_order = finished();
             const uint64_t opens = rp::g_open_files.opens() - opens_before;
-            if (ahead != std::vector<uint32_t>{small_fi, big_fi} || in_order != std::vector<uint32_t>{big_fi, small_fi} || opens != 2) {
-                std::fprintf(stderr, "FAIL the reader's queue: a higher-priority read not ahead of a large load (%zu, %zu), one priority out of order, or files opened again (%llu opens)\n",
+            if (ahead != std::vector<uint32_t>{big_fi, small_fi, big_fi} || in_order != std::vector<uint32_t>{big_fi, small_fi} || opens != 2) {
+                std::fprintf(stderr, "FAIL the reader's queue: the read under way overtaken, or waiting reads not by priority (%zu, %zu), one priority out of order, or files opened again (%llu opens)\n",
                              ahead.size(), in_order.size(), static_cast<unsigned long long>(opens));
                 ++failures;
             }

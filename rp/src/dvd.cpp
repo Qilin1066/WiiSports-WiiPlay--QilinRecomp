@@ -541,13 +541,10 @@ struct ReadJob {
     std::vector<uint8_t> bytes;
     std::string failure;  // not empty: it couldn't be read
     bool done = false;    // (sync: the game's thread has copied it in)
-    // The reader's: bytes read so far (a large read goes a piece at a time), when it was queued,
-    // and what it spent.
-    uint32_t read = 0;
+    // The reader's: when it was queued, and what it spent.
     std::chrono::steady_clock::time_point queued{};
     uint64_t busy_ns = 0;
     ReadTimes times;
-    unsigned pieces = 0, waited_for = 0;  // pieces read; reads of higher priority let in between
 };
 // Never destroyed: the reader waits on the condition variable to the end, and glibc's
 // pthread_cond_destroy blocks on one with a waiter if anything runs static destructors (a test's
@@ -561,20 +558,13 @@ std::atomic<int> g_in_flight{0};  // started and not yet handed to the game's th
 bool g_reader_started = false;
 
 // The reader's queue, as the SDK's drive queue: by priority, then in the order asked (insert puts a
-// job after every waiting one of its priority or higher). The job being read is out of it.
-void insert_job(std::shared_ptr<ReadJob> job, bool ahead_of_its_priority) {
-    auto at = std::find_if(g_jobs_waiting.begin(), g_jobs_waiting.end(), [&](const std::shared_ptr<ReadJob>& w) {
-        return ahead_of_its_priority ? w->prio >= job->prio : w->prio > job->prio;
-    });
+// job after every waiting one of its priority or higher). The job being read is out of it and is
+// never overtaken: as on the console, a read of higher priority asked for meanwhile (a stream's
+// next block) goes next, after it, so the game sees reads complete in the order the drive would.
+void insert_job(std::shared_ptr<ReadJob> job) {
+    auto at = std::find_if(g_jobs_waiting.begin(), g_jobs_waiting.end(), [&](const std::shared_ptr<ReadJob>& w) { return w->prio > job->prio; });
     g_jobs_waiting.insert(at, std::move(job));
 }
-
-// A large read (an archive or a sound bank of 3-10 MB, 150-300 ms on a USB drive) goes a piece of
-// kPiece at a time; between pieces a read of higher priority that came meanwhile (a stream's next
-// block, which the SDK's sound library asks for ahead of other loads) is read first, so it no
-// longer waits for the whole load before it. Reads of one priority still finish in the order
-// they were asked, as on the console.
-constexpr uint32_t kPiece = 512u << 10;
 
 void reader_thread() {
     for (;;) {
@@ -594,21 +584,12 @@ void reader_thread() {
             job = g_jobs_waiting.front();
             g_jobs_waiting.pop_front();
         }
-        if (job->read == 0) job->bytes.resize(job->length);
+        job->bytes.resize(job->length);
         const auto began = std::chrono::steady_clock::now();
-        const uint32_t n = std::min(kPiece, job->length - job->read);
-        if (!read_bytes(*job->entry, job->bytes.data() + job->read, n, job->offset + job->read, job->failure, &g_open_files, &job->times) &&
+        if (!read_bytes(*job->entry, job->bytes.data(), job->length, job->offset, job->failure, &g_open_files, &job->times) &&
             job->failure.empty())
             job->failure = "DVD read failed";
-        job->busy_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count());
-        job->read += n;
-        ++job->pieces;
-        if (job->read < job->length && job->failure.empty()) {
-            const std::lock_guard l(g_jobs_lock);
-            if (!g_jobs_waiting.empty() && g_jobs_waiting.front()->prio < job->prio) ++job->waited_for;
-            insert_job(std::move(job), true);  // (first of its priority again: the rest of it next)
-            continue;
-        }
+        job->busy_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count());
         // A slow read (a drive spinning up, a file scanned as it opens, a large read ahead of it in
         // the queue) is said, with where its time went; every read with RP_DVD_TRACE=1.
         static const bool trace = [] {
@@ -619,11 +600,9 @@ void reader_thread() {
         if (const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(total).count(); (ms >= 100 || trace) && job->failure.empty()) {
             const auto ms_of = [](uint64_t ns) { return static_cast<double>(ns) / 1e6; };
             const double queued_ms = static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(total).count()) / 1e3 - ms_of(job->busy_ns);
-            rt::log("DVD: reading %u bytes of %s (priority %u) took %lld ms: %.1f waiting for other reads, %.1f opening the file%s, %.1f reading "
-                    "(%u piece%s%s)",
+            rt::log("DVD: reading %u bytes of %s (priority %u) took %lld ms: %.1f waiting for other reads, %.1f opening the file%s, %.1f reading",
                     job->length, job->entry->path.c_str(), job->prio, static_cast<long long>(ms), queued_ms, ms_of(job->times.open_ns),
-                    job->times.opened ? "" : " (kept open)", ms_of(job->times.read_ns), job->pieces, job->pieces == 1 ? "" : "s",
-                    job->waited_for ? ", higher-priority reads let in between" : "");
+                    job->times.opened ? "" : " (kept open)", ms_of(job->times.read_ns));
         }
         {
             const std::lock_guard l(g_jobs_lock);
@@ -661,7 +640,7 @@ void start_read(std::shared_ptr<ReadJob> job) {
     }
     g_in_flight.fetch_add(1, std::memory_order_relaxed);
     job->queued = std::chrono::steady_clock::now();
-    insert_job(std::move(job), false);
+    insert_job(std::move(job));
     g_jobs_cv.notify_one();
 }
 
