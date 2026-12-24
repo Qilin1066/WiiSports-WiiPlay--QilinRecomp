@@ -49,6 +49,7 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <version>
@@ -651,6 +652,15 @@ struct Renderer::Impl {
     size_t done_next = 0;
     std::vector<int32_t> released_early;  // (sorted)
     std::vector<Image> free_in_frame;
+    // A frame kept for pictures between frames (keep_replay): the copies given up early that a draw
+    // samples (sorted), whose images a picture makes again; the images such a copy was made into,
+    // which only copies given up early may take after it; and each copy's image (by copy index)
+    // with whether a picture makes it again (held_remake: the held frame's, null where not).
+    std::vector<int32_t> sampled_early, planned_early;  // (planned_early: all given up early, sorted)
+    std::unordered_set<VkImage> remade_images;
+    std::vector<Image> copy_into;
+    std::vector<uint8_t> copy_remade;
+    std::vector<Image> held_remake;
     uint64_t spare_age_checked = 0;
     uint64_t spare_age_wait = kSpareFrames + 1;
     VkImage overdue_shown_spare = VK_NULL_HANDLE;
@@ -1925,9 +1935,11 @@ struct Renderer::Impl {
     // `picture`: for a picture between frames (render_between): a texture copy only
     // clears, and the copy to the frame buffer goes to that picture.
     // `source` (FSR 3's frame generation): the copy to the frame buffer made from that image, the
-    // EFB's size, instead; `clears` false: the copy doesn't clear the EFB after.
-    void copy(VkCommandBuffer cmd, Slot& s, const gx::Copy& c, Image* picture = nullptr, VkImageView source = VK_NULL_HANDLE, bool clears = true) {
-        if (picture && !c.to_xfb) return clear_after(cmd, c);
+    // EFB's size, instead; `clears` false: the copy doesn't clear the EFB after. `again`: a picture
+    // between frames makes this texture copy again into that image, its own in the frame (held_remake).
+    void copy(VkCommandBuffer cmd, Slot& s, const gx::Copy& c, Image* picture = nullptr, VkImageView source = VK_NULL_HANDLE, bool clears = true,
+              Image* again = nullptr) {
+        if (picture && !c.to_xfb && !again) return clear_after(cmd, c);
         vkCmdEndRendering(cmd);
         barrier(cmd);
         const uint32_t w = std::max(1u, c.dest_width * scale), h = std::max(1u, c.dest_height * scale);
@@ -1939,12 +1951,16 @@ struct Renderer::Impl {
                 x = obtain(w, h, 1, kXfb);
             }
             target = &x;
+        } else if (again) {
+            target = again;
         } else {
             auto [entry, inserted] = textures.try_emplace(c.texture);
             if (!inserted) s.garbage.push_back(entry->second);
+            const bool early = keep_replay && std::binary_search(planned_early.begin(), planned_early.end(), c.texture);
             Image im;
             for (size_t i = 0; i < free_in_frame.size(); ++i)
-                if (free_in_frame[i].width == w && free_in_frame[i].height == h) {
+                if (free_in_frame[i].width == w && free_in_frame[i].height == h &&
+                    (early || !remade_images.contains(free_in_frame[i].image))) {
                     im = free_in_frame[i];
                     free_in_frame[i] = free_in_frame.back();
                     free_in_frame.pop_back();
@@ -1952,6 +1968,8 @@ struct Renderer::Impl {
                 }
             entry->second = {im.image ? im : obtain(w, h, 1, kCopied, true), kCopied, 0};
             target = &entry->second.image;
+            if (keep_replay && std::binary_search(sampled_early.begin(), sampled_early.end(), c.texture))
+                remade_images.insert(target->image);
         }
         host::transition(cmd, target->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -2319,9 +2337,10 @@ struct Renderer::Impl {
     // With multisampling, what each EFB pass of `f` resolves at its end: what reads the EFB next.
     // A pass ends at each copy (its colour, or its depth for a depth copy to a texture) and
     // conversion (colour), and at the frame's end (nothing). need[i]: the pass that ends at packet
-    // i or after; need[n]: after the last packet (nothing). `between`: a picture between frames,
-    // where a copy to a texture only clears (it ends no pass and reads nothing).
-    static void plan_resolves(const gx::Frame& f, bool between, std::vector<uint8_t>& need) {
+    // i or after; need[n]: after the last packet (nothing). `between` (a picture between frames, its
+    // held_remake): a copy to a texture only clears (it ends no pass and reads nothing) unless the
+    // picture makes it again.
+    static void plan_resolves(const gx::Frame& f, const std::vector<Image>* between, std::vector<uint8_t>& need) {
         const size_t n = f.packets.size();
         need.resize(n + 1);
         uint8_t next = 0;
@@ -2330,7 +2349,7 @@ struct Renderer::Impl {
             const gx::Packet& pk = f.packets[i];
             if (pk.kind == gx::Packet::kCopy) {
                 const gx::Copy& c = f.copies[pk.index];
-                if (!between || c.to_xfb) next = c.from_depth && !c.to_xfb ? kResolveDepth : kResolveColor;
+                if (!between || c.to_xfb || (pk.index < between->size() && (*between)[pk.index].image)) next = c.from_depth && !c.to_xfb ? kResolveDepth : kResolveColor;
             } else if (pk.kind == gx::Packet::kConvert) {
                 next = kResolveColor;
             }
@@ -2343,8 +2362,11 @@ struct Renderer::Impl {
     // two in use at once), each a new image: making them, mostly binding their memory, took 0.2 s.
     // A copy the frame gives up (Frame::released) is done with after its last draw; its image then
     // takes a later copy of its size in the same frame (the copy's barrier orders it after those
-    // draws). Not one a composite reads, nor, when the frame is kept for pictures between frames
-    // (which draw it again with the same descriptor sets), one any draw samples.
+    // draws). Not one a composite reads. When the frame is kept for pictures between frames (which
+    // draw it again with the same descriptor sets, so with the same images), a sampled copy whose
+    // image another took is made again in each picture, from the picture's EFB, where the frame
+    // made it (held_remake); an image such a copy was made into goes after it only to copies the
+    // frame gives up too, so no copy the next frame finds is overwritten by a picture.
     // RP_COPY_REUSE=0: each copy its own image, as before.
     void plan_copy_reuse(const gx::Frame& f) {
         static const bool wanted = [] {
@@ -2354,6 +2376,9 @@ struct Renderer::Impl {
         done_after.clear();
         done_next = 0;
         released_early.clear();
+        sampled_early.clear();
+        planned_early.clear();
+        remade_images.clear();
         if (!wanted || f.released.empty()) return;
         std::unordered_map<int32_t, size_t> made, last;
         for (size_t pi = 0; pi < f.packets.size(); ++pi) {
@@ -2375,13 +2400,28 @@ struct Renderer::Impl {
             if (m == made.end()) continue;
             size_t end = m->second;
             if (const auto l = last.find(id); l != last.end()) {
-                if (keep_replay) continue;
+                if (keep_replay) sampled_early.push_back(id);
                 end = std::max(end, l->second);
             }
             done_after.emplace_back(end, id);
             made.erase(m);  // (once, should it be given up twice)
         }
         std::sort(done_after.begin(), done_after.end());
+        std::sort(sampled_early.begin(), sampled_early.end());
+        if (keep_replay) {
+            for (const auto& done : done_after) planned_early.push_back(done.second);
+            std::sort(planned_early.begin(), planned_early.end());
+        }
+    }
+    // After a kept frame's drawing: of its sampled copies given up early, those whose image another
+    // copy of the frame was made into too are made again in its pictures.
+    void plan_remakes(const gx::Frame& f) {
+        held_remake.assign(f.copies.size(), Image{});
+        std::unordered_map<VkImage, uint32_t> uses;
+        for (const Image& im : copy_into)
+            if (im.image) ++uses[im.image];
+        for (size_t i = 0; i < copy_into.size() && i < f.copies.size(); ++i)
+            if (copy_remade[i] && uses[copy_into[i].image] > 1) held_remake[i] = copy_into[i];
     }
     // Before packet `pi`: the copies done with by then, their images free for this frame's later copies.
     void release_done(Slot& s, size_t pi) {
@@ -2472,7 +2512,7 @@ struct Renderer::Impl {
         const bool probing = f.captured && probe_x >= 0 && probe_y >= 0;
         // RP_MSAA_RESOLVE_ALL=1: every pass resolves both (to check plan_resolves against).
         static const bool resolve_all = [] { const char* e = std::getenv("RP_MSAA_RESOLVE_ALL"); return e && *e && *e != '0'; }();
-        if (samples > 1) plan_resolves(f, false, resolve_need);
+        if (samples > 1) plan_resolves(f, nullptr, resolve_need);
         const auto resolve_from = [&](size_t i) {  // the pass begun before packet i
             if (samples > 1) efb_resolve = probing || resolve_all ? kResolveAll : resolve_need[std::min(i, f.packets.size())];
         };
@@ -2558,6 +2598,7 @@ struct Renderer::Impl {
             need_bind = true;
         };
         plan_copy_reuse(f);
+        if (keep_replay) copy_into.assign(f.copies.size(), Image{}), copy_remade.assign(f.copies.size(), 0);
         for (size_t pi = 0; pi < f.packets.size(); ++pi) {
             const gx::Packet& pk = f.packets[pi];
             if (done_next < done_after.size()) release_done(s, pi);
@@ -2568,8 +2609,15 @@ struct Renderer::Impl {
             if (pk.kind != gx::Packet::kDraw) {
                 resolve_from(pi + 1);  // (for the pass the copy or conversion begins; this one's was set as it began)
                 if (pi == last_xfb && fsr3_did) make_between(cmd, s, f.copies[pk.index]);
-                if (pk.kind == gx::Packet::kCopy) copy(cmd, s, f.copies[pk.index]);
-                else if (pk.kind == gx::Packet::kCompose) compose(cmd, s, f, f.composites[pk.index]);
+                if (pk.kind == gx::Packet::kCopy) {
+                    const gx::Copy& c = f.copies[pk.index];
+                    copy(cmd, s, c);
+                    if (keep_replay && !c.to_xfb)
+                        if (const auto it = textures.find(c.texture); it != textures.end()) {
+                            copy_into[pk.index] = it->second.image;
+                            copy_remade[pk.index] = std::binary_search(sampled_early.begin(), sampled_early.end(), c.texture);
+                        }
+                } else if (pk.kind == gx::Packet::kCompose) compose(cmd, s, f, f.composites[pk.index]);
                 else convert(cmd, s, pk.index);
                 bound = VK_NULL_HANDLE;
                 blend_set = false;
@@ -2750,6 +2798,7 @@ struct Renderer::Impl {
         // before the release still use it. Spare once this frame's fence passes.
         for (Image& im : free_in_frame) s.garbage.push_back({im, kCopied, 0});
         free_in_frame.clear();
+        if (keep_replay) plan_remakes(f);
         for (int32_t id : f.released) {
             if (!released_early.empty() && std::binary_search(released_early.begin(), released_early.end(), id)) continue;
             auto it = textures.find(id);
@@ -3257,6 +3306,7 @@ struct Renderer::Impl {
         if (held_prev) gx::recycle_frame(std::move(held_prev));
         if (held) gx::recycle_frame(std::move(held));
         replay.clear();
+        held_remake.clear();
         fg_picture = nullptr;
         can_blend = start_kept = false;
         blender = {};
@@ -3325,7 +3375,8 @@ struct Renderer::Impl {
     // (1): its draws again, into an EFB of their own, with the blended states.
     // Texture copies aren't made again (the frame's own, made when it was drawn,
     // are what its draws sample, and what the next frame finds): only what they
-    // clear is cleared. Null when this frame can't be blended; the caller then
+    // clear is cleared. (Except those whose image a later copy of the frame took:
+    // held_remake, plan_copy_reuse.) Null when this frame can't be blended; the caller then
     // shows the frame's own picture.
     const Image* render_between(float phase) {
         // With FSR 3 the frame drawn again would be without it: its frame generation's made frame
@@ -3389,7 +3440,7 @@ struct Renderer::Impl {
         swap_between();  // (copies and clears go by these)
         barrier(cmd);
         // With multisampling, what each pass resolves: only copies to the frame buffer and conversions read the EFB.
-        if (samples > 1 && held_resolve_need.empty()) plan_resolves(f, true, held_resolve_need);
+        if (samples > 1 && held_resolve_need.empty()) plan_resolves(f, &held_remake, held_resolve_need);
         if (samples > 1) efb_resolve = held_resolve_need[0];
         if (start_kept) {  // the EFB as the frame started, kept as it was drawn
             if (samples > 1) copy_whole(cmd, start_color, start_depth, efb_ms, efb_depth_ms);
@@ -3420,7 +3471,8 @@ struct Renderer::Impl {
             const gx::Packet& pk = f.packets[pi];
             if (pk.kind != gx::Packet::kDraw && samples > 1) efb_resolve = held_resolve_need[pi + 1];  // (for the pass it begins, if it ends one)
             if (pk.kind == gx::Packet::kCopy) {
-                copy(cmd, s, f.copies[pk.index], &picture);
+                Image* again = pk.index < held_remake.size() && held_remake[pk.index].image ? &held_remake[pk.index] : nullptr;
+                copy(cmd, s, f.copies[pk.index], &picture, VK_NULL_HANDLE, true, again);
                 bound = VK_NULL_HANDLE, bound_textures = VK_NULL_HANDLE, fresh = true;
                 continue;
             }
