@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+- The mouse cursor hides after three seconds without the mouse over the game's window, and comes back when it moves, clicks or scrolls, or leaves the window.
 - F9's capture no longer stops the picture for about a second: its four PNGs are encoded and the archive written and synced on a file thread of its own, and the banner saying where it went comes when it is done. The ways out (closing the window, the game powering off or restarting, a fatal error) wait for it.
 - Pressing F3 or F11 (or Alt+Enter) in play, and closing the settings menu, no longer stall the picture while the settings file is synced to the disk: it is written on the same file thread, in the order asked, so the newest settings are the ones kept, and a failed write is still said on screen.
 - The HOME Button Menu's speaker volume and rumble are written to wii-remote.txt on the file thread too, not on the game's thread.
