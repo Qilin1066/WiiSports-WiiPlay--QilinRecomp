@@ -19,10 +19,12 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <string>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -855,6 +857,19 @@ constexpr Fused kFused[] = {
     fused<op(kCPosF3, 1), op(kCNrmF, 1), op(kCColRGBA8, 1), op(kCUvS16, 1, 0), op(kCUvS16, 1, 1)>(),
     fused<op(kCPosF3, 2), op(kCNrmF, 2), op(kCColRGBA8, 1), op(kCUvS16, 2)>(),
     fused<op(kCPosF3, 1), op(kCColRGBA8, 1), op(kCUvF, 1)>(),
+    // Wii Sports' Baseball (38% of its vertices took decode_columns, 2.4 ms a frame) and the rest of
+    // Bowling's, as --bench-record lists them from captured frames, the most vertices first.
+    fused<op(kCPosF3, 2), op(kCNrmF, 2), op(kCColRGBA8, 2), op(kCUvF, 2)>(),
+    fused<op(kCPosS16, 1), op(kCNrmF, 1), op(kCUvU16, 1)>(),
+    fused<op(kCPosS16, 2), op(kCNrmS16, 2), op(kCUvS16, 2)>(),
+    fused<op(kCPosF3, 2), op(kCNrmF, 1), op(kCColRGBA8, 1), op(kCUvF, 2, 0), op(kCUvF, 2, 1)>(),
+    fused<op(kCPosS16, 2), op(kCNrmS16, 2), op(kCColRGBA8, 1)>(),
+    fused<op(kCPosF3, 1), op(kCNrmF, 1), op(kCColRGBA8, 1), op(kCUvF, 1, 0), op(kCUvF, 1, 1)>(),
+    fused<op(kCPosS16, 1), op(kCNrmF, 1), op(kCUvU16, 2)>(),
+    fused<op(kCPosS16, 2), op(kCNrmS8, 1), op(kCColRGBA8, 1), op(kCUvS16, 1)>(),
+    fused<op(kCPosS16, 1), op(kCNrmS8, 1), op(kCColRGBA8, 1), op(kCUvS16, 1)>(),
+    fused<op(kCPosF3, 1), op(kCNrmS8, 1), op(kCColRGBA8, 1), op(kCUvS16, 1)>(),
+    fused<op(kCPosS16, 2), op(kCNrmS16, 1), op(kCUvS16, 1)>(),
 };
 void choose_fused(Plan& pl) {
     if (!pl.usable || pl.count > 8) return;
@@ -894,8 +909,44 @@ void choose_fused(Plan& pl) {
             return;
         }
 }
+// count_unfused_layouts: the layouts decode_columns took, by their words, and every vertex decoded.
+bool g_count_layouts = false;
+std::unordered_map<std::string, uint64_t> g_layout_counts;
+uint64_t g_layout_vertices = 0;
+std::string describe_layout(const Plan& pl) {
+    static constexpr const char* kComponent[5] = {"u8", "s8", "u16", "s16", "f"};
+    static constexpr const char* kColorFormat[8] = {"rgb565", "rgb8", "rgbx8", "rgba4", "rgba6", "rgba8", "?6", "?7"};
+    static constexpr const char* kHow[4] = {"", "", " i8", " i16"};
+    std::string out;
+    char part[48];
+    for (unsigned i = 0; i < pl.count; ++i) {
+        const Step& st = pl.steps[i];
+        const char* how = st.how == 1 ? " inline" : kHow[st.how & 3];
+        const char* fmt = st.fmt < 5 ? kComponent[st.fmt] : "?";
+        switch (st.kind) {
+            case Step::kPosMtx: std::snprintf(part, sizeof part, "posmtx"); break;
+            case Step::kTexMtx: std::snprintf(part, sizeof part, "texmtx%u", unsigned(st.slot)); break;
+            case Step::kPos: std::snprintf(part, sizeof part, "pos %sx%u%s", fmt, unsigned(st.n), how); break;
+            case Step::kNormal: std::snprintf(part, sizeof part, "nrm %s%s%s", fmt, st.n == 3 ? " nbt" : "", how); break;
+            case Step::kColor: std::snprintf(part, sizeof part, "col%u %s%s", unsigned(st.slot), kColorFormat[st.fmt & 7], how); break;
+            case Step::kUv: std::snprintf(part, sizeof part, "uv%u %sx%u%s", unsigned(st.slot), fmt, unsigned(st.n), how); break;
+        }
+        if (!out.empty()) out += ", ";
+        out += part;
+    }
+    return out;
+}
+
 template <class V>
 size_t decode_best(const Registers& r, const Format& f, const Plan& pl, const uint8_t* data, uint32_t count, V* out) {
+    if (g_count_layouts) [[unlikely]] {
+        g_layout_vertices += count;
+        bool specialised;
+        if constexpr (std::is_same_v<V, SmallVertex>) specialised = pl.fused_small != nullptr;
+        else specialised = pl.fused_full != nullptr;
+        if (!specialised || g_dff_use)
+            g_layout_counts[describe_layout(pl) + (std::is_same_v<V, SmallVertex> ? "" : " (full layout)")] += count;
+    }
     if (!g_dff_use) [[likely]] {  // (the capture notes the elements read: decode_columns does)
         if constexpr (std::is_same_v<V, SmallVertex>) {
             if (pl.fused_small) return pl.fused_small(r, f, pl, data, count, out);
@@ -1801,6 +1852,22 @@ static void record_copy_timed(const Registers& r, uint32_t command) {
         std::fill(std::begin(g_slot_load), std::end(g_slot_load), kNoLoad);  // loads don't outlive their frame
         g_view = kNoView;
     }
+}
+
+void count_unfused_layouts(bool on) {
+    g_count_layouts = on;
+    if (on) g_layout_counts.clear(), g_layout_vertices = 0;
+}
+size_t unfused_layouts(LayoutCount* out, size_t max, uint64_t& all_vertices) {
+    std::vector<std::pair<std::string, uint64_t>> sorted(g_layout_counts.begin(), g_layout_counts.end());
+    std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    const size_t n = std::min(max, sorted.size());
+    for (size_t i = 0; i < n; ++i) {
+        std::snprintf(out[i].layout, sizeof out[i].layout, "%s", sorted[i].first.c_str());
+        out[i].vertices = sorted[i].second;
+    }
+    all_vertices = g_layout_vertices;
+    return n;
 }
 
 RecorderStats& recorder_stats() { return g_stats; }

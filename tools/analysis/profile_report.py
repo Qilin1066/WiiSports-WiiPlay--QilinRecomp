@@ -2,6 +2,11 @@
 """Resolve a RP_PROFILE sample file against the executable and print the hottest functions.
 
     profile_report.py <executable> <samples> [top] [top a thread]
+    profile_report.py --lines <function> <executable> <samples> [top]
+
+With --lines, the samples in functions whose name contains <function> are counted by source line
+(file:line, the code inlined into it named by its own file), the hottest first: where in a large
+function the time goes, which the function totals can't say.
 
 The file (rp/src/profile.cpp) starts with "base <hex>", the
 executable's load address; "thread <n> <tid> <name>" lines name the threads
@@ -18,9 +23,17 @@ Lifted guest functions are reported by name; a summary groups them as "lifted
 guest code", and each thread gets its own total and top functions."""
 import bisect, os, subprocess, sys
 
-exe, samples = sys.argv[1], sys.argv[2]
-top = int(sys.argv[3]) if len(sys.argv) > 3 else 40
-per_thread_top = int(sys.argv[4]) if len(sys.argv) > 4 else 8
+args = sys.argv[1:]
+lines_of = None
+if args[:1] == ['--lines']:
+    if len(args) < 4:
+        sys.exit(__doc__)
+    lines_of, args = args[1], args[2:]
+if len(args) < 2:
+    sys.exit(__doc__)
+exe, samples = args[0], args[1]
+top = int(args[2]) if len(args) > 2 else 40
+per_thread_top = int(args[3]) if len(args) > 3 else 8
 windows = sys.platform == 'win32'
 
 base, threads, maps, raw = 0, {}, [], []
@@ -89,7 +102,7 @@ def dbghelp_resolver():
     dbghelp.SymLoadModuleExW.argtypes = [w.HANDLE, w.HANDLE, w.LPCWSTR, w.LPCWSTR, ctypes.c_uint64, w.DWORD, ctypes.c_void_p, w.DWORD]
     dbghelp.SymLoadModuleExW.restype = ctypes.c_uint64
     dbghelp.SymFromAddrW.argtypes = [w.HANDLE, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64), ctypes.c_void_p]
-    dbghelp.SymSetOptions(0x2 | 0x200 | 0x80000)  # SYMOPT_UNDNAME, FAIL_CRITICAL_ERRORS, NO_PROMPTS
+    dbghelp.SymSetOptions(0x2 | 0x10 | 0x200 | 0x80000)  # SYMOPT_UNDNAME, LOAD_LINES, FAIL_CRITICAL_ERRORS, NO_PROMPTS
     process = w.HANDLE(0x51F0)  # any value: no process is read
     if not dbghelp.SymInitializeW(process, os.path.dirname(os.path.abspath(exe)), False):
         sys.exit('SymInitialize failed')
@@ -125,10 +138,46 @@ def dbghelp_resolver():
             name = '[the executable, no symbol]'
         cache[a] = name
         return name
+
+    class LineInfo(ctypes.Structure):
+        _fields_ = [('SizeOfStruct', w.DWORD), ('Key', ctypes.c_void_p), ('LineNumber', w.DWORD), ('FileName', w.LPWSTR),
+                    ('Address', ctypes.c_uint64)]
+    dbghelp.SymGetLineFromAddrW64.argtypes = [w.HANDLE, ctypes.c_uint64, ctypes.POINTER(w.DWORD), ctypes.POINTER(LineInfo)]
+
+    def line_of(a):
+        line = LineInfo()
+        line.SizeOfStruct = ctypes.sizeof(LineInfo)
+        displacement = w.DWORD(0)
+        if not dbghelp.SymGetLineFromAddrW64(process, a, ctypes.byref(displacement), ctypes.byref(line)):
+            return '?'
+        return f'{os.path.basename(line.FileName)}:{line.LineNumber}'
+    name_of.line_of = line_of
     return name_of
 
 
+def addr2line_of(a):
+    """A sample's source line on Linux (the executable's own code; addr2line from binutils)."""
+    r = a - base
+    out = subprocess.run(['addr2line', '-e', exe, hex(r)], capture_output=True, text=True).stdout.strip()
+    return os.path.basename(out.split(' ')[0]) if out and not out.startswith('??') else '?'
+
+
 name_of = dbghelp_resolver() if windows else nm_resolver()
+
+if lines_of is not None:
+    line_of = getattr(name_of, 'line_of', addr2line_of)
+    by_line, in_functions, total = {}, 0, 0
+    for _, a, n in raw:
+        total += n
+        if lines_of not in name_of(a):
+            continue
+        in_functions += n
+        key = line_of(a)
+        by_line[key] = by_line.get(key, 0) + n
+    print(f'{total} samples, {in_functions} in functions named like {lines_of!r} ({100 * in_functions / max(total, 1):.1f}%)')
+    for key, n in sorted(by_line.items(), key=lambda x: -x[1])[:top]:
+        print(f'{100 * n / max(total, 1):6.2f}%  {100 * n / max(in_functions, 1):6.2f}% of those  {key}')
+    sys.exit(0)
 
 
 def thread_name(t):

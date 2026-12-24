@@ -654,6 +654,7 @@ int bench_recording(const char* dff_path, unsigned times) {
     uint64_t draws = 0, vertices = 0, states = 0, state_bytes = 0, hashed_before = 0;
     for (unsigned i = 0; i < times + 5; ++i) {
         if (i == 5) hashed_before = gx::recorder_stats().hashed_bytes.load();  // five to warm the caches up, not counted
+        gx::count_unfused_layouts(i == 0);  // (the first, untimed: the layouts the general decoder takes)
         dff.registers();
         gx::state_changed();
         const uint64_t t0 = gx::now_ns();
@@ -677,6 +678,16 @@ int bench_recording(const char* dff_path, unsigned times) {
                 static_cast<unsigned long long>(draws / times), static_cast<unsigned long long>(vertices / times),
                 static_cast<unsigned long long>(states / times), static_cast<unsigned long long>(state_bytes / times / 1024),
                 static_cast<unsigned long long>((gx::recorder_stats().hashed_bytes.load() - hashed_before) / times / 1024));
+    gx::LayoutCount layouts[12];
+    uint64_t all_vertices = 0;
+    const size_t n = gx::unfused_layouts(layouts, std::size(layouts), all_vertices);
+    uint64_t unfused = 0;
+    for (size_t k = 0; k < n; ++k) unfused += layouts[k].vertices;
+    std::printf("vertex layouts without a decoder of their own (decode_columns): %s%.1f%% of %llu vertices\n", n == std::size(layouts) ? "at least " : "",
+                all_vertices ? 100.0 * double(unfused) / double(all_vertices) : 0.0, static_cast<unsigned long long>(all_vertices));
+    for (size_t k = 0; k < n; ++k)
+        std::printf("  %6.2f%%  %s\n", all_vertices ? 100.0 * double(layouts[k].vertices) / double(all_vertices) : 0.0, layouts[k].layout);
+    gx::count_unfused_layouts(false);
     return 0;
 }
 

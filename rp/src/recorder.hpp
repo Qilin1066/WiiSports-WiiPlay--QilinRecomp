@@ -71,6 +71,17 @@ struct RecorderStats {
 };
 RecorderStats& recorder_stats();
 
+// Counting the vertices of each layout that the general decoder (decode_columns) took, not one of
+// the decoders specialised to a common layout (--bench-record's list: the layouts worth one).
+// Only while on; each layout described in words ("pos s16x3 i16, nrm s16 i8, uv0 u16x2 i8").
+void count_unfused_layouts(bool on);
+struct LayoutCount {
+    char layout[160];
+    uint64_t vertices;
+};
+// The counts so far, the most vertices first, and the vertices every layout took (fused or not).
+size_t unfused_layouts(LayoutCount* out, size_t max, uint64_t& all_vertices);
+
 // The TEV colour registers and konstants as BP writes (sixteen: register in the
 // top byte, value below), for a frame capture's start: BP memory keeps only
 // whichever of the two was written last at each address.
