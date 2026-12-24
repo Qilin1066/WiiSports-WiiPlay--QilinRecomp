@@ -50,6 +50,10 @@ struct RecorderStats {
     std::atomic<uint64_t> wait_ns{0};      // ... waiting for the main thread to take a frame
     std::atomic<uint64_t> texture_lookups{0}, hash_ns{0};  // textures bound, and checking them for changes
     std::atomic<uint64_t> hashed_bytes{0};                 // ... the bytes read to check them
+    // The bytes hashed again (a texture's, or the memory under an EFB copy as it is made and checked)
+    // and the time that took, protecting the pages again included; of them the copies' bytes.
+    std::atomic<uint64_t> rehash_ns{0}, copy_hashed_bytes{0};
+    std::atomic<uint64_t> hot_bytes{0};  // ... of them parts in pages written every frame, hashed once a frame unprotected
     std::atomic<uint64_t> textures_decoded{0}, texture_bytes{0}, decode_ns{0};  // decoding new ones (bytes of guest data)
     // ... why each was decoded: never seen (at its address, format, size and palette), its memory
     // written, or the EFB copies drawn over it changed (a texture with copies in it)

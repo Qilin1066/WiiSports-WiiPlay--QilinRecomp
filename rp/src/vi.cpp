@@ -117,6 +117,7 @@ void report() {
     struct Drawing {
         uint64_t frames, record, wait, lookups, hash, decoded, bytes, decode, rendered, render, gpu, made, gpu_ns, gpu_timed;
         uint64_t hashed, faults;  // texture bytes hashed; writes to watched texture pages caught (each a texture to hash again)
+        uint64_t rehash, copy_hashed, hot;  // the time hashing them took; of the bytes, those under EFB copies and in pages written every frame
         uint64_t fresh, written, recopied, recomposed;  // decoded: new, memory written, copies over it changed; not decoded, copies drawn again
     };
     const gx::RecorderStats& g = gx::recorder_stats();
@@ -124,18 +125,21 @@ void report() {
     const Drawing now{rd(g.frames),   rd(g.record_ns), rd(g.wait_ns), rd(g.texture_lookups), rd(g.hash_ns),
                       rd(g.textures_decoded), rd(g.texture_bytes), rd(g.decode_ns), rd(g.rendered), rd(g.render_ns), rd(g.gpu_wait_ns), rd(g.images_made),
                       rd(g.gpu_ns), rd(g.gpu_timed), rd(g.hashed_bytes), gx::texture_watch_faults(),
+                      rd(g.rehash_ns), rd(g.copy_hashed_bytes), rd(g.hot_bytes),
                       rd(g.decoded_new), rd(g.decoded_written), rd(g.decoded_copies), rd(g.recomposed)};
     static Drawing d_last{};
     if (now.frames != d_last.frames) {
         const double frames = double(now.frames - d_last.frames), rendered = double(std::max<uint64_t>(1, now.rendered - d_last.rendered));
         const auto ms = [&](uint64_t later, uint64_t earlier, double n) { return double(later - earlier) / 1e6 / n; };
-        rt::log("  drawing, per frame: recording %.2f ms (checking %.0f textures %.2f ms, %llu KB hashed, %.1f writes to watched "
-                "texture pages caught; decoding %.1f %.2f ms), "
+        rt::log("  drawing, per frame: recording %.2f ms (checking %.0f textures %.2f ms, %llu KB hashed in %.2f ms (%llu KB under EFB copies, %llu KB in pages written every frame), "
+                "%.1f writes to watched texture pages caught; decoding %.1f %.2f ms), "
                 "waiting for the main thread %.2f ms; the main thread drawing %.2f ms, of which waiting for the GPU %.2f ms; "
                 "%llu KB of textures decoded (%.1f new, %.1f written, %.1f with changed copies over them a frame; %.1f not decoded, the copies drawn again over their picture); "
                 "%llu textures on the GPU, %llu spare, %llu images made",
                 ms(now.record, d_last.record, frames), double(now.lookups - d_last.lookups) / frames, ms(now.hash, d_last.hash, frames),
-                static_cast<unsigned long long>((now.hashed - d_last.hashed) / 1024 / (now.frames - d_last.frames)),
+                static_cast<unsigned long long>((now.hashed - d_last.hashed) / 1024 / (now.frames - d_last.frames)), ms(now.rehash, d_last.rehash, frames),
+                static_cast<unsigned long long>((now.copy_hashed - d_last.copy_hashed) / 1024 / (now.frames - d_last.frames)),
+                static_cast<unsigned long long>((now.hot - d_last.hot) / 1024 / (now.frames - d_last.frames)),
                 double(now.faults - d_last.faults) / frames, double(now.decoded - d_last.decoded) / frames, ms(now.decode, d_last.decode, frames), ms(now.wait, d_last.wait, frames),
                 ms(now.render, d_last.render, rendered), ms(now.gpu, d_last.gpu, rendered), static_cast<unsigned long long>((now.bytes - d_last.bytes) / 1024),
                 double(now.fresh - d_last.fresh) / frames, double(now.written - d_last.written) / frames,

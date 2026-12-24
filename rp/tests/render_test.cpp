@@ -902,6 +902,64 @@ void copies_reused_in_frame(Target& t, Gx& g) {
     check(made == 1, "... and the frame made one image for both: " + std::to_string(made));
 }
 
+// A texture with an EFB copy over part of it (a Mii's face with its eyes and mouth, Boxing), the
+// copy made again in its place each frame with another picture: the texture isn't decoded again,
+// the new copy is drawn over its picture as it is (texture.cpp's recompose), and the pixels show
+// the new copy over the memory. The game writing beside the texture in a page they share has only
+// that part hashed again; writing the texture's own bytes has it decoded again from memory.
+// (64x64 IA8 at 0x003A0100: a first page shared with the bytes before it, a whole page, a last
+// page shared. The copy, RG8 16x16, at its fifth tile row and column, 512 bytes a row.)
+void composite_drawn_again(Target& t, Gx& g) {
+    constexpr uint32_t kFace = 0x003A0100u, kRow = 64 / 4 * 32, kAt = kFace + 4 * kRow + 4 * 32;
+    uint8_t* const memory = rt::guest_ptr(0x80000000u | kFace);
+    std::memset(memory - 0x100, 0x55, 0x100);
+    std::memset(memory, 0x20, 64 * 64 * 2);
+    gx::RecorderStats& st = gx::recorder_stats();
+    struct Drawn {
+        std::vector<uint8_t> px;
+        uint64_t decoded, recomposed, hashed;
+    };
+    const auto frame_with_copy = [&](uint8_t red) {
+        const uint64_t decoded = st.textures_decoded.load(), recomposed = st.recomposed.load(), hashed = st.hashed_bytes.load();
+        quad(g, 0, 0, 640, 528, -0.5f, red, 0x80, 0xC0);
+        g.BP(0x49, 0), g.BP(0x4A, 15u | (15u << 10));
+        g.BP(0x4B, kAt >> 5), g.BP(0x4D, kRow / 32);
+        const uint32_t cmd = 7u << 3;                     // RG8
+        g.BP(0x52, cmd);
+        gx::record_copy(g.regs(), cmd);
+        g.texture(kFace, 64, 64, 3);                      // IA8: intensity from the copy's red
+        g.color_from(8, 4);
+        quad(g, 0, 0, 640, 528, -0.25f, 255, 255, 255, true);
+        g.no_texture();
+        g.color_from(10, 5);
+        Drawn d{t.finish(g), 0, 0, 0};
+        d.decoded = st.textures_decoded.load() - decoded, d.recomposed = st.recomposed.load() - recomposed;
+        d.hashed = st.hashed_bytes.load() - hashed;
+        return d;
+    };
+    // (Texel (24, 24) is under the copy: pixel (240, 198); texel (48, 48) and (2, 2) aren't.)
+    const Drawn first = frame_with_copy(0x40);
+    memory[-0x80] = 0x66;                                 // beside it, in its first page
+    const Drawn again = frame_with_copy(0xA0);
+    std::memset(memory, 0xE0, 32);                        // its first tile, by the CPU
+    const Drawn written = frame_with_copy(0x60);
+    check(near(at(first.px, 240, 198), 0x40, 0x40, 0x40) && near(at(first.px, 480, 400), 0x20, 0x20, 0x20),
+          "a copy over a texture is drawn over its memory: " + rgb(at(first.px, 240, 198)) + " | " + rgb(at(first.px, 480, 400)));
+    check(near(at(again.px, 240, 198), 0xA0, 0xA0, 0xA0) && near(at(again.px, 480, 400), 0x20, 0x20, 0x20) &&
+              near(at(again.px, 20, 16), 0x20, 0x20, 0x20),
+          "the copy made again in its place with another picture is drawn over the texture's picture (0xA0 over 0x20): " +
+              rgb(at(again.px, 240, 198)) + " | " + rgb(at(again.px, 480, 400)) + " | " + rgb(at(again.px, 20, 16)));
+    check(again.decoded == 0 && again.recomposed == 1,
+          "... without decoding it again (decoded " + std::to_string(again.decoded) + ", drawn again " + std::to_string(again.recomposed) + ")");
+    if (gx::texture_watch_on())
+        check(again.hashed < 64 * 64 * 2, "... the write beside it in a page they share hashing only that part again (" +
+                                              std::to_string(again.hashed) + " bytes, the texture is 8192)");
+    check(written.decoded == 1 && near(at(written.px, 20, 16), 0xE0, 0xE0, 0xE0) && near(at(written.px, 240, 198), 0x60, 0x60, 0x60) &&
+              near(at(written.px, 480, 400), 0x20, 0x20, 0x20),
+          "the texture's own memory written, it is decoded again under the copy: " + std::to_string(written.decoded) + ", " +
+              rgb(at(written.px, 20, 16)) + " | " + rgb(at(written.px, 240, 198)) + " | " + rgb(at(written.px, 480, 400)));
+}
+
 // ---- pictures between frames (interp.hpp; Mario Kart's render_test cases)
 
 // A perspective projection for the scenes below: x and y of a point ten units ahead reach the
@@ -1579,6 +1637,49 @@ int pack_test() {
               "copies: a copy into a texture's second level is a patch over that level");
         frame.clear();
     }
+    // The game writing beside a texture, in its first page, every frame (Boxing's Mii faces): after
+    // eight frames that part is no longer protected (no fault a frame), hashed once a frame instead;
+    // the texture isn't decoded again, but a write to its own bytes there is still seen the next
+    // frame, or at once after a texture cache invalidation. (64x64 I8 at 0x00750100: a first page
+    // shared and a last; the watch off, as under the sanitizers, it is hashed each frame anyway.)
+    {
+        constexpr uint32_t kBeside = 0x00750100;
+        uint8_t* const m = rt::guest_ptr(0x80000000u | kBeside);
+        std::memset(m, 0x30, 64 * 64);
+        bp[0x80] = 0, bp[0x84] = 0;
+        bp[0x88] = 63 | (63 << 10) | (1u << 20), bp[0x94] = kBeside >> 5;
+        frame.clear();
+        const int32_t beside_id = gx::texture_for(bp, 0, frame, w, h);
+        bool unchanged = true;
+        for (unsigned f = 0; f < 12; ++f) {
+            gx::textures_end_frame(frame);
+            frame.clear();
+            m[-0x40] = uint8_t(f);
+            unchanged &= gx::texture_for(bp, 0, frame, w, h) == beside_id;
+        }
+        const uint64_t faults = gx::texture_watch_faults();
+        for (unsigned f = 0; f < 4; ++f) {
+            gx::textures_end_frame(frame);
+            frame.clear();
+            m[-0x40] = uint8_t(0x80 + f);
+            unchanged &= gx::texture_for(bp, 0, frame, w, h) == beside_id;
+        }
+        check(unchanged, "textures: written beside every frame, a texture isn't decoded again");
+        if (gx::texture_watch_on())
+            check(gx::texture_watch_faults() == faults, "textures: ... and after eight frames of it the page beside takes no faults (" +
+                                                            std::to_string(gx::texture_watch_faults() - faults) + ")");
+        m[0x10] = 0x99;  // its own bytes in that page
+        gx::textures_end_frame(frame);
+        frame.clear();
+        const int32_t written = gx::texture_for(bp, 0, frame, w, h);
+        m[0x11] = 0x98;
+        const int32_t same_frame = gx::texture_for(bp, 0, frame, w, h);
+        gx::textures_invalidated();
+        const int32_t invalidated = gx::texture_for(bp, 0, frame, w, h);
+        check(written != beside_id && same_frame == written && invalidated != written,
+              "textures: ... its own bytes there written are seen the frame after, or after an invalidation");
+        frame.clear();
+    }
     // A texture format GX hasn't (7) is drawn as none, not the end of the game.
     map_atlas(7, 8, 8);
     check(gx::texture_for(bp, 0, frame, w, h) == -1, "textures: format 7 is drawn as none");
@@ -1636,6 +1737,7 @@ int main(int argc, char** argv) {
         copy_memory_rewritten(t, g);
         rg8_gb8(t, g);
         copies_reused_in_frame(t, g);
+        composite_drawn_again(t, g);
         indirect_scale(t, g);
         indirect_offsets(t, g);
         g.setup();

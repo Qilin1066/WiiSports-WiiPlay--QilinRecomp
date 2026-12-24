@@ -527,6 +527,17 @@ namespace {
 constexpr unsigned kWatches = 4;
 std::atomic<PageWatch*> g_watches[kWatches];
 
+// Writes to watched pages, traced with RP_TEXTURE_TRACE (said at a frame's end): the address
+// written and the run of pages it made writable again, the handler's part lock-free (a slot
+// each, taken by a counter; a slot overwritten before it is read is counted as lost).
+struct FaultSeen {
+    std::atomic<uintptr_t> address{0}, first{0}, last{0};  // host addresses: the write, the run's first and last byte
+};
+constexpr uint32_t kFaultsSeen = 64;
+FaultSeen g_faults_seen[kFaultsSeen];
+std::atomic<uint32_t> g_faults_seen_next{0};
+std::atomic<bool> g_trace_faults{false};
+
 bool os_protect(uint8_t* p, size_t bytes, bool writable) {
 #if defined(_WIN32)
     DWORD old;
@@ -707,6 +718,12 @@ bool PageWatch::fault(const void* address) {
         for (size_t k = run.first; k <= run.last; ++k)
             if (protected_[k].load(std::memory_order_relaxed)) written_[k].store(tick, std::memory_order_release);
         faults_.fetch_add(1, std::memory_order_relaxed);
+        if (g_trace_faults.load(std::memory_order_relaxed)) [[unlikely]] {
+            FaultSeen& f = g_faults_seen[g_faults_seen_next.fetch_add(1, std::memory_order_relaxed) % kFaultsSeen];
+            f.address.store(reinterpret_cast<uintptr_t>(a), std::memory_order_relaxed);
+            f.first.store(reinterpret_cast<uintptr_t>(base + run.first * page_), std::memory_order_relaxed);
+            f.last.store(reinterpret_cast<uintptr_t>(base + (run.last + 1) * page_ - 1), std::memory_order_release);
+        }
         for (size_t k = run.first; k <= run.last; ++k) protected_[k].store(0, std::memory_order_relaxed);
         if (!os_protect(base + run.first * page_, (run.last - run.first + 1) * page_, true)) {
             lock_.clear(std::memory_order_release);
@@ -795,31 +812,166 @@ uint64_t palette_hash_for(const uint8_t* palette, uint32_t offset, uint32_t byte
 }
 
 
+// RP_TEXTURE_TRACE=<n>[@<frame>]: the first n textures decoded, and the first n writes to watched
+// pages, from that frame on.
+struct TraceSetting {
+    long count = 0;
+    unsigned long long from = 0;
+};
+const TraceSetting& trace_setting() {
+    static const TraceSetting setting = [] {
+        TraceSetting t;
+        const char* e = std::getenv("RP_TEXTURE_TRACE");
+        if (!e) return t;
+        char* after = nullptr;
+        t.count = std::strtol(e, &after, 10);
+        if (after && *after == '@') t.from = std::strtoull(after + 1, nullptr, 10);
+        return t;
+    }();
+    return setting;
+}
+
 // Texture data hashed, by address and length. Watching (PageWatch), a hash
 // holds until a page under the data is written. Else it holds until the GPU's
 // texture cache is invalidated (BP 0x66) or the frame ends: on the Wii the GPU
 // keeps what it fetched until told to drop it, so a game that changes a texture
 // in memory invalidates before drawing with it again, and until then the data
 // the GPU would use is the data hashed.
+//
+// Watching, the data is hashed in up to three parts, each protected on its own (a run of pages of
+// its own: PageWatch::protect): the part in a first page it shares with other data, the whole
+// pages, and the part in a last page it shares. The game writing beside a texture, in a page they
+// share (a heap block's header, the next object: Wii Sports Boxing writes 17 such places a frame,
+// beside its Mii faces and the copies over them), so has that part, under a page, hashed again,
+// not the whole texture (1.4 MB a frame there). The texture's hash is the parts' mixed.
+//
+// A part written in each of kHotFrames frames in a row (Boxing's ~20 places, each written every
+// frame) is no longer protected: each write cost a fault and the page made writable and protected
+// again (two system calls), more than hashing the part's few KB. It is hashed again instead when
+// next looked at after the frame's end or a texture cache invalidation, as textures are without the
+// watch (so a write by the CPU or DMA is seen as before); after kHotKeep frames it is protected
+// again, to see whether the writes stopped.
+constexpr uint32_t kHotFrames = 8, kHotKeep = 300;
 struct Hashed {
-    uint64_t hash, mark;  // mark: the watch's, when it was hashed
-    uint64_t frame;       // last used (watching: kept ten seconds unused)
+    uint64_t hash;      // the whole's (the parts' mixed)
+    uint64_t part[3];   // watching: each part's, and the watch's mark when it was hashed
+    uint64_t mark[3];
+    uint64_t frame;     // last used (watching: kept ten seconds unused)
+    uint64_t written_in[3];  // the frame a part was last found written (g_hash_frame)
+    uint64_t epoch[3];       // a hot part: g_hash_epoch when it was hashed
+    uint32_t streak[3];      // frames in a row it was found written; kHotFrames or more: hot
 };
 std::unordered_map<uint64_t, Hashed> g_hashed;
 uint64_t g_hash_frame = 0;
+uint64_t g_hash_epoch = 1;  // one more at each frame's end and texture cache invalidation
+
+// The parts [at[i], at[i + 1]) of n bytes from p: a first page shared, whole pages, a last page
+// shared (empty parts where p or p + n is on a page's edge, or all in one part within one page).
+std::array<uint32_t, 4> hash_parts(const uint8_t* p, uint32_t n) {
+    const uintptr_t page = PageWatch::page_size(), a = reinterpret_cast<uintptr_t>(p), end = a + n;
+    const uintptr_t head = std::min(end, (a + page - 1) / page * page), tail = std::max(head, end / page * page);
+    if (end / page == a / page || (end - 1) / page == a / page) return {0, n, n, n};  // (within one page)
+    return {0, uint32_t(head - a), uint32_t(tail - a), n};
+}
+
 uint64_t hash_texture(uint32_t address, const uint8_t* src, uint32_t bytes) {
     const uint64_t key = uint64_t(address) << 32 | bytes;
     const bool watch = watching();
-    PageWatch& w = watch_of(src);
-    if (const auto it = g_hashed.find(key); it != g_hashed.end() && (!watch || !w.written_since(src, bytes, it->second.mark))) {
-        it->second.frame = g_hash_frame;
-        return it->second.hash;
+    RecorderStats& st = recorder_stats();
+    if (!watch) {
+        if (const auto it = g_hashed.find(key); it != g_hashed.end()) {
+            it->second.frame = g_hash_frame;
+            return it->second.hash;
+        }
+        const uint64_t t0 = now_ns();
+        const uint64_t h = hash_bytes(src, bytes);
+        g_hashed[key] = {h, {}, {}, g_hash_frame, {}, {}, {}};
+        st.hashed_bytes.fetch_add(bytes, std::memory_order_relaxed);
+        st.rehash_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+        return h;
     }
-    const uint64_t mark = watch ? w.protect(src, bytes) : 0;  // (before reading: a write from now on is seen)
-    recorder_stats().hashed_bytes.fetch_add(bytes, std::memory_order_relaxed);
-    const uint64_t h = hash_bytes(src, bytes);
-    g_hashed[key] = {h, mark, g_hash_frame};
-    return h;
+    PageWatch& w = watch_of(src);
+    const auto [it, fresh] = g_hashed.try_emplace(key);
+    Hashed& e = it->second;
+    e.frame = g_hash_frame;
+    const std::array<uint32_t, 4> cut = hash_parts(src, bytes);
+    bool changed = fresh;
+    uint64_t t0 = 0, rehashed = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        const uint32_t n = cut[i + 1] - cut[i];
+        if (n == 0) continue;
+        if (e.streak[i] >= kHotFrames) {
+            // (Hot since written_in.) Hashed once a frame, or again after an invalidation.
+            if (g_hash_frame - e.written_in[i] < kHotKeep) {
+                if (e.epoch[i] == g_hash_epoch) continue;
+                if (!t0) t0 = now_ns();
+                e.epoch[i] = g_hash_epoch;
+                const uint64_t h = hash_bytes(src + cut[i], n);
+                rehashed += n, changed |= h != e.part[i];
+                e.part[i] = h;
+                st.hot_bytes.fetch_add(n, std::memory_order_relaxed);
+                continue;
+            }
+            e.streak[i] = 0;  // watched again: protected and hashed below
+        } else if (!fresh && !w.written_since(src + cut[i], n, e.mark[i])) {
+            continue;
+        } else if (!fresh) {  // written since: in this frame again, the frame after the last, or after a pause
+            e.streak[i] = e.written_in[i] == g_hash_frame ? e.streak[i] : e.written_in[i] + 1 == g_hash_frame ? e.streak[i] + 1 : 1;
+            e.written_in[i] = g_hash_frame;
+        }
+        if (!t0) t0 = now_ns();
+        e.mark[i] = w.protect(src + cut[i], n);  // (before reading: a write from now on is seen)
+        e.part[i] = hash_bytes(src + cut[i], n);
+        e.epoch[i] = g_hash_epoch;
+        rehashed += n, changed = true;
+    }
+    if (changed) e.hash = (e.part[0] ^ (e.part[1] * 0x9E3779B97F4A7C15ull) ^ (e.part[2] * 0xC2B2AE3D27D4EB4Full)) + cut[1] * 31 + cut[2];
+    if (t0) {
+        st.hashed_bytes.fetch_add(rehashed, std::memory_order_relaxed);
+        st.rehash_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+    }
+    return e.hash;
+}
+
+// The writes to watched pages since the last frame's end, said (RP_TEXTURE_TRACE): the guest
+// address written and the guest range of the run of pages it made writable again (a hashed
+// texture's, or several textures' protected together); the hashes over that run are taken again.
+void trace_faults(uint64_t frame) {
+    static long left = trace_setting().count;
+    static uint32_t said_upto = 0;
+    if (left <= 0) {
+        g_trace_faults.store(false, std::memory_order_relaxed);
+        return;
+    }
+    g_trace_faults.store(true, std::memory_order_relaxed);
+    const uint32_t upto = g_faults_seen_next.load(std::memory_order_acquire);
+    if (frame < trace_setting().from) {
+        said_upto = upto;
+        return;
+    }
+    if (upto - said_upto > kFaultsSeen) {
+        rt::log("textures: frame %llu: %u writes to watched pages not said (more than %u in a frame)", static_cast<unsigned long long>(frame),
+                upto - said_upto - kFaultsSeen, kFaultsSeen);
+        said_upto = upto - kFaultsSeen;
+    }
+    const auto guest_of = [](uintptr_t host) { return uint32_t(host - reinterpret_cast<uintptr_t>(rt::guest_base())); };
+    for (; said_upto != upto && left > 0; ++said_upto, --left) {
+        const FaultSeen& f = g_faults_seen[said_upto % kFaultsSeen];
+        const uintptr_t last = f.last.load(std::memory_order_acquire);
+        const uint32_t where = guest_of(f.address.load(std::memory_order_relaxed));
+        // Whether it was to data hashed (a texture's or a copy's memory) or beside it, in a page shared.
+        uint32_t inside = 0, inside_bytes = 0;
+        for (const auto& [k, h] : g_hashed)
+            if (const uint32_t from = uint32_t(k >> 32) | 0x80000000u, n = uint32_t(k); where >= from && where - from < n) {
+                inside = from, inside_bytes = n;
+                break;
+            }
+        char what[64] = "beside the data hashed";
+        if (inside) std::snprintf(what, sizeof what, "inside %u bytes hashed at %08X", inside_bytes, inside);
+        rt::log("textures: frame %llu: a write to watched memory at %08X (%s): pages %08X-%08X to hash again",
+                static_cast<unsigned long long>(frame), where, what, guest_of(f.first.load(std::memory_order_relaxed)), guest_of(last));
+    }
+    said_upto = upto;
 }
 
 const uint8_t* guest(uint32_t phys, uint32_t size) {
@@ -969,7 +1121,11 @@ uint32_t in_memory(uint32_t a, uint32_t bytes) {
 uint64_t ram_hash(uint32_t address, uint32_t span) {
     const uint32_t n = in_memory(address, span);
     if (n == 0) return 0;
-    return hash_texture(address, guest(address, n), n);
+    RecorderStats& st = recorder_stats();
+    const uint64_t before = st.hashed_bytes.load(std::memory_order_relaxed);
+    const uint64_t h = hash_texture(address, guest(address, n), n);
+    st.copy_hashed_bytes.fetch_add(st.hashed_bytes.load(std::memory_order_relaxed) - before, std::memory_order_relaxed);
+    return h;
 }
 
 // The memory a copy wrote: its rows, `stride` apart. Rows back to back are one span; rows with
@@ -1973,16 +2129,8 @@ static int32_t texture_lookup(const uint32_t*, unsigned, Frame& frame, uint32_t&
     // RP_TEXTURE_TRACE=<n>[@<f>]: what the game changes each frame).
     const char* why = !found ? "new" : it->second.hash != hash ? "its memory written" : "the EFB copies over it changed";
     (!found ? st.decoded_new : it->second.hash != hash ? st.decoded_written : st.decoded_copies).fetch_add(1, std::memory_order_relaxed);
-    static unsigned long long trace_from = 0;
-    static long trace_left = [] {
-        const char* setting = std::getenv("RP_TEXTURE_TRACE");
-        if (!setting) return 0L;
-        char* after = nullptr;
-        const long count = std::strtol(setting, &after, 10);
-        if (after && *after == '@') trace_from = std::strtoull(after + 1, nullptr, 10);
-        return count;
-    }();
-    if (trace_left > 0 && g_frame >= trace_from) [[unlikely]] {
+    static long trace_left = trace_setting().count;
+    if (trace_left > 0 && g_frame >= trace_setting().from) [[unlikely]] {
         --trace_left;
         rt::log("textures: frame %llu: decoding %ux%u format %u (%u levels, %u bytes, palette %016llx) at %08X: %s, %zu copies over it",
                 static_cast<unsigned long long>(g_frame), w, h, format, levels, bytes, static_cast<unsigned long long>(palette_hash), address, why,
@@ -2101,7 +2249,8 @@ int32_t texture_from_copy(uint32_t address, uint32_t w, uint32_t h, uint32_t for
 }
 
 void textures_invalidated() {
-    if (!watching()) g_hashed.clear();  // (watching: a hash holds until its pages are written)
+    if (!watching()) g_hashed.clear();  // (watching: a hash holds until its pages are written, or a hot part's until now)
+    ++g_hash_epoch;
     forget_memo();
 }
 
@@ -2127,6 +2276,7 @@ void textures_end_frame(Frame& frame) {
     // every place ever dumped from (a long dumping session's slow leak). Forgotten every ten seconds.
     if (g_frame % 600 == 0 && !g_packs.places.empty())
         std::erase_if(g_packs.places, [](const auto& e) { return g_frame - e.second.frame >= Packs::kQuick; });
+    if (trace_setting().count > 0 && watching()) [[unlikely]] trace_faults(g_frame);
     ++g_frame;
     if (!watching()) {
         g_hashed.clear();
@@ -2147,7 +2297,7 @@ void textures_end_frame(Frame& frame) {
             }
         }
     }
-    ++g_hash_frame;
+    ++g_hash_frame, ++g_hash_epoch;
     forget_memo();
     bound_cache(frame);
     constexpr uint64_t kKeep = 600;  // ten seconds unused
