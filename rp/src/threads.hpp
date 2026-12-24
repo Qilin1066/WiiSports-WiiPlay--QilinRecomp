@@ -22,6 +22,9 @@ bool can_wait();
 // Why it may not (for a log line), or null if it may.
 const char* why_no_wait();
 void wake_all(qilin::rt::Cpu& c, uint32_t queue);
+// The CPU time the game's threads have run for, all of them, while each held the guest CPU (only
+// one does at a time), as of now: on the thread holding it (a safe point's caller).
+uint64_t guest_cpu_ns();
 
 // A synchronous call into IOS (a NAND write) that the runtime has already done: the running
 // thread sleeps `ticks` of the time base, as the console's thread waits that long for IOS's

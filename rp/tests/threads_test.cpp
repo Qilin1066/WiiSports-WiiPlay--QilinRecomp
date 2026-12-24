@@ -140,7 +140,7 @@ constexpr uint32_t kFnResumeA = 0x800040F0u, kFnLoopingHandler = 0x80004100u, kF
 constexpr uint32_t kFnJoiner = 0x80004120u, kFnSelfCancel = 0x80004130u, kFnSleeper = 0x80004140u;
 constexpr uint32_t kFnPeriodic = 0x80004200u, kFnInterrupt = 0x80004210u, kFnWake = 0x80004220u,
                    kFnWhichAlarm = 0x80004230u, kFnPower = 0x80004240u, kFnReset = 0x80004250u, kFnTryLocker = 0x80004260u,
-                   kFnTryExiter = 0x80004270u;
+                   kFnTryExiter = 0x80004270u, kFnBurner = 0x80004280u;
 
 // A lifted loop as qilin lift emits it: each time round its back edge tests
 // the poll flag and, when it's set, calls the poll hook (a safe point).
@@ -211,6 +211,16 @@ void fn_power(Cpu& c) {
     os(c, kSendMessage, kQueue, 5, 0);
 }
 void fn_reset(Cpu&) { note("reset"); }
+// Keeps the guest CPU busy on its own host thread until the game's threads' CPU time has grown by
+// 100 ms (5 s at most), then ends.
+void fn_burner(Cpu&) {
+    const uint64_t start = rp::guest_cpu_ns();
+    const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    volatile uint32_t spin = 0;
+    while (rp::guest_cpu_ns() - start < 100000000ull && std::chrono::steady_clock::now() < give_up)
+        for (int i = 0; i < 100000; ++i) spin = spin + 1;
+    note(rp::guest_cpu_ns() - start >= 100000000ull ? "burned" : "timed out");
+}
 void fn_try_locker(Cpu& c) { note("A try " + std::to_string(os(c, kTryLockMutex, kMutex))); }  // main holds it
 void fn_try_exiter(Cpu& c) {  // takes the free mutex by trying, and ends holding it
     note("B try " + std::to_string(os(c, kTryLockMutex, kMutex)));
@@ -328,7 +338,7 @@ const rt::FunctionEntry kFunctions[] = {  // sorted by address
     {kFnJoiner, fn_joiner}, {kFnSelfCancel, fn_self_cancel}, {kFnSleeper, fn_sleeper},
     {kFnPeriodic, fn_periodic}, {kFnInterrupt, fn_interrupt}, {kFnWake, fn_wake},
     {kFnWhichAlarm, fn_which_alarm}, {kFnPower, fn_power}, {kFnReset, fn_reset}, {kFnTryLocker, fn_try_locker},
-    {kFnTryExiter, fn_try_exiter},
+    {kFnTryExiter, fn_try_exiter}, {kFnBurner, fn_burner},
     STUB(kCreateAlarm),
     STUB(kSetAlarm),
     STUB(kSetPeriodicAlarm),
@@ -595,6 +605,19 @@ void test_join(Cpu& c) {
     expect("OSJoinThread: one joiner, state 0 once joined or detached and ended; a self-cancel stores no value",
            {"main join 0", "high 7", "B join 1 42", "A state 0 terminated 1", "again 0", "high 9", "detached state 0 val FFFFFFFF",
             "self-cancel join 1 -1"});
+}
+
+// guest_cpu_ns counts every guest thread's CPU time while it held the guest CPU, so main, blocked
+// while a thread of higher priority ran on its own host thread, sees that thread's time (the audio
+// skip line's; main's own host thread's clock saw none of it).
+void test_guest_cpu(Cpu& c) {
+    const uint64_t before = rp::guest_cpu_ns();
+    create(c, kThreadA, kFnBurner, 0, kStackA, 8);
+    os(c, kResumeThread, kThreadA);  // runs at once, to its end
+    os(c, kJoinThread, kThreadA, kOut);
+    const uint64_t ran = rp::guest_cpu_ns() - before;
+    note(ran >= 100000000ull ? "at least 100 ms" : "only " + std::to_string(ran / 1000000) + " ms");
+    expect("guest_cpu_ns counts the CPU time of the thread that ran while main waited", {"burned", "at least 100 ms"});
 }
 
 void test_priority_detach_switch(Cpu& c) {
@@ -1156,6 +1179,7 @@ int main(int argc, char** argv) {
     if (rp::game().sdk == rp::Sdk::rvl_2009) test_scheduler_off(c), test_scheduler_off_self(c), test_try_lock(c);
     test_exit(c);
     test_join(c);
+    test_guest_cpu(c);
     test_priority_detach_switch(c);
     test_cancellation(c);
     test_donation_withdrawal(c);

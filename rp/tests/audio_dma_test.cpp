@@ -72,6 +72,7 @@ uint64_t fifo_wait_ns() { return 0; }  // (no GPU here)
 uint64_t catch_up_wait_ns() { return 0; }
 uint64_t host_wait_ns(HostWait) { return 0; }
 uint64_t idle_time_ns() { return 0; }
+uint64_t guest_cpu_ns() { return 0; }  // (no guest threads here)
 bool call_interrupt_handler(rt::Cpu& c, uint32_t n) {
     check(n == 5, "audio DMA uses interrupt 5");
     ++interrupts;

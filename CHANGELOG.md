@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+- The log's audio skip line counts the CPU time of all the game's threads, not just the one that reached the safe point: when the safe point after a stall came on another thread than the one before it, the line compared two threads' clocks and could put a stall in the game's own code down to the system.
 - Wii Play and Wii Sports Resort now carry their own pipeline lists too (Wii Play: 262, from its menus to the Shooting Range; Resort: 445, from its menus, the Mii select and Swordplay), compiled in the background as the game starts, so a first session doesn't begin those scenes on the slower general shader. Wii Sports' list adds Golf (1,068 pipelines in place of 753): Golf's first hole began with 137 pipelines still compiling and 22% of its draws specialised.
 - The pipeline lists are kept in the source as text, one line a pipeline, and embedded by the build: Wii Sports' was 1.36 MB of generated C++ for 753 pipelines, and is now 196 KB for 1,068; a change to it shows as the lines added or dropped. A damaged list is refused as the game starts (its count and checksum are checked), and the game runs without one.
 - Wii Sports Baseball: recording a frame takes about 17% less time (1.9 ms in place of 2.3 on a captured frame). 38% of its vertices were read by the general vertex decoder, in four layouts no specialised decoder had; they now have one, as do four more of Bowling's.

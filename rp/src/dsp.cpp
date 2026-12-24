@@ -36,23 +36,13 @@
 #if defined(__x86_64__) || defined(_M_X64)
 #include <emmintrin.h>
 #endif
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <time.h>
-#endif
 
 #include "audio.hpp"
 #include "gpu.hpp"
 #include "speaker.hpp"
 #include "hw.hpp"
 #include "os.hpp"
+#include "threads.hpp"
 
 namespace rp {
 namespace rt = qilin::rt;
@@ -345,23 +335,12 @@ uint64_t g_gpu_waited_ns = 0, g_gpu_caught_up_ns = 0;
 // The same for the host work the game's thread waited for in place (os.hpp's HostWait) and its idle
 // sleeps, and the host's clock at the last poll: a skip with no GPU wait said nothing of its cause.
 uint64_t g_disc_waited_ns = 0, g_nand_waited_ns = 0, g_idled_ns = 0, g_polled_ns = 0;
-// The game's thread's own CPU time as of the last poll: a skip's "otherwise" time it spent running
-// (the game's code, a host call) set apart from time it didn't run at all (the system had it waiting:
-// paging, a busy machine, a suspended process), which one 1.6 s stall before Wii Sports' "Starting
-// the game" couldn't tell.
+// The game's threads' CPU time as of the last poll: a skip's "otherwise" time they spent running
+// (the game's code, a host call) set apart from time they didn't run at all (the system had them
+// waiting: paging, a busy machine, a suspended process), which one 1.6 s stall before Wii Sports'
+// "Starting the game" couldn't tell. All of them, as each held the guest CPU (threads.hpp): a safe
+// point may be reached on another thread than the last one's, whose own CPU time can't be compared.
 uint64_t g_cpu_ns = 0;
-uint64_t thread_cpu_ns() {
-#if defined(_WIN32)
-    FILETIME created, exited, kernel, user;
-    if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) return 0;
-    const auto ns = [](const FILETIME& f) { return ((uint64_t(f.dwHighDateTime) << 32) | f.dwLowDateTime) * 100; };
-    return ns(kernel) + ns(user);
-#else
-    timespec t{};
-    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) != 0) return 0;
-    return uint64_t(t.tv_sec) * 1000000000ull + uint64_t(t.tv_nsec);
-#endif
-}
 
 uint64_t host_clock_ns() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -375,7 +354,7 @@ void poll() {
     const uint64_t nand_waited = host_wait_ns(HostWait::nand), nand_wait = nand_waited - g_nand_waited_ns;
     const uint64_t idled = idle_time_ns(), idle = idled - g_idled_ns;
     const uint64_t polled = host_clock_ns(), since_poll = g_polled_ns ? polled - g_polled_ns : 0;
-    const uint64_t cpu = thread_cpu_ns(), ran = g_cpu_ns && cpu > g_cpu_ns ? cpu - g_cpu_ns : 0;
+    const uint64_t cpu = guest_cpu_ns(), ran = g_cpu_ns && cpu > g_cpu_ns ? cpu - g_cpu_ns : 0;
     g_disc_waited_ns = disc_waited, g_nand_waited_ns = nand_waited, g_idled_ns = idled, g_polled_ns = polled, g_cpu_ns = cpu;
     if (active() && !g_line_posted) {  // raised while the OS had it masked
         const uint32_t mask = interrupt_mask();
@@ -401,7 +380,7 @@ void poll() {
         const uint64_t named = gpu_wait + disc_wait + nand_wait + idle, otherwise = since_poll > named ? since_poll - named : 0;
         rt::log("audio: %llu ms behind, skipping ahead (since the last safe point, %llu ms ago, the game waited %llu ms for the GPU "
                 "thread, %llu of them for it to catch up; %llu ms for disc reads made in place, %llu ms for the NAND's files; idle "
-                "%llu ms; %llu ms otherwise; the game's thread ran on a CPU for %llu ms in all%s)",
+                "%llu ms; %llu ms otherwise; the game's threads ran on a CPU for %llu ms in all%s)",
                 static_cast<unsigned long long>((now - end) * 1000 / kTimerHz), static_cast<unsigned long long>(since_poll / 1000000),
                 static_cast<unsigned long long>(gpu_wait / 1000000), static_cast<unsigned long long>(catch_up / 1000000),
                 static_cast<unsigned long long>(disc_wait / 1000000), static_cast<unsigned long long>(nand_wait / 1000000),

@@ -37,6 +37,7 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#include <time.h>
 #endif
 
 #include "boot.hpp"
@@ -89,6 +90,7 @@ struct Thread {
     bool started = false, go = false;
     bool cancelled = false;  // under g_lock: wake a parked host so it can unwind
     uint64_t sleep_generation = 0;
+    uint64_t cpu_at = 0;  // its host thread's CPU time when it last took the guest CPU
     std::condition_variable cv;
     std::vector<uint32_t> mutexes;  // held, for OSExitThread's unlock
 };
@@ -111,6 +113,28 @@ std::map<uint32_t, std::vector<Thread*>> g_waiters;
 constexpr size_t kKeptQueues = 256;
 std::set<uint32_t> g_owned;  // the mutexes that have an owner
 uint32_t g_switch_callback = 0;  // OSSetSwitchThreadCallback's: (from, to) at each switch
+
+// The CPU time the guest's threads have had while they held the guest CPU, the one holding it now
+// up to when it took it (guest_cpu_ns). Written only by the holder, and handed on with it under g_lock.
+uint64_t g_guest_cpu_ns = 0;
+uint64_t host_thread_cpu_ns() {
+#if defined(_WIN32)
+    FILETIME created, exited, kernel, user;
+    if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) return 0;
+    const auto ns = [](const FILETIME& f) { return ((uint64_t(f.dwHighDateTime) << 32) | f.dwLowDateTime) * 100; };
+    return ns(kernel) + ns(user);
+#else
+    timespec t{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) != 0) return 0;
+    return uint64_t(t.tv_sec) * 1000000000ull + uint64_t(t.tv_nsec);
+#endif
+}
+// The running thread gives up the guest CPU (before it is handed on) and takes it (once it has it).
+void cpu_given_up(Thread* t) {
+    const uint64_t now = host_thread_cpu_ns();
+    if (now > t->cpu_at) g_guest_cpu_ns += now - t->cpu_at;
+}
+void cpu_taken(Thread* t) { t->cpu_at = host_thread_cpu_ns(); }
 
 void store(Thread* t) {
     // A finished thread reads as moribund until it's detached (or joined), then as 0, as the OS
@@ -185,6 +209,7 @@ void switch_to(Thread* next, bool leaving = false) {
     g_current = next;
     rt::poke32(kCurrentThread, next->guest);
     if (!next->started) start_host(next);
+    cpu_given_up(me);
     {
         std::lock_guard l(g_lock);
         next->go = true;
@@ -196,6 +221,7 @@ void switch_to(Thread* next, bool leaving = false) {
     if (me->cancelled) throw ThreadCancelled{};
     me->go = false;
     l.unlock();
+    cpu_taken(me);
     set_interrupts_enabled(me->enabled);
 }
 
@@ -233,6 +259,7 @@ void host_main(Thread* t) {
         if (t->cancelled) return;
         t->go = false;
     }
+    cpu_taken(t);
     set_interrupts_enabled(true);  // a new thread's context has interrupts on
     rt::set_thread_cpu(t->cpu);    // for a crash report's call stack
     uint32_t value;
@@ -917,6 +944,7 @@ void init_threads(Cpu& main_cpu) {
     th->state = kRunning;
     th->detached = true;
     th->started = true;
+    th->cpu_at = host_thread_cpu_ns();
     g_current = th.get();
     // As __OSThreadInit leaves the default thread.
     const uint32_t t = default_thread();
@@ -943,6 +971,12 @@ void init_threads(Cpu& main_cpu) {
     });
     add_timer_source(poll_alarms, [] { return alarm_deadline(false); }, true);  // (a thread sleeping until then)
     add_timer_source([] {}, [] { return alarm_deadline(true); });              // (polled with the others)
+}
+
+uint64_t guest_cpu_ns() {
+    if (!g_current) return 0;
+    const uint64_t now = host_thread_cpu_ns();
+    return g_guest_cpu_ns + (now > g_current->cpu_at ? now - g_current->cpu_at : 0);
 }
 
 void wake_all(Cpu& c, uint32_t queue) {
