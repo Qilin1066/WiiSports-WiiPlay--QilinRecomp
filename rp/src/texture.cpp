@@ -863,10 +863,26 @@ struct Hashed {
     uint64_t written_in[3];  // the frame a part was last found written (g_hash_frame)
     uint64_t epoch[3];       // a hot part: g_hash_epoch when it was hashed
     uint32_t streak[3];      // frames in a row it was found written; kHotFrames or more: hot
+    uint64_t traced[3];      // RP_TEXTURE_TRACE: a hot part's bytes' hash last said changed within an epoch
 };
 std::unordered_map<uint64_t, Hashed> g_hashed;
 uint64_t g_hash_frame = 0;
 uint64_t g_hash_epoch = 1;  // one more at each frame's end and texture cache invalidation
+uint64_t g_frame_epoch = 1;  // g_hash_epoch as the frame began (another: invalidated within the frame)
+uint32_t g_frame_invalidations = 0;  // texture cache invalidations in this frame
+
+// RP_TEXTURE_TRACE: what a part hashed once a frame (hot, not watched) does: when it turns hot, when
+// its bytes change within one epoch (no cache invalidation since it was hashed: the draws go on
+// with the texture as hashed, as the console's texture cache keeps what it fetched), and when an
+// invalidation within the frame finds it changed. (A CPU-made texture rewritten between draws.)
+void trace_hot(const char* what, uint32_t address, uint32_t bytes, uint32_t from, uint32_t n) {
+    static long left = trace_setting().count;
+    if (left <= 0 || g_hash_frame < trace_setting().from) return;
+    --left;
+    rt::log("textures: frame %llu: %u bytes at %08X (of %u hashed at %08X) %s; %u cache invalidations so far this frame",
+            static_cast<unsigned long long>(g_hash_frame), n, (address + from) | 0x80000000u, bytes, address | 0x80000000u, what,
+            g_frame_invalidations);
+}
 
 // The parts [at[i], at[i + 1]) of n bytes from p: a first page shared, whole pages, a last page
 // shared (empty parts where p or p + n is on a page's edge, or all in one part within one page).
@@ -876,6 +892,17 @@ std::array<uint32_t, 4> hash_parts(const uint8_t* p, uint32_t n) {
     if (end / page == a / page || (end - 1) / page == a / page) return {0, n, n, n};  // (within one page)
     return {0, uint32_t(head - a), uint32_t(tail - a), n};
 }
+
+// RP_TEXTURE_TRACE: a hot part, hashed in this epoch, whose bytes are now others (said once for each new
+// content): the draws since go on with it as hashed.
+void trace_held(Hashed& e, unsigned i, uint32_t address, uint32_t bytes, const uint8_t* p, uint32_t from, uint32_t n) {
+    const uint64_t now = hash_bytes(p, n);
+    if (now == e.part[i] || now == e.traced[i]) return;
+    e.traced[i] = now;
+    trace_hot("hot, written since it was hashed with no cache invalidation between: drawn as hashed", address, bytes, from, n);
+}
+// The same for a texture map's memo reused (no lookup, so no hash_texture): its hot parts looked at.
+void trace_held_memo(uint32_t address, uint32_t bytes);
 
 uint64_t hash_texture(uint32_t address, const uint8_t* src, uint32_t bytes) {
     const uint64_t key = uint64_t(address) << 32 | bytes;
@@ -888,7 +915,7 @@ uint64_t hash_texture(uint32_t address, const uint8_t* src, uint32_t bytes) {
         }
         const uint64_t t0 = now_ns();
         const uint64_t h = hash_bytes(src, bytes);
-        g_hashed[key] = {h, {}, {}, g_hash_frame, {}, {}, {}};
+        g_hashed[key] = {h, {}, {}, g_hash_frame, {}, {}, {}, {}};
         st.hashed_bytes.fetch_add(bytes, std::memory_order_relaxed);
         st.rehash_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
         return h;
@@ -906,10 +933,15 @@ uint64_t hash_texture(uint32_t address, const uint8_t* src, uint32_t bytes) {
         if (e.streak[i] >= kHotFrames) {
             // (Hot since written_in.) Hashed once a frame, or again after an invalidation.
             if (g_hash_frame - e.written_in[i] < kHotKeep) {
-                if (e.epoch[i] == g_hash_epoch) continue;
+                if (e.epoch[i] == g_hash_epoch) {
+                    if (trace_setting().count > 0) [[unlikely]] trace_held(e, i, address, bytes, src + cut[i], cut[i], n);
+                    continue;
+                }
                 if (!t0) t0 = now_ns();
                 e.epoch[i] = g_hash_epoch;
                 const uint64_t h = hash_bytes(src + cut[i], n);
+                if (trace_setting().count > 0 && h != e.part[i] && g_hash_epoch != g_frame_epoch) [[unlikely]]
+                    trace_hot("hot, changed and seen after a cache invalidation within the frame", address, bytes, cut[i], n);
                 rehashed += n, changed |= h != e.part[i];
                 e.part[i] = h;
                 st.hot_bytes.fetch_add(n, std::memory_order_relaxed);
@@ -919,8 +951,12 @@ uint64_t hash_texture(uint32_t address, const uint8_t* src, uint32_t bytes) {
         } else if (!fresh && !w.written_since(src + cut[i], n, e.mark[i])) {
             continue;
         } else if (!fresh) {  // written since: in this frame again, the frame after the last, or after a pause
+            const uint32_t streak = e.streak[i];
             e.streak[i] = e.written_in[i] == g_hash_frame ? e.streak[i] : e.written_in[i] + 1 == g_hash_frame ? e.streak[i] + 1 : 1;
             e.written_in[i] = g_hash_frame;
+            if (trace_setting().count > 0 && streak < kHotFrames && e.streak[i] >= kHotFrames) [[unlikely]]
+                trace_hot("written in 8 frames in a row: hashed once a frame (and after each cache invalidation) from now on", address, bytes,
+                          cut[i], n);
         }
         if (!t0) t0 = now_ns();
         e.mark[i] = w.protect(src + cut[i], n);  // (before reading: a write from now on is seen)
@@ -982,6 +1018,18 @@ const uint8_t* guest(uint32_t phys, uint32_t size) {
     if ((a < 0x01800000u && a + size <= 0x01800000u) || (a >= 0x10000000u && a + size <= 0x14000000u))
         return rt::guest_ptr(0x80000000u | a);
     rt::fatal(nullptr, "a texture of %u bytes at %08X is outside MEM1 and MEM2", size, phys);
+}
+
+void trace_held_memo(uint32_t address, uint32_t bytes) {
+    if (bytes == 0 || !watching() || g_hash_frame < trace_setting().from) return;
+    const auto it = g_hashed.find(uint64_t(address) << 32 | bytes);
+    if (it == g_hashed.end()) return;
+    Hashed& e = it->second;
+    const uint8_t* src = guest(address, bytes);
+    const std::array<uint32_t, 4> cut = hash_parts(src, bytes);
+    for (unsigned i = 0; i < 3; ++i)
+        if (const uint32_t n = cut[i + 1] - cut[i]; n && e.streak[i] >= kHotFrames && e.epoch[i] == g_hash_epoch)
+            trace_held(e, i, address, bytes, src + cut[i], cut[i], n);
 }
 
 // Where a texture's patches lie (their rectangles, levels and formats), not which copies fill
@@ -1924,6 +1972,7 @@ int32_t texture_for(const uint32_t* bp, unsigned map, Frame& frame, uint32_t& w,
     Memo& memo = g_memo[map & 7];
     if (memo.valid && std::memcmp(memo.regs, regs, sizeof regs) == 0) {
         w = memo.w, h = memo.h;
+        if (trace_setting().count > 0) [[unlikely]] trace_held_memo(memo.at, memo.bytes);
         return memo.id;
     }
     g_lookup_bytes = 0;
@@ -2253,7 +2302,7 @@ int32_t texture_from_copy(uint32_t address, uint32_t w, uint32_t h, uint32_t for
 
 void textures_invalidated() {
     if (!watching()) g_hashed.clear();  // (watching: a hash holds until its pages are written, or a hot part's until now)
-    ++g_hash_epoch;
+    ++g_hash_epoch, ++g_frame_invalidations;
     forget_memo();
 }
 
@@ -2301,6 +2350,7 @@ void textures_end_frame(Frame& frame) {
         }
     }
     ++g_hash_frame, ++g_hash_epoch;
+    g_frame_epoch = g_hash_epoch, g_frame_invalidations = 0;
     forget_memo();
     bound_cache(frame);
     constexpr uint64_t kKeep = 600;  // ten seconds unused

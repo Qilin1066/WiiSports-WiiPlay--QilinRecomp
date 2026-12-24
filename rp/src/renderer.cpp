@@ -2573,6 +2573,30 @@ struct Renderer::Impl {
             released_early.insert(std::upper_bound(released_early.begin(), released_early.end(), id), id);
         }
     }
+    // A draw at packet `pi` names texture `id`, which the renderer doesn't have: it is drawn
+    // without it (white), as a light map so lost would leave what it lights unlit. Counted
+    // (RecorderStats::textures_missing), and said once with why: its image given early to a later
+    // copy of the frame while this draw still samples it (plan_copy_reuse missed a reader), the
+    // copy that makes it coming later in the frame (sampled before its copy is made), or neither.
+    void missing_texture(const gx::Frame& f, size_t pi, int32_t id) {
+        gx::recorder_stats().textures_missing.fetch_add(1, std::memory_order_relaxed);
+        static bool said = false;
+        if (said) return;
+        said = true;
+        size_t made_at = SIZE_MAX;
+        for (size_t q = pi + 1; q < f.packets.size() && made_at == SIZE_MAX; ++q)
+            if (f.packets[q].kind == gx::Packet::kCopy && !f.copies[f.packets[q].index].to_xfb && f.copies[f.packets[q].index].texture == id) made_at = q;
+        char why[96];
+        if (std::binary_search(released_early.begin(), released_early.end(), id))
+            std::snprintf(why, sizeof why, "its image went to a later copy of the frame while this draw samples it");
+        else if (made_at != SIZE_MAX)
+            std::snprintf(why, sizeof why, "the copy that makes it comes later, at packet %zu", made_at);
+        else
+            std::snprintf(why, sizeof why, "no copy or upload made it");
+        rt::log("render: a draw (packet %zu of %zu, frame %llu) samples texture %d, which the renderer doesn't have (%s): drawn "
+                "without it; said once, counted in the stats",
+                pi, f.packets.size(), static_cast<unsigned long long>(frames), id, why);
+    }
 
     // The compact vertices the recorder left to the GPU (gx.hpp's GpuRun): decode.comp writes them
     // into the frame's vertex buffer from its runs, raw vertices and guest pages, before anything
@@ -2980,6 +3004,7 @@ struct Renderer::Impl {
                     if (d.textures[m] >= 0) {
                         int shift = 0;
                         if (auto it = textures.find(d.textures[m]); it != textures.end()) view = it->second.image.view, shift = it->second.lod_shift;
+                        else missing_texture(f, pi, d.textures[m]);
                         gx::Sampler sm = d.samplers[m];
                         if (shift && sm.mip) [[unlikely]]  // (a replacement larger or smaller by 2^shift: the same distances, the same detail)
                             sm.min_lod = uint8_t(std::clamp(sm.min_lod + 16 * shift, 0, 255)), sm.max_lod = uint8_t(std::clamp(sm.max_lod + 16 * shift, 0, 255));
