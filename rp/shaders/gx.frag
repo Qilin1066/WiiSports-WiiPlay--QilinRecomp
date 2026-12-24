@@ -210,6 +210,13 @@ ivec4 sample_tex(uint map, ivec2 uv) {
     // as well, Vulkan adds the two, and a texture of several levels was drawn at twice its bias.)
     return iround(255.0 * texture(samp[map], coords));
 }
+// The same, its level of detail from another coordinate's change across pixels (an indirect stage
+// with utc_lod, IND_CMD bit 19: the stage's unmodified coordinate).
+ivec4 sample_tex_lod(uint map, ivec2 uv, ivec2 lod_uv) {
+    vec2 size = vec2(S.texdims[map].xy * 128);
+    vec2 lod_coords = vec2(lod_uv) / size;
+    return iround(255.0 * textureGrad(samp[map], vec2(uv) / size, dFdx(lod_coords), dFdy(lod_coords)));
+}
 
 ivec2 tex_coord(uint i) {
     vec3 t = tex[i];
@@ -407,8 +414,11 @@ void tev_stage(uint stage, uint genmode, inout ivec3 tevcoord) {
                 } else if (matrix_id == 2u) {
                     indtevtrans = (fixedPoint_uv * indcoord.yy) >> 8;
                 }
+                // (A left shift of 24 or more leaves nothing in the 24-bit coordinate: no offset. It
+                // was wrapped by & 31, so scales of 2^32 and more were applied as 2^0 and up.)
                 if (shift >= 0) indtevtrans = indtevtrans >> shift;
-                else indtevtrans = indtevtrans << ((-shift) & 31);
+                else if (shift > -24) indtevtrans = indtevtrans << (-shift);
+                else indtevtrans = ivec2(0);
             }
         }
         ivec2 wrapped = ivec2(wrap(fixedPoint_uv.x, bits(tevind, 13u, 3u)), wrap(fixedPoint_uv.y, bits(tevind, 16u, 3u)));
@@ -420,7 +430,9 @@ void tev_stage(uint stage, uint genmode, inout ivec3 tevcoord) {
     }
 
     if (texture_enabled) {
-        RawTexColor = sample_tex(bits(order, 0u, 3u), tevcoord.xy);
+        // GXSetTevIndirect's utc_lod: the level of detail from the stage's own coordinate, not the offset one.
+        if ((tevind & (1u << 19)) != 0u) RawTexColor = sample_tex_lod(bits(order, 0u, 3u), tevcoord.xy, fixedPoint_uv);
+        else RawTexColor = sample_tex(bits(order, 0u, 3u), tevcoord.xy);
         TexColor = swizzle(bits(ac, 2u, 2u), RawTexColor);
     } else {
         TexColor = ivec4(255);

@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+- Graphics: an indirect texture stage with utc_lod set (GXSetTevIndirect) takes its texture's level of detail from the stage's own coordinate, not the offset one; and an indirect matrix scaled by 2^24 or more gives no offset, where the shift wrapped and 2^32 and up were applied as 2^0 and up.
 - The log's slow-frame line (a frame taking 100 ms or more to draw) is now also written with pictures between frames on, where frames were drawn untimed; and `RP_EXIT_AFTER=<seconds>` ends a test run by itself, so what a Vulkan layer prints is kept.
 - Faster scene starts with pictures between frames on (frame_rate display or unlimited): an EFB copy the frame gives up gives its image to a later copy of its size here too, also when a draw reads it, and each picture between frames makes such a copy again where the frame made it. Before, those copies each kept an image of their own in that mode: Wii Sports Resort's Swordplay made about 1,260 images in its first frame, which took 125 ms to draw; now about 940, under 100 ms.
 - Graphics: the vertex and pixel shaders no longer give local arrays the state block's array types, which carry a stride SPIR-V allows only in blocks; the Khronos validation layers rejected every shader module (VUID-StandaloneSpirv-None-10684), and a strict driver could refuse them.
