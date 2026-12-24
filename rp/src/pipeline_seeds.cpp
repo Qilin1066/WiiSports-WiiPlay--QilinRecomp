@@ -68,14 +68,13 @@ void put_word(std::vector<uint8_t>& out, uint32_t w) {
     for (int i = 0; i < 4; ++i) out.push_back(uint8_t(w >> (8 * i)));
 }
 
-std::span<const uint8_t> decoded(const unsigned char* text, size_t size, const char* name) {
+std::vector<uint8_t> decoded(const unsigned char* text, size_t size, const char* name) {
     if (size == 0) return {};
     std::string error;
     static_assert(sizeof(unsigned char) == sizeof(char));
     std::vector<uint8_t> bytes = decode_pipeline_seed({reinterpret_cast<const char*>(text), size}, &error);
     if (bytes.empty()) qilin::rt::log("pipeline seed (%s): %s; none is used", name, error.c_str());
-    // Kept for the program's life: the renderer reads it as it starts.
-    return *new std::vector<uint8_t>(std::move(bytes));
+    return bytes;
 }
 
 }  // namespace
@@ -147,18 +146,20 @@ std::vector<uint8_t> decode_pipeline_seed(std::string_view text, std::string* er
     return out;
 }
 
+// Each seed decoded once into a static of its own, kept for the program's life (the renderer reads it as
+// it starts) and freed at exit. (Made with new and never freed, it was a leak to LeakSanitizer.)
 std::span<const uint8_t> pipeline_seed(Family family) {
     switch (family) {
         case Family::wii_sports: {
-            static const std::span<const uint8_t> seed = decoded(seed_wii_sports::kSeedText, sizeof seed_wii_sports::kSeedText, "Wii Sports");
+            static const std::vector<uint8_t> seed = decoded(seed_wii_sports::kSeedText, sizeof seed_wii_sports::kSeedText, "Wii Sports");
             return seed;
         }
         case Family::wii_play: {
-            static const std::span<const uint8_t> seed = decoded(seed_wii_play::kSeedText, sizeof seed_wii_play::kSeedText, "Wii Play");
+            static const std::vector<uint8_t> seed = decoded(seed_wii_play::kSeedText, sizeof seed_wii_play::kSeedText, "Wii Play");
             return seed;
         }
         case Family::wii_sports_resort: {
-            static const std::span<const uint8_t> seed =
+            static const std::vector<uint8_t> seed =
                 decoded(seed_wii_sports_resort::kSeedText, sizeof seed_wii_sports_resort::kSeedText, "Wii Sports Resort");
             return seed;
         }

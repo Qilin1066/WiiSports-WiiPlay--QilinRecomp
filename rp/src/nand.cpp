@@ -709,10 +709,22 @@ struct NandJob {
     bool sync = false, done = false;
 };
 using JobPtr = std::shared_ptr<NandJob>;
-std::mutex g_jobs_lock;
-std::condition_variable g_jobs_cv, g_jobs_idle;
-std::deque<JobPtr> g_jobs_waiting;  // for the NAND thread
-std::deque<JobPtr> g_jobs_done;     // for the game's thread
+// The queue, never destroyed: the NAND thread sleeps on its condition variable until the process
+// ends, and destroying one a thread is asleep on waits for that thread forever with glibc (the program,
+// and rp_nand_test on Linux, hung at exit in the static destructors). (Reachable from here to the end:
+// no leak to LeakSanitizer.)
+struct JobQueue {
+    std::mutex lock;
+    std::condition_variable cv, idle;
+    std::deque<JobPtr> waiting;  // for the NAND thread
+    std::deque<JobPtr> done;     // for the game's thread
+};
+JobQueue* const g_job_queue = new JobQueue;
+std::mutex& g_jobs_lock = g_job_queue->lock;
+std::condition_variable& g_jobs_cv = g_job_queue->cv;
+std::condition_variable& g_jobs_idle = g_job_queue->idle;
+std::deque<JobPtr>& g_jobs_waiting = g_job_queue->waiting;
+std::deque<JobPtr>& g_jobs_done = g_job_queue->done;
 bool g_job_running = false;         // (under g_jobs_lock)
 bool g_worker_started = false;      // (under g_jobs_lock)
 std::atomic<bool> g_any_done{false};
