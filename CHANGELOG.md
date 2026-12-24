@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+- With pictures between frames on, each picture makes the EFB copies it needs again into images of its own, with descriptor sets of its own, and no longer into the frame's images; so a copy the frame keeps can now reuse an image too. Wii Sports Resort's Swordplay start makes about 25 fewer images (about 890 in place of 915).
 - FSR 3: its pipelines (and frame generation's) are made on a thread of their own from the first frame, so the first 3D scene no longer waits for them; the Wii Sports menu's first 3D frame took up to 177 ms with frame generation on, now under 80 ms.
 - Graphics, with FSR 3 on: three errors the Vulkan validation layers reported are fixed. A view was made of an image only ever copied (not allowed); the motion pass stored the depth buffer with nothing ordering it after the copy and the compute pass that read it; and the upscaler cleared some of its images twice in a row on a reset frame with nothing between.
 - Graphics: an indirect texture stage with utc_lod set (GXSetTevIndirect) takes its texture's level of detail from the stage's own coordinate, not the offset one; and an indirect matrix scaled by 2^24 or more gives no offset, where the shift wrapped and 2^32 and up were applied as 2^0 and up.

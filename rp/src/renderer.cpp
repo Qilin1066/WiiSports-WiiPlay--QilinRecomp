@@ -190,6 +190,9 @@ struct Slot {
     std::vector<Spare> garbage;  // images this frame stopped using: spare once its fence has passed
     std::vector<VkImageView> views;  // views of one mip level this frame made (compose): destroyed once its fence has passed
     uint32_t staging_quiet = 0;  // frames in a row whose uploads needed under a quarter of a large staging
+    // A slot for pictures between frames: the images its pictures make copies again into (draw_picture),
+    // each with the picture that last used it; never one of the frame's.
+    std::vector<std::pair<Image, uint64_t>> scratch;
 };
 
 struct SamplerKey {
@@ -524,7 +527,9 @@ struct Renderer::Impl {
     struct Replay {
         VkPipeline pipeline = VK_NULL_HANDLE;
         VkDescriptorSet textures = VK_NULL_HANDLE;
+        int32_t key = -1;  // in replay_keys: the textures' views and samplers, where it samples a copy given up early
     };
+    std::vector<TextureSetKey> replay_keys;
     std::unique_ptr<gx::Frame> held, held_prev;
     std::vector<Replay> replay;  // one for each of the held frame's draws
     bool keep_replay = false, can_blend = false;
@@ -654,14 +659,15 @@ struct Renderer::Impl {
     std::vector<int32_t> released_early;  // (sorted)
     std::vector<Image> free_in_frame;
     // A frame kept for pictures between frames (keep_replay): the copies given up early that a draw
-    // samples (sorted), whose images a picture makes again; the images such a copy was made into,
-    // which only copies given up early may take after it; and each copy's image (by copy index)
-    // with whether a picture makes it again (held_remake: the held frame's, null where not).
+    // samples (sorted), which a picture may make again; and each copy's image (by copy index)
+    // with whether a picture makes it again (held_remake: the held frame's, null where not), and
+    // the last packet of the held frame that samples it as made again (remake_until).
     std::vector<int32_t> sampled_early, planned_early;  // (planned_early: all given up early, sorted)
-    std::unordered_set<VkImage> remade_images;
     std::vector<Image> copy_into;
     std::vector<uint8_t> copy_remade;
     std::vector<Image> held_remake;
+    std::vector<size_t> remake_until;
+    uint64_t pictures_drawn = 0;  // (the scratch images' ages)
     uint64_t spare_age_checked = 0;
     uint64_t spare_age_wait = kSpareFrames + 1;
     VkImage overdue_shown_spare = VK_NULL_HANDLE;
@@ -1943,7 +1949,8 @@ struct Renderer::Impl {
     // clears, and the copy to the frame buffer goes to that picture.
     // `source` (FSR 3's frame generation): the copy to the frame buffer made from that image, the
     // EFB's size, instead; `clears` false: the copy doesn't clear the EFB after. `again`: a picture
-    // between frames makes this texture copy again into that image, its own in the frame (held_remake).
+    // between frames makes this texture copy again into that image, one of the picture's own
+    // (held_remake, draw_picture).
     void copy(VkCommandBuffer cmd, Slot& s, const gx::Copy& c, Image* picture = nullptr, VkImageView source = VK_NULL_HANDLE, bool clears = true,
               Image* again = nullptr) {
         if (picture && !c.to_xfb && !again) return clear_after(cmd, c);
@@ -1963,11 +1970,9 @@ struct Renderer::Impl {
         } else {
             auto [entry, inserted] = textures.try_emplace(c.texture);
             if (!inserted) s.garbage.push_back(entry->second);
-            const bool early = keep_replay && std::binary_search(planned_early.begin(), planned_early.end(), c.texture);
             Image im;
             for (size_t i = 0; i < free_in_frame.size(); ++i)
-                if (free_in_frame[i].width == w && free_in_frame[i].height == h &&
-                    (early || !remade_images.contains(free_in_frame[i].image))) {
+                if (free_in_frame[i].width == w && free_in_frame[i].height == h) {
                     im = free_in_frame[i];
                     free_in_frame[i] = free_in_frame.back();
                     free_in_frame.pop_back();
@@ -1975,8 +1980,6 @@ struct Renderer::Impl {
                 }
             entry->second = {im.image ? im : obtain(w, h, 1, kCopied, true), kCopied, 0};
             target = &entry->second.image;
-            if (keep_replay && std::binary_search(sampled_early.begin(), sampled_early.end(), c.texture))
-                remade_images.insert(target->image);
         }
         host::transition(cmd, target->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -2370,10 +2373,11 @@ struct Renderer::Impl {
     // A copy the frame gives up (Frame::released) is done with after its last draw; its image then
     // takes a later copy of its size in the same frame (the copy's barrier orders it after those
     // draws). Not one a composite reads. When the frame is kept for pictures between frames (which
-    // draw it again with the same descriptor sets, so with the same images), a sampled copy whose
-    // image another took is made again in each picture, from the picture's EFB, where the frame
-    // made it (held_remake); an image such a copy was made into goes after it only to copies the
-    // frame gives up too, so no copy the next frame finds is overwritten by a picture.
+    // draw it again), a sampled copy whose image another took is made again in each picture, from
+    // the picture's EFB, where the frame made it (held_remake), into an image of the picture's own,
+    // and the picture's draws that sample it have descriptor sets of their own naming that image.
+    // A picture so writes none of the frame's images, and any copy (one the frame keeps too) may
+    // take an image given up early.
     // RP_COPY_REUSE=0: each copy its own image, as before.
     void plan_copy_reuse(const gx::Frame& f) {
         static const bool wanted = [] {
@@ -2385,7 +2389,6 @@ struct Renderer::Impl {
         released_early.clear();
         sampled_early.clear();
         planned_early.clear();
-        remade_images.clear();
         if (!wanted || f.released.empty()) return;
         std::unordered_map<int32_t, size_t> made, last;
         for (size_t pi = 0; pi < f.packets.size(); ++pi) {
@@ -2421,14 +2424,33 @@ struct Renderer::Impl {
         }
     }
     // After a kept frame's drawing: of its sampled copies given up early, those whose image another
-    // copy of the frame was made into too are made again in its pictures.
+    // copy of the frame was made into too, and that a draw after them samples, are made again in
+    // its pictures; remake_until: the last such draw, after which the picture's image is free.
     void plan_remakes(const gx::Frame& f) {
         held_remake.assign(f.copies.size(), Image{});
+        remake_until.assign(f.copies.size(), SIZE_MAX);
         std::unordered_map<VkImage, uint32_t> uses;
         for (const Image& im : copy_into)
             if (im.image) ++uses[im.image];
+        bool any = false;
         for (size_t i = 0; i < copy_into.size() && i < f.copies.size(); ++i)
-            if (copy_remade[i] && uses[copy_into[i].image] > 1) held_remake[i] = copy_into[i];
+            if (copy_remade[i] && uses[copy_into[i].image] > 1) held_remake[i] = copy_into[i], any = true;
+        if (!any) return;
+        std::unordered_map<int32_t, uint32_t> live;  // texture id: the remade copy it is now
+        for (size_t pi = 0; pi < f.packets.size(); ++pi) {
+            const gx::Packet& pk = f.packets[pi];
+            if (pk.kind == gx::Packet::kCopy) {
+                const gx::Copy& c = f.copies[pk.index];
+                if (c.to_xfb) continue;
+                live.erase(c.texture);
+                if (pk.index < held_remake.size() && held_remake[pk.index].image) live[c.texture] = pk.index;
+            } else if (pk.kind == gx::Packet::kDraw && !live.empty()) {
+                for (const int32_t t : f.draws[pk.index].textures)
+                    if (const auto l = live.find(t); t >= 0 && l != live.end()) remake_until[l->second] = pi;
+            }
+        }
+        for (size_t i = 0; i < held_remake.size(); ++i)
+            if (remake_until[i] == SIZE_MAX) held_remake[i] = {};  // (nothing after it samples it)
     }
     // Before packet `pi`: the copies done with by then, their images free for this frame's later copies.
     void release_done(Slot& s, size_t pi) {
@@ -2452,7 +2474,7 @@ struct Renderer::Impl {
             const VkFence fences[2] = {between[0].fence, between[1].fence};
             check(vkWaitForFences(gpu.device, 2, fences, VK_TRUE, UINT64_MAX), "vkWaitForFences");
         }
-        if (keep_replay) replay.assign(f.draws.size(), Replay{});
+        if (keep_replay) replay.assign(f.draws.size(), Replay{}), replay_keys.clear();
         if (++slot == slot_count()) slot = 0;
         Slot& s = slots[slot];
         const uint64_t w0 = gx::now_ns();  // the GPU finishing the frame slot_count() frames back
@@ -2552,6 +2574,7 @@ struct Renderer::Impl {
         const gx::Draw* last_normal_rect = nullptr;
         int32_t last_textures[8];
         gx::Sampler last_samplers[8];
+        int32_t last_key = -1;  // (replay_keys: the last draw's, where a picture may name other images for it)
         VkViewport last_viewport{};
         VkRect2D last_scissor{};
         uint8_t last_cull = 0, last_depth_test = 0, last_depth_write = 0, last_depth_func = 0;
@@ -2713,8 +2736,16 @@ struct Renderer::Impl {
                 }
                 std::memcpy(last_textures, d.textures, sizeof last_textures);
                 std::memcpy(last_samplers, d.samplers, sizeof last_samplers);
+                last_key = -1;
+                if (keep_replay && !sampled_early.empty())
+                    for (const int32_t t : d.textures)
+                        if (t >= 0 && std::binary_search(sampled_early.begin(), sampled_early.end(), t)) {
+                            last_key = int32_t(replay_keys.size());
+                            replay_keys.push_back(key);
+                            break;
+                        }
             }
-            if (keep_replay) replay[pk.index] = {p, bound_textures};
+            if (keep_replay) replay[pk.index] = {p, bound_textures, last_key};
             const float sc = in_scene ? scene.sx : float(scale);
             if (!same_rect) {
                 if (r.extent.width == 0 || r.extent.height == 0) continue;
@@ -3338,7 +3369,9 @@ struct Renderer::Impl {
         if (held_prev) gx::recycle_frame(std::move(held_prev));
         if (held) gx::recycle_frame(std::move(held));
         replay.clear();
+        replay_keys.clear();
         held_remake.clear();
+        remake_until.clear();
         fg_picture = nullptr;
         can_blend = start_kept = false;
         blender = {};
@@ -3489,6 +3522,16 @@ struct Renderer::Impl {
         VkPipeline bound = VK_NULL_HANDLE;
         VkDescriptorSet bound_textures = VK_NULL_HANDLE;
         bool fresh = true;  // nothing set since the pass began or a copy
+        // The copies made again (held_remake) go into this slot's own images: each taken as its copy
+        // comes and free after the last draw sampling it (remake_until); the draws that sample one
+        // have a descriptor set naming it in place of the frame's image. Images unused for 240
+        // pictures go. (Each with memory of its own, as the pictures and EFBs: from the shared blocks,
+        // the render test's picture lost its remade copies in 2 of 60 runs four at once; 0 of 120 so.)
+        ++pictures_drawn;
+        std::vector<uint8_t> scratch_busy(s.scratch.size(), 0);
+        std::vector<std::pair<size_t, size_t>> scratch_until;  // (last packet, scratch index)
+        std::unordered_map<int32_t, size_t> remade_now;        // texture id: its scratch index
+        std::unordered_map<TextureSetKey, VkDescriptorSet, TextureSetHash> picture_sets;
         gx::PipelineKey blend_key{};
         uint8_t bound_small = 0;
         const float sc = float(scale);
@@ -3502,9 +3545,25 @@ struct Renderer::Impl {
         for (size_t pi = 0; pi < f.packets.size(); ++pi) {
             const gx::Packet& pk = f.packets[pi];
             if (pk.kind != gx::Packet::kDraw && samples > 1) efb_resolve = held_resolve_need[pi + 1];  // (for the pass it begins, if it ends one)
+            for (size_t k = 0; k < scratch_until.size();)
+                if (scratch_until[k].first < pi) scratch_busy[scratch_until[k].second] = 0, scratch_until[k] = scratch_until.back(), scratch_until.pop_back();
+                else ++k;
             if (pk.kind == gx::Packet::kCopy) {
-                Image* again = pk.index < held_remake.size() && held_remake[pk.index].image ? &held_remake[pk.index] : nullptr;
-                copy(cmd, s, f.copies[pk.index], &picture, VK_NULL_HANDLE, true, again);
+                const gx::Copy& c = f.copies[pk.index];
+                Image* again = nullptr;
+                if (!c.to_xfb) remade_now.erase(c.texture);
+                if (!c.to_xfb && pk.index < held_remake.size() && held_remake[pk.index].image) {
+                    const uint32_t w = std::max(1u, c.dest_width * scale), h = std::max(1u, c.dest_height * scale);
+                    size_t k = 0;
+                    while (k < s.scratch.size() && (scratch_busy[k] || s.scratch[k].first.width != w || s.scratch[k].first.height != h)) ++k;
+                    if (k == s.scratch.size()) s.scratch.push_back({obtain(w, h, 1, kCopied), 0}), scratch_busy.push_back(0);
+                    scratch_busy[k] = 1;
+                    s.scratch[k].second = pictures_drawn;
+                    scratch_until.emplace_back(remake_until[pk.index], k);
+                    remade_now[c.texture] = k;
+                    again = &s.scratch[k].first;
+                }
+                copy(cmd, s, c, &picture, VK_NULL_HANDLE, true, again);
                 bound = VK_NULL_HANDLE, bound_textures = VK_NULL_HANDLE, fresh = true;
                 continue;
             }
@@ -3535,8 +3594,33 @@ struct Renderer::Impl {
                 vkCmdBindIndexBuffer(cmd, drawn.indices.buffer, 0, VK_INDEX_TYPE_UINT32);
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gx_layout, 0, 1, &states_set, 0, nullptr);
             }
-            if (rp.textures != bound_textures)
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gx_layout, 1, 1, &rp.textures, 0, nullptr), bound_textures = rp.textures;
+            VkDescriptorSet textures_set = rp.textures;
+            if (rp.key >= 0 && !remade_now.empty()) {  // (a copy made again: the picture's image in its place)
+                TextureSetKey key = replay_keys[size_t(rp.key)];
+                bool other = false;
+                for (int m = 0; m < 8; ++m)
+                    if (const auto it = d.textures[m] >= 0 ? remade_now.find(d.textures[m]) : remade_now.end(); it != remade_now.end())
+                        key.v[2 * m] = reinterpret_cast<uint64_t>(s.scratch[it->second].first.view), other = true;
+                if (other) {
+                    VkDescriptorSet& ts = picture_sets[key];
+                    if (!ts) {
+                        VkDescriptorImageInfo infos[8];
+                        for (int m = 0; m < 8; ++m)
+                            infos[m] = {reinterpret_cast<VkSampler>(key.v[2 * m + 1]), reinterpret_cast<VkImageView>(key.v[2 * m]),
+                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                        ts = allocate(s, textures_layout);
+                        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                        w.dstSet = ts;
+                        w.descriptorCount = 8;
+                        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                        w.pImageInfo = infos;
+                        vkUpdateDescriptorSets(gpu.device, 1, &w, 0, nullptr);
+                    }
+                    textures_set = ts;
+                }
+            }
+            if (textures_set != bound_textures)
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gx_layout, 1, 1, &textures_set, 0, nullptr), bound_textures = textures_set;
             // (The dynamic state set where it differs from the draw before's.)
             const VkViewport vp{d.viewport[0] * sc, d.viewport[1] * sc, d.viewport[2] * sc, d.viewport[3] * sc,
                                 std::clamp(d.viewport[4], 0.0f, 1.0f), std::clamp(d.viewport[5], 0.0f, 1.0f)};
@@ -3565,6 +3649,13 @@ struct Renderer::Impl {
         }
         vkCmdEndRendering(cmd);
         swap_between();
+        // (The slot's fence passed before this picture was recorded, so an image of it no picture
+        // since has used is no longer read.)
+        std::erase_if(s.scratch, [&](std::pair<Image, uint64_t>& own) {
+            if (pictures_drawn - own.second < 240) return false;
+            s.garbage.push_back({own.first, kCopied, 0});
+            return true;
+        });
         if (timestamps) {
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, timestamps, q + 1);
             between_timed[between_slot] = true;
@@ -3603,6 +3694,7 @@ struct Renderer::Impl {
         for (Slot* each : {&slots[0], &slots[1], &slots[2], &between[0], &between[1]}) {
             Slot& s = *each;
             for (Spare& g : s.garbage) g.image.destroy(gpu);
+            for (auto& own : s.scratch) own.first.destroy(gpu);
             for (VkImageView v : s.views) vkDestroyImageView(gpu.device, v, nullptr);
             s.vertices.destroy(gpu);
             s.indices.destroy(gpu);

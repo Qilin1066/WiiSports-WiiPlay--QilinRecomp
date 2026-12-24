@@ -932,10 +932,11 @@ void object(Gx& g, const Mat& view, const Mat& model, uint32_t tag, float w = 0.
 }
 // The same two copies in frames kept for pictures between them, and a third to the address after
 // them, with a model moving so the pictures are drawn: the second copy still takes the first's
-// image, and a picture, which draws
-// the frame's draws again with their images, makes the first again where the frame made it, so
-// its left half still shows the first copy, not the second (0x40, not 0xA0). (56x40: a size no
-// spare from the cases before has.)
+// image, and the third (kept with the frame) takes it too. A picture, which draws the frame's
+// draws again, makes the first two again where the frame made them, into images of its own, so
+// its left half still shows the first copy, not the second (0x40, not 0xA0), and the next frame
+// still finds the third as the frame made it (0x40), not overwritten by a picture's second
+// (0xA0). (56x40: a size no spare from the cases before has.)
 void copies_reused_between_frames(Target& t, Gx& g) {
     const auto copy_rg8 = [&](uint32_t src_x) {
         g.BP(0x49, src_x), g.BP(0x4A, 55u | (39u << 10));
@@ -961,8 +962,8 @@ void copies_reused_between_frames(Target& t, Gx& g) {
         quad(g, 320, 0, 640, 528, -0.3f, 0xA0, 0x80, 0xC0);
         copy_rg8(400);
         sampled(320, 640, -0.2f);
-        // A third copy to the address, sampled by nothing, gives up the second within the frame too:
-        // only a copy given up so may take an image a picture makes again.
+        // A third copy to the address, sampled by nothing in the frame, gives up the second within
+        // the frame too; the frame keeps it.
         copy_rg8(200);
         perspective(g);
         object(g, camera_at(0), model_at(n ? -1.0f : -2.0f, 3.0f), 0x80100000u);
@@ -975,13 +976,21 @@ void copies_reused_between_frames(Target& t, Gx& g) {
     const uint64_t made = gx::recorder_stats().images_made.load() - made0;
     const auto b = frame(1);
     const auto one = t.between(1.0f), half = t.between(0.5f);
-    check(made == 2, "three copies to one address in a frame kept for pictures between: the second takes the first's image, the last (kept) one of its own: " +
-                         std::to_string(made) + " images (2)");
+    check(made == 1, "three copies to one address in a frame kept for pictures between: all three take one image: " +
+                         std::to_string(made) + " images (1)");
     if (one.empty() || half.empty()) return check(false, "no picture between the frames with copies reused");
     check(one == b, "... the picture at phase 1 is the frame's own, pixel for pixel, its copies made again");
     const uint8_t *left = at(half, 160, 450), *right = at(half, 480, 450);
     check(near(left, 0x40, 0x40, 0x40) && near(right, 0xA0, 0xA0, 0xA0),
           "... and half way each draw shows its own copy (0x40 | 0xA0): " + rgb(left) + " | " + rgb(right));
+    // The frame after samples the kept copy before making any.
+    g.setup();
+    for (unsigned i = 0; i < 12; ++i) g.xf[i] = f2u(i % 5 == 0 ? 1.0f : 0.0f);  // (the model's matrix: identity again)
+    gx::xf_changed(0, 12);
+    sampled(0, 640, -0.4f);
+    const auto next = t.end_frame(g, true);
+    const uint8_t* kept = at(next, 320, 264);
+    check(near(kept, 0x40, 0x40, 0x40), "... and the frame after finds the kept copy as made (0x40), no picture's in its image: " + rgb(kept));
     t.renderer.discard_held();
     g.setup();
 }
