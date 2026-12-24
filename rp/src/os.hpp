@@ -17,6 +17,7 @@
 #include <string>
 #include <utility>
 
+#include "qilin/rt/file_worker.hpp"
 #include "qilin/rt/system.hpp"
 
 namespace rp {
@@ -38,6 +39,7 @@ inline void before_exit() {
     if (std::exchange(done, true)) return;
     if (g_nand_before_exit) g_nand_before_exit();
     if (g_before_exit) g_before_exit();
+    qilin::rt::wait_for_files();  // the settings, an F9 capture, wii-remote.txt (file_worker.hpp)
 }
 
 // The console's POWER and RESET buttons, pressed from the host (main.cpp: the window closing, the

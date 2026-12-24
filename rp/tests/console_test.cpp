@@ -4,6 +4,7 @@
 #include "sc.hpp"
 #include "sdk.hpp"
 #include "qilin/rt/file.hpp"
+#include "qilin/rt/file_worker.hpp"
 #include "qilin/rt/report.hpp"
 
 #include <chrono>
@@ -93,6 +94,12 @@ int main() {
     check(call("SCGetWpadMotorMode") == 0 && !rp::console_settings().rumble, "rumble turned off is kept");
     call("SCSetWpadMotorMode", 1);
     check(call("SCGetWpadMotorMode") == 1, "and on again");
+    {  // (written by the file worker, off the game's thread, in the order asked: the last change is the one kept)
+        std::string kept;
+        check(qilin::rt::wait_for_files() && rt::read_file(root / "wii-remote.txt", kept) &&
+                  kept.find("rumble = on") != std::string::npos && kept.find("speaker_volume = 88") != std::string::npos,
+              "wii-remote.txt holds the last volume and rumble once the file worker is waited for");
+    }
     check(call("SCGetEULA") == 0 && call("SCGetSimpleAddressRegionIdHi", out) == 0, "WiiConnect24's terms and address: none");
     // MPLS.MOVIE, in the data folder: not seen, then seen at the first asking (the movie isn't part of
     // the port, and the game's start again for it is spared). A folder it can't be written to: said.

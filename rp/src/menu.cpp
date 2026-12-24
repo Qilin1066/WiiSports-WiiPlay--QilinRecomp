@@ -29,6 +29,7 @@
 #include "qilin/host/audio.hpp"
 #include "qilin/host/capture.hpp"
 #include "qilin/path.hpp"
+#include "qilin/rt/file_worker.hpp"
 #include "qilin/rt/report.hpp"
 #include "qilin/rt/system.hpp"
 
@@ -229,15 +230,21 @@ bool Menu::take_reload_textures() {
     return was;
 }
 
+// Written by the file worker (file_worker.hpp), in the order asked, so the newest settings are the ones
+// left: the sync that makes the file durable held up the thread that presents (F3 in play, closing the
+// menu). A failure comes back through the mailbox to be said (tick).
 void Menu::save() {
     s_.fullscreen = display_.fullscreen();
-    if (save_settings(folder_, s_)) return;
-    const std::string file = qilin::utf8_path(settings_file(folder_));
-    qilin::rt::log("the settings can't be saved to %s", file.c_str());
-    // (When saving is off for this run, the start said so already: settings.cpp's load_settings.)
-    if (s_.save_allowed)
-        notify("The settings couldn't be saved: they last until the game closes. Check that the data folder can be\n"
-               "written (not read-only, nor held by a sync or backup program, with some disk space free):\n" + file);
+    qilin::rt::file_worker().post([folder = folder_, saved = s_, mailbox = mailbox_] {
+        if (save_settings(folder, saved)) return;
+        const std::string file = qilin::utf8_path(settings_file(folder));
+        qilin::rt::log("the settings can't be saved to %s", file.c_str());
+        // (When saving is off for this run, the start said so already: settings.cpp's load_settings.)
+        if (saved.save_allowed)
+            mailbox->post("The settings couldn't be saved: they last until the game closes. Check that the data folder can be\n"
+                          "written (not read-only, nor held by a sync or backup program, with some disk space free):\n" + file,
+                          20000);
+    });
 }
 
 bool Menu::handle(const void* event) {
@@ -425,6 +432,7 @@ void Menu::bind(const Binding& b) {
 
 void Menu::tick() {
     if (!ok_) return;
+    for (auto& [text, ms] : mailbox_->take()) notify(text, ms);  // (what the file worker had to say)
     if (opening_ && game_parked()) {
         opening_ = false, open_ = true, hint_ = false;
         focus_next_ = true;  // (see draw: the window is focused at each visit's first frame)
@@ -544,19 +552,10 @@ void Menu::finish_capture(bool exiting) {
     frames_wanted_ = 0;
     std::fflush(nullptr);  // the log, as far as it has got
     const std::filesystem::path dir = folder_ / "captures";
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
     const std::string name = qilin::host::capture_archive_name();
     const std::filesystem::path file = dir / (name + ".tar");
-    host::TarWriter tar(file);
-    for (size_t i = 0; i < frames_.size(); ++i) {
-        const auto png = host::png_rgb(frames_[i].rgba, frames_[i].width, frames_[i].height);
-        if (!png.empty()) tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", png.data(), png.size());
-    }
-    const std::string settings = settings_text(s_);
+    std::string settings = settings_text(s_);
     const std::string exe = game().exe;
-    tar.add_text(name + "/" + exe + ".ini", settings);
-    tar.add_text_file(name + "/" + exe + ".log", folder_ / (exe + ".log"));  // (main.cpp; on iPadOS too, host/src/ios.cpp)
     std::string info = std::string(game().title) + " QilinRecomp " + RP_VERSION + " (" + qilin::rt::platform() + ")\n";
     info += "graphics device: " + display_.device_name() + "\n";
     info += "internal resolution: " + std::to_string(running_scale_) + "x\n";
@@ -575,11 +574,37 @@ void Menu::finish_capture(bool exiting) {
              : capture_stuck_ ? " (the game stopped drawing before capture completed)\n"
                               : "\n");
     info += "frames shown so far: " + std::to_string(frames_shown_) + "\n";
-    tar.add_text(name + "/info.txt", info);
-    const bool ok = tar.close();
-    frames_.clear();
-    notify(ok ? "Captured for a report: " + qilin::utf8_path(file) : "The capture couldn't be written to " + qilin::utf8_path(file), kBannerMs);
-    qilin::rt::log("%s", banner_.c_str());
+    // Encoded and written by the file worker (file_worker.hpp): the PNGs (up to a few hundred ms each at
+    // 1080p) and the archive's sync held up the thread that presents the game's pictures. The banner
+    // comes back through the mailbox (tick); the program's ways out wait for it (os.hpp's before_exit).
+    qilin::rt::file_worker().post([frames = std::exchange(frames_, {}), ini = std::move(settings), about = std::move(info),
+                                   dir, name, file, exe, log_file = folder_ / (exe + ".log"), mailbox = mailbox_] {
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        host::TarWriter tar(file);
+        for (size_t i = 0; i < frames.size(); ++i) {
+            const auto png = host::png_rgb(frames[i].rgba, frames[i].width, frames[i].height);
+            if (!png.empty()) tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", png.data(), png.size());
+        }
+        tar.add_text(name + "/" + exe + ".ini", ini);
+        tar.add_text_file(name + "/" + exe + ".log", log_file);  // (main.cpp; on iPadOS too, host/src/ios.cpp)
+        tar.add_text(name + "/info.txt", about);
+        const bool ok = tar.close();
+        const std::string said =
+            ok ? "Captured for a report: " + qilin::utf8_path(file) : "The capture couldn't be written to " + qilin::utf8_path(file);
+        qilin::rt::log("%s", said.c_str());
+        mailbox->post(said, kBannerMs);
+    });
+}
+
+void Menu::Mailbox::post(std::string text, uint64_t ms) {
+    const std::lock_guard hold(lock);
+    notices.emplace_back(std::move(text), ms);
+}
+
+std::vector<std::pair<std::string, uint64_t>> Menu::Mailbox::take() {
+    const std::lock_guard hold(lock);
+    return std::exchange(notices, {});
 }
 
 // F3: how evenly frames reach the screen, top left. The lows are the frame
@@ -1243,6 +1268,7 @@ void Menu::game_page() {
                 s_.fullscreen = display_.fullscreen();
                 // The settings are saved on the way if they can be; a run whose settings can't be
                 // saved (the .ini unreadable, a read-only folder) can still restore a save.
+                (void)qilin::rt::wait_for_files();  // (an earlier save still queued isn't written over this one)
                 const bool settings_saved = save_settings(folder_, s_);
                 if (request_save_restore(folder_, backups[i].file, restore_note_)) {
                     if (!settings_saved) qilin::rt::log("settings: not saved before the save restore's restart");

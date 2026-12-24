@@ -66,6 +66,7 @@
 #include "qilin/disc_assets.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
+#include "qilin/rt/file_worker.hpp"
 #include "qilin/rt/options.hpp"
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
@@ -1156,7 +1157,10 @@ int main(int argc, char** argv) {
         // Full screen as last left (F11, Alt+Enter), kept for the next start.
         if (display && display->take_fullscreen_changed() && display->fullscreen() != settings.fullscreen) {
             settings.fullscreen = display->fullscreen();
-            if (!rp::save_settings(data, settings)) rt::log("the settings can't be saved");
+            // (By the file worker: its sync held up this thread, which presents.)
+            qilin::rt::file_worker().post([settings_folder = data, settings_copy = settings] {
+                if (!rp::save_settings(settings_folder, settings_copy)) qilin::rt::log("the settings can't be saved");
+            });
         }
         if (menu) {
 #if defined(QILIN_ANDROID)

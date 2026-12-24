@@ -16,7 +16,7 @@
 //
 // Dear ImGui (MIT) with its SDL3 backend for input and its Vulkan backend
 // drawing over the picture (display.hpp's overlay). Everything here runs on
-// the main thread. Runtime code: no std::format.
+// the main thread, but for the files it writes (the settings, F9's archive: qilin/rt/file_worker.hpp). Runtime code: no std::format.
 #pragma once
 
 #include "qilin/host/menu_shortcut.hpp"
@@ -25,7 +25,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "qilin/host/display.hpp"
@@ -103,6 +106,16 @@ private:
     void bind(const Binding& b);
     bool take_capture_frame();
     void finish_capture(bool exiting = false);
+
+    // What the file worker's jobs (a settings save, an F9 archive) have to say, said by tick() on this
+    // thread; shared, so a job finishing after the menu is gone has somewhere to put it.
+    struct Mailbox {
+        void post(std::string text, uint64_t ms);
+        std::vector<std::pair<std::string, uint64_t>> take();
+        std::mutex lock;
+        std::vector<std::pair<std::string, uint64_t>> notices;
+    };
+    std::shared_ptr<Mailbox> mailbox_ = std::make_shared<Mailbox>();
 
     qilin::host::Display& display_;
     Settings& s_;

@@ -20,6 +20,7 @@
 #include "qilin/host/paths.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
+#include "qilin/rt/file_worker.hpp"
 #include "qilin/rt/system.hpp"
 
 namespace rp {
@@ -202,9 +203,9 @@ std::string trimmed(std::string_view s) {
     return std::string(s);
 }
 
-bool write_wii_remote_file() {
+std::string wii_remote_text() {
     const ConsoleSettings& s = g_settings;
-    const std::string text =
+    return
         "# The Wii Remote settings a Wii keeps in its system settings (the Wii Menu's \"Sensor Bar\" and\n"
         "# \"Wii Remote Settings\" pages). Edit them here while the game is closed; the HOME Button Menu's\n"
         "# volume and rumble are written back here.\n"
@@ -216,8 +217,9 @@ bool write_wii_remote_file() {
         "ir_sensitivity = " + std::to_string(s.ir_sensitivity) + "\n"
         "rumble = " + std::string(s.rumble ? "on" : "off") + "\n"
         "speaker_volume = " + std::to_string(s.speaker_volume) + "\n";
-    return qilin::rt::write_file_atomically(wii_remote_file(), text);
 }
+
+bool write_wii_remote_file() { return qilin::rt::write_file_atomically(wii_remote_file(), wii_remote_text()); }
 }  // namespace
 
 void load_wii_remote_settings() {
@@ -279,10 +281,14 @@ void load_wii_remote_settings() {
 void save_wii_remote_settings() { keep_wii_remote_settings(); }
 
 namespace {
+// Written by the file worker (file_worker.hpp), as they are now: the game's thread asks (the HOME Button
+// Menu's volume and rumble), and the write's sync held the game up.
 void keep_wii_remote_settings() {
-    if (!write_wii_remote_file())
-        rt::log("console: the Wii Remote settings can't be written to %s: the change lasts until the game closes",
-                qilin::utf8_path(wii_remote_file()).c_str());
+    qilin::rt::file_worker().post([file = wii_remote_file(), text = wii_remote_text()] {
+        if (!qilin::rt::write_file_atomically(file, text))
+            rt::log("console: the Wii Remote settings can't be written to %s: the change lasts until the game closes",
+                    qilin::utf8_path(file).c_str());
+    });
 }
 }  // namespace
 // Also marked for the program the game's restart starts (its environment): with the mark not written
