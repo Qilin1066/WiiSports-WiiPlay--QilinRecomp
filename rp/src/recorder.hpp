@@ -71,6 +71,7 @@ struct RecorderStats {
     std::atomic<uint64_t> images_ns{0};               // ... the time creating them took
     std::atomic<uint64_t> textures_made{0}, textures_ns{0};  // ... of them textures (uploaded, never drawn into), and their time
     std::atomic<uint64_t> composites_made{0};         // ... of them textures with EFB copies drawn over them (compose)
+    std::atomic<uint64_t> textures_missing{0};        // draws that named a texture the renderer didn't have (drawn without it)
     std::atomic<uint64_t> gpu_vertices{0};            // vertices left to the GPU to decode (RP_GPU_VERTICES=1), counted as frames end
     // ... with RP_GPU_VERTICES=1 (the guest's thread, but for the renderer's three at the end):
     std::atomic<uint64_t> small_vertices{0};          // compact vertices recorded (counted as frames end)

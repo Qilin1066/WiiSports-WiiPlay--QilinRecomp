@@ -440,6 +440,16 @@ bool take(ImageBlock& b, VkDeviceSize size, VkDeviceSize align, VkDeviceSize& at
 void give_back(ImageBlock& b, VkDeviceSize at, VkDeviceSize size) {
     VkDeviceSize start = at, end = at + size;
     auto next = b.free.lower_bound(at);
+    // A range given back twice (one image destroyed through two copies of it), or overlapping one
+    // already free, would be handed to two images at once, each drawing over the other's pixels.
+    // Kept out of the free list, and said once.
+    if ((next != b.free.end() && next->first < end) || (next != b.free.begin() && std::prev(next)->first + std::prev(next)->second > start)) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            std::fprintf(stderr, "%s: Vulkan: image memory at %llu (%llu bytes) given back while already free: kept out of use\n", g_program_name,
+                         static_cast<unsigned long long>(at), static_cast<unsigned long long>(size));
+        return;
+    }
     if (next != b.free.begin()) {
         const auto prev = std::prev(next);
         if (prev->first + prev->second == start) {

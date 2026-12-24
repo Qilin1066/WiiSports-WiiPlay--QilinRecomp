@@ -201,6 +201,19 @@ struct Target {
     // `clearing`; else its depth is left, as a frame may leave it). `hold`: the renderer
     // keeps it, for pictures between.
     std::vector<uint8_t> end_frame(Gx& g, bool hold, bool clearing = true) {
+        record_end(g, clearing);
+        return shown(hold);
+    }
+    // As end_frame, the frame drawn but not read back: frames so ended go to the GPU one after
+    // another, as many in flight as the renderer has slots.
+    void end_frame_unread(Gx& g) {
+        record_end(g, true);
+        while (auto f = gx::next_frame(0)) {
+            renderer.render(*f);
+            gx::recycle_frame(std::move(f));
+        }
+    }
+    void record_end(Gx& g, bool clearing) {
         g.BP(0x4F, 0), g.BP(0x50, 0), g.BP(0x51, 0xFFFFFF);
         g.BP(0x49, 0), g.BP(0x4A, 639u | (527u << 10));
         g.BP(0x4B, kXfb >> 5), g.BP(0x4D, 640 / 16), g.BP(0x4E, 256);
@@ -210,7 +223,6 @@ struct Target {
         g.BP(0x52, cmd);
         gx::record_copy(g.regs(), cmd);
         if (!clearing) g.BP(0x40, z);
-        return shown(hold);
     }
     // The frames recorded are drawn, and the frame buffer read back.
     std::vector<uint8_t> shown(bool hold = false) {
@@ -1408,6 +1420,71 @@ void copies_reused_between_frames(Target& t, Gx& g) {
     check(near(kept, 0x40, 0x40, 0x40), "... and the frame after finds the kept copy as made (0x40), no picture's in its image: " + rgb(kept));
     t.renderer.discard_held();
     g.setup();
+}
+
+// Two 32x32 light maps, each made again every frame from itself with light added (sampled, a
+// quad of light blended on, copied back to its address), over frames drawn one after another
+// with no read back between, so the renderer's frame slots are all in flight. Around them, small
+// copies and uploaded textures of other sizes come and go each frame (copies given up within
+// the frame, images made, given up and reused from the shared memory blocks while older frames
+// still draw). A frame that sampled a light map before the copy that made it was done, or an
+// image another frame in flight still used, loses that frame's light: the last frame then shows
+// less than all of it. No draw may find a texture missing either.
+void light_map_chain(Target& t, Gx& g) {
+    constexpr uint32_t kMaps[2] = {0x00C00000u, 0x00C01000u}, kChurn = 0x00C10000u, kUploads = 0x00C20000u;
+    constexpr int kFrames = 24, kStep = 8, kStart = 0x10;
+    for (const uint32_t a : kMaps) std::memset(rt::guest_ptr(0x80000000u | a), kStart, 32 * 32 * 2);  // IA8 0x10
+    const uint64_t missing0 = gx::recorder_stats().textures_missing.load();
+    const auto copy_rg8 = [&](uint32_t x, uint32_t y, uint32_t size, uint32_t to) {
+        g.BP(0x49, x | (y << 10)), g.BP(0x4A, (size - 1) | ((size - 1) << 10));
+        g.BP(0x4B, to >> 5), g.BP(0x4D, size / 4);
+        const uint32_t cmd = 7u << 3;  // RG8, read back as IA8: intensity from red
+        g.BP(0x52, cmd);
+        gx::record_copy(g.regs(), cmd);
+    };
+    const auto textured = [&](uint32_t address, uint32_t size, uint32_t format, float x, float y, float w) {
+        g.texture(address, size, size, format);
+        g.color_from(8, 4);
+        quad(g, x, y, x + w, y + w, -0.5f, 255, 255, 255, true);
+        g.no_texture();
+        g.color_from(10, 5);
+    };
+    std::vector<uint8_t> px;
+    for (int n = 0; n < kFrames; ++n) {
+        g.BP(0x40, 0);  // (no depth test: the quads lie on each other)
+        for (int m = 0; m < 2; ++m) {
+            const float x0 = float(64 * m);
+            textured(kMaps[m], 32, 3, x0, 0, 32);
+            g.BP(0x41, 1u | (1u << 3) | (1u << 5) | (1u << 8));  // blended: one, one (the light added)
+            quad(g, x0, 0, x0 + 32, 32, -0.5f, kStep, 0, 0);
+            g.BP(0x41, 1u << 3);
+            copy_rg8(uint32_t(x0), 0, 32, kMaps[m]);
+        }
+        // Copies of another size each frame: one sampled, then made again at its address (the
+        // first given up within the frame).
+        const uint32_t size = 8 + 8 * uint32_t(n % 4), where = kChurn + 0x1000u * uint32_t(n % 4);
+        copy_rg8(100, 100, size, where);
+        textured(where, size, 3, 300, 100, float(size));
+        copy_rg8(150, 100, size, where);
+        // An I8 texture rewritten each frame, of another size.
+        const uint32_t up = 8u << (n % 3), up_at = kUploads + 0x4000u * uint32_t(n % 3);
+        std::memset(rt::guest_ptr(0x80000000u | up_at), (n * 7) & 0xFF, up * up);
+        textured(up_at, up, 1, 400, 100, float(up));
+        if (n + 1 < kFrames) {
+            t.end_frame_unread(g);
+            continue;
+        }
+        for (int m = 0; m < 2; ++m) textured(kMaps[m], 32, 3, float(200 + 200 * m), 200, 160);
+        px = t.end_frame(g, false);
+    }
+    g.setup();
+    constexpr int lit = kStart + kFrames * kStep;
+    const uint8_t *first = at(px, 280, 280), *second = at(px, 480, 280);
+    check(near(first, lit, lit, lit, 0) && near(second, lit, lit, lit, 0),
+          "two light maps made again from themselves for " + std::to_string(kFrames) + " frames in flight, light added each time: all of it (" +
+              std::to_string(lit) + "): " + rgb(first) + " | " + rgb(second));
+    const uint64_t missing = gx::recorder_stats().textures_missing.load() - missing0;
+    check(missing == 0, "... and no draw found a texture missing: " + std::to_string(missing));
 }
 
 // The middle of what is lit in a window, and its extent.
@@ -3804,6 +3881,7 @@ int main(int argc, char** argv) {
         gpu_layouts(t, g);
         g.setup();
         copies_reused_between_frames(t, g);
+        light_map_chain(t, g);
         between_frames(t, g, true);
         between_frames(t, g, false);
         g.setup();

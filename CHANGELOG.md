@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+- A draw that names a texture the renderer doesn't have (drawn without it, as a light map so lost leaves what it lights unlit) is now said once in the log, with why: its image given to a later copy of the frame while the draw still samples it, the copy that makes it coming later in the frame, or neither. The stats count such draws. Image memory given back twice to the shared blocks is said once and kept out of use, so two images can't be handed the same memory. A render test makes two light maps again from themselves over 24 frames in flight, with images of other sizes coming and going around them.
 - The GPU now decodes the common vertex layouts by default (`RP_GPU_VERTICES=0` turns it off). On a discrete GPU the frame's vertices it decodes stay in the GPU's own memory, where the draws read them, in place of being copied back across. On the three captured frames (GTX 1080 Ti, fastest of three rounds):
   - The decode pass takes 0.28–0.38 ms of GPU time in place of 0.90–2.25 ms with the previous build in the same rounds.
   - The frame's GPU time is 1.42 / 1.72 / 2.00 ms (Baseball / Bowling / Resort's title) with it, against 1.81 / 2.08 / 2.40 ms without, and 2.72 / 5.18 / 3.52 ms with the previous build's pass.
