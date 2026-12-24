@@ -948,6 +948,14 @@ target_link_libraries(rp_save_history_test PRIVATE qilin_rt qilin_warnings)
 qilin_tool(rp_save_history_test)
 add_test(NAME rp_save_history_test COMMAND rp_save_history_test)
 
+# The GPU command stream's scan (the display lists copied as called): in pieces as a byte at a time.
+add_executable(rp_command_scan_test rp/tests/command_scan_test.cpp)
+target_include_directories(rp_command_scan_test PRIVATE rp/src)
+target_link_libraries(rp_command_scan_test PRIVATE qilin_warnings)
+qilin_tool(rp_command_scan_test)
+add_test(NAME rp_command_scan_test COMMAND rp_command_scan_test)
+set_tests_properties(rp_command_scan_test PROPERTIES TIMEOUT 30)
+
 add_executable(rp_nand_test rp/tests/nand_test.cpp rp/src/nand.cpp rp/src/mii_db.cpp rp/src/save_history.cpp)
 target_include_directories(rp_nand_test PRIVATE rp/src host/include)
 target_link_libraries(rp_nand_test PRIVATE rp_test_game qilin_rt qilin_warnings)
