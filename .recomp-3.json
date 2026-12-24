@@ -15,7 +15,8 @@
     "Windows",
     "Linux",
     "macOS",
-    "iOS"
+    "iOS",
+    "Android"
   ],
   "maintainers": [
     {
@@ -43,12 +44,13 @@
   ],
   "help": [
     "Raspberry Pi testing",
-    "Wii Remote motion and pointer input"
+    "Tuning the motion controls to each sport",
+    "Android testing on a real phone"
   ],
   "tags": [
     "in-progress",
     "wii",
     "shared-runtime"
   ],
-  "notes": "Wii Sports, Wii Play and Wii Sports Resort share one runtime in this repository, each with its own download. The analysis and the runtime are under way; the game does not start yet. It needs Wii MotionPlus (the remote's gyroscope)."
+  "notes": "Wii Sports, Wii Play and Wii Sports Resort share one runtime and one download in this repository. The game boots through the skydive and plays Swordplay Duel practice with simulated MotionPlus (the remote's gyroscope), which the game needs. The Mac download can also build the game for an iPad or iPhone (Play on iPad, with the player's own Apple ID). Android is experimental: each release has an APK that builds the game on the phone; it has not been tested on a real device by the maintainer."
 }
