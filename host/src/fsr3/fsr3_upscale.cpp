@@ -752,6 +752,8 @@ bool fsr3_upscale_available() {
     return ok;
 }
 
+bool fsr3_upscale_prepare() { return fsr3_upscale_available() && make_shared() && make_variant(false); }
+
 bool fsr3_upscale_record(VkCommandBuffer cmd, const Fsr3UpscaleInput& in) {
     if (!fsr3_upscale_available() || !in.render_w || !in.render_h || !in.out_w || !in.out_h) return false;
     if (!make_shared() || !make_variant(in.hdr)) return false;
@@ -846,9 +848,11 @@ bool fsr3_upscale_record(VkCommandBuffer cmd, const Fsr3UpscaleInput& in) {
     const uint32_t shading_x = (uint32_t(float(in.render_w) * 0.5f) + kRegion - 1) / kRegion;
     const uint32_t shading_y = (uint32_t(float(in.render_h) * 0.5f) + kRegion - 1) / kRegion;
 
+    // (Each image cleared once: two clears of one image with no barrier between are a write after a
+    // write. The first frame has both accumulations cleared above, and the SPD chain is cleared below
+    // every frame.)
     if (reset) {
-        clear(cmd, r[odd ? kAccumulation2 : kAccumulation1], 0.0f);
-        clear(cmd, r[kSpdMips], 0.0f);
+        if (!first) clear(cmd, r[odd ? kAccumulation2 : kAccumulation1], 0.0f);
         clear(cmd, r[kFrameInfo], -1.0f, 1.0f);
     }
     clear(cmd, r[kReconstructedDepth], 1.0f);  // the farthest depth, as float bits

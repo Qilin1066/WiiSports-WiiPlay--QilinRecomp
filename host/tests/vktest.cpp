@@ -481,5 +481,19 @@ int main() {
             ++failures;
         }
     }
+    // An image only copied to and from has no view (Vulkan allows none: VUID-VkImageViewCreateInfo-image-04441);
+    // one that is sampled or drawn into has one.
+    {
+        const qilin::host::Gpu& g = d.gpu();
+        qilin::host::Image copied = qilin::host::Image::create(g, 16, 8, VK_FORMAT_R8G8B8A8_UNORM,
+                                                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        qilin::host::Image sampled = qilin::host::Image::create(g, 16, 8, VK_FORMAT_R8G8B8A8_UNORM,
+                                                                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        if (!copied.image || copied.view || !sampled.view) {
+            std::printf("vktest: views: a copy-only image has %s, a sampled one %s\n", copied.view ? "one" : "none", sampled.view ? "one" : "none");
+            ++failures;
+        }
+        copied.destroy(g), sampled.destroy(g);
+    }
     return failures ? 1 : 0;
 }

@@ -46,6 +46,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <future>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
@@ -678,6 +679,12 @@ struct Renderer::Impl {
     bool fsr3_fg_wanted = false;  // ... its frame generation for the pictures between frames
     float fsr3_sharpness = 0.8f;
     int fsr3_ready = -1, fg_ready = -1;  // made (1), not on this device (0), not tried yet (-1)
+    // FSR 3's pipelines (the upscaler's, and frame generation's when wanted) made on a thread of
+    // their own from its first frame on (fsr3_on), so the first 3D scene doesn't wait for them; taken
+    // up (fsr3_join) before anything else of FSR 3's is called.
+    std::future<void> fsr3_warm;
+    int fg_warm = -1;
+    std::string fg_warm_why;
     uint32_t fsr3_off_frames = 0;  // frames since FSR 3 was turned off (release_fsr3)
     bool fsr3_released = true;     // its images given back (or never made)
     host::fsr3::Inputs fsr3_inputs;      // the motion image and the upscaler's output
@@ -2819,7 +2826,16 @@ struct Renderer::Impl {
     // rest of the run. Given back once it has stayed off for five seconds of frames (not at once:
     // a player trying it on and off doesn't wait for them made again each time); made again when
     // it's turned on, as at the first time.
+    void fsr3_join() {
+        if (!fsr3_warm.valid()) return;
+        fsr3_warm.get();
+        if (fg_warm >= 0 && fg_ready < 0) {
+            fg_ready = fg_warm;
+            if (!fg_ready) rt::log("render: FSR 3 frame generation is off: %s", fg_warm_why.c_str());
+        }
+    }
     void release_fsr3() {
+        fsr3_join();
         vkDeviceWaitIdle(gpu.device);
         host::fsr3_upscale_release();
         if (fg_ready == 1) host::fsr3_fg_release();
@@ -2854,6 +2870,15 @@ struct Renderer::Impl {
             vkGetPhysicalDeviceFormatProperties(gpu.physical, depth_format, &fp);
             const VkFormatFeatureFlags blit = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
             depth_blits = (fp.optimalTilingFeatures & blit) == blit;
+            if (fsr3_ready == 1) {
+                // (The pipeline cache is safe to share with the threads compiling the game's pipelines.)
+                const bool fg = fsr3_fg_wanted && fg_ready < 0;
+                const uint32_t n_slots = slot_count();
+                fsr3_warm = std::async(std::launch::async, [this, fg, n_slots] {
+                    host::fsr3_upscale_prepare();
+                    if (fg) fg_warm = host::fsr3_fg_init(gpu.physical, gpu.device, pipeline_cache, n_slots, &fg_warm_why) ? 1 : 0;
+                });
+            }
         }
         return fsr3_ready == 1;
     }
@@ -3070,10 +3095,15 @@ struct Renderer::Impl {
         wr.pBufferInfo = &bufi;
         vkUpdateDescriptorSets(gpu.device, 1, &wr, 0, nullptr);
         VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-        mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        // (The depth attachment is stored as well: the camera's motion pass and finish_scene's copy of
+        // it read the depth, and must be done before the depth tests' stores, or a write follows a read
+        // unordered.)
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
         mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-        mb.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-        mb.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                          VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+        mb.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                           VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
         VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         dep.memoryBarrierCount = 1;
         dep.pMemoryBarriers = &mb;
@@ -3141,6 +3171,7 @@ struct Renderer::Impl {
     // from the scene's colour, depth and motion into its output, which is copied over the whole EFB;
     // upscaling, the scene's depth is scaled up over the EFB's too, for what's drawn after.
     void finish_scene(VkCommandBuffer cmd, Slot& s, const gx::Frame& f, VkDescriptorSet now_set) {
+        fsr3_join();
         vkCmdEndRendering(cmd);
         if (fsr3_inputs.needs_images(scene.w, scene.h, efb.width, efb.height)) {
             vkDeviceWaitIdle(gpu.device);  // (the old images may be read by a frame still drawing)
@@ -3209,6 +3240,7 @@ struct Renderer::Impl {
     // then that copied to a picture as `c` copies the EFB (fg_picture). Inside the EFB's rendering.
     void make_between(VkCommandBuffer cmd, Slot& s, const gx::Copy& c) {
         fg_picture = nullptr;
+        fsr3_join();
         if (fg_ready < 0) {
             std::string why;
             fg_ready = host::fsr3_fg_init(gpu.physical, gpu.device, pipeline_cache, slot_count(), &why) ? 1 : 0;
@@ -3558,6 +3590,7 @@ struct Renderer::Impl {
             if (x.image) x.destroy(gpu);
         for (Image* x : {&fg_made[0], &fg_made[1], &fg_made[2], &fg_with_hud, &fg_out, &fsr3_color_small, &fsr3_depth_small})
             if (x->image) x->destroy(gpu);
+        fsr3_join();
         host::fsr3_fg_shutdown();
         host::fsr3_upscale_shutdown();
         fsr3_inputs.destroy();

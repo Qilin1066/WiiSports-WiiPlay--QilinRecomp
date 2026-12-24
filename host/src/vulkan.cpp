@@ -616,6 +616,12 @@ Image Image::create(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat fo
     }
     const uint64_t t2 = steady_ns();
     g_memory_ns.fetch_add(t2 - t1, std::memory_order_relaxed);
+    // An image only copied to and from (FSR 3's shrunk scene) has no view: Vulkan allows one only on
+    // an image some view can be used for (VUID-VkImageViewCreateInfo-image-04441).
+    constexpr VkImageUsageFlags kViewed = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+                                          VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+    if (!(usage & kViewed)) return im;
     VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vci.image = im.image;
     vci.viewType = VK_IMAGE_VIEW_TYPE_2D;

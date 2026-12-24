@@ -53,6 +53,9 @@ bool fsr3_upscale_available();
 // Records the passes into cmd. Its pipelines are made on the first call and
 // its images whenever the sizes change (history starts again then). False
 // where it can't run; nothing was recorded then.
+// Makes what every size shares (the pipelines, samplers and constant ring) ahead of the first
+// record, which otherwise makes it then; may run on another thread, none recording meanwhile.
+bool fsr3_upscale_prepare();
 bool fsr3_upscale_record(VkCommandBuffer cmd, const Fsr3UpscaleInput& in);
 // Frees the images (the history), keeping the pipelines. The GPU must be
 // done with every frame that used them.
