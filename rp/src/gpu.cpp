@@ -208,10 +208,13 @@ uint8_t cp_register(uint8_t reg) {
     }
 }
 
+// No CP register has changed since the last primitive was recorded (the recorder then keeps its vertex decoder).
+bool g_cp_unchanged = false;
 void write_cp_register(uint8_t written, uint32_t value) {
     const uint8_t reg = cp_register(written);
     if (g_cpmem[reg] == value) return;
     g_cpmem[reg] = value;
+    g_cp_unchanged = false;
     if (reg == 0x50 || reg == 0x60) {
         valid_vertex_sizes = 0;
     } else if (reg >= 0x70 && reg <= 0x97 && (reg & 8u) == 0) {
@@ -435,6 +438,7 @@ size_t walk_display_list(const uint8_t* d, size_t size, size_t stop) {
     }
     g_cpmem = cpmem;
     valid_vertex_sizes = 0;
+    g_cp_unchanged = false;
     return at;
 }
 
@@ -557,6 +561,7 @@ struct LoadedDff {
     void registers() const {
         for (int b = 0; b < 256; ++b) g_bp[size_t(b)] = u32(bp_at + 4ull * b), g_cpmem[size_t(b)] = u32(cp_at + 4ull * b);
         valid_vertex_sizes = 0;
+        g_cp_unchanged = false;
     }
 };
 LoadedDff load_dff(const char* dff_path) {
@@ -846,8 +851,8 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
             // The matrix indices, XF's 0x1018 and 0x1019, are the CP's 0x30 and 0x40 as well: a vertex
             // without indices of its own takes the last written of either (as Dolphin's XF state has
             // it). Wii Sports' golf writes only XF's for the ground's shadow texgens, from the view matrix.
-            if (addr <= 0x1018u && addr + count > 0x1018u) g_cpmem[0x30] = g_xf[0x1018];
-            if (addr <= 0x1019u && addr + count > 0x1019u) g_cpmem[0x40] = g_xf[0x1019];
+            if (addr <= 0x1018u && addr + count > 0x1018u) g_cpmem[0x30] = g_xf[0x1018], g_cp_unchanged = false;
+            if (addr <= 0x1019u && addr + count > 0x1019u) g_cpmem[0x40] = g_xf[0x1019], g_cp_unchanged = false;
             // (The same values again change nothing, except a position matrix's: a load replaces
             // what drew with the old one, for pictures between frames.)
             if (changed || addr < 120) gx::xf_changed(addr, count);
@@ -956,8 +961,8 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
                 g_dff->prims += line;
                 ++g_dff->primitives;
             }
-            gx::set_primitive_serial(g_primitive_serial);
-            gx::record_primitive(regs(), op, p + 3, count);
+            gx::record_primitive(regs(), op, p + 3, count, g_primitive_serial, g_cp_unchanged);
+            g_cp_unchanged = true;
             ++g_stats.draws;
             g_stats.vertices += count;
             n = 3 + bytes;

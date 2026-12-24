@@ -473,13 +473,17 @@ int main(int argc, char** argv) {
         while (!renderer_on.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         while (!stop.load())
             if (auto f = rp::gx::next_frame(5)) {
-                const auto note = [](const uint32_t (&m)[3]) {
+                const auto note = [](const uint32_t (&m)[3], const float (&at)[3]) {
                     const uint32_t pos = m[0] & 0xFF, tex3 = m[1] & 0xFF;
                     if (pos == 3 && tex3 == 0) g_indices_seen.fetch_or(1);
                     if (pos == 6 && tex3 == 60) g_indices_seen.fetch_or(2);
+                    // (The kept vertex decoder's checks below: positions from arrays A and B.)
+                    if (at[0] == 123.0f && pos == 6) g_indices_seen.fetch_or(4);
+                    if (at[0] == 456.0f && pos == 6) g_indices_seen.fetch_or(8);
+                    if (at[0] == 456.0f && pos == 9) g_indices_seen.fetch_or(16);
                 };
-                for (const auto& v : f->vertices) note(v.matrices);
-                for (const auto& v : f->small) note(v.matrices);
+                for (const auto& v : f->vertices) note(v.matrices, v.pos);
+                for (const auto& v : f->small) note(v.matrices, v.pos);
                 rp::gx::recycle_frame(std::move(f));
             }
     });
@@ -569,15 +573,33 @@ int main(int argc, char** argv) {
     triangle();
     cp(c, 0x30, 6u | (60u << 24));                          // the CP's again: position 6, texture 3 from 60
     triangle();
+    // The recorder keeps a primitive's vertex decoder (the format and the arrays it resolved) for the
+    // next one in the same format while no CP register changes: a new array base, or a matrix index
+    // written through XF's 0x1018, between two such primitives must still reach the second.
+    constexpr uint32_t kArrayA = 0x80312000u, kArrayB = 0x80312100u;
+    for (const auto& [at, x] : {std::pair{kArrayA, 0x42F60000u}, std::pair{kArrayB, 0x43E40000u}}) {  // 123.0f, 456.0f
+        const uint8_t e[12] = {uint8_t(x >> 24), uint8_t(x >> 16), uint8_t(x >> 8), uint8_t(x), 0, 0, 0, 0, 0, 0, 0, 0};
+        std::memcpy(rt::guest_ptr(at), e, sizeof e);
+    }
+    const auto indexed = [&] { byte(c, 0x90), byte(c, 0), byte(c, 3), byte(c, 0), byte(c, 0), byte(c, 0); };  // VAT 0: element 0 thrice
+    cp(c, 0x50, 2u << 9);                                   // a position index alone (VAT 0: xyz floats)
+    cp(c, 0xA0, kArrayA & 0x1FFFFFFFu), cp(c, 0xB0, 12);
+    indexed();
+    cp(c, 0xA0, kArrayB & 0x1FFFFFFFu);                     // only the array's base changes
+    indexed();
+    byte(c, 0x10), word(c, 0x1018), word(c, 9u);            // only XF's matrix index (position 9)
+    indexed();
+    cp(c, 0x50, 0x1400), cp(c, 0xA0, kPositions & 0x1FFFFFFFu);  // (the format and array as before, for what follows)
     bp(c, 0x52, 1u << 14);                                  // the frame's end
     flush(c);
     rp::catch_up_gpu();
     // (Until the renderer thread has looked at the frame: 30 s bounds a hang. A 2 s budget of 200 tries
     // could run out while other builds kept the renderer from a core.)
     for (const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-         g_indices_seen.load() != 3 && std::chrono::steady_clock::now() < until;)
+         g_indices_seen.load() != 31 && std::chrono::steady_clock::now() < until;)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    check(g_indices_seen.load() == 3, "matrix indices written to XF's registers, then to the CP's: the last written is the vertices'");
+    check((g_indices_seen.load() & 3) == 3, "matrix indices written to XF's registers, then to the CP's: the last written is the vertices'");
+    check((g_indices_seen.load() & 28) == 28, "primitives in one format: a new array base or an XF matrix index between them reaches the next");
 
     // The pixel engine's interrupts are levels until GX acknowledges them, as on the console: two
     // tokens and two draw-dones that arrive before one poll make one token and one finish interrupt

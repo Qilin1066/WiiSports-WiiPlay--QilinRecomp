@@ -8,6 +8,7 @@
 // Runtime code: no std::format (macOS 10.15).
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -16,6 +17,7 @@
 #include <cstring>
 #include <memory>
 #include <new>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -267,22 +269,85 @@ struct Packet {
     uint32_t index;  // into draws, copies or composites
 };
 
-// A vector's allocator that leaves new elements as they are instead of
-// zeroing them: a fight's frame holds 85,000 vertices (6.5 MB), each wholly
-// written by the decoder straight after resize() made room for it.
+// A growable array of trivially copyable elements that leaves new elements as they are instead of
+// zeroing them: a fight's frame holds 85,000 vertices (6.5 MB), each wholly written by the decoder
+// straight after resize() made room for it. (A std::vector with an allocator that constructs
+// nothing still called its out-of-line resize, a loop over the new elements, for every primitive:
+// 3% of recording Wii Sports' Baseball. Here making room is a compare and an add.)
 template <class T>
-struct Unfilled : std::allocator<T> {
-    template <class U>
-    struct rebind {
-        using other = Unfilled<U>;
-    };
-    Unfilled() = default;
-    template <class U>
-    Unfilled(const Unfilled<U>&) {}
-    template <class U>
-    void construct(U* p) { ::new (static_cast<void*>(p)) U; }
-    template <class U, class A, class... More>
-    void construct(U* p, A&& a, More&&... more) { ::new (static_cast<void*>(p)) U(std::forward<A>(a), std::forward<More>(more)...); }
+class PodBuffer {
+    static_assert(std::is_trivially_copyable_v<T>);
+
+public:
+    PodBuffer() = default;
+    PodBuffer(const PodBuffer& o) { append(o.data_, o.size_); }
+    PodBuffer(PodBuffer&& o) noexcept : data_(o.data_), size_(o.size_), capacity_(o.capacity_) { o.data_ = nullptr, o.size_ = o.capacity_ = 0; }
+    PodBuffer& operator=(const PodBuffer& o) {
+        if (this != &o) size_ = 0, append(o.data_, o.size_);
+        return *this;
+    }
+    PodBuffer& operator=(PodBuffer&& o) noexcept {
+        std::swap(data_, o.data_), std::swap(size_, o.size_), std::swap(capacity_, o.capacity_);
+        return *this;
+    }
+    ~PodBuffer() { release(data_); }
+
+    size_t size() const { return size_; }
+    size_t capacity() const { return capacity_; }
+    bool empty() const { return size_ == 0; }
+    T* data() { return data_; }
+    const T* data() const { return data_; }
+    T* begin() { return data_; }
+    T* end() { return data_ + size_; }
+    const T* begin() const { return data_; }
+    const T* end() const { return data_ + size_; }
+    T& operator[](size_t i) { return data_[i]; }
+    const T& operator[](size_t i) const { return data_[i]; }
+    T& back() { return data_[size_ - 1]; }
+    const T& back() const { return data_[size_ - 1]; }
+    void clear() { size_ = 0; }  // (keeping the room)
+    void reserve(size_t n) {
+        if (n > capacity_) reallocate(n);
+    }
+    // n elements; those new are left unwritten.
+    void resize(size_t n) {
+        if (n > capacity_) [[unlikely]] reallocate(std::max(n, 2 * capacity_));
+        size_ = n;
+    }
+    // n more elements at the end, unwritten: where they begin.
+    T* grow(size_t n) {
+        const size_t at = size_;
+        resize(at + n);
+        return data_ + at;
+    }
+    T& emplace_back() { return *grow(1); }  // (unwritten)
+    void push_back(const T& v) {
+        const T copy = v;  // (v may be one of ours, moved by the growth)
+        *grow(1) = copy;
+    }
+    // n elements copied from elsewhere (not from this buffer: growing may move its elements).
+    void append(const T* from, size_t n) {
+        if (n) std::memcpy(grow(n), from, n * sizeof(T));
+    }
+
+private:
+    static void release(T* p) {
+        if (p) ::operator delete(p, std::align_val_t{alignof(T)});
+    }
+    // (Out of line, so that making room inlines as a compare and an add.)
+#if defined(_MSC_VER) && !defined(__clang__)
+    __declspec(noinline)
+#else
+    [[gnu::noinline]]
+#endif
+    void reallocate(size_t n) {
+        T* to = static_cast<T*>(::operator new(n * sizeof(T), std::align_val_t{alignof(T)}));
+        if (size_) std::memcpy(to, data_, size_ * sizeof(T));
+        release(data_);
+        data_ = to, capacity_ = n;
+    }
+    T* data_ = nullptr;
+    size_t size_ = 0, capacity_ = 0;
 };
 
 // A frame's states, kept as blocks of 256 bytes (Mario Kart: Double Dash QilinRecomp's): a state
@@ -352,17 +417,17 @@ private:
     struct Block {
         alignas(16) uint8_t bytes[kBlock];
     };
-    std::vector<Block, Unfilled<Block>> blocks_;  // (each written as it is made)
-    std::vector<uint32_t> index_;  // kBlocks a state
+    PodBuffer<Block> blocks_;  // (each written as it is made)
+    PodBuffer<uint32_t> index_;  // kBlocks a state
 };
 static_assert(States::kBlocks <= 32, "a block mask is 32 bits");
 
 // One frame: everything from one XFB copy to the next.
 struct Frame {
     // (The recorder writes every byte of each vertex and index it makes room for.)
-    std::vector<Vertex, Unfilled<Vertex>> vertices;
-    std::vector<SmallVertex, Unfilled<SmallVertex>> small;  // draws with PipelineKey::small_vertices index these
-    std::vector<uint32_t, Unfilled<uint32_t>> indices;
+    PodBuffer<Vertex> vertices;
+    PodBuffer<SmallVertex> small;  // draws with PipelineKey::small_vertices index these
+    PodBuffer<uint32_t> indices;
     States states;
     std::vector<StateInfo> state_info;  // one for each state (pictures between frames)
     std::vector<Load> loads;            // the position matrices loaded, in order
