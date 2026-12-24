@@ -13,6 +13,75 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 - Pictures between frames: a model stretched at an angle to its own axes keeps its size as it turns. Its matrix was blended number by number, which shrinks what turns between two of the game's frames (by 1% at 16 degrees, by half at 120); it is now split into a rotation and a stretch, as in Mario Kart: Double Dash, where players saw it on the karts' wheels. Not seen in these games here.
 - The mouse cursor hides after three seconds without the mouse over the game's window, and comes back when it moves, clicks or scrolls, or leaves the window.
+- The GPU now decodes the common vertex layouts by default (`RP_GPU_VERTICES=0` turns it off). On a discrete GPU the frame's vertices it decodes stay in the GPU's own memory, where the draws read them, in place of being copied back across. On the three captured frames (GTX 1080 Ti, fastest of three rounds):
+  - The decode pass takes 0.28–0.38 ms of GPU time in place of 0.90–2.25 ms with the previous build in the same rounds.
+  - The frame's GPU time is 1.42 / 1.72 / 2.00 ms (Baseball / Bowling / Resort's title) with it, against 1.81 / 2.08 / 2.40 ms without, and 2.72 / 5.18 / 3.52 ms with the previous build's pass.
+  - Recording takes 6–17% less CPU time with it than without, and the renderer's uploads 0.38–0.67 ms in place of 0.91–1.49 ms.
+  - The pictures are byte for byte the same.
+- A page of vertex data the game writes while the frame is being recorded no longer sends every later draw reading it to the CPU: draws whose own bytes in the page are unchanged (the write was beside them) stay on the GPU. A page written every frame is no longer handed to the CPU for 300 frames; it is copied once a frame and each draw's bytes in it compared.
+- `RP_GPU_PAGE_TRACE=<n>` (development) logs which pages those are, the array that reads them, and the draws whose bytes changed.
+
+- Recording is 2–7% faster in Wii Sports and Wii Sports Resort, with `RP_GPU_VERTICES` off or on. A vertex format's plan is kept and reused when the game switches back to it, and a change of only the default matrix indices no longer rebuilds the plan. Captured frames, fastest CPU time over 3 rounds, against the previous build:
+  - Baseball: 5.11–5.38 M cycles in place of 5.31–5.51 M (switch off), 4.70–4.75 M in place of 4.83–4.87 M (on).
+  - Bowling: 6.80–6.95 M in place of 7.09–7.29 M (off), 5.31–5.49 M in place of 5.64–5.69 M (on).
+  - Resort's title: 7.02–7.19 M in place of 7.23–7.44 M (off), 6.16–6.21 M in place of 6.32–6.40 M (on).
+  - The pictures are byte for byte the same.
+- `RP_GPU_VERTICES=1` (still off by default): the GPU's vertex decode pass took 9–11 ms of GPU time a frame on a discrete GPU, because it wrote its vertices word by word into memory on the host's side of the bus. It now writes them into the GPU's own memory and copies them across in bulk: 0.9–1.5 ms on the three captured frames (GTX 1080 Ti). It reads its inputs from copies in the GPU's own memory too. Where the mapped memory is the GPU's own (phones, integrated GPUs) nothing is copied.
+- `--render-dff` and the five-second log give the renderer's side of `RP_GPU_VERTICES=1`: the decode pass's upload time on the CPU and its own time on the GPU (timestamps).
+- `RP_GPU_VERTICES_FROM=<frames>` (development) turns the switch on after that many frames, to compare off and on in one run.
+
+- `RP_GPU_VERTICES=1` (still off by default) now covers Wii Sports Resort:
+  - The GPU decodes every layout made of the attribute formats it knows, not only the ones the CPU has a decoder of its own for. Attributes sent as direct data in the vertex (not by an index) are decoded on the GPU too.
+  - Resort's title flyover: 85% of its vertices go to the GPU in place of 14%. A captured frame records in 6.30–6.61 M cycles in place of 12.05–12.28 M (fastest CPU time, 3 rounds).
+  - The pictures are byte for byte the same.
+- Wii Sports Resort records faster without the switch too: twelve of its common vertex layouts got decoders of their own. The title flyover's captured frame: 7.22–7.59 M cycles in place of 12.06–12.37 M.
+- `--bench-record` also lists the vertex layouts the GPU decode can't take.
+
+- `RP_GPU_VERTICES=1` (still off by default):
+  - Baseball now records about 8% faster with it than before: fastest CPU time 4.79–4.87 M cycles in place of 5.19–5.31 M, and 10–11% under the switch off (5.34–5.44 M), 3 rounds on captured frames. Bowling stays about 20% faster (5.53–5.56 M against 6.94–7.25 M).
+  - What changed:
+    - a display list's index ranges are worked out once while its bytes stay the same (its pages are write-protected; a write starts them again);
+    - the normal carried on to the next primitive is worked out only when something reads it.
+  - The pictures are byte for byte the same.
+  - On a device whose limits can't take the decode pass, the CPU decodes the vertices:
+    - five storage buffers a stage, where Vulkan only promises four (some phones);
+    - a frame past `maxStorageBufferRange` or the dispatch limit.
+  - The widescreen HUD placement decodes on the CPU any GPU-decoded vertices it measures, so a missed case can't misplace it.
+  - The five-second log says, per frame, what the GPU took, what it couldn't and why, the pages copied and the main thread's upload time.
+
+- `RP_GPU_VERTICES=1`, off by default for now: the GPU decodes the vertices of the common layouts.
+  - The CPU copies each primitive's raw vertex bytes and the 4 KB pages of guest memory its arrays lie in. A page is copied only when the game has written it since.
+  - A compute pass then writes the same compact vertices, word for word, before the frame draws.
+  - On captured Wii Sports frames, fastest CPU time over 3 rounds:
+    - Bowling records about 19% faster: 5.59–5.69 M cycles in place of 6.96–7.10 M. 97% of its vertices go to the GPU.
+    - Baseball records 1–4% faster: 5.18–5.53 M in place of 5.22–5.73 M. 92% of its vertices go to the GPU; its primitives are small, and each still pays for its index scan.
+  - The pictures are byte for byte the same.
+  - The CPU still decodes:
+    - a page the game rewrites during the frame, or in every frame;
+    - an index outside memory;
+    - the rare layouts;
+    - the draws the widescreen HUD placement reads.
+
+- The graphics shaders, the recorder's lights, viewport, depth range and fog terms, and the table that makes logic operations by blending are now the author's own code, from Billy Hatcher QilinRecomp and AV-Flipper QilinRecomp, in place of versions that may have been adapted from Dolphin's (GPL-2.0-or-later; `docs/prior-art.md`). Releases before this one contain the old code. The render test checks them case by case.
+- Pictures that may change with it:
+  - Indirect textures in the 5-, 4- and 3-bit formats take the offset from the high bits of each byte and the bump alpha from the low ones, as the console's library documents them.
+  - A Z texture is the last texture stage's.
+  - A mirrored viewport (a negative width or height) lands exactly where the plain one does, no longer a sixth of a console pixel off.
+  - 16-bit depth copies put their two bytes where a texture of the kind reads them.
+  - A copy of the frame buffer in RGB565 or RGB5A3 has exactly the colours of a texture with the same bits: the top bits repeated below, no longer the nearest fraction of 31 or 63 (one step of 255 in some values).
+  - A half-size copy with the vertical filter on keeps each line it reads inside the copied area, so its first and last rows are filtered as the rest. The box of four pixels could reach a line too far there.
+  - On graphics cards without logic operations, those made by blending are right for black and white in all but two cases (or-reverse and nand).
+- Gamma applies to copies to the frame buffer alone. A copy into a texture took the same bits of its command as a gamma, and came out brighter if a game set them.
+- The floating-point estimates (`fres`, `frsqrte`, `ps_res`, `ps_rsqrte`), `stfs` and `psq_st`'s conversions, `lfs` of a NaN, the 25-bit rounding and the single multiply-add's one rounding are now the author's own code, from AV-Flipper QilinRecomp, in place of code adapted from Dolphin (GPL-2.0-or-later); the `frsqrte` test values from Dolphin's unit tests are replaced by Andrew Church's, on which no copyright is claimed (`docs/prior-art.md`). Compared bit for bit with the old code, everything gives the same results but one case, where the old one was wrong: a single multiply-add with a double operand whose terms nearly cancel and leave a result exactly half way between two singles was sometimes rounded to the wrong neighbour. Releases before this one contain the old code.
+- The sound mixer (`rp/src/ax.cpp`) is new: written on 24 December 2026 from a specification grounded in the games' own sound microcode, by an author who hadn't seen the old file, which followed Dolphin's (`docs/prior-art.md`). On made-up sounds and lists it gives the microcode's output bit for bit. What can sound different, mostly slightly:
+  - the Wii Remotes' speakers: their sound is always converted with the first of the DSP's three filters, as the microcode does, not with the one the voice chose;
+  - a voice's time delay between left and right (up to 1 ms) is played, where it was left out;
+  - a voice louder than full volume is no longer clipped by itself, only in the final mix;
+  - volume changes of the whole mix and of the effects step as the microcode's do (a unit or two of the output), and the compressor starts at its threshold, not just above it;
+  - without a `dsp_coef.bin`, the built-in resampling filter is rounded a little differently.
+
+  The microcodes of Wii Sports (USA, revision 1), Wii Play and Wii Sports Resort are known. The one listed for Wii Sports' European disc (`FA450138`) is played as the USA's, and the log says so: it hasn't been compared with it. Three older ones, which no supported release is known to use, are dropped, and any other stops the game with its hash. New test `rp_ax_test`. Releases before this one contain the old mixer.
+- The DSP's mailboxes, the ROM's loader and the control register (`rp/src/dsp.cpp`) are new too, written the same way from libogc's facts; nothing should sound different. New test `rp_dsp_control_test`.
 - F9's capture no longer stops the picture for about a second: its four PNGs are encoded and the archive written and synced on a file thread of its own, and the banner saying where it went comes when it is done. The ways out (closing the window, the game powering off or restarting, a fatal error) wait for it.
 - Pressing F3 or F11 (or Alt+Enter) in play, and closing the settings menu, no longer stall the picture while the settings file is synced to the disk: it is written on the same file thread, in the order asked, so the newest settings are the ones kept, and a failed write is still said on screen.
 - The HOME Button Menu's speaker volume and rumble are written to wii-remote.txt on the file thread too, not on the game's thread.

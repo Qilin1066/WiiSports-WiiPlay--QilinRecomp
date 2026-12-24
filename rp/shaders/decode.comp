@@ -1,0 +1,116 @@
+// Vertices decoded on the GPU (gx.hpp's GpuRun, recorder.cpp's record_gpu_run): each invocation
+// works out one gx::SmallVertex, word for word as the CPU's decoder (decode_fused) writes it, from
+// the primitive's raw vertex bytes and the guest memory its indices point into (4 KB pages, found
+// through the frame's page table). Big-endian, as the console's memory is: an element's address is
+// its array's base plus the index times the stride; 32-bit floats are their bits, byte-swapped;
+// 16- and 8-bit components are converted exactly and times the format's power-of-two scale (a
+// multiply Vulkan rounds correctly, with no result small enough to be denormal). An attribute with
+// no index (index bytes 0) is direct data: its element is in the vertex itself, as the hardware
+// reads it from the command stream, so it is read from the copied vertex at its offset.
+#version 450
+
+layout(local_size_x = 64) in;
+
+struct Run {
+    uint first, count, stream, size;
+    uint ops[8];  // code | index bytes << 8 | slot << 12 | offset in the vertex << 16
+    uint n;
+    uint matrices[3];
+    uint base[6], stride[6];  // position, normal, colour 0, UV 0-2
+    float pos_scale;
+    float tc_scale[3];
+    uint dequant;
+    float normal[3];
+};
+
+layout(std430, set = 0, binding = 0) writeonly buffer Out { uint words[]; } o;
+layout(std430, set = 0, binding = 1) readonly buffer Runs { Run runs[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Stream { uint stream[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Pages { uint pages[]; };  // 1024 words each
+layout(std430, set = 0, binding = 4) readonly buffer Table { uint table[]; };  // guest page: its place in pages
+
+layout(push_constant) uniform Push {
+    uint out_at;  // the frame's small vertices in `words`
+    uint runs_n;
+    uint begin, end;  // the vertices decoded (from the first run's first to the last's end)
+} pc;
+
+const uint kMem1Pages = 6144u;
+
+uint stream_byte(uint a) { return (stream[a >> 2] >> ((a & 3u) * 8u)) & 0xFFu; }
+uint guest_byte(uint a) {
+    uint page = a < 0x01800000u ? (a >> 12) : kMem1Pages + ((a - 0x10000000u) >> 12);
+    uint at = table[page] * 4096u + (a & 4095u);
+    return (pages[at >> 2] >> ((at & 3u) * 8u)) & 0xFFu;
+}
+// An element's byte: in guest memory, or (direct) in the vertex stream.
+uint eb(bool direct, uint a) { return direct ? stream_byte(a) : guest_byte(a); }
+uint g16(bool d, uint a) { return (eb(d, a) << 8) | eb(d, a + 1u); }
+uint g32(bool d, uint a) { return (g16(d, a) << 16) | g16(d, a + 2u); }
+int s16(bool d, uint a) { return int(g16(d, a) << 16) >> 16; }
+
+void main() {
+    uint vi = pc.begin + gl_GlobalInvocationID.x;
+    if (vi >= pc.end) return;
+    uint lo = 0u, hi = pc.runs_n;  // the last run beginning at or before it
+    while (hi - lo > 1u) {
+        uint mid = (lo + hi) >> 1;
+        if (runs[mid].first <= vi) lo = mid;
+        else hi = mid;
+    }
+    uint r = lo;
+    if (vi - runs[r].first >= runs[r].count) return;  // (a CPU-decoded vertex between two runs)
+    uint p = runs[r].stream + (vi - runs[r].first) * runs[r].size;
+
+    uint w[19];
+    for (uint i = 0u; i < 19u; i++) w[i] = 0u;
+    for (uint i = 0u; i < 3u; i++) w[3u + i] = floatBitsToUint(runs[r].normal[i]);
+    w[6] = 0xFFFFFFFFu, w[7] = 0xFFFFFFFFu;
+    for (uint i = 0u; i < 3u; i++) w[16u + i] = runs[r].matrices[i];
+
+    uint n = runs[r].n;
+    for (uint i = 0u; i < n; i++) {
+        uint op = runs[r].ops[i];
+        uint code = op & 255u, slot = (op >> 12) & 15u, at = op >> 16;
+        if (code == 0u) {  // the position matrix index
+            w[16] = (w[16] & ~0xFFu) | (stream_byte(p + at) & 63u);
+            continue;
+        }
+        if (code == 1u) {  // a texture matrix index
+            uint m = 1u + slot, word = 16u + (m >> 2), shift = 8u * (m & 3u);
+            w[word] = (w[word] & ~(0xFFu << shift)) | ((stream_byte(p + at) & 63u) << shift);
+            continue;
+        }
+        uint index_bytes = (op >> 8) & 15u;
+        bool d = index_bytes == 0u;
+        uint index = index_bytes == 1u ? stream_byte(p + at) : d ? 0u : (stream_byte(p + at) << 8) | stream_byte(p + at + 1u);
+        uint g = code <= 3u ? 0u : code <= 6u ? 1u : code == 7u ? 2u : 3u + slot;
+        uint e = d ? p + at : runs[r].base[g] + index * runs[r].stride[g];
+        precise float x;
+        if (code == 2u) {  // position, three floats
+            for (uint j = 0u; j < 3u; j++) w[j] = g32(d, e + 4u * j);
+        } else if (code == 3u) {  // position, three signed 16-bit
+            for (uint j = 0u; j < 3u; j++) { x = float(s16(d, e + 2u * j)) * runs[r].pos_scale; w[j] = floatBitsToUint(x); }
+        } else if (code == 4u) {  // normal, floats
+            for (uint j = 0u; j < 3u; j++) w[3u + j] = g32(d, e + 4u * j);
+        } else if (code == 5u) {  // normal, signed 8-bit (6 bits of fraction)
+            for (uint j = 0u; j < 3u; j++) { x = float(int(eb(d, e + j) << 24) >> 24) * (1.0 / 64.0); w[3u + j] = floatBitsToUint(x); }
+        } else if (code == 6u) {  // normal, signed 16-bit (14 bits of fraction)
+            for (uint j = 0u; j < 3u; j++) { x = float(s16(d, e + 2u * j)) * (1.0 / 16384.0); w[3u + j] = floatBitsToUint(x); }
+        } else if (code == 7u) {  // colour 0 RGBA8, the only one: both channels
+            uint c = eb(d, e) | (eb(d, e + 1u) << 8) | (eb(d, e + 2u) << 16) | (eb(d, e + 3u) << 24);
+            w[6] = c, w[7] = c;
+        } else if (code == 8u) {  // UV, floats
+            w[8u + 2u * slot] = g32(d, e), w[9u + 2u * slot] = g32(d, e + 4u);
+        } else if (code == 9u) {  // UV, signed 16-bit
+            for (uint j = 0u; j < 2u; j++) { x = float(s16(d, e + 2u * j)) * runs[r].tc_scale[slot]; w[8u + 2u * slot + j] = floatBitsToUint(x); }
+        } else if (code == 10u) {  // UV, unsigned 16-bit
+            for (uint j = 0u; j < 2u; j++) { x = float(g16(d, e + 2u * j)) * runs[r].tc_scale[slot]; w[8u + 2u * slot + j] = floatBitsToUint(x); }
+        } else {  // UV, unsigned 8-bit (scaled only when the format says)
+            float scale = runs[r].dequant != 0u ? runs[r].tc_scale[slot] : 1.0;
+            for (uint j = 0u; j < 2u; j++) { x = float(eb(d, e + j)) * scale; w[8u + 2u * slot + j] = floatBitsToUint(x); }
+        }
+    }
+    uint out_at = pc.out_at + vi * 19u;
+    for (uint i = 0u; i < 19u; i++) o.words[out_at + i] = w[i];
+}

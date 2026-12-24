@@ -45,9 +45,9 @@ NANDCommandBlock, NANDBanner) have the same layouts in the 2007 SDK as in the
 
 ## Sound
 
-The games upload AX microcode the DSP HLE (`ax.cpp`) knows: Wii Sports and Wii
-Play hash to 0x347112BA, Wii Sports Resort to 0x4CC52064 (Dolphin's hash,
-8 KB at `axDspSlave`). Resort's other DSP image (at 0x8068FEA0) is the OS's
+The games upload AX microcode the native mixer (`ax.cpp`) knows: Wii Sports and
+Wii Play hash to 0x347112BA, Wii Sports Resort to 0x4CC52064 (the hash emulators
+name microcode by, of the 8 KB at `axDspSlave`). Resort's other DSP image (at 0x8068FEA0) is the OS's
 128-byte audio boot stub, which the native OSInit doesn't run.
 
 ## Miis

@@ -787,9 +787,22 @@ int main(int argc, char** argv) {
             rp::enhance::set_aspect(wide_shape, 16.0f / 9.0f, place);
         }
         uint32_t shown_w = 0, shown_h = 0;
+        // (The costs counted from the fourth frame: the first three make each frame slot's buffers.)
+        struct Costs {
+            double upload, upload_bytes, decode_cpu, decode_frames;
+        };
+        const auto costs_now = [] {
+            const rp::gx::RecorderStats& g = rp::gx::recorder_stats();
+            const auto rd = [](const std::atomic<uint64_t>& v) { return double(v.load(std::memory_order_relaxed)); };
+            return Costs{rd(g.upload_ns), rd(g.upload_bytes), rd(g.decode_cpu_ns), rd(g.decode_frames)};
+        };
+        uint64_t drawn = 0;
+        Costs from{};
         rp::replay_dff(render_dff, render_loops, [&](rp::gx::Frame& f) {
             f.captured = true;  // (RP_PROBE follows a pixel through a replayed frame too)
+            if (drawn == 3) from = costs_now();
             renderer.render(f);
+            ++drawn;
             for (const auto& c : f.copies)
                 if (const qilin::host::Image* x = c.to_xfb ? renderer.xfb(c.dest) : nullptr) {
                     shown_w = x->width / scale, shown_h = x->height / scale;
@@ -800,6 +813,22 @@ int main(int argc, char** argv) {
         if (!shown_w) rt::fatal(nullptr, "--render-dff: %s has no copy to the screen", render_dff);
         if (shown_w > 1280 || shown_h > 720) rt::fatal(nullptr, "--render-dff: a %ux%u picture doesn't fit the 1280x720 read back", shown_w, shown_h);
         const std::vector<uint8_t> px = display.read_back();
+        {  // What drawing the frames cost the renderer: its uploads, the vertex decode pass's part, the GPU's times.
+            renderer.collect_times();
+            const rp::gx::RecorderStats& g = rp::gx::recorder_stats();
+            const Costs to = costs_now();
+            const auto per = [](double total, double n) { return n > 0 ? total / n : 0.0; };
+            const double counted = drawn > 3 ? double(drawn - 3) : 0.0;
+            const auto timed = [](const std::atomic<uint64_t>& v) { return double(v.load(std::memory_order_relaxed)); };
+            std::printf("render-dff: %llu frames; a frame (from the fourth): the renderer's uploads %.3f ms (%.0f KB), of which the vertex decode "
+                        "pass %.3f ms (%.0f frames with one); the GPU's own time (every frame) %.3f ms (%.0f timed), of which the decode pass %.3f ms "
+                        "(%.0f timed)\n",
+                        static_cast<unsigned long long>(drawn), per((to.upload - from.upload) / 1e6, counted),
+                        per((to.upload_bytes - from.upload_bytes) / 1024.0, counted),
+                        per((to.decode_cpu - from.decode_cpu) / 1e6, to.decode_frames - from.decode_frames), to.decode_frames - from.decode_frames,
+                        per(timed(g.gpu_ns) / 1e6, timed(g.gpu_timed)), timed(g.gpu_timed), per(timed(g.decode_gpu_ns) / 1e6, timed(g.decode_gpu_timed)),
+                        timed(g.decode_gpu_timed));
+        }
         if (!rt::write_ppm(qilin::native_path(render_out), px, 1280, 720, shown_w, shown_h))
             rt::fatal(nullptr, "--render-dff: %s can't be written", render_out);
         std::fflush(nullptr);

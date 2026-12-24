@@ -262,6 +262,23 @@ void frame_size(const gx::Frame& f, float& width, float& height) {
         if (c.to_xfb && c.src[2] > 0 && c.src[3] > 0) width = float(c.src[2]), height = float(c.src[3]);
 }
 
+// The frame's compact vertices for a draw whose extent is read here: any of them left to the GPU to
+// decode (RP_GPU_VERTICES=1; the recorder keeps the draws read here on the CPU, hud_reads, so none
+// should be) decoded on the CPU first, as the GPU would.
+const gx::SmallVertex* small_of(gx::Frame& f, const gx::Draw& d) {
+    if (f.gpu_runs.empty() || d.index_count == 0) return f.small.data();
+    uint32_t lo = d.first_index, hi = d.first_index + d.index_count - 1;
+    if (!d.direct) {
+        lo = ~0u, hi = 0;
+        for (uint32_t i = 0; i < d.index_count; ++i) {
+            const uint32_t v = f.indices[d.first_index + i];
+            lo = std::min(lo, v), hi = std::max(hi, v);
+        }
+    }
+    if (gx::settle_gpu_vertices) gx::settle_gpu_vertices(f, lo, hi);
+    return f.small.data();
+}
+
 // A perspective draw through a camera's view of the scene: its viewport two fifths of the frame
 // both ways or more.
 bool scene_view(const gx::Draw& d, float width, float height) {
@@ -271,11 +288,11 @@ bool scene_view(const gx::Draw& d, float width, float height) {
 // Some screen effects use a perspective projection for a flat, screen-sized quad.
 // Widening that projection shrinks the effect to the old screen's edges.
 // They may test depth to mask nearer geometry, as Skydiving does.
-bool screen_effect(const gx::Frame& f, const gx::Draw& d) {
+bool screen_effect(gx::Frame& f, const gx::Draw& d) {
     if (d.depth_write || d.index_count < 3 || d.index_count > 6) return false;
     const gx::State s = f.states[d.state];  // (a copy: the frame keeps its states as blocks)
     float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f}, depth[2] = {1e30f, -1e30f};
-    if (d.pipeline.small_vertices) extent(f, d, s, f.small.data(), lo, hi, depth);
+    if (d.pipeline.small_vertices) extent(f, d, s, small_of(f, d), lo, hi, depth);
     else extent(f, d, s, f.vertices.data(), lo, hi, depth);
     return lo[0] <= -0.99f && hi[0] >= 0.99f && lo[1] <= -0.99f && hi[1] >= 0.99f &&
            depth[1] - depth[0] <= 1e-5f * std::max(1.0f, std::fabs(depth[0]));
@@ -309,7 +326,7 @@ bool for_a_texture(const Copies& copies, uint32_t pi, const gx::Draw& d) {
 // copy doesn't count (two Mii portraits side by side, each drawn at 45% of the screen and copied:
 // the frame, a flat menu, was shown wide with its background stretched, though nothing in it was
 // widened).
-bool has_scene(const gx::Frame& f) {
+bool has_scene(gx::Frame& f) {
     float width, height;
     frame_size(f, width, height);
     thread_local Copies copies;
@@ -424,7 +441,7 @@ void squeeze(gx::Frame& f, float w, Place p, float ix, float iy) {
         if (small_3d && !later_copies.empty() && for_a_texture(later_copies, pi, d)) continue;
         if (d.state != s_at) f.states.resolve(d.state, s), s_at = d.state;
         float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
-        if (d.pipeline.small_vertices) extent(f, d, s, f.small.data(), lo, hi);
+        if (d.pipeline.small_vertices) extent(f, d, s, small_of(f, d), lo, hi);
         else extent(f, d, s, f.vertices.data(), lo, hi);
         if (!std::isfinite(lo[0]) || !std::isfinite(hi[0])) continue;
         Flat fl{};

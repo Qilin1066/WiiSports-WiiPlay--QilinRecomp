@@ -104,18 +104,21 @@ struct ListCopy {
     uint64_t at;             // the call's offset in the stream
     uint32_t address, size;  // physical and 32-byte aligned, as the decoder takes them
     size_t offset;           // of its bytes in the copies' bytes
+    uint64_t generation;     // its bytes' (gx::list_generation), 0 none
 };
 std::vector<ListCopy> g_list_copies;
 std::vector<uint8_t> g_list_copy_bytes;
 size_t g_list_copy_next = 0;
 bool g_dl_copied = false;  // the display list being decoded is a copy
-// The copy of the list called at stream offset `at`, or null (those of calls passed are dropped).
-const uint8_t* copied_list(uint64_t at, uint32_t address, uint32_t size) {
+// The copy of the list called at stream offset `at`, or null (those of calls passed are dropped);
+// `generation` its bytes'.
+const uint8_t* copied_list(uint64_t at, uint32_t address, uint32_t size, uint64_t& generation) {
     while (g_list_copy_next < g_list_copies.size() && g_list_copies[g_list_copy_next].at < at) ++g_list_copy_next;
     if (g_list_copy_next == g_list_copies.size()) return nullptr;
     const ListCopy& l = g_list_copies[g_list_copy_next];
     if (l.at != at || l.address != address || l.size != size) return nullptr;
     ++g_list_copy_next;
+    generation = l.generation;
     return g_list_copy_bytes.data() + l.offset;
 }
 
@@ -395,7 +398,7 @@ void on_bp(Cpu& c, uint32_t reg, uint32_t value) {
 
 void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_display_list);
 
-void call_display_list(Cpu& c, uint32_t address, uint32_t size, const uint8_t* copy = nullptr) {
+void call_display_list(Cpu& c, uint32_t address, uint32_t size, const uint8_t* copy = nullptr, uint64_t generation = 0) {
     // Physical addresses: MEM1 from 0, MEM2 from 0x10000000; both cached at
     // +0x80000000. The GPU ignores the top three bits, so a virtual address
     // (GXCallDisplayList passes the caller's pointer) reaches the same memory.
@@ -414,7 +417,11 @@ void call_display_list(Cpu& c, uint32_t address, uint32_t size, const uint8_t* c
     size_t used = 0;
     g_dl_address = physical, g_dl_size = size, g_dl_copied = copy != nullptr;
     if (copy) ++g_stats.display_lists_copied;
-    decode(c, copy ? copy : rt::guest_ptr(physical | 0x80000000u), size, used, true);
+    // (Read from memory here, its generation is the GPU thread's: the copy's came with it.)
+    const uint8_t* bytes = copy ? copy : rt::guest_ptr(physical | 0x80000000u);
+    gx::begin_list(bytes, physical, size, copy ? generation : gx::kListInMemory);
+    decode(c, bytes, size, used, true);
+    gx::end_list();
     g_dl_address = 0, g_dl_copied = false;
 }
 
@@ -678,9 +685,12 @@ int bench_recording(const char* dff_path, unsigned times) {
     gx::set_rendering(true);  // frames are queued (and taken back below), as when drawing
     std::vector<double> ms;
     std::vector<uint64_t> ticks;  // this thread's CPU time (rp::thread_cpu_ticks), which other programs' load moves less
-    uint64_t draws = 0, vertices = 0, states = 0, state_bytes = 0, hashed_before = 0;
+    uint64_t draws = 0, vertices = 0, states = 0, state_bytes = 0, hashed_before = 0, gpu_vertices = 0, gpu_runs = 0, gpu_pages = 0;
+    uint64_t kept_before = 0, made_before = 0;
     for (unsigned i = 0; i < times + 5; ++i) {
-        if (i == 5) hashed_before = gx::recorder_stats().hashed_bytes.load();  // five to warm the caches up, not counted
+        if (i == 5)  // five to warm the caches up, not counted
+            hashed_before = gx::recorder_stats().hashed_bytes.load(), kept_before = gx::recorder_stats().scans_kept.load(),
+            made_before = gx::recorder_stats().scans_made.load();
         gx::count_unfused_layouts(i == 0);  // (the first, untimed: the layouts the general decoder takes)
         dff.registers();
         gx::state_changed();
@@ -692,6 +702,10 @@ int bench_recording(const char* dff_path, unsigned times) {
             if (i >= 5)
                 draws += f->draws.size(), vertices += f->vertices.size() + f->small.size(), states += f->states.size(),
                     state_bytes += f->states.blocks() * gx::States::kBlock;
+            if (i >= 5) {
+                for (const gx::GpuRun& run : f->gpu_runs) gpu_vertices += run.count;
+                gpu_runs += f->gpu_runs.size(), gpu_pages += f->gpu_pages.size();
+            }
             gx::recycle_frame(std::move(f));
         }
         if (i >= 5) ms.push_back(double(t1 - t0) / 1e6), ticks.push_back(c1 - c0);
@@ -709,6 +723,13 @@ int bench_recording(const char* dff_path, unsigned times) {
     // (The quarter and median of the CPU time: on a busy machine the clock's times spread with others' load.)
     std::printf("recording thread's CPU time: median %.3f M%s, lower quarter %.3f M, fastest %.3f M\n", double(ticks[ticks.size() / 2]) / 1e6,
                 rp::thread_cpu_unit(), double(ticks[ticks.size() / 4]) / 1e6, double(ticks.front()) / 1e6);
+    if (gpu_runs)  // (RP_GPU_VERTICES=1)
+        std::printf("left to the GPU: %llu vertices in %llu runs, reading %llu pages of guest memory, a frame; display lists' index ranges "
+                    "kept %llu, worked out %llu a frame\n",
+                    static_cast<unsigned long long>(gpu_vertices / times), static_cast<unsigned long long>(gpu_runs / times),
+                    static_cast<unsigned long long>(gpu_pages / times),
+                    static_cast<unsigned long long>((gx::recorder_stats().scans_kept.load() - kept_before) / times),
+                    static_cast<unsigned long long>((gx::recorder_stats().scans_made.load() - made_before) / times));
     gx::LayoutCount layouts[12];
     uint64_t all_vertices = 0;
     const size_t n = gx::unfused_layouts(layouts, std::size(layouts), all_vertices);
@@ -717,6 +738,14 @@ int bench_recording(const char* dff_path, unsigned times) {
     std::printf("vertex layouts without a decoder of their own (decode_columns): %s%.1f%% of %llu vertices\n", n == std::size(layouts) ? "at least " : "",
                 all_vertices ? 100.0 * double(unfused) / double(all_vertices) : 0.0, static_cast<unsigned long long>(all_vertices));
     for (size_t k = 0; k < n; ++k)
+        std::printf("  %6.2f%%  %s\n", all_vertices ? 100.0 * double(layouts[k].vertices) / double(all_vertices) : 0.0, layouts[k].layout);
+    // (Whichever decoder took them: what RP_GPU_VERTICES=1 leaves to the CPU beside the HUD's draws.)
+    const size_t unfit_n = gx::gpu_unfit_layouts(layouts, std::size(layouts));
+    uint64_t unfit = 0;
+    for (size_t k = 0; k < unfit_n; ++k) unfit += layouts[k].vertices;
+    std::printf("vertex layouts the GPU's decode pass can't take (RP_GPU_VERTICES=1): %s%.1f%% of the vertices\n",
+                unfit_n == std::size(layouts) ? "at least " : "", all_vertices ? 100.0 * double(unfit) / double(all_vertices) : 0.0);
+    for (size_t k = 0; k < unfit_n; ++k)
         std::printf("  %6.2f%%  %s\n", all_vertices ? 100.0 * double(layouts[k].vertices) / double(all_vertices) : 0.0, layouts[k].layout);
     gx::count_unfused_layouts(false);
     return 0;
@@ -991,8 +1020,10 @@ void decode_commands(Cpu& c, const uint8_t* data, size_t size, size_t& used) {
             }
             // (From the FIFO, the copy made as the guest sent the call, where there is one.)
             const uint32_t list = be32(p + 1), list_size = be32(p + 5);
-            const uint8_t* copy = data == g_decoding ? copied_list(g_stream_base + used, list & 0x1FFFFFE0u, list_size & ~31u) : nullptr;
-            call_display_list(c, list, list_size, copy);
+            uint64_t generation = 0;
+            const uint8_t* copy =
+                data == g_decoding ? copied_list(g_stream_base + used, list & 0x1FFFFFE0u, list_size & ~31u, generation) : nullptr;
+            call_display_list(c, list, list_size, copy, generation);
             n = 9;
         } else if (op == 0x44 || op == 0x48) {  // metrics; invalidate the vertex cache
             n = 1;
@@ -1133,8 +1164,14 @@ void ListScan::called(uint64_t call_at, uint32_t address, uint32_t size) {
     if (!((end <= 0x01800000u) || (physical >= 0x10000000u && end <= 0x14000000u))) return;
     const uint8_t* list = rt::guest_ptr(0x80000000u | physical);
     if (size <= kMaxListCopy) {
-        g_lists_out.push_back({call_at, physical, size, g_list_bytes_out.size()});
-        g_list_bytes_out.insert(g_list_bytes_out.end(), list, list + size);
+        // (Its generation asked before the copy and checked after it: a copy a write may have reached
+        // has none, so the decoder works its primitives' index ranges out.)
+        uint64_t generation = gx::list_generation(physical, size);
+        const size_t offset = g_list_bytes_out.size();
+        g_list_bytes_out.resize(offset + size);
+        if (size) std::memcpy(g_list_bytes_out.data() + offset, list, size);
+        if (generation && !gx::list_unwritten(physical, size, generation)) generation = 0;
+        g_lists_out.push_back({call_at, physical, size, offset, generation});
     }
     walk_list(list, size);
 }
