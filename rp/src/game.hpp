@@ -13,7 +13,9 @@
 
 #include <cstdint>
 #include <span>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include "qilin/rt/system.hpp"
 
@@ -229,6 +231,10 @@ const Game& game();
 // records from test runs of its scenes, tools/make_pipeline_seed.py): what renderer.hpp's
 // set_pipeline_seed takes. Empty for a game with none yet.
 std::span<const uint8_t> pipeline_seed(Family family);
+// A seed's text (rp/src/pipeline_seed_<game>.txt, tools/pipeline_seed_common.py) as pipelines.keys'
+// bytes, checked against the count and checksum its first line gives: empty, with *error saying
+// why, if it isn't whole.
+std::vector<uint8_t> decode_pipeline_seed(std::string_view text, std::string* error);
 
 // Every build's description (rp/games/<id>.cpp), the supported ones first.
 namespace games {

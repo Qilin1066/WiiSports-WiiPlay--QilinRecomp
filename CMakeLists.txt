@@ -575,6 +575,32 @@ target_link_libraries(rp_rom_font_test PRIVATE qilin_warnings)
 qilin_tool(rp_rom_font_test)
 add_test(NAME rp_rom_font_test COMMAND rp_rom_font_test)
 
+# Each game's pipeline seed (rp/src/pipeline_seeds.cpp): its text, one line a pipeline, embedded as
+# it is (the same bytes on every machine; read as LF when checked out with CR LF).
+set(rp_seed_dir ${CMAKE_CURRENT_BINARY_DIR}/pipeline_seeds)
+set(rp_seed_includes)
+foreach(seed wii_sports wii_play wii_sports_resort)
+    add_custom_command(
+        OUTPUT ${rp_seed_dir}/pipeline_seed_${seed}.inc
+        COMMAND ${CMAKE_COMMAND} -DIN=${CMAKE_CURRENT_SOURCE_DIR}/rp/src/pipeline_seed_${seed}.txt
+                -DOUT=${rp_seed_dir}/pipeline_seed_${seed}.inc -DNAME=kSeedText -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_bytes.cmake
+        DEPENDS rp/src/pipeline_seed_${seed}.txt cmake/embed_bytes.cmake
+        COMMENT "Embedding the ${seed} pipeline seed")
+    list(APPEND rp_seed_includes ${rp_seed_dir}/pipeline_seed_${seed}.inc)
+endforeach()
+set_source_files_properties(rp/src/pipeline_seeds.cpp PROPERTIES INCLUDE_DIRECTORIES ${rp_seed_dir} OBJECT_DEPENDS "${rp_seed_includes}")
+# (One target makes them, which the runtime and the test wait for: listed in both, a parallel
+# Makefile build could run the commands twice at once into the same files.)
+add_custom_target(rp_pipeline_seeds DEPENDS ${rp_seed_includes})
+
+# The games' pipeline seeds: the text form decoded and checked, and each game's as built in.
+add_executable(rp_pipeline_seed_test rp/tests/pipeline_seed_test.cpp rp/src/pipeline_seeds.cpp)
+add_dependencies(rp_pipeline_seed_test rp_pipeline_seeds)
+target_include_directories(rp_pipeline_seed_test PRIVATE rp/src)
+target_link_libraries(rp_pipeline_seed_test PRIVATE qilin_rt qilin_warnings)
+qilin_tool(rp_pipeline_seed_test)
+add_test(NAME rp_pipeline_seed_test COMMAND rp_pipeline_seed_test)
+
 # The thread model (the game's scheduler and interrupt layer) with guest
 # functions written in C++: no game files needed.
 add_executable(rp_threads_test rp/tests/threads_test.cpp rp/src/threads.cpp rp/src/os.cpp rp/src/restart.cpp rp/src/priority.cpp
@@ -741,6 +767,7 @@ qilin_tool(rp_test_game_resort)
 
 if(QILIN_HOST)
     add_library(rp_runtime STATIC ${rp_runtime_sources} ${rp_game_descriptions})
+    add_dependencies(rp_runtime rp_pipeline_seeds)  # (the seeds pipeline_seeds.cpp embeds)
     target_include_directories(rp_runtime PUBLIC rp/src)
     target_link_libraries(rp_runtime PUBLIC qilin_rt qilin_dol qilin_host qilin_imgui SDL3::SDL3-static PRIVATE qilin_warnings)
     target_compile_definitions(rp_runtime PRIVATE RP_VERSION="${PROJECT_VERSION}")
@@ -1034,6 +1061,9 @@ find_program(QILIN_SH NAMES sh)
 if(QILIN_SH)
     add_test(NAME rp_shell_syntax_test COMMAND ${QILIN_SH} -c "sh -n \"$1\" && sh \"$1\" --help >/dev/null" sh
              ${CMAKE_CURRENT_SOURCE_DIR}/rp.sh)
+    # (And the test runs' scripted routes, tools/check/route.sh.)
+    add_test(NAME rp_route_script_test COMMAND ${QILIN_SH} -c "sh -n \"$1\" && sh \"$1\" --help >/dev/null" sh
+             ${CMAKE_CURRENT_SOURCE_DIR}/tools/check/route.sh)
 endif()
 
 # Bounded DOL loading, including an allocation-limited oversized-file regression.
