@@ -1047,7 +1047,7 @@ void gpu_vertices(Target& t, Gx& g) {
         quad_of(0, 0);
         pictures[gpu][1] = t.end_frame(g, false);
         if (gpu == 1) on_gpu = gx::recorder_stats().gpu_vertices.load() - before;
-        if (gpu == 2)  // (fewer than the first time: the colours' page, written in each of three frames in a row, went to the CPU)
+        if (gpu == 2)  // (the colours' page, written in each of three frames in a row, is no longer watched but copied and compared)
             on_cpu = gx::recorder_stats().cpu_fallback_vertices.load() - cpu_before, left = gx::recorder_stats().gpu_vertices.load() - before;
     }
     gx::set_gpu_vertices(false);
@@ -1066,6 +1066,86 @@ void gpu_vertices(Target& t, Gx& g) {
           "GPU vertices: past the device's storage-buffer range the renderer decodes the runs on the CPU (" + std::to_string(on_cpu) + " of " +
               std::to_string(left) + ")");
     check(pictures[0][0] == pictures[2][0] && pictures[0][1] == pictures[2][1], "GPU vertices: the CPU's fallback gives the same pictures");
+}
+
+// Pages written while the GPU decodes from them (RP_GPU_VERTICES=1): a frame's copy of a page keeps
+// serving the primitives whose own bytes in it are unchanged. In the first frame quad A is drawn,
+// then colours beside its own (C's) are written in the same page, then B (whose colours weren't
+// written) and C are drawn: A and B are the GPU's, C (its bytes changed since the frame copied the
+// page) the CPU's, in its new colour. Then in five frames the page is written beside A's and B's
+// colours before they're drawn: after three in a row it is no longer watched, and A and B stay the
+// GPU's (copied as the frame first reads the page, their bytes compared). The pictures are the CPU
+// decoder's, byte for byte.
+void gpu_pages(Target& t, Gx& g) {
+    constexpr uint32_t kPos = 0x00A40000u, kCol = 0x00A41000u, kUv = 0x00A42000u;  // a page each
+    const auto store = [](uint32_t address, const void* from, size_t bytes) {
+        std::memcpy(rt::guest_ptr(0x80000000u | address), from, bytes);
+    };
+    const auto colour = [&](unsigned first, uint8_t r, uint8_t gr, uint8_t b) {
+        for (unsigned i = first; i < first + 4; ++i) {
+            const uint8_t c[4] = {r, gr, b, 255};
+            store(kCol + 4 * i, c, 4);
+        }
+    };
+    const auto set_up = [&] {
+        perspective(g);
+        for (uint32_t i = 0; i < 12; ++i) g.XFf(i, i % 5 == 0 ? 1.0f : 0.0f);
+        g.CP(0x50, (2u << 9) | (2u << 13));  // position and colour 0 by 8-bit indices
+        g.CP(0x60, 2u);                      // texture coordinate 0 too
+        g.CP(0x70, 1u | (4u << 1) | (5u << 14) | (1u << 21) | (4u << 22));
+        g.CP(0xA0, kPos), g.CP(0xB0, 12), g.CP(0xA2, kCol), g.CP(0xB2, 4), g.CP(0xA4, kUv), g.CP(0xB4, 8);
+        const float corners[3][2] = {{-4, 1}, {1, 1}, {-4, -4}};  // A top left, B top right, C bottom left
+        for (unsigned q = 0; q < 3; ++q)
+            for (unsigned k = 0; k < 4; ++k) {
+                const float x = corners[q][0] + ((k == 1 || k == 2) ? 3.0f : 0.0f), y = corners[q][1] + (k >= 2 ? 0.0f : 3.0f);
+                std::vector<uint8_t> be;
+                put_be32(be, f2u(x)), put_be32(be, f2u(y)), put_be32(be, f2u(-10.0f));
+                store(kPos + 12 * (4 * q + k), be.data(), 12);
+            }
+        std::vector<uint8_t> uv(8 * 12, 0);
+        store(kUv, uv.data(), uv.size());
+        colour(0, 255, 0, 0), colour(4, 0, 255, 0), colour(8, 255, 255, 0);  // A red, B green, C yellow
+    };
+    const auto quad_of = [&](uint8_t pos, uint8_t col) {
+        const uint8_t v[12] = {uint8_t(pos), col, 0, uint8_t(pos + 1), uint8_t(col + 1), 0,
+                               uint8_t(pos + 2), uint8_t(col + 2), 0, uint8_t(pos + 3), uint8_t(col + 3), 0};
+        gx::record_primitive(g.regs(), 0x80, v, 4);
+    };
+    constexpr unsigned kFrames = 6;
+    std::vector<uint8_t> pictures[2][kFrames];
+    uint64_t on_gpu = 0, compared = 0, unwatched = 0;
+    for (int gpu = 0; gpu < 2; ++gpu) {
+        gx::set_gpu_vertices(gpu != 0);
+        set_up();
+        const auto& st = gx::recorder_stats();
+        const uint64_t v0 = st.gpu_vertices.load(), c0 = st.pages_compared.load(), u0 = st.pages_volatile.load();
+        quad_of(0, 0);
+        colour(8, 0, 0, 255);  // C's colours blue, beside A's and B's
+        quad_of(4, 4), quad_of(8, 8);
+        pictures[gpu][0] = t.end_frame(g, false);
+        for (unsigned k = 1; k < kFrames; ++k) {
+            colour(12, uint8_t(k), 0, 0);  // (colours no quad reads)
+            quad_of(0, 0), quad_of(4, 4);
+            pictures[gpu][k] = t.end_frame(g, false);
+        }
+        if (gpu) on_gpu = st.gpu_vertices.load() - v0, compared = st.pages_compared.load() - c0, unwatched = st.pages_volatile.load() - u0;
+    }
+    gx::set_gpu_vertices(false);
+    const char* full = std::getenv("RP_FULL_VERTICES");
+    const bool compact = !(full && *full && *full != '0');
+    if (compact && gx::texture_watch_on()) {
+        check(on_gpu == 8 * kFrames, "GPU pages: A and B the GPU's in every frame, C (its colours written) the CPU's (" + std::to_string(on_gpu) +
+                                         " vertices)");
+        check(unwatched == 1 && compared > 0, "GPU pages: the page written in every frame unwatched, its primitives' bytes compared (" +
+                                                  std::to_string(unwatched) + " unwatched, " + std::to_string(compared) + " compared)");
+    }
+    const auto& a = pictures[1][0];
+    check(near(at(a, 160, 130), 255, 0, 0) && near(at(a, 480, 130), 0, 255, 0) && near(at(a, 160, 400), 0, 0, 255),
+          "GPU pages: A and B keep their colours, C reads its new one (" + rgb(at(a, 160, 130)) + " | " + rgb(at(a, 480, 130)) + " | " +
+              rgb(at(a, 160, 400)) + ")");
+    bool same = true;
+    for (unsigned k = 0; k < kFrames; ++k) same = same && pictures[0][k] == pictures[1][k];
+    check(same, "GPU pages: the same pictures as the CPU's decoder");
 }
 
 // Display lists' index ranges kept for the GPU's decoding (gx::begin_list): a quad by 16-bit indices
@@ -1969,6 +2049,8 @@ int main(int argc, char** argv) {
         indirect_offsets(t, g);
         g.setup();
         gpu_vertices(t, g);
+        g.setup();
+        gpu_pages(t, g);
         g.setup();
         gpu_list_ranges(t, g);
         g.setup();

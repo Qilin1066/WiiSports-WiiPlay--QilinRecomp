@@ -1162,10 +1162,14 @@ size_t decode_and_check(const Registers& r, const Format& f, const Plan& pl, con
 // copied as they are, and the guest pages its indices point into. A page is copied when it changed
 // since its last copy (the texture cache's write watches tell), so a model's arrays are copied
 // once, not decoded every frame. Not for a draw whose vertices the HUD's placement reads on the CPU
-// (hud.cpp's extent), nor for an index outside memory, nor for a page the game writes every frame.
+// (hud.cpp's extent), nor for an index outside memory, nor for bytes changed in a page since the frame
+// copied it (take_page: a frame holds one copy of a page).
+// On by default; RP_GPU_VERTICES=0 has the CPU decode every vertex (and so does RP_GPU_VERTICES_FROM
+// until its frame).
 bool g_gpu_vertices = [] {
     const char* e = std::getenv("RP_GPU_VERTICES");
-    return e && *e == '1';
+    const char* from = std::getenv("RP_GPU_VERTICES_FROM");
+    return !(e && *e == '0') && !(from && std::strtoull(from, nullptr, 10) > 0);
 }();
 // RP_GPU_VERTICES_FROM=<frames> (development): the switch off until that many frames are recorded,
 // then on, for comparing the two on one route in one run (the five-second log's lines before and after).
@@ -1178,8 +1182,14 @@ bool g_hud_reads = true, g_hud_known = false;  // hud_reads for the registers as
 // The frame's counts (RecorderStats' of the same names), added to the stats as it ends: no atomic
 // add for each primitive.
 struct GpuCounts {
-    uint64_t primitives, hud, range, page, layout, taken, copied, rewritten, volatile_pages, kept, made;
+    uint64_t primitives, hud, range, page, layout, taken, copied, rewritten, volatile_pages, kept, made, compared;
 } g_gpu_counts{};
+// RP_GPU_PAGE_TRACE=<n> (development): the first n pages found volatile or written mid-frame, and the
+// primitives whose bytes in such a page changed (to the CPU), logged with the array that read them.
+uint64_t g_page_trace = [] {
+    const char* e = std::getenv("RP_GPU_PAGE_TRACE");
+    return e ? std::strtoull(e, nullptr, 10) : 0ull;
+}();
 int g_gpu_watch = -1;      // the watches started (1), can't be (0), not yet asked (-1)
 uint64_t g_gpu_frame = 1;  // frames ended, plus one: when a page was last taken, copied, found written
 struct PageState {
@@ -1188,41 +1198,78 @@ struct PageState {
     uint64_t taken = 0;    // the frame that last took it (its bytes are in that frame's pages)
     uint64_t bad = 0;      // the frame in which it was written after being taken: the CPU decodes what reads it
     uint64_t copied = 0;   // the frame it was last copied in
-    uint64_t quiet_until = 0;  // written in three frames in a row: left unwatched, and to the CPU, until then
+    uint64_t quiet_until = 0;  // written in three frames in a row: left unwatched until then (copied as each frame first reads it)
     uint32_t streak = 0;   // frames in a row it was copied in
 };
 std::unique_ptr<PageState[]> g_pages;
 const uint8_t* page_host(uint32_t page) {
     return rt::guest_ptr(page < kMem1Pages ? 0x80000000u + page * kGuestPageBytes : 0x90000000u + (page - kMem1Pages) * kGuestPageBytes);
 }
-// The page's bytes as the primitive being recorded reads them, into the frame: false where the GPU
-// can't have them.
-bool take_page(Frame& f, uint32_t page) {
+constexpr const char* kGpuArrayName[6] = {"positions", "normals", "colours", "UV 0", "UV 1", "UV 2"};  // (GpuRun's arrays)
+uint32_t page_physical(uint32_t page) { return page < kMem1Pages ? page * kGuestPageBytes : 0x10000000u + (page - kMem1Pages) * kGuestPageBytes; }
+// The page's bytes as the primitive being recorded reads them, into the frame, where it reads
+// [from, to) (guest physical; the part in this page): 0 where the GPU can't have them, 1 from a copy
+// the watch says is as the page is (so the primitives after it reading the same pages need not ask
+// again), 2 from a copy whose bytes there were compared with the page's (written since it was
+// copied, or not watched: every primitive asks).
+// A frame holds one copy of a page. A page written since the frame copied it keeps serving the
+// primitives whose own bytes in it are unchanged (a write beside them: a neighbour in the page);
+// one that changed is decoded on the CPU, from the page as it is. A page rewritten in every frame
+// is no longer watched (a fault each frame) but copied as each frame first reads it, and compared.
+// (`t` and `array`: the run's, for RP_GPU_PAGE_TRACE.) Out of line: the primitives' common case, a
+// page the frame took with no write since, is take_page's.
+#if defined(_MSC_VER) && !defined(__clang__)
+__declspec(noinline)
+#else
+[[gnu::noinline]]
+#endif
+int take_page_now(Frame& f, uint32_t page, uint32_t from, uint32_t to, const GpuRun& t, unsigned array) {
     PageState& s = g_pages[page];
-    if (s.taken == g_gpu_frame) return s.bad != g_gpu_frame;  // (checked for writes since: check_taken_pages)
-    if (s.quiet_until > g_gpu_frame) return false;
     const uint8_t* host = page_host(page);
-    if (!s.copy || guest_written_since(host, kGuestPageBytes, s.mark)) {
+    const uint32_t a = std::max(from, page_physical(page)) - page_physical(page), b = std::min(to - page_physical(page), kGuestPageBytes);
+    if (s.taken == g_gpu_frame) {
+        if (s.bad != g_gpu_frame) return 1;  // (checked for writes since: check_taken_pages)
+        return std::memcmp(host + a, s.copy->data() + a, b - a) == 0 ? 2 : 0;
+    }
+    bool unwatched = s.quiet_until > g_gpu_frame;
+    if (!unwatched && (!s.copy || guest_written_since(host, kGuestPageBytes, s.mark))) {
         if (s.copy) {
             ++g_gpu_counts.rewritten;
             s.streak = s.copied + 1 == g_gpu_frame ? s.streak + 1 : 1;
             if (s.streak >= 3) {  // rewritten every frame: copying and taking a fault each time costs more
-                s.quiet_until = g_gpu_frame + 300, s.streak = 0, s.copy.reset();
+                s.quiet_until = g_gpu_frame + 300, s.streak = 0, unwatched = true;
                 ++g_gpu_counts.volatile_pages;
-                return false;
+                if (g_page_trace) [[unlikely]] {
+                    --g_page_trace;
+                    rt::log("RP_GPU_PAGE_TRACE: frame %llu: page %08X (read as %s, base %08X stride %u) written in three frames in a row: unwatched for 300 frames",
+                            static_cast<unsigned long long>(g_gpu_frame), page_physical(page), kGpuArrayName[array], t.base[array], t.stride[array]);
+                }
             }
         }
+        if (!unwatched) {
+            ++g_gpu_counts.copied;
+            s.copied = g_gpu_frame;
+            s.mark = guest_protect(host, kGuestPageBytes);  // (then read: a write after this is seen)
+            if (!s.copy || s.copy.use_count() != 1) s.copy = std::make_shared<GuestPageBytes>();  // (else no frame holds it)
+            std::memcpy(s.copy->data(), host, kGuestPageBytes);
+        }
+    }
+    if (unwatched) {  // (copied now, and every primitive's bytes compared with it: no write is seen)
         ++g_gpu_counts.copied;
-        s.copied = g_gpu_frame;
-        s.mark = guest_protect(host, kGuestPageBytes);  // (then read: a write after this is seen)
-        if (!s.copy || s.copy.use_count() != 1) s.copy = std::make_shared<GuestPageBytes>();  // (else no frame holds it)
+        if (!s.copy || s.copy.use_count() != 1) s.copy = std::make_shared<GuestPageBytes>();
         std::memcpy(s.copy->data(), host, kGuestPageBytes);
+        s.bad = g_gpu_frame;
     }
     s.taken = g_gpu_frame;
     ++g_gpu_counts.taken;
     f.gpu_page_ids.push_back(page);
     f.gpu_pages.push_back(s.copy);
-    return true;
+    return unwatched ? 2 : 1;
+}
+inline int take_page(Frame& f, uint32_t page, uint32_t from, uint32_t to, const GpuRun& t, unsigned array) {
+    const PageState& s = g_pages[page];
+    if (s.taken == g_gpu_frame && s.bad != g_gpu_frame) [[likely]] return 1;
+    return take_page_now(f, page, from, to, t, array);
 }
 // The watches' faults when the frame's pages were last checked: while none is taken, none of them
 // has been written since it was taken (a page is taken protected). After one, each is checked again:
@@ -1232,7 +1279,14 @@ uint64_t g_gpu_faults = 0;
 void check_taken_pages(const Frame& f) {
     for (const uint32_t page : f.gpu_page_ids) {
         PageState& s = g_pages[page];
-        if (s.bad != g_gpu_frame && guest_written_since(page_host(page), kGuestPageBytes, s.mark)) s.bad = g_gpu_frame;
+        if (s.bad != g_gpu_frame && guest_written_since(page_host(page), kGuestPageBytes, s.mark)) {
+            s.bad = g_gpu_frame;
+            if (g_page_trace) [[unlikely]] {
+                --g_page_trace;
+                rt::log("RP_GPU_PAGE_TRACE: frame %llu: page %08X written after the frame copied it: its primitives' bytes compared from here on",
+                        static_cast<unsigned long long>(g_gpu_frame), page_physical(page));
+            }
+        }
     }
 }
 // GpuRun's arrays: position, normal, colour 0, UV 0-2 (kNoArray: a matrix index, in the vertex).
@@ -1443,10 +1497,12 @@ bool record_gpu_run(const Registers& r, const VertexDecoder& dec, const uint8_t*
                               unsigned(kept->lo[i]), unsigned(kept->hi[i]), lo, hi);
             }
     }
+    bool compared_any = false;
     for (unsigned i = 0; i < tp.count; ++i) {
         const GpuTemplate::Indexed& x = tp.indexed[i];
         uint32_t lo = 0, hi = 255;
-        if (x.bytes != 1 || !x.wide) {
+        bool scanned = x.bytes != 1 || !x.wide;  // (else every index taken as read, unscanned)
+        if (scanned) {
             if (kept) lo = kept->lo[i], hi = kept->hi[i];
             else scan(i, lo, hi);
             if (!x.wide) {
@@ -1455,18 +1511,43 @@ bool record_gpu_run(const Registers& r, const VertexDecoder& dec, const uint8_t*
             }
         }
         const unsigned g = x.array;
+    again:
         const uint32_t from = t.base[g] + lo * t.stride[g], to = t.base[g] + hi * t.stride[g] + x.element;
         if (from >= tp.from[g] && to <= tp.to[g]) [[likely]] continue;
         const uint32_t p0 = guest_page(from), p1 = guest_page(to - 1);
         if (p0 >= kGuestPages || p1 >= kGuestPages) return ++g_gpu_counts.range, false;
-        for (uint32_t pg = p0; pg <= p1; ++pg)
-            if (!take_page(f, pg)) return ++g_gpu_counts.page, false;
+        bool compared = false;
+        for (uint32_t pg = p0; pg <= p1; ++pg) {
+            const int took = take_page(f, pg, from, to, t, g);
+            if (!took) {
+                // Bytes changed in a page written since the frame copied it: compared again over the
+                // elements the primitive's indices name, where all 256 were taken (a write beside them).
+                if (!scanned) {
+                    scanned = true;
+                    scan(i, lo, hi);
+                    goto again;
+                }
+                if (g_page_trace) [[unlikely]] {
+                    --g_page_trace;
+                    rt::log("RP_GPU_PAGE_TRACE: frame %llu: a primitive's bytes %08X-%08X (%s, base %08X stride %u) changed since the frame copied "
+                            "their page: to the CPU",
+                            static_cast<unsigned long long>(g_gpu_frame), from, to, kGpuArrayName[g], t.base[g], t.stride[g]);
+                }
+                return ++g_gpu_counts.page, false;
+            }
+            compared |= took == 2;
+        }
+        if (compared) {
+            compared_any = true;
+            continue;  // (not kept as taken: the next primitive's bytes are compared too)
+        }
         // The whole pages taken (the next primitives' elements mostly lie in them); two ranges that meet: every page of both.
         const uint32_t page_from = from / kGuestPageBytes * kGuestPageBytes, page_to = (to + kGuestPageBytes - 1) / kGuestPageBytes * kGuestPageBytes;
         if (tp.to[g] > tp.from[g] && page_from <= tp.to[g] && page_to >= tp.from[g])
             tp.from[g] = std::min(tp.from[g], page_from), tp.to[g] = std::max(tp.to[g], page_to);
         else tp.from[g] = page_from, tp.to[g] = page_to;
     }
+    g_gpu_counts.compared += compared_any;
     const uint32_t at = uint32_t(f.gpu_stream.size());
     f.gpu_stream.append(data, size * count);
     if (!tp.has_normal()) settle_normal();  // (read: the run carries it)
@@ -2552,6 +2633,7 @@ static void record_copy_timed(const Registers& r, uint32_t command) {
             add(g_stats.pages_taken, g_gpu_counts.taken), add(g_stats.pages_copied, g_gpu_counts.copied);
             add(g_stats.pages_rewritten, g_gpu_counts.rewritten), add(g_stats.pages_volatile, g_gpu_counts.volatile_pages);
             add(g_stats.scans_kept, g_gpu_counts.kept), add(g_stats.scans_made, g_gpu_counts.made);
+            add(g_stats.pages_compared, g_gpu_counts.compared);
         }
         const uint64_t serial = f.serial;
         submit(std::move(g_frame));

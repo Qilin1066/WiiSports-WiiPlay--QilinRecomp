@@ -11,6 +11,14 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+- The GPU now decodes the common vertex layouts by default (`RP_GPU_VERTICES=0` turns it off). On a discrete GPU the frame's vertices it decodes stay in the GPU's own memory, where the draws read them, in place of being copied back across. On the three captured frames (GTX 1080 Ti, fastest of three rounds):
+  - The decode pass takes 0.28–0.38 ms of GPU time in place of 0.90–2.25 ms with the previous build in the same rounds.
+  - The frame's GPU time is 1.42 / 1.72 / 2.00 ms (Baseball / Bowling / Resort's title) with it, against 1.81 / 2.08 / 2.40 ms without, and 2.72 / 5.18 / 3.52 ms with the previous build's pass.
+  - Recording takes 6–17% less CPU time with it than without, and the renderer's uploads 0.38–0.67 ms in place of 0.91–1.49 ms.
+  - The pictures are byte for byte the same.
+- A page of vertex data the game writes while the frame is being recorded no longer sends every later draw reading it to the CPU: draws whose own bytes in the page are unchanged (the write was beside them) stay on the GPU. A page written every frame is no longer handed to the CPU for 300 frames; it is copied once a frame and each draw's bytes in it compared.
+- `RP_GPU_PAGE_TRACE=<n>` (development) logs which pages those are, the array that reads them, and the draws whose bytes changed.
+
 - Recording is 2–7% faster in Wii Sports and Wii Sports Resort, with `RP_GPU_VERTICES` off or on. A vertex format's plan is kept and reused when the game switches back to it, and a change of only the default matrix indices no longer rebuilds the plan. Captured frames, fastest CPU time over 3 rounds, against the previous build:
   - Baseball: 5.11–5.38 M cycles in place of 5.31–5.51 M (switch off), 4.70–4.75 M in place of 4.83–4.87 M (on).
   - Bowling: 6.80–6.95 M in place of 7.09–7.29 M (off), 5.31–5.49 M in place of 5.64–5.69 M (on).

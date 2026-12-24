@@ -76,12 +76,15 @@ struct RecorderStats {
     std::atomic<uint64_t> small_vertices{0};          // compact vertices recorded (counted as frames end)
     std::atomic<uint64_t> gpu_primitives{0};          // primitives left to the GPU
     // ... and of the compact layouts' that could have been, those the CPU decoded: drawn where the HUD's
-    // placement reads them, an index outside its array or memory, a page written mid-frame or rewritten
-    // every frame (volatile)
+    // placement reads them, an index outside its array or memory, their bytes in a page changed since the
+    // frame copied it
     std::atomic<uint64_t> cpu_for_hud{0}, cpu_for_range{0}, cpu_for_page{0};
     std::atomic<uint64_t> cpu_for_layout{0};  // ... and primitives of a layout the GPU doesn't decode (or the full one, or while checking)
     std::atomic<uint64_t> pages_taken{0}, pages_copied{0};  // guest pages a frame read, and of them copied (new or written)
     std::atomic<uint64_t> pages_rewritten{0}, pages_volatile{0};  // ... copied again after a write; left unwatched (written 3 frames in a row)
+    // ... and the primitives left to the GPU from a page written since the frame copied it, or unwatched,
+    // their own bytes in it compared and unchanged
+    std::atomic<uint64_t> pages_compared{0};
     std::atomic<uint64_t> scans_kept{0}, scans_made{0};  // primitives of display lists whose index ranges were reused, or worked out
     std::atomic<uint64_t> lists_rewritten{0};         // display-list calls whose bytes were written since the last call (a new generation)
     std::atomic<uint64_t> hud_settled{0};             // GPU runs the HUD's placement read, decoded on the CPU for it (0 while the exclusion holds)
