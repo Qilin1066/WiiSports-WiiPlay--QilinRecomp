@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+- Recording a frame costs about 8% less again: display lists have a command loop of their own, the recorder calls the vertex layout's own decoder straight, and the indices and the frame's arrays make room inline. Captured Wii Sports frames, fastest of 300 in CPU cycles: Baseball 5.71–5.81 M in place of 6.25–6.41 M; Bowling 6.90–7.13 M in place of 7.54–7.69 M. The pictures are byte for byte the same.
 - Recording a frame costs less for each primitive: about 11% less time on captured frames of Wii Sports' Baseball (1.69–1.80 ms in place of 1.92–1.98, median) and Bowling (2.01–2.04 ms in place of 2.24–2.34). The frame's vertex and index arrays make room without a call, the vertex decoder is kept while no CP register changes, and the checking code no longer sits in the path of every primitive. The pictures are unchanged, byte for byte.
 - `--bench-record` also gives the recording thread's CPU time, which a busy machine moves less than the clock's times.
 - The log's audio skip line counts the CPU time of all the game's threads, not just the one that reached the safe point: when the safe point after a stall came on another thread than the one before it, the line compared two threads' clocks and could put a stall in the game's own code down to the system.

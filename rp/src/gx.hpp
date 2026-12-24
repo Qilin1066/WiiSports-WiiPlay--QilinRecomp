@@ -309,12 +309,23 @@ public:
     void reserve(size_t n) {
         if (n > capacity_) reallocate(n);
     }
-    // n elements; those new are left unwritten.
+    // n elements; those new are left unwritten. (Forced inline: MSVC kept both as calls in the recorder's
+    // per-primitive path, 2% of recording a frame of 20,000 primitives.)
+#if defined(_MSC_VER) && !defined(__clang__)
+    __forceinline
+#else
+    [[gnu::always_inline]] inline
+#endif
     void resize(size_t n) {
         if (n > capacity_) [[unlikely]] reallocate(std::max(n, 2 * capacity_));
         size_ = n;
     }
     // n more elements at the end, unwritten: where they begin.
+#if defined(_MSC_VER) && !defined(__clang__)
+    __forceinline
+#else
+    [[gnu::always_inline]] inline
+#endif
     T* grow(size_t n) {
         const size_t at = size_;
         resize(at + n);

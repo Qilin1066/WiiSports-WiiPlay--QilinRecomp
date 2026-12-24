@@ -1582,11 +1582,17 @@ QILIN_RECORDER_OUT_OF_LINE static uint32_t read_general(const Registers& r, cons
 }
 
 // The indices that draw vertices [base, base + n) of triangle type `kind` as a list (0, 1 quads,
-// 2 triangles, 3 a strip, 4 a fan), added to the frame's.
-static void add_triangles(PodBuffer<uint32_t>& ix, unsigned kind, uint32_t base, uint32_t n) {
+// 2 triangles, 3 a strip, 4 a fan): how many, and written at o.
+QILIN_RECORDER_INLINE size_t triangle_indices(unsigned kind, uint32_t n) {
+    switch (kind) {
+        case 0: case 1: return size_t(n / 4) * 6;
+        case 2: return size_t(n / 3) * 3;
+        default: return n < 3 ? 0 : size_t(n - 2) * 3;
+    }
+}
+QILIN_RECORDER_INLINE void write_triangles(uint32_t* o, unsigned kind, uint32_t base, uint32_t n) {
     switch (kind) {
         case 0: case 1: {  // quads (and the second quad type)
-            uint32_t* o = ix.grow(size_t(n / 4) * 6);
             for (uint32_t i = 0; i + 3 < n; i += 4, o += 6) {
                 const uint32_t v = base + i;
                 o[0] = v, o[1] = v + 1, o[2] = v + 2, o[3] = v, o[4] = v + 2, o[5] = v + 3;
@@ -1594,13 +1600,11 @@ static void add_triangles(PodBuffer<uint32_t>& ix, unsigned kind, uint32_t base,
             break;
         }
         case 2: {  // triangles
-            uint32_t* o = ix.grow(size_t(n / 3) * 3);
             for (uint32_t i = 0; i < n / 3 * 3; ++i) o[i] = base + i;
             break;
         }
         case 3: {  // strip: every other triangle's first two vertices swapped, so all wind alike
             if (n < 3) break;
-            uint32_t* o = ix.grow(size_t(n - 2) * 3);
             const uint32_t triangle_count = n - 2;
             uint32_t i = 0;
             for (; i + 1 < triangle_count; i += 2, o += 6) {
@@ -1615,12 +1619,14 @@ static void add_triangles(PodBuffer<uint32_t>& ix, unsigned kind, uint32_t base,
             break;
         }
         default: {  // fan
-            if (n < 3) break;
-            uint32_t* o = ix.grow(size_t(n - 2) * 3);
             for (uint32_t i = 1; i + 1 < n; ++i, o += 3) o[0] = base, o[1] = base + i, o[2] = base + i + 1;
             break;
         }
     }
+}
+// The same, added to the frame's.
+static void add_triangles(PodBuffer<uint32_t>& ix, unsigned kind, uint32_t base, uint32_t n) {
+    write_triangles(ix.grow(triangle_indices(kind, n)), kind, base, n);
 }
 
 QILIN_RECORDER_OUT_OF_LINE static void new_draw(const Registers& r, Frame& f, unsigned type, uint32_t first, uint32_t count,
@@ -1641,14 +1647,20 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
     if (plan.usable) {  // straight into the frame's vertices
         has = plan.has;
         small = !g_force_full && !(has & kBig) && !g_has_carried_nbt;
+        // (The layout's own decoder called straight when nothing checks, counts or captures the vertices:
+        // through decode_checked and decode_best, whose frame held the general decoder's, was 4% of
+        // recording a frame of 20,000 primitives.)
+        const bool plain = !g_check_decode && !g_count_layouts && !g_dff_use;
         if (small) {
             first = uint32_t(f.small.size());
             f.small.resize(first + count);
-            data += decode_checked(r, fmt, plan, data, count, f.small.data() + first);
+            if (plain && plan.fused_small) [[likely]] data += plan.fused_small(r, fmt, plan, data, count, f.small.data() + first);
+            else data += decode_checked(r, fmt, plan, data, count, f.small.data() + first);
         } else {
             first = uint32_t(f.vertices.size());
             f.vertices.resize(first + count);
-            data += decode_checked(r, fmt, plan, data, count, f.vertices.data() + first);
+            if (plain && plan.fused_full) data += plan.fused_full(r, fmt, plan, data, count, f.vertices.data() + first);
+            else data += decode_checked(r, fmt, plan, data, count, f.vertices.data() + first);
         }
     } else {  // the general reader (rare formats), then the layout
         first = read_general(r, fmt, data, count, f, has, small);
@@ -1667,14 +1679,21 @@ static void record_primitive_timed(const Registers& r, uint8_t opcode, const uin
     const uint32_t row = r.cp[0x30] & 63;
     if (g_join_on && type <= 4 && !g_dirty && g_join.valid && g_join.has == has && g_join.small == small && g_join.row == row &&
         !g_dff_use && !f.packets.empty() && f.packets.back().kind == Packet::kDraw && f.packets.back().index == g_join.draw) {
+        // (The indices written inline, the room made once: as calls, 4.6% of recording Baseball.)
         Draw& d = f.draws[g_join.draw];
-        if (d.direct) {  // the first to join it: its own vertices as indices
+        const size_t added = triangle_indices(type, count);
+        if (d.direct) [[unlikely]] {  // the first to join it: its own vertices as indices
             const uint32_t v0 = d.first_index, n = d.index_count;
+            const unsigned kind = d.direct == 2 ? 3 : 2;
+            const size_t own = triangle_indices(kind, n);
             d.first_index = uint32_t(ix.size());
-            add_triangles(ix, d.direct == 2 ? 3 : 2, v0, n);
+            uint32_t* o = ix.grow(own + added);
+            write_triangles(o, kind, v0, n);
+            write_triangles(o + own, type, first, count);
             d.direct = 0;
+        } else {
+            write_triangles(ix.grow(added), type, first, count);
         }
-        add_triangles(ix, type, first, count);
         d.index_count = uint32_t(ix.size()) - d.first_index;
         return;
     }

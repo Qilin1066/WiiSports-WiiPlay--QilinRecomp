@@ -223,13 +223,22 @@ void write_cp_register(uint8_t written, uint32_t value) {
     }
 }
 
-unsigned vertex_size(unsigned vat) {
-    const uint32_t bit = 1u << vat;
-    if (!(valid_vertex_sizes & bit)) {
-        vertex_sizes[vat] = vertex_size_of(g_cpmem, vat);
-        valid_vertex_sizes |= bit;
-    }
+#if defined(_MSC_VER) && !defined(__clang__)
+#define QILIN_GPU_INLINE __forceinline
+#define QILIN_GPU_OUT_OF_LINE __declspec(noinline)
+#else
+#define QILIN_GPU_INLINE [[gnu::always_inline]] inline
+#define QILIN_GPU_OUT_OF_LINE [[gnu::noinline]]
+#endif
+QILIN_GPU_OUT_OF_LINE unsigned vertex_size_again(unsigned vat) {
+    vertex_sizes[vat] = vertex_size_of(g_cpmem, vat);
+    valid_vertex_sizes |= 1u << vat;
     return vertex_sizes[vat];
+}
+// (Inline when known: as a call, 1.7% of recording a frame of 20,000 primitives.)
+QILIN_GPU_INLINE unsigned vertex_size(unsigned vat) {
+    if (valid_vertex_sizes & (1u << vat)) [[likely]] return vertex_sizes[vat];
+    return vertex_size_again(vat);
 }
 
 const bool g_trace = [] {
@@ -318,11 +327,18 @@ void pe_token(uint16_t token, bool interrupt) {
 thread_local bool tl_gpu_thread = false;
 Cpu* reported(Cpu& c) { return tl_gpu_thread ? nullptr : &c; }
 
+// A BP write is masked by the mask register (0xFE), which then resets.
+// (A mask written as 0 writes no bits: it was taken for no mask at all, and wrote every one.)
+bool g_bp_masked = false;
+// The BP registers whose writes the command processor acts on (on_bp's switch, and the mask).
+constexpr std::array<bool, 256> kBpActs = [] {
+    std::array<bool, 256> a{};
+    for (const unsigned reg : {0x43u, 0x45u, 0x47u, 0x48u, 0x52u, 0x63u, 0x65u, 0xFEu}) a[reg] = true;
+    return a;
+}();
 void on_bp(Cpu& c, uint32_t reg, uint32_t value) {
-    // A BP write is masked by the mask register (0xFE), which then resets.
     const uint32_t before = g_bp[reg];
-    // (A mask written as 0 writes no bits: it was taken for no mask at all, and wrote every one.)
-    static bool masked = false;
+    bool& masked = g_bp_masked;
     if (reg != 0xFE) {
         const uint32_t mask = masked ? g_bp[0xFE] & 0xFFFFFFu : 0xFFFFFFu;
         g_bp[reg] = (g_bp[reg] & ~mask) | (value & mask);
@@ -806,7 +822,13 @@ void dff_after(const uint8_t* p, size_t n) {
     }
 }
 
-void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_display_list) {
+// The command loop, one for the FIFO and one for display lists (kList), where 95% of Wii Sports'
+// primitives are: a list's loop has none of the FIFO's per-command work (the capture's bookkeeping
+// after each command, the matrix tags, the trace), and primitives, most of a list's commands, are
+// tested for first.
+template <bool kList>
+void decode_commands(Cpu& c, const uint8_t* data, size_t size, size_t& used) {
+    constexpr bool in_display_list = kList;
     // The last command other than padding, where it began and ended (said with an unknown command in a list).
     size_t last_at = SIZE_MAX, last_end = 0;
     uint8_t last_op = 0;
@@ -815,7 +837,37 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
         const size_t left = size - used;
         const uint8_t op = p[0];
         size_t n;
-        if (op == 0x00) {
+        if (op >= 0x80 && op <= 0xBF) {  // a primitive: count, then the vertices
+            if (left < 3) return;
+            const uint32_t count = uint32_t{p[1]} << 8 | p[2];
+            const unsigned stride = vertex_size(op & 7);
+            const size_t bytes = size_t{count} * stride;
+            if constexpr (!kList)
+                if (g_trace && used == 0)
+                    rt::log("GPU: primitive %02X, %u vertices of %u bytes (VCD %08X %08X, VAT %08X %08X %08X)", op, count,
+                            stride, g_cpmem[0x50], g_cpmem[0x60], g_cpmem[0x70 + (op & 7)], g_cpmem[0x80 + (op & 7)],
+                            g_cpmem[0x90 + (op & 7)]);
+            if (left < 3 + bytes) return;
+            g_last_primitive = {op, count, stride, g_cpmem[0x50], g_cpmem[0x60],
+                                {g_cpmem[0x70 + (op & 7)], g_cpmem[0x80 + (op & 7)], g_cpmem[0x90 + (op & 7)]}};
+            ++g_primitive_serial;
+            if (g_dff_recording) [[unlikely]] {
+                char line[96];
+                if constexpr (kList)
+                    std::snprintf(line, sizeof line, "%u dl %08X %llu %llu\n", g_primitive_serial, unsigned(g_dl_address + used),
+                                  static_cast<unsigned long long>(3 + bytes), static_cast<unsigned long long>(g_dl_call_at));
+                else
+                    std::snprintf(line, sizeof line, "%u fifo %llu %llu\n", g_primitive_serial,
+                                  static_cast<unsigned long long>(g_dff->bytes.size()), static_cast<unsigned long long>(3 + bytes));
+                g_dff->prims += line;
+                ++g_dff->primitives;
+            }
+            gx::record_primitive(regs(), op, p + 3, count, g_primitive_serial, g_cp_unchanged);
+            g_cp_unchanged = true;
+            ++g_stats.draws;
+            g_stats.vertices += count;
+            n = 3 + bytes;
+        } else if (op == 0x00) {
             // Display lists and FIFO flushes contain zero-filled padding.
             // Consume the run at once, including its bytes in a FIFO capture.
             n = 0;
@@ -916,7 +968,7 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
             if (left < 9) return;
             // A display list may not call another (the console's GPU doesn't nest them): the call
             // is passed over, said once, as Dolphin does; it stopped the game.
-            if (in_display_list) {
+            if constexpr (kList) {
                 static bool said = false;
                 if (!said) rt::log("GX: a display list calls another display list (%08X): passed over", unsigned(be32(p + 1)));
                 said = true;
@@ -941,38 +993,17 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
             n = 1;
         } else if (op == 0x61) {  // LOAD_BP_REG: register in the top byte, 24-bit value
             if (left < 5) return;
-            on_bp(c, p[1], be32(p + 1) & 0xFFFFFFu);
-            n = 5;
-        } else if (op >= 0x80 && op <= 0xBF) {  // a primitive: count, then the vertices
-            if (left < 3) return;
-            const uint32_t count = uint32_t{p[1]} << 8 | p[2];
-            const unsigned stride = vertex_size(op & 7);
-            const size_t bytes = size_t{count} * stride;
-            if (g_trace && !in_display_list && used == 0)
-                rt::log("GPU: primitive %02X, %u vertices of %u bytes (VCD %08X %08X, VAT %08X %08X %08X)", op, count,
-                        stride, g_cpmem[0x50], g_cpmem[0x60], g_cpmem[0x70 + (op & 7)], g_cpmem[0x80 + (op & 7)],
-                        g_cpmem[0x90 + (op & 7)]);
-            if (left < 3 + bytes) return;
-            g_last_primitive = {op, count, stride, g_cpmem[0x50], g_cpmem[0x60],
-                                {g_cpmem[0x70 + (op & 7)], g_cpmem[0x80 + (op & 7)], g_cpmem[0x90 + (op & 7)]}};
-            ++g_primitive_serial;
-            if (g_dff_recording) {
-                char line[96];
-                if (in_display_list)
-                    std::snprintf(line, sizeof line, "%u dl %08X %llu %llu\n", g_primitive_serial, unsigned(g_dl_address + used),
-                                  static_cast<unsigned long long>(3 + bytes), static_cast<unsigned long long>(g_dl_call_at));
-                else
-                    std::snprintf(line, sizeof line, "%u fifo %llu %llu\n", g_primitive_serial,
-                                  static_cast<unsigned long long>(g_dff->bytes.size()), static_cast<unsigned long long>(3 + bytes));
-                g_dff->prims += line;
-                ++g_dff->primitives;
+            const uint32_t reg = p[1], value = be32(p + 1) & 0xFFFFFFu;
+            if (!g_bp_masked && !kBpActs[reg]) [[likely]] {  // (on_bp's work for one it doesn't act on, without its call)
+                const uint32_t before = g_bp[reg];
+                g_bp[reg] = (before & 0xFF000000u) | value;
+                g_bp[0xFE] = 0;
+                gx::bp_written(reg, g_bp[reg], g_bp[reg] != before);
+            } else {
+                on_bp(c, reg, value);
             }
-            gx::record_primitive(regs(), op, p + 3, count, g_primitive_serial, g_cp_unchanged);
-            g_cp_unchanged = true;
-            ++g_stats.draws;
-            g_stats.vertices += count;
-            n = 3 + bytes;
-        } else if (in_display_list) {
+            n = 5;
+        } else if constexpr (kList) {
             // A display list whose bytes are not commands here (Resort's Swordplay: one in the heap rewritten
             // while the GPU thread was a few draws behind the call, zeros by the time it was looked at): the
             // rest of the list is passed over, said once, and the FIFO's commands go on after the call. The
@@ -1004,14 +1035,21 @@ void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_disp
         } else {
             bad_command(c, data, used, left, in_display_list);
         }
-        if (op != 0x00) {
-            last_at = used;
-            last_op = op;
-            last_end = used + n;
+        if constexpr (kList) {
+            if (op != 0x00) {
+                last_at = used;
+                last_op = op;
+                last_end = used + n;
+            }
         }
         used += n;
-        if (g_dff && !in_display_list && g_dff->state < 2) dff_after(p, n);
+        if constexpr (!kList)
+            if (g_dff && g_dff->state < 2) dff_after(p, n);
     }
+}
+void decode(Cpu& c, const uint8_t* data, size_t size, size_t& used, bool in_display_list) {
+    if (in_display_list) decode_commands<true>(c, data, size, used);
+    else decode_commands<false>(c, data, size, used);
 }
 
 // The write-gather pipe collects 32 bytes before it sends them on, so the GPU
