@@ -85,7 +85,10 @@ std::array<uint32_t, 256> g_bp{};     // BP registers (24-bit)
 std::vector<uint32_t> g_xf(0x1058);   // XF memory and registers
 Stats g_stats;
 
-gx::Registers regs() { return {g_cpmem.data(), g_xf.data(), g_bp.data()}; }
+// (One for all: the arrays never move, g_xf is never resized. Built for each primitive, it was three stores
+// and a load of g_xf's pointer a primitive.)
+const gx::Registers g_regs{g_cpmem.data(), g_xf.data(), g_bp.data()};
+const gx::Registers& regs() { return g_regs; }
 bool g_xfb_copied = false;  // set by the XFB copy just decoded (RP_DFF)
 bool g_dff_recording = false;  // RP_DFF is recording a frame
 std::atomic<uint32_t> g_gp_fifo_base{0}, g_gp_fifo_end{0};  // the CPU's FIFO while linked to the GPU (for RP_DFF)
@@ -830,8 +833,9 @@ template <bool kList>
 void decode_commands(Cpu& c, const uint8_t* data, size_t size, size_t& used) {
     constexpr bool in_display_list = kList;
     // The last command other than padding, where it began and ended (said with an unknown command in a list).
-    size_t last_at = SIZE_MAX, last_end = 0;
-    uint8_t last_op = 0;
+    // (Only the list's loop reads or writes them: maybe_unused for the FIFO's, where every use is in a discarded branch.)
+    [[maybe_unused]] size_t last_at = SIZE_MAX, last_end = 0;
+    [[maybe_unused]] uint8_t last_op = 0;
     while (used < size) {
         const uint8_t* p = data + used;
         const size_t left = size - used;
