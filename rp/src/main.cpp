@@ -1109,9 +1109,15 @@ int main(int argc, char** argv) {
         if (menu && menu->is_active()) menu->request_toggle();
         power_off_since = steady::now();
     };
+    // RP_EXIT_AFTER=<seconds> (test runs): the program ends itself that long after the game starts, as
+    // close_now does, so what is written through C's streams (a Vulkan layer's messages among it) is
+    // flushed; a run stopped from outside lost it.
+    const double exit_after = rt::env_finite_real("RP_EXIT_AFTER").value_or(0.0);
+    const steady::time_point loop_start = steady::now();
     uint64_t main_passes = 0;
     for (;;) {
         g_main_passes.store(++main_passes, std::memory_order_relaxed);  // this thread is the only writer
+        if (exit_after > 0 && steady::now() - loop_start >= std::chrono::duration<double>(exit_after)) close_now("RP_EXIT_AFTER: the time is up, closing");
         if (audio) audio->set_volume(settings.volume, settings.mute_unfocused && display && display->sdl_window() && !display->focused());
         if (display && !display->poll()) leave("window closed");
         if (const int asked = g_host_quit.load(); asked != host_quits_taken) {
@@ -1259,6 +1265,43 @@ int main(int argc, char** argv) {
         }
         bool frame_came = false;
         // Draw what the guest recorded, then show what VI shows.
+        // A frame drawn by `draw`, timed: one taking 100 ms or more is said (also one kept for
+        // pictures between frames, which was drawn untimed).
+        const auto draw_timed = [&](bool kept, auto&& draw) {
+            // A frame that takes long to draw holds the GPU thread up (two frames queue at most), and with
+            // it a game waiting for that thread to catch up, and the game's sound: said, with the GPU's share.
+            const auto& rs = rp::gx::recorder_stats();
+            const uint64_t t0 = clock_ns(), gpu0 = rs.gpu_wait_ns.load(std::memory_order_relaxed),
+                           images0 = rs.images_made.load(std::memory_order_relaxed),
+                           images_ns0 = rs.images_ns.load(std::memory_order_relaxed),
+                           textures0 = rs.textures_made.load(std::memory_order_relaxed),
+                           textures_ns0 = rs.textures_ns.load(std::memory_order_relaxed),
+                           composites0 = rs.composites_made.load(std::memory_order_relaxed),
+                           other_size0 = rs.images_other_size.load(std::memory_order_relaxed),
+                           spares0 = rs.gpu_spares.load(std::memory_order_relaxed);
+            const qilin::host::ImageCreateTimes parts0 = qilin::host::image_create_times();
+            draw();
+            if (const uint64_t took = clock_ns() - t0; took >= 100'000'000u) {
+                const qilin::host::ImageCreateTimes parts = qilin::host::image_create_times();
+                const auto ms = [](uint64_t ns) { return static_cast<unsigned long long>(ns / 1000000); };
+                rt::log("renderer: a frame took %llu ms to draw%s (%llu of them waiting for the GPU; %llu images made, "
+                        "in %llu ms; %llu of them textures, in %llu ms; %llu textures with copies drawn over them; "
+                        "%llu made with a spare of another size there, of %llu spares; the driver's images %llu ms, "
+                        "their memory %llu ms (%llu MB; %llu with memory of their own, %llu shared blocks made), their views %llu ms; %llu images destroyed, in %llu ms)",
+                        ms(took), kept ? " (kept for pictures between frames)" : "", ms(rs.gpu_wait_ns.load(std::memory_order_relaxed) - gpu0),
+                        static_cast<unsigned long long>(rs.images_made.load(std::memory_order_relaxed) - images0),
+                        ms(rs.images_ns.load(std::memory_order_relaxed) - images_ns0),
+                        static_cast<unsigned long long>(rs.textures_made.load(std::memory_order_relaxed) - textures0),
+                        ms(rs.textures_ns.load(std::memory_order_relaxed) - textures_ns0),
+                        static_cast<unsigned long long>(rs.composites_made.load(std::memory_order_relaxed) - composites0),
+                        static_cast<unsigned long long>(rs.images_other_size.load(std::memory_order_relaxed) - other_size0),
+                        static_cast<unsigned long long>(spares0), ms(parts.image_ns - parts0.image_ns),
+                        ms(parts.memory_ns - parts0.memory_ns), static_cast<unsigned long long>((parts.bytes - parts0.bytes) >> 20),
+                        static_cast<unsigned long long>(parts.own - parts0.own), static_cast<unsigned long long>(parts.blocks - parts0.blocks),
+                        ms(parts.view_ns - parts0.view_ns), static_cast<unsigned long long>(parts.destroyed - parts0.destroyed),
+                        ms(parts.destroy_ns - parts0.destroy_ns));
+            }
+        };
         for (int i = 0; i < 2; ++i)  // what's queued (two at most), then on to showing
             if (auto f = waiting_frame ? std::move(waiting_frame) : rp::gx::next_frame(between ? 0 : i == 0 ? 4 : 0, vi_ahead)) {
                 for (const auto& c : f->copies)
@@ -1267,46 +1310,12 @@ int main(int argc, char** argv) {
                     if (f->captured) rt::log("RP_DFF: no picture of the captured frame while pictures between frames are on (frame_rate)");
                     const auto last = std::find_if(f->copies.rbegin(), f->copies.rend(), [](const auto& c) { return c.to_xfb; });
                     held_last_xfb = last == f->copies.rend() ? std::nullopt : std::optional{last->dest};
-                    renderer->render_held(std::move(f));
+                    draw_timed(true, [&] { renderer->render_held(std::move(f)); });
                     arrived_ns = clock_ns(), frame_came = true;
                     rp::interp::frame_arrived(arrived_ns);
                     continue;
                 }
-                {
-                    // A frame that takes long to draw holds the GPU thread up (two frames queue at most), and with
-                    // it a game waiting for that thread to catch up, and the game's sound: said, with the GPU's share.
-                    const auto& rs = rp::gx::recorder_stats();
-                    const uint64_t t0 = clock_ns(), gpu0 = rs.gpu_wait_ns.load(std::memory_order_relaxed),
-                                   images0 = rs.images_made.load(std::memory_order_relaxed),
-                                   images_ns0 = rs.images_ns.load(std::memory_order_relaxed),
-                                   textures0 = rs.textures_made.load(std::memory_order_relaxed),
-                                   textures_ns0 = rs.textures_ns.load(std::memory_order_relaxed),
-                                   composites0 = rs.composites_made.load(std::memory_order_relaxed),
-                                   other_size0 = rs.images_other_size.load(std::memory_order_relaxed),
-                                   spares0 = rs.gpu_spares.load(std::memory_order_relaxed);
-                    const qilin::host::ImageCreateTimes parts0 = qilin::host::image_create_times();
-                    renderer->render(*f);
-                    if (const uint64_t took = clock_ns() - t0; took >= 100'000'000u) {
-                        const qilin::host::ImageCreateTimes parts = qilin::host::image_create_times();
-                        const auto ms = [](uint64_t ns) { return static_cast<unsigned long long>(ns / 1000000); };
-                        rt::log("renderer: a frame took %llu ms to draw (%llu of them waiting for the GPU; %llu images made, "
-                                "in %llu ms; %llu of them textures, in %llu ms; %llu textures with copies drawn over them; "
-                                "%llu made with a spare of another size there, of %llu spares; the driver's images %llu ms, "
-                                "their memory %llu ms (%llu MB; %llu with memory of their own, %llu shared blocks made), their views %llu ms; %llu images destroyed, in %llu ms)",
-                                ms(took), ms(rs.gpu_wait_ns.load(std::memory_order_relaxed) - gpu0),
-                                static_cast<unsigned long long>(rs.images_made.load(std::memory_order_relaxed) - images0),
-                                ms(rs.images_ns.load(std::memory_order_relaxed) - images_ns0),
-                                static_cast<unsigned long long>(rs.textures_made.load(std::memory_order_relaxed) - textures0),
-                                ms(rs.textures_ns.load(std::memory_order_relaxed) - textures_ns0),
-                                static_cast<unsigned long long>(rs.composites_made.load(std::memory_order_relaxed) - composites0),
-                                static_cast<unsigned long long>(rs.images_other_size.load(std::memory_order_relaxed) - other_size0),
-                                static_cast<unsigned long long>(spares0), ms(parts.image_ns - parts0.image_ns),
-                                ms(parts.memory_ns - parts0.memory_ns), static_cast<unsigned long long>((parts.bytes - parts0.bytes) >> 20),
-                                static_cast<unsigned long long>(parts.own - parts0.own), static_cast<unsigned long long>(parts.blocks - parts0.blocks),
-                                ms(parts.view_ns - parts0.view_ns), static_cast<unsigned long long>(parts.destroyed - parts0.destroyed),
-                                ms(parts.destroy_ns - parts0.destroy_ns));
-                    }
-                }
+                draw_timed(false, [&] { renderer->render(*f); });
                 if (hashes && display) {  // RP_PICTURE_HASHES: each frame's own picture (its last copy to an XFB)
                     const rp::gx::Copy* last = nullptr;
                     for (const auto& c : f->copies)
