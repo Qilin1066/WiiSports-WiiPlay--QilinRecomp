@@ -11,6 +11,15 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+- Recording is 2–7% faster in Wii Sports and Wii Sports Resort, with `RP_GPU_VERTICES` off or on. A vertex format's plan is kept and reused when the game switches back to it, and a change of only the default matrix indices no longer rebuilds the plan. Captured frames, fastest CPU time over 3 rounds, against the previous build:
+  - Baseball: 5.11–5.38 M cycles in place of 5.31–5.51 M (switch off), 4.70–4.75 M in place of 4.83–4.87 M (on).
+  - Bowling: 6.80–6.95 M in place of 7.09–7.29 M (off), 5.31–5.49 M in place of 5.64–5.69 M (on).
+  - Resort's title: 7.02–7.19 M in place of 7.23–7.44 M (off), 6.16–6.21 M in place of 6.32–6.40 M (on).
+  - The pictures are byte for byte the same.
+- `RP_GPU_VERTICES=1` (still off by default): the GPU's vertex decode pass took 9–11 ms of GPU time a frame on a discrete GPU, because it wrote its vertices word by word into memory on the host's side of the bus. It now writes them into the GPU's own memory and copies them across in bulk: 0.9–1.5 ms on the three captured frames (GTX 1080 Ti). It reads its inputs from copies in the GPU's own memory too. Where the mapped memory is the GPU's own (phones, integrated GPUs) nothing is copied.
+- `--render-dff` and the five-second log give the renderer's side of `RP_GPU_VERTICES=1`: the decode pass's upload time on the CPU and its own time on the GPU (timestamps).
+- `RP_GPU_VERTICES_FROM=<frames>` (development) turns the switch on after that many frames, to compare off and on in one run.
+
 - `RP_GPU_VERTICES=1` (still off by default) now covers Wii Sports Resort:
   - The GPU decodes every layout made of the attribute formats it knows, not only the ones the CPU has a decoder of its own for. Attributes sent as direct data in the vertex (not by an index) are decoded on the GPU too.
   - Resort's title flyover: 85% of its vertices go to the GPU in place of 14%. A captured frame records in 6.30–6.61 M cycles in place of 12.05–12.28 M (fastest CPU time, 3 rounds).

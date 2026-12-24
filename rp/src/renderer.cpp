@@ -185,6 +185,9 @@ struct Slot {
     VkSubmitInfo2 submission{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
     Buffer vertices, indices, states, staging;
     Buffer gpu_runs, gpu_stream, gpu_pages, gpu_table;  // vertices decoded on the GPU (decode_vertices)
+    // ... and the same in the GPU's own memory, copied into before the pass (where the mapped ones aren't in it)
+    Buffer local_runs, local_stream, local_pages, local_table;
+    Buffer local_out;  // ... the pass's vertices, copied run by run into the vertex buffer after it
     Buffer motion_states;  // FSR 3's motion: the frame's states with the frame before's matrices (draw_motion)
     VkDescriptorPool descriptors = VK_NULL_HANDLE;
     // More descriptor sets for a frame that needs more than `descriptors` holds (made as they're
@@ -529,6 +532,10 @@ struct Renderer::Impl {
     double ns_per_tick = 0;
     uint64_t tick_mask = 0;
     bool timed[kMaxSlots] = {};
+    // ... and two more a slot around the vertex decode pass (decode_vertices), after the frames' and the
+    // pictures between's.
+    static constexpr uint32_t kDecodeQueries = 2 * kMaxSlots + 4;
+    bool decode_timed[kMaxSlots] = {};
     uint64_t frames = 0;
     // Pictures between frames (render_held, render_between; Mario Kart's): the two frames
     // held, how the newer one's draws were drawn (to draw them again), an EFB of their own,
@@ -895,7 +902,7 @@ struct Renderer::Impl {
             if (bits && gpu.properties.limits.timestampPeriod > 0) {
                 VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
                 qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-                qi.queryCount = 2 * kMaxSlots + 4;  // two a slot, and two for each of the slots pictures between frames use
+                qi.queryCount = kDecodeQueries + 2 * kMaxSlots;  // two a slot, two for each of the slots pictures between frames use, two a slot for the decode pass
                 check(vkCreateQueryPool(gpu.device, &qi, nullptr, &timestamps), "vkCreateQueryPool");
                 ns_per_tick = gpu.properties.limits.timestampPeriod;
                 tick_mask = bits >= 64 ? ~uint64_t{0} : (uint64_t{1} << bits) - 1;
@@ -1778,6 +1785,27 @@ struct Renderer::Impl {
         b.destroy(gpu);
         b = Buffer::host_visible(gpu, std::max<VkDeviceSize>(size + size / 2, 65536), usage);
     }
+    // The same in the GPU's own memory, not mapped (copied into).
+    void ensure_local(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage) {
+        if (b.size >= size) return;
+        b.destroy(gpu);
+        b.size = std::max<VkDeviceSize>(size + size / 2, 65536);
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = b.size;
+        bci.usage = usage;
+        check(vkCreateBuffer(gpu.device, &bci, nullptr, &b.buffer), "vkCreateBuffer");
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(gpu.device, b.buffer, &req);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        check(vkAllocateMemory(gpu.device, &mai, nullptr, &b.memory), "vkAllocateMemory");
+        check(vkBindBufferMemory(gpu.device, b.buffer, b.memory, 0), "vkBindBufferMemory");
+    }
+    // Whether a mapped buffer's memory is the GPU's own too (one memory, as on phones and integrated GPUs,
+    // or a resizable BAR): -1 not yet asked.
+    int mapped_is_local = -1;
+    std::vector<VkBufferCopy> copy_regions;  // (decode_vertices')
 
     // ---- a frame
 
@@ -2567,10 +2595,19 @@ struct Renderer::Impl {
         static bool said = false;
         if (!said) rt::log("render: vertices decoded on the GPU (RP_GPU_VERTICES=1): %zu runs in the first frame with them", f.gpu_runs.size());
         said = true;
-        ensure(s.gpu_runs, runs_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        ensure(s.gpu_stream, stream_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        ensure(s.gpu_pages, pages_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        ensure(s.gpu_table, table_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        constexpr VkBufferUsageFlags kMapped = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        ensure(s.gpu_runs, runs_bytes, kMapped);
+        ensure(s.gpu_stream, stream_bytes, kMapped);
+        ensure(s.gpu_pages, pages_bytes, kMapped);
+        ensure(s.gpu_table, table_bytes, kMapped);
+        if (mapped_is_local < 0) {
+            VkMemoryRequirements req;
+            vkGetBufferMemoryRequirements(gpu.device, s.gpu_pages.buffer, &req);
+            const uint32_t type = gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            mapped_is_local = (gpu.memory.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ? 1 : 0;
+            rt::log("render: the vertex decode pass reads %s", mapped_is_local ? "its mapped buffers (the GPU's own memory)"
+                                                                               : "copies in the GPU's own memory (its mapped buffers are the host's)");
+        }
         std::memcpy(s.gpu_runs.mapped, f.gpu_runs.data(), runs_bytes);
         if (!f.gpu_stream.empty()) std::memcpy(s.gpu_stream.mapped, f.gpu_stream.data(), f.gpu_stream.size());
         auto* table = static_cast<uint32_t*>(s.gpu_table.mapped);  // (only the frame's pages are looked up: the rest may be old)
@@ -2580,10 +2617,44 @@ struct Renderer::Impl {
             table[f.gpu_page_ids[i]] = uint32_t(i);
         }
         gx::recorder_stats().upload_bytes.fetch_add(runs_bytes + f.gpu_stream.size() + pages * gx::kGuestPageBytes, std::memory_order_relaxed);
+        // (Its own time: from the work before it done to the pass done, the copies below included.)
+        const uint32_t q = kDecodeQueries + 2 * slot;
+        if (timestamps) {
+            vkCmdResetQueryPool(cmd, timestamps, q, 2);
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestamps, q);
+        }
+        // Where the mapped buffers are the host's memory (a discrete GPU), the shader would read them
+        // across the bus a byte at a time: 9-11 ms a frame of 110,000-130,000 vertices on a GTX 1080 Ti,
+        // in place of 2 ms for the whole frame. So they are copied into the GPU's own memory first, in
+        // bulk (a page only where the frame took it: the table's other entries aren't read).
+        const Buffer* from[4] = {&s.gpu_runs, &s.gpu_stream, &s.gpu_pages, &s.gpu_table};
+        if (!mapped_is_local) {
+            constexpr VkBufferUsageFlags kLocal = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            ensure_local(s.local_runs, runs_bytes, kLocal);
+            ensure_local(s.local_stream, stream_bytes, kLocal);
+            ensure_local(s.local_pages, pages_bytes, kLocal);
+            ensure_local(s.local_table, table_bytes, kLocal);
+            const Buffer* to_local[4] = {&s.local_runs, &s.local_stream, &s.local_pages, &s.local_table};
+            const VkDeviceSize bytes[4] = {runs_bytes, stream_bytes, pages * gx::kGuestPageBytes, table_bytes};
+            for (unsigned i = 0; i < 4; ++i) {
+                if (bytes[i]) {
+                    const VkBufferCopy region{0, 0, bytes[i]};
+                    vkCmdCopyBuffer(cmd, from[i]->buffer, to_local[i]->buffer, 1, &region);
+                }
+                from[i] = to_local[i];
+            }
+            barrier(cmd);
+        }
         VkDescriptorSet set = allocate(s, decode_set_layout);
-        const VkDescriptorBufferInfo bi[5] = {{s.vertices.buffer, out_from, out_range}, {s.gpu_runs.buffer, 0, runs_bytes},
-                                              {s.gpu_stream.buffer, 0, stream_bytes}, {s.gpu_pages.buffer, 0, pages_bytes},
-                                              {s.gpu_table.buffer, 0, table_bytes}};
+        // (Where it writes the host's memory, into the GPU's own first: a vertex's 19 words written one by
+        // one across the bus each.)
+        if (!mapped_is_local)
+            ensure_local(s.local_out, out_range, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        const VkDescriptorBufferInfo out_to = mapped_is_local ? VkDescriptorBufferInfo{s.vertices.buffer, out_from, out_range}
+                                                              : VkDescriptorBufferInfo{s.local_out.buffer, 0, out_range};
+        const VkDescriptorBufferInfo bi[5] = {out_to, {from[0]->buffer, 0, runs_bytes},
+                                              {from[1]->buffer, 0, stream_bytes}, {from[2]->buffer, 0, pages_bytes},
+                                              {from[3]->buffer, 0, table_bytes}};
         VkWriteDescriptorSet wr[5];
         for (uint32_t i = 0; i < 5; ++i) {
             wr[i] = VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -2596,6 +2667,41 @@ struct Renderer::Impl {
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, decode_layout, 0, 1, &set, 0, nullptr);
         vkCmdPushConstants(cmd, decode_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, push);
         vkCmdDispatch(cmd, groups, 1, 1);
+        if (!mapped_is_local) {  // each run's vertices to their place (those between runs are the CPU's, there already)
+            barrier(cmd);
+            copy_regions.clear();
+            for (const gx::GpuRun& run : f.gpu_runs) {
+                const VkDeviceSize at = small_at + VkDeviceSize(run.first) * sizeof(gx::SmallVertex), bytes = VkDeviceSize(run.count) * sizeof(gx::SmallVertex);
+                if (!copy_regions.empty() && copy_regions.back().dstOffset + copy_regions.back().size == at) copy_regions.back().size += bytes;
+                else copy_regions.push_back({at - out_from, at, bytes});
+            }
+            vkCmdCopyBuffer(cmd, s.local_out.buffer, s.vertices.buffer, uint32_t(copy_regions.size()), copy_regions.data());
+        }
+        if (timestamps) {
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, timestamps, q + 1);
+            decode_timed[slot] = true;
+        }
+    }
+
+    // The GPU times of the frame slot `sl` drew last (its fence passed): the frame's, and its decode pass's.
+    void read_times(unsigned sl) {
+        const auto add = [&](uint32_t q, std::atomic<uint64_t>& ns, std::atomic<uint64_t>& n) {
+            uint64_t t[2];
+            if (vkGetQueryPoolResults(gpu.device, timestamps, q, 2, sizeof t, t, sizeof t[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+                ns.fetch_add(static_cast<uint64_t>(double((t[1] - t[0]) & tick_mask) * ns_per_tick), std::memory_order_relaxed);
+                n.fetch_add(1, std::memory_order_relaxed);
+            }
+        };
+        gx::RecorderStats& st = gx::recorder_stats();
+        if (timed[sl]) add(sl * 2, st.gpu_ns, st.gpu_timed), timed[sl] = false;
+        if (decode_timed[sl]) add(kDecodeQueries + 2 * sl, st.decode_gpu_ns, st.decode_gpu_timed), decode_timed[sl] = false;
+    }
+    // Every slot's frame finished, and its times read (--render-dff's totals: the last frames' too).
+    void collect_times() {
+        for (unsigned sl = 0; sl < slot_count(); ++sl) {
+            check(vkWaitForFences(gpu.device, 1, &slots[sl].fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+            read_times(sl);
+        }
     }
 
     void render(gx::Frame& f) {
@@ -2613,16 +2719,7 @@ struct Renderer::Impl {
         const uint64_t w0 = gx::now_ns();  // the GPU finishing the frame slot_count() frames back
         check(vkWaitForFences(gpu.device, 1, &s.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
         gx::recorder_stats().gpu_wait_ns.fetch_add(gx::now_ns() - w0, std::memory_order_relaxed);
-        if (timed[slot]) {  // the frame this slot drew last: done (its fence passed)
-            uint64_t t[2];
-            if (vkGetQueryPoolResults(gpu.device, timestamps, slot * 2, 2, sizeof t, t, sizeof t[0], VK_QUERY_RESULT_64_BIT) ==
-                VK_SUCCESS) {
-                gx::recorder_stats().gpu_ns.fetch_add(static_cast<uint64_t>(double((t[1] - t[0]) & tick_mask) * ns_per_tick),
-                                                      std::memory_order_relaxed);
-                gx::recorder_stats().gpu_timed.fetch_add(1, std::memory_order_relaxed);
-            }
-            timed[slot] = false;
-        }
+        read_times(slot);  // the frame this slot drew last: done (its fence passed)
         recycle(s);
         reset_descriptors(s);
         // One buffer: the full vertices, the compact ones, then zeros for the
@@ -2630,7 +2727,8 @@ struct Renderer::Impl {
         const size_t full_bytes = f.vertices.size() * sizeof(gx::Vertex), small_bytes = f.small.size() * sizeof(gx::SmallVertex);
         small_at = full_bytes;
         zeros_at = full_bytes + small_bytes;
-        ensure(s.vertices, zeros_at + 64, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);  // (decode_vertices writes)
+        ensure(s.vertices, zeros_at + 64, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                              VK_BUFFER_USAGE_TRANSFER_DST_BIT);  // (decode_vertices writes, or copies into)
         ensure(s.indices, std::max<size_t>(1, f.indices.size()) * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
         ensure(s.states, std::max<size_t>(1, f.states.size()) * sizeof(gx::State), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         // (An empty vector's data() may be null, which memcpy mustn't be given even for no bytes.)
@@ -2669,7 +2767,12 @@ struct Renderer::Impl {
         upload(cmd, s, f.textures);
         const uint64_t u1 = gx::now_ns();
         decode_vertices(cmd, s, f, static_cast<uint8_t*>(s.vertices.mapped) + small_at);
-        gx::recorder_stats().upload_ns.fetch_add(gx::now_ns() - u1 + (u_put - u0), std::memory_order_relaxed);
+        const uint64_t u2 = gx::now_ns();
+        gx::recorder_stats().upload_ns.fetch_add(u2 - u1 + (u_put - u0), std::memory_order_relaxed);
+        if (!f.gpu_runs.empty()) {
+            gx::recorder_stats().decode_cpu_ns.fetch_add(u2 - u1, std::memory_order_relaxed);
+            gx::recorder_stats().decode_frames.fetch_add(1, std::memory_order_relaxed);
+        }
         barrier(cmd);
 
         VkDescriptorSet states_set = allocate(s, states_layout);
@@ -3847,7 +3950,9 @@ struct Renderer::Impl {
             for (auto& own : s.scratch) own.first.destroy(gpu);
             for (VkImageView v : s.views) vkDestroyImageView(gpu.device, v, nullptr);
             s.vertices.destroy(gpu);
-            for (Buffer* b : {&s.gpu_runs, &s.gpu_stream, &s.gpu_pages, &s.gpu_table}) b->destroy(gpu);
+            for (Buffer* b : {&s.gpu_runs, &s.gpu_stream, &s.gpu_pages, &s.gpu_table, &s.local_runs, &s.local_stream, &s.local_pages,
+                              &s.local_table, &s.local_out})
+                b->destroy(gpu);
             s.indices.destroy(gpu);
             s.states.destroy(gpu);
             s.staging.destroy(gpu);
@@ -3949,6 +4054,7 @@ void Renderer::render_held(std::unique_ptr<gx::Frame> frame) {
 const host::Image* Renderer::render_between(float phase) { return impl_->render_between(phase); }
 const gx::Frame* Renderer::held() const { return impl_->held.get(); }
 void Renderer::discard_held() { impl_->discard_held(); }
+void Renderer::collect_times() { impl_->collect_times(); }
 const interp::Blender::Counts& Renderer::pairing() const { return impl_->blender.counts(); }
 double Renderer::between_gpu_ms() const {
     return impl_->between_gpu_timed ? double(impl_->between_gpu_ns) / 1e6 / double(impl_->between_gpu_timed) : 0.0;

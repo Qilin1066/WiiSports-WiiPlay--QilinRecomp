@@ -33,6 +33,9 @@ public:
 
     // Draw a frame's work (submitted to the GPU on return).
     void render(gx::Frame& frame);
+    // Wait for every frame in flight and add their GPU times to the stats (otherwise added as their
+    // slots come round again): for totals at the end (--render-dff).
+    void collect_times();
     // For pictures between frames (interp.hpp; docs/enhancements.md, as Mario Kart's renderer).
     // render_held: render(), and the frame is kept (with the one before it; the one before
     // that goes back to the recorder). Its own picture is xfb()'s as ever.

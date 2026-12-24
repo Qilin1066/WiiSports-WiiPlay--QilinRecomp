@@ -87,6 +87,9 @@ struct RecorderStats {
     std::atomic<uint64_t> hud_settled{0};             // GPU runs the HUD's placement read, decoded on the CPU for it (0 while the exclusion holds)
     std::atomic<uint64_t> upload_ns{0}, upload_bytes{0};  // the renderer: copying a frame's vertices, runs and pages into its buffers
     std::atomic<uint64_t> cpu_fallback_vertices{0};   // ... runs the device couldn't take (its limits), decoded on the CPU instead
+    // ... of upload_ns the decode pass's part (its runs, raw vertices and pages copied, its set written and
+    // dispatch recorded) and the frames with one; the pass's own time on the GPU (timestamps), and how many
+    std::atomic<uint64_t> decode_cpu_ns{0}, decode_frames{0}, decode_gpu_ns{0}, decode_gpu_timed{0};
     std::atomic<uint64_t> images_other_size{0};       // ... made while a spare of the same use and levels was there at another size
 };
 RecorderStats& recorder_stats();

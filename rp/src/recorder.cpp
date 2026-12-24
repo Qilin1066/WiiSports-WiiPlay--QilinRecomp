@@ -363,12 +363,10 @@ struct Plan {
 };
 void choose_fused(Plan& pl, const Format& f);
 void pick_fused(Plan& pl, const Format& f);
+void set_plan_matrices(Plan& pl, uint32_t ia, uint32_t ib);
 Plan plan_of(const Registers& r, const Format& f) {
     Plan pl{};
-    const uint32_t ia = r.cp[0x30], ib = r.cp[0x40];
-    pl.mtx[0] = uint8_t(ia & 63);
-    for (int i = 0; i < 4; ++i) pl.mtx[1 + i] = uint8_t((ia >> (6 + 6 * i)) & 63);
-    for (int i = 0; i < 4; ++i) pl.mtx[5 + i] = uint8_t((ib >> (6 * i)) & 63);
+    set_plan_matrices(pl, r.cp[0x30], r.cp[0x40]);
     const auto add = [&](Step st) {
         st.offset = pl.vertex_size;
         if (st.how == 0 || st.how == 2) pl.vertex_size += 1;
@@ -413,6 +411,29 @@ struct VertexDecoder {
 };
 
 VertexDecoder g_decoders[8];
+// Plans built before, by their format's registers (the arrays and matrix indices aside, worked out
+// again at each use): a frame takes a few formats in turn across the eight decoders, and a captured
+// Wii Sports frame built plans whole 70-140 times. (The recorder's thread only, as the decoders are.)
+struct PlanCache {
+    Format format{};
+    Plan plan{};
+    bool used = false;
+};
+PlanCache& plan_cache_for(uint32_t vcd_lo, uint32_t vcd_hi, uint32_t a, uint32_t b, uint32_t c) {
+    static PlanCache kept[64];
+    uint32_t h = vcd_lo * 0x9E3779B1u;
+    h = (h ^ vcd_hi) * 0x85EBCA77u;
+    h = (h ^ a) * 0xC2B2AE3Du;
+    h = (h ^ b) * 0x27D4EB2Fu;
+    h = (h ^ c) * 0x165667B1u;
+    return kept[(h >> 26) & 63u];
+}
+// The default matrix indices (CP 0x30 and 0x40) of a plan.
+void set_plan_matrices(Plan& pl, uint32_t ia, uint32_t ib) {
+    pl.mtx[0] = uint8_t(ia & 63);
+    for (int i = 0; i < 4; ++i) pl.mtx[1 + i] = uint8_t((ia >> (6 + 6 * i)) & 63);
+    for (int i = 0; i < 4; ++i) pl.mtx[5 + i] = uint8_t((ib >> (6 * i)) & 63);
+}
 // The decoder the command decoder's last primitive took (record_primitive with cp_unchanged), or null.
 const VertexDecoder* g_last_decoder = nullptr;
 const VertexDecoder& vertex_decoder(const Registers& r, unsigned vat) {
@@ -432,13 +453,34 @@ const VertexDecoder& vertex_decoder(const Registers& r, unsigned vat) {
     // Only the arrays' bases or strides changed (a model's own arrays in the same format, the common
     // case): the plan holds, the arrays and the choice of decoder are worked out again. (Building the
     // format and plan whole was 1-3% of recording a frame.)
-    if (decoder.ready && format.vcd_lo == cp[0x50] && format.vcd_hi == cp[0x60] && format.a == cp[0x70 + vat] &&
-        format.b == cp[0x80 + vat] && format.c == cp[0x90 + vat] && decoder.matrix_a == cp[0x30] && decoder.matrix_b == cp[0x40]) {
+    const bool same_format = decoder.ready && format.vcd_lo == cp[0x50] && format.vcd_hi == cp[0x60] &&
+                             format.a == cp[0x70 + vat] && format.b == cp[0x80 + vat] && format.c == cp[0x90 + vat];
+    if (same_format && decoder.matrix_a == cp[0x30] && decoder.matrix_b == cp[0x40]) {
         resolve_arrays(r, decoder.format);
         pick_fused(decoder.plan, decoder.format);
+    } else if (same_format) {
+        // Only the default matrix indices changed (a model drawn with another matrix, no index in its
+        // vertices): they are all of the plan that does.
+        set_plan_matrices(decoder.plan, cp[0x30], cp[0x40]);
+        if (std::memcmp(decoder.bases, cp + 0xA0, sizeof decoder.bases) != 0 ||
+            std::memcmp(decoder.strides, cp + 0xB0, sizeof decoder.strides) != 0)
+            resolve_arrays(r, decoder.format), pick_fused(decoder.plan, decoder.format);
     } else {
-        decoder.format = format_of(r, vat);
-        decoder.plan = plan_of(r, decoder.format);
+        // Another format: its plan from the ones built before where it was one of them (formats
+        // are taken in turn, and building one whole is a few hundred cycles), else built.
+        PlanCache& kept = plan_cache_for(cp[0x50], cp[0x60], cp[0x70 + vat], cp[0x80 + vat], cp[0x90 + vat]);
+        if (kept.used && kept.format.vcd_lo == cp[0x50] && kept.format.vcd_hi == cp[0x60] && kept.format.a == cp[0x70 + vat] &&
+            kept.format.b == cp[0x80 + vat] && kept.format.c == cp[0x90 + vat]) {
+            decoder.format = kept.format;
+            resolve_arrays(r, decoder.format);
+            decoder.plan = kept.plan;
+            set_plan_matrices(decoder.plan, cp[0x30], cp[0x40]);
+            pick_fused(decoder.plan, decoder.format);
+        } else {
+            decoder.format = format_of(r, vat);
+            decoder.plan = plan_of(r, decoder.format);
+            kept.format = decoder.format, kept.plan = decoder.plan, kept.used = true;
+        }
     }
     std::memcpy(decoder.bases, cp + 0xA0, sizeof decoder.bases);
     std::memcpy(decoder.strides, cp + 0xB0, sizeof decoder.strides);
@@ -1124,6 +1166,12 @@ size_t decode_and_check(const Registers& r, const Format& f, const Plan& pl, con
 bool g_gpu_vertices = [] {
     const char* e = std::getenv("RP_GPU_VERTICES");
     return e && *e == '1';
+}();
+// RP_GPU_VERTICES_FROM=<frames> (development): the switch off until that many frames are recorded,
+// then on, for comparing the two on one route in one run (the five-second log's lines before and after).
+uint64_t g_gpu_vertices_from = [] {
+    const char* e = std::getenv("RP_GPU_VERTICES_FROM");
+    return e ? std::strtoull(e, nullptr, 10) : 0ull;
 }();
 std::atomic<bool> g_gpu_device{true};  // the renderer's verdict on the device (set_gpu_vertices_device)
 bool g_hud_reads = true, g_hud_known = false;  // hud_reads for the registers as they are (record_primitive_timed)
@@ -2505,9 +2553,14 @@ static void record_copy_timed(const Registers& r, uint32_t command) {
             add(g_stats.pages_rewritten, g_gpu_counts.rewritten), add(g_stats.pages_volatile, g_gpu_counts.volatile_pages);
             add(g_stats.scans_kept, g_gpu_counts.kept), add(g_stats.scans_made, g_gpu_counts.made);
         }
+        const uint64_t serial = f.serial;
         submit(std::move(g_frame));
         g_frame = spare_frame();
         ++g_gpu_frame;
+        if (g_gpu_vertices_from && serial >= g_gpu_vertices_from) [[unlikely]] {  // (between frames: the next one on)
+            rt::log("RP_GPU_VERTICES_FROM: vertices decoded on the GPU from frame %llu", static_cast<unsigned long long>(serial + 1));
+            g_gpu_vertices = true, g_gpu_vertices_from = 0;
+        }
         g_dirty = true;
         g_join.valid = false;
         std::fill(std::begin(g_slot_load), std::end(g_slot_load), kNoLoad);  // loads don't outlive their frame
