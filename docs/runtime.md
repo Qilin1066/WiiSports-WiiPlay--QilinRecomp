@@ -269,6 +269,25 @@ Two threads share the work. The game's thread records what the command stream as
       - everything while `RP_DFF` captures, or with `RP_TEXTURE_WATCH=0`.
     - With `RP_CHECK_DECODE=1` each run is also worked out on the CPU, from the frame's copies, the way the shader does it, and compared byte for byte.
     - `--bench-record` says how many vertices a frame left to the GPU.
+    - A display list's index ranges (each primitive's lowest and highest index for each array, which say which pages it reads) are worked out once for each *generation* of the list's bytes, then kept (`gx::begin_list`, `gx::list_generation`).
+      - A generation holds while no page under the list is written: the list's pages are write-protected with the same watches when it begins.
+      - The guest's thread asks for the generation of each list it copies, as it sends the call, and checks it again after the copy. A write that may have reached the copy leaves the copy without one.
+      - The GPU thread does the same for lists it reads from memory (larger than 4 MB, `RP_GPU_COPY_LISTS=0`, `--bench-record`).
+      - A list written before each of three calls in a row is left unwatched for its next 600 calls.
+      - With `RP_CHECK_DECODE=1` a kept range is checked against a scan of the bytes.
+    - The normal a GPU-decoded primitive carries on to the next layout without one is worked out only when something reads it, from the frame's copy of its page.
+    - The renderer checks the device's limits for the pass:
+      - At start: five storage buffers a stage and a set (Vulkan only promises four), and 64 invocations a group. A device short of them has the CPU decode every vertex, and the log says so.
+      - Each frame: every binding's range against `maxStorageBufferRange`, and the dispatch against `maxComputeWorkGroupCount`. The vertex buffer is bound from an offset aligned to `minStorageBufferOffsetAlignment`, so only the compact vertices count. A frame past them has its runs decoded on the CPU by the renderer, with the code `RP_CHECK_DECODE` checks.
+    - The HUD's placement (hud.cpp) decodes on the CPU any GPU run that a draw it measures uses. That should never happen, because the recorder keeps those draws on the CPU. It counts them if it does.
+    - The five-second log has a line per frame for the switch:
+      - the vertices and primitives left to the GPU;
+      - the primitives left to the CPU and why;
+      - the pages read, copied, rewritten and found volatile;
+      - the display lists' ranges kept and worked out, and the lists rewritten;
+      - the runs the HUD read;
+      - the main thread's upload time;
+      - the vertices decoded on the CPU past the GPU's limits.
   - `RP_CHECK_DECODE=1` also checks each incrementally built state against one built whole. It decodes every primitive both ways, an attribute at a time across its vertices (the way used) and a vertex at a time (the reference), and stops at the first byte that differs.
   - `<exe> --bench-record <file.dff> [times]` decodes and records a frame captured with `RP_DFF` that many times (default 200), without a window or the game running, and prints the median, fastest and slowest times and the draws and vertices: the recorder's cost, on its own. A second line gives the recording thread's CPU time (median, lower quarter, fastest; CPU cycles on Windows, nanoseconds elsewhere), which another program's load moves much less than the clock's times: compare builds by it on a busy machine, in rounds taken in turn. With `RP_PROFILE` (run it long enough for a 5 s write) it shows where that goes. It also lists the vertex layouts that took the general decoder (decode_columns) and their share of the frame's vertices: a common one is worth a decoder of its own in recorder.cpp's kFused (Wii Sports' Baseball had 38% of its vertices there, in four layouts).
   - `RP_PROFILE=<file>` (Linux, Windows): a sampler at 1 kHz of each thread's CPU time (Linux: SIGPROF, needing no perf or ptrace; Windows: each thread suspended in turn, `RP_PROFILE_WALL=1` to sample waits too; `RP_PROFILE_FROM=<seconds of game time>` to start later); `tools/analysis/profile_report.py <exe> <file>` names the hot functions, overall and per thread, and `profile_report.py --lines <part of a name> <exe> <file>` counts the samples in those functions by source line (the code inlined into them by its own file and line). On Windows the names come from the PDB: configure with `-DQILIN_PROFILE_SYMBOLS=ON` (`/Zi`, `/DEBUG`; the same optimised code).

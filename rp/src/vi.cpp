@@ -159,6 +159,32 @@ void report() {
                     n(p.dropped, p_last.dropped));
             p_last = p;
         }
+        if (gx::gpu_vertices_on()) {  // (RP_GPU_VERTICES=1: what the GPU took, what it couldn't and why, and what it cost)
+            struct Gpu {
+                uint64_t vertices, small, primitives, hud, range, page, layout, taken, copied, rewritten, volatile_pages, kept, made, lists, settled,
+                    upload, upload_bytes, cpu, rendered;
+            };
+            const Gpu v{rd(g.gpu_vertices), rd(g.small_vertices), rd(g.gpu_primitives), rd(g.cpu_for_hud), rd(g.cpu_for_range),
+                        rd(g.cpu_for_page), rd(g.cpu_for_layout), rd(g.pages_taken), rd(g.pages_copied), rd(g.pages_rewritten), rd(g.pages_volatile),
+                        rd(g.scans_kept), rd(g.scans_made), rd(g.lists_rewritten), rd(g.hud_settled), rd(g.upload_ns), rd(g.upload_bytes),
+                        rd(g.cpu_fallback_vertices), rd(g.rendered)};
+            static Gpu v_last{};
+            const auto per = [&](uint64_t later, uint64_t earlier) { return double(later - earlier) / frames; };
+            rt::log("  vertices decoded on the GPU, per frame: %.0f of %.0f compact ones, %.0f primitives; to the CPU %.0f primitives of other "
+                    "layouts, %.0f the HUD reads, %.1f with an index outside, %.1f reading a page written mid-frame or volatile; pages %.1f read, %.1f copied, "
+                    "%.2f of them rewritten, %.2f found volatile; display lists' index ranges %.0f kept, %.0f worked out, %.2f lists "
+                    "rewritten; %.2f runs the HUD read (decoded on the CPU); the main thread copying %llu KB in %.2f ms, %.0f vertices "
+                    "decoded on the CPU past the GPU's limits",
+                    per(v.vertices, v_last.vertices), per(v.small, v_last.small), per(v.primitives, v_last.primitives), per(v.layout, v_last.layout),
+                    per(v.hud, v_last.hud),
+                    per(v.range, v_last.range), per(v.page, v_last.page), per(v.taken, v_last.taken), per(v.copied, v_last.copied),
+                    per(v.rewritten, v_last.rewritten), per(v.volatile_pages, v_last.volatile_pages), per(v.kept, v_last.kept),
+                    per(v.made, v_last.made), per(v.lists, v_last.lists), per(v.settled, v_last.settled),
+                    static_cast<unsigned long long>((v.upload_bytes - v_last.upload_bytes) / 1024 /
+                                                    std::max<uint64_t>(1, v.rendered - v_last.rendered)),
+                    ms(v.upload, v_last.upload, rendered), per(v.cpu, v_last.cpu));
+            v_last = v;
+        }
     }
     d_last = now;
 }

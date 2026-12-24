@@ -11,6 +11,18 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+- `RP_GPU_VERTICES=1` (still off by default):
+  - Baseball now records about 8% faster with it than before: fastest CPU time 4.79–4.87 M cycles in place of 5.19–5.31 M, and 10–11% under the switch off (5.34–5.44 M), 3 rounds on captured frames. Bowling stays about 20% faster (5.53–5.56 M against 6.94–7.25 M).
+  - What changed:
+    - a display list's index ranges are worked out once while its bytes stay the same (its pages are write-protected; a write starts them again);
+    - the normal carried on to the next primitive is worked out only when something reads it.
+  - The pictures are byte for byte the same.
+  - On a device whose limits can't take the decode pass, the CPU decodes the vertices:
+    - five storage buffers a stage, where Vulkan only promises four (some phones);
+    - a frame past `maxStorageBufferRange` or the dispatch limit.
+  - The widescreen HUD placement decodes on the CPU any GPU-decoded vertices it measures, so a missed case can't misplace it.
+  - The five-second log says, per frame, what the GPU took, what it couldn't and why, the pages copied and the main thread's upload time.
+
 - `RP_GPU_VERTICES=1`, off by default for now: the GPU decodes the vertices of the common layouts.
   - The CPU copies each primitive's raw vertex bytes and the 4 KB pages of guest memory its arrays lie in. A page is copied only when the game has written it since.
   - A compute pass then writes the same compact vertices, word for word, before the frame draws.

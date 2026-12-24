@@ -78,6 +78,10 @@ size_t g_game_seed_size = 0;
 namespace rp {
 namespace host = qilin::host;
 namespace rt = qilin::rt;
+
+// Tests: a smaller storage-buffer range than the device's, for the vertex decode pass (set_decode_range_for_tests).
+static std::atomic<uint64_t> g_decode_range_for_tests{0};
+void set_decode_range_for_tests(uint64_t bytes) { g_decode_range_for_tests.store(bytes, std::memory_order_relaxed); }
 using host::Buffer;
 using host::check;
 using host::Image;
@@ -570,7 +574,10 @@ struct Renderer::Impl {
     VkShaderModule decode_comp = VK_NULL_HANDLE;
     VkDescriptorSetLayout decode_set_layout = VK_NULL_HANDLE;
     VkPipelineLayout decode_layout = VK_NULL_HANDLE;
-    VkPipeline decode_pipeline = VK_NULL_HANDLE;
+    VkPipeline decode_pipeline = VK_NULL_HANDLE;  // (none where the device can't take the pass: decode_able)
+    // The device's limits the pass must fit, each frame (decode_vertices): a binding's range, the dispatch's groups.
+    VkDeviceSize decode_range = 0;
+    uint32_t decode_groups = 0;
     std::map<PipelineKey, VkPipeline> pipelines;  // the ubershader's (main thread)
     // Pipelines specialised to a draw's shape (gx.hpp, gx.frag): compiled by
     // worker threads into a pipeline cache kept on disk, the ubershader's
@@ -987,7 +994,18 @@ struct Renderer::Impl {
         pli.setLayoutCount = 1;
         pli.pSetLayouts = &copy_set_layout;
         check(vkCreatePipelineLayout(gpu.device, &pli, nullptr, &copy_layout), "vkCreatePipelineLayout");
-        {  // decode.comp: the vertex buffer it writes, then the runs, their raw vertices, the pages and their table
+        // decode.comp: the vertex buffer it writes, then the runs, their raw vertices, the pages and their
+        // table. Five storage buffers in one stage, where Vulkan promises four (some phones have no
+        // more), and 64 invocations a group: on a device short of either the CPU decodes every vertex.
+        const VkPhysicalDeviceLimits& dl = gpu.properties.limits;
+        decode_range = dl.maxStorageBufferRange, decode_groups = dl.maxComputeWorkGroupCount[0];
+        if (dl.maxPerStageDescriptorStorageBuffers < 5 || dl.maxDescriptorSetStorageBuffers < 5 || dl.maxPerStageResources < 5 ||
+            dl.maxComputeWorkGroupSize[0] < 64 || dl.maxComputeWorkGroupInvocations < 64) {
+            gx::set_gpu_vertices_device(false);
+            rt::log("render: the GPU can't decode vertices here (%u storage buffers a stage, %u a set, %u invocations a group); the CPU "
+                    "decodes them", dl.maxPerStageDescriptorStorageBuffers, dl.maxDescriptorSetStorageBuffers, dl.maxComputeWorkGroupInvocations);
+        } else {
+            gx::set_gpu_vertices_device(true);
             VkDescriptorSetLayoutBinding db[5];
             for (uint32_t i = 0; i < 5; ++i) db[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
             VkDescriptorSetLayoutCreateInfo dli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -2521,29 +2539,51 @@ struct Renderer::Impl {
     // The compact vertices the recorder left to the GPU (gx.hpp's GpuRun): decode.comp writes them
     // into the frame's vertex buffer from its runs, raw vertices and guest pages, before anything
     // draws (the barrier after the uploads).
-    void decode_vertices(VkCommandBuffer cmd, Slot& s, const gx::Frame& f) {
+    // (Where the device's limits can't take the frame's pass, or there is no pass: the same work on the
+    // CPU, into `small_to`, the frame's compact vertices in the mapped vertex buffer.)
+    void decode_vertices(VkCommandBuffer cmd, Slot& s, const gx::Frame& f, uint8_t* small_to) {
         if (f.gpu_runs.empty()) return;
+        const size_t runs_bytes = f.gpu_runs.size() * sizeof(gx::GpuRun), stream_bytes = std::max<size_t>((f.gpu_stream.size() + 3) / 4 * 4, 4);
+        const size_t pages = f.gpu_pages.size(), pages_bytes = std::max<size_t>(pages, 1) * gx::kGuestPageBytes;
+        const size_t table_bytes = size_t(gx::kGuestPages) * 4;
+        const uint32_t begin = f.gpu_runs[0].first, end = f.gpu_runs.back().first + f.gpu_runs.back().count;
+        const uint32_t groups = (end - begin + 63) / 64;
+        // The compact vertices bound from an offset the device allows: only they count against its range.
+        const VkDeviceSize align = std::max<VkDeviceSize>(1, gpu.properties.limits.minStorageBufferOffsetAlignment);
+        const VkDeviceSize out_from = small_at / align * align, out_range = zeros_at - out_from;
+        VkDeviceSize range = decode_range;
+        if (const uint64_t t = g_decode_range_for_tests.load(std::memory_order_relaxed)) range = std::min<VkDeviceSize>(range, t);
+        if (!decode_pipeline || groups > decode_groups || out_range > range || runs_bytes > range || stream_bytes > range ||
+            pages_bytes > range || table_bytes > range) {
+            static bool told = false;
+            if (!told && decode_pipeline)
+                rt::log("render: a frame's vertex decoding is past the GPU's limits (%llu bytes a storage buffer, %u groups): the CPU decodes such frames",
+                        static_cast<unsigned long long>(decode_range), decode_groups);
+            told = true;
+            gx::decode_gpu_runs(f, reinterpret_cast<gx::SmallVertex*>(small_to));
+            gx::recorder_stats().cpu_fallback_vertices.fetch_add(end - begin, std::memory_order_relaxed);
+            return;
+        }
         static bool said = false;
         if (!said) rt::log("render: vertices decoded on the GPU (RP_GPU_VERTICES=1): %zu runs in the first frame with them", f.gpu_runs.size());
         said = true;
-        const size_t runs_bytes = f.gpu_runs.size() * sizeof(gx::GpuRun), stream_bytes = (f.gpu_stream.size() + 3) / 4 * 4;
-        const size_t pages = f.gpu_pages.size();
         ensure(s.gpu_runs, runs_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        ensure(s.gpu_stream, std::max<size_t>(stream_bytes, 4), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        ensure(s.gpu_pages, std::max<size_t>(pages, 1) * gx::kGuestPageBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        ensure(s.gpu_table, size_t(gx::kGuestPages) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        ensure(s.gpu_stream, stream_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        ensure(s.gpu_pages, pages_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        ensure(s.gpu_table, table_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         std::memcpy(s.gpu_runs.mapped, f.gpu_runs.data(), runs_bytes);
-        std::memcpy(s.gpu_stream.mapped, f.gpu_stream.data(), f.gpu_stream.size());
+        if (!f.gpu_stream.empty()) std::memcpy(s.gpu_stream.mapped, f.gpu_stream.data(), f.gpu_stream.size());
         auto* table = static_cast<uint32_t*>(s.gpu_table.mapped);  // (only the frame's pages are looked up: the rest may be old)
         auto* to = static_cast<uint8_t*>(s.gpu_pages.mapped);
         for (size_t i = 0; i < pages; ++i) {
             std::memcpy(to + i * gx::kGuestPageBytes, f.gpu_pages[i]->data(), gx::kGuestPageBytes);
             table[f.gpu_page_ids[i]] = uint32_t(i);
         }
+        gx::recorder_stats().upload_bytes.fetch_add(runs_bytes + f.gpu_stream.size() + pages * gx::kGuestPageBytes, std::memory_order_relaxed);
         VkDescriptorSet set = allocate(s, decode_set_layout);
-        const VkDescriptorBufferInfo bi[5] = {{s.vertices.buffer, 0, VK_WHOLE_SIZE}, {s.gpu_runs.buffer, 0, VK_WHOLE_SIZE},
-                                              {s.gpu_stream.buffer, 0, VK_WHOLE_SIZE}, {s.gpu_pages.buffer, 0, VK_WHOLE_SIZE},
-                                              {s.gpu_table.buffer, 0, VK_WHOLE_SIZE}};
+        const VkDescriptorBufferInfo bi[5] = {{s.vertices.buffer, out_from, out_range}, {s.gpu_runs.buffer, 0, runs_bytes},
+                                              {s.gpu_stream.buffer, 0, stream_bytes}, {s.gpu_pages.buffer, 0, pages_bytes},
+                                              {s.gpu_table.buffer, 0, table_bytes}};
         VkWriteDescriptorSet wr[5];
         for (uint32_t i = 0; i < 5; ++i) {
             wr[i] = VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -2551,12 +2591,11 @@ struct Renderer::Impl {
             wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, wr[i].pBufferInfo = &bi[i];
         }
         vkUpdateDescriptorSets(gpu.device, 5, wr, 0, nullptr);
-        const uint32_t begin = f.gpu_runs[0].first, end = f.gpu_runs.back().first + f.gpu_runs.back().count;
-        const uint32_t push[4] = {uint32_t(small_at / 4), uint32_t(f.gpu_runs.size()), begin, end};
+        const uint32_t push[4] = {uint32_t((small_at - out_from) / 4), uint32_t(f.gpu_runs.size()), begin, end};
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, decode_pipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, decode_layout, 0, 1, &set, 0, nullptr);
         vkCmdPushConstants(cmd, decode_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, push);
-        vkCmdDispatch(cmd, (end - begin + 63) / 64, 1, 1);
+        vkCmdDispatch(cmd, groups, 1, 1);
     }
 
     void render(gx::Frame& f) {
@@ -2596,19 +2635,25 @@ struct Renderer::Impl {
         ensure(s.states, std::max<size_t>(1, f.states.size()) * sizeof(gx::State), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         // (An empty vector's data() may be null, which memcpy mustn't be given even for no bytes.)
         const auto put = [](void* to, const void* from, size_t bytes) { if (bytes) std::memcpy(to, from, bytes); };
+        const uint64_t u0 = gx::now_ns();  // (the vertices, indices and states copied, and decode_vertices': upload_ns)
         put(s.vertices.mapped, f.vertices.data(), full_bytes);
         {  // the compact vertices but those the GPU decodes (decode_vertices)
             uint8_t* const to = static_cast<uint8_t*>(s.vertices.mapped) + small_at;
-            size_t done = 0;
+            size_t done = 0, copied = 0;
             for (const gx::GpuRun& run : f.gpu_runs) {
                 put(to + done * sizeof(gx::SmallVertex), f.small.data() + done, (run.first - done) * sizeof(gx::SmallVertex));
+                copied += run.first - done;
                 done = size_t(run.first) + run.count;
             }
             put(to + done * sizeof(gx::SmallVertex), f.small.data() + done, (f.small.size() - done) * sizeof(gx::SmallVertex));
+            copied += f.small.size() - done;
+            gx::recorder_stats().upload_bytes.fetch_add(full_bytes + copied * sizeof(gx::SmallVertex) + f.indices.size() * 4 +
+                                                            f.states.size() * sizeof(gx::State), std::memory_order_relaxed);
         }
         std::memset(static_cast<uint8_t*>(s.vertices.mapped) + zeros_at, 0, 64);
         put(s.indices.mapped, f.indices.data(), f.indices.size() * 4);
         f.states.resolve_all(static_cast<gx::State*>(s.states.mapped));  // (in order, from the frame's shared blocks)
+        const uint64_t u_put = gx::now_ns();
 
         check(vkResetFences(gpu.device, 1, &s.fence), "vkResetFences");
         check(vkResetCommandBuffer(s.cmd, 0), "vkResetCommandBuffer");
@@ -2622,7 +2667,9 @@ struct Renderer::Impl {
         }
         if (keep_replay && start_wanted) keep_start(cmd);  // (before anything of this frame is drawn)
         upload(cmd, s, f.textures);
-        decode_vertices(cmd, s, f);
+        const uint64_t u1 = gx::now_ns();
+        decode_vertices(cmd, s, f, static_cast<uint8_t*>(s.vertices.mapped) + small_at);
+        gx::recorder_stats().upload_ns.fetch_add(gx::now_ns() - u1 + (u_put - u0), std::memory_order_relaxed);
         barrier(cmd);
 
         VkDescriptorSet states_set = allocate(s, states_layout);

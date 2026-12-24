@@ -340,6 +340,12 @@ public:
     void append(const T* from, size_t n) {
         if (n) std::memcpy(grow(n), from, n * sizeof(T));
     }
+    // The elements [from, to) taken out, those after moved down.
+    void erase(size_t from, size_t to) {
+        if (to <= from) return;
+        if (to < size_) std::memmove(data_ + from, data_ + to, (size_ - to) * sizeof(T));
+        size_ -= to - from;
+    }
 
 private:
     static void release(T* p) {
@@ -509,6 +515,16 @@ struct Frame {
         retrace = 0;
     }
 };
+// The frame's GPU runs decoded on the CPU instead (recorder.cpp; the same work as decode.comp, which
+// RP_CHECK_DECODE checks against the CPU's decoder): into `small`, the frame's compact vertices as
+// the renderer lays them out (where a device's limits can't take the frame's decode pass).
+void decode_gpu_runs(const Frame& f, SmallVertex* small);
+// Those runs with a vertex in [lo, hi] decoded into the frame's own compact vertices and no longer
+// left to the GPU (the HUD's placement, which reads them on the CPU): how many runs. Set by the
+// recorder, which makes the runs (null where it isn't linked, as in tests of hud.cpp alone: no
+// frame then has any).
+uint32_t settle_gpu_vertices_in(Frame& f, uint32_t lo, uint32_t hi);
+inline uint32_t (*settle_gpu_vertices)(Frame& f, uint32_t lo, uint32_t hi) = nullptr;
 // The retraces counted so far (vi.cpp's VIGetRetraceCount), for the frames' stamps.
 inline std::atomic<uint32_t> g_retraces_seen{0};
 // RP_DFF: the frame the next XFB copy ends is the captured one.

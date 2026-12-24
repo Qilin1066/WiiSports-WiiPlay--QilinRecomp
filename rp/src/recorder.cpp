@@ -1053,7 +1053,13 @@ bool g_gpu_vertices = [] {
     const char* e = std::getenv("RP_GPU_VERTICES");
     return e && *e == '1';
 }();
+std::atomic<bool> g_gpu_device{true};  // the renderer's verdict on the device (set_gpu_vertices_device)
 bool g_hud_reads = true, g_hud_known = false;  // hud_reads for the registers as they are (record_primitive_timed)
+// The frame's counts (RecorderStats' of the same names), added to the stats as it ends: no atomic
+// add for each primitive.
+struct GpuCounts {
+    uint64_t primitives, hud, range, page, layout, taken, copied, rewritten, volatile_pages, kept, made;
+} g_gpu_counts{};
 int g_gpu_watch = -1;      // the watches started (1), can't be (0), not yet asked (-1)
 uint64_t g_gpu_frame = 1;  // frames ended, plus one: when a page was last taken, copied, found written
 struct PageState {
@@ -1078,18 +1084,22 @@ bool take_page(Frame& f, uint32_t page) {
     const uint8_t* host = page_host(page);
     if (!s.copy || guest_written_since(host, kGuestPageBytes, s.mark)) {
         if (s.copy) {
+            ++g_gpu_counts.rewritten;
             s.streak = s.copied + 1 == g_gpu_frame ? s.streak + 1 : 1;
             if (s.streak >= 3) {  // rewritten every frame: copying and taking a fault each time costs more
                 s.quiet_until = g_gpu_frame + 300, s.streak = 0, s.copy.reset();
+                ++g_gpu_counts.volatile_pages;
                 return false;
             }
         }
+        ++g_gpu_counts.copied;
         s.copied = g_gpu_frame;
         s.mark = guest_protect(host, kGuestPageBytes);  // (then read: a write after this is seen)
         if (!s.copy || s.copy.use_count() != 1) s.copy = std::make_shared<GuestPageBytes>();  // (else no frame holds it)
         std::memcpy(s.copy->data(), host, kGuestPageBytes);
     }
     s.taken = g_gpu_frame;
+    ++g_gpu_counts.taken;
     f.gpu_page_ids.push_back(page);
     f.gpu_pages.push_back(s.copy);
     return true;
@@ -1172,6 +1182,86 @@ void make_template(const Registers& r, const VertexDecoder& dec, GpuTemplate& tp
     tp.serial = ++g_gpu_serials;
     tp.frame = 0;
 }
+// ---- display lists' index ranges, kept for each generation of a list's bytes (list_generation)
+//
+// Scanning a primitive's indices for each array's lowest and highest took most of what leaving it to
+// the GPU cost (a Baseball frame: 20,000 primitives of 6 vertices, 95% of them in display lists). A
+// list's bytes are the same from frame to frame while its pages aren't written, so the ranges its
+// primitives' indices span are too: worked out once for each generation of the list.
+std::atomic<uint64_t> g_list_generations{0};
+struct ListWatch {
+    uint64_t generation = 0, mark = 0;  // its bytes' generation, and the watches' mark when it began
+    uint32_t streak = 0;  // calls in a row that found it written since the call before
+    uint32_t quiet = 0;   // calls left before it is watched again (rewritten every call: each a fault)
+};
+// The guest's thread's lists (copied as their calls are sent). The GPU thread's are in g_list_scans.
+std::unordered_map<uint64_t, ListWatch> g_list_watches;
+uint64_t list_key(uint32_t physical, uint32_t size) { return uint64_t(physical) << 32 | size; }
+const uint8_t* list_host(uint32_t physical) { return rt::guest_ptr(0x80000000u | physical); }
+
+// A primitive's index ranges: by where it begins in its list, its vertices, their bytes and layout
+// (which say where the indices are and how wide).
+struct KeptScan {
+    uint32_t offset;
+    uint16_t count, size;
+    const Fused* layout;
+    uint16_t lo[8], hi[8];  // GpuTemplate::indexed's order
+};
+struct ListScans {
+    uint64_t generation = 0;
+    std::vector<KeptScan> scans;  // by offset
+    ListWatch watch;  // (the GPU thread's lists, read from memory: their generations)
+};
+std::unordered_map<uint64_t, ListScans> g_list_scans;  // by list_key (the GPU thread's)
+// A list's generation as its watch says (list_generation): the same while unwritten, else a new one.
+uint64_t generation_of(ListWatch& w, uint32_t physical, uint32_t size) {
+    if (w.quiet) return --w.quiet, uint64_t{0};
+    const uint8_t* host = list_host(physical);
+    if (w.generation) {
+        if (!guest_written_since(host, size, w.mark)) return w.streak = 0, w.generation;
+        g_stats.lists_rewritten.fetch_add(1, std::memory_order_relaxed);
+        if (++w.streak >= 3) {  // written before every call: watching it costs a fault each time
+            w.generation = 0, w.streak = 0, w.quiet = 600;
+            return 0;
+        }
+    }
+    w.mark = guest_protect(host, size);  // (read after: a write from here on is seen)
+    w.generation = g_list_generations.fetch_add(1, std::memory_order_relaxed) + 1;
+    return w.generation;
+}
+ListScans* g_list = nullptr;  // the list being decoded's, while it has a generation
+const uint8_t* g_list_begin = nullptr;
+size_t g_list_size = 0, g_list_next = 0;  // its bytes; the scan its next primitive likely finds (in order)
+
+// The normal a primitive left to the GPU carries on (its last vertex's), worked out only when a later
+// one reads it (a layout without a normal, or any the CPU decodes): its bytes in the frame's copy of
+// their page (as the GPU reads them, and as memory held them then), and their format. Reading them
+// for every primitive was a cache miss in the normal array each, which the CPU's decoder no longer
+// took for the rest of the vertex. Settled before the frame ends, so its page outlives the pointer.
+struct PendingNormal {
+    bool pending = false;
+    Code code = kCNrmF;
+    uint32_t at = 0;  // guest physical (its pages taken by the frame: their copies don't change in it)
+} g_pending_normal;
+void normal_from(const uint8_t* d, Code code) {
+    for (unsigned j = 0; j < 3; ++j)
+        g_last_normal[j] = code == kCNrmF ? as_float(be32(d + 4 * j))
+                           : code == kCNrmS8 ? float(static_cast<int8_t>(d[j])) * (1.0f / 64.0f)
+                                             : float(static_cast<int16_t>(be16(d + 2 * j))) * (1.0f / 16384.0f);
+}
+void settle_pending_normal() {
+    uint8_t d[12] = {};
+    for (uint32_t i = 0, n = element_bytes(g_pending_normal.code); i < n; ++i) {  // (an element may cross into the next page)
+        const uint32_t a = g_pending_normal.at + i;
+        d[i] = g_pages[guest_page(a)].copy->data()[a % kGuestPageBytes];
+    }
+    normal_from(d, g_pending_normal.code);
+    g_pending_normal.pending = false;
+}
+inline void settle_normal() {
+    if (g_pending_normal.pending) [[unlikely]] settle_pending_normal();
+}
+
 // The primitive's vertices [first, first + count) of the frame's small ones, left to the GPU: false
 // (nothing to undo) where it can't take them.
 bool record_gpu_run(const Registers& r, const VertexDecoder& dec, const uint8_t* data, uint32_t count, uint32_t first, Frame& f) {
@@ -1192,32 +1282,70 @@ bool record_gpu_run(const Registers& r, const VertexDecoder& dec, const uint8_t*
     const GpuRun& t = tp.run;
     const size_t size = t.size;
     // Each array's lowest and highest index (an 8-bit one into an array that holds every index it can
-    // name: all of them), every element inside memory, and the pages they lie in.
+    // name: all of them), every element inside memory, and the pages they lie in. In a display list
+    // with a generation, the ranges its scan found before.
+    const auto scan = [&](unsigned i, uint32_t& lo, uint32_t& hi) {
+        const GpuTemplate::Indexed& x = tp.indexed[i];
+        const uint8_t* p = data + x.at;
+        lo = 0xFFFFFFFFu, hi = 0;
+        if (x.bytes == 1)
+            for (uint32_t v = 0; v < count; ++v, p += size) lo = std::min<uint32_t>(lo, p[0]), hi = std::max<uint32_t>(hi, p[0]);
+        else
+            for (uint32_t v = 0; v < count; ++v, p += size) {
+                const uint32_t e = be16(p);
+                lo = std::min(lo, e), hi = std::max(hi, e);
+            }
+    };
+    const KeptScan* kept = nullptr;
+    if (g_list && data >= g_list_begin && size_t(data - g_list_begin) + size * count <= g_list_size) {
+        const uint32_t offset = uint32_t(data - g_list_begin);
+        const Fused* layout = dec.plan.layout;
+        std::vector<KeptScan>& v = g_list->scans;
+        const auto same = [&](const KeptScan& k) { return k.offset == offset && k.count == count && k.size == size && k.layout == layout; };
+        size_t at = g_list_next;
+        if (!(at < v.size() && same(v[at]))) {  // (not the next in order: looked for)
+            at = size_t(std::lower_bound(v.begin(), v.end(), offset, [](const KeptScan& k, uint32_t o) { return k.offset < o; }) - v.begin());
+            if (!(at < v.size() && same(v[at]))) {
+                KeptScan k{offset, uint16_t(count), uint16_t(size), layout, {}, {}};
+                for (unsigned i = 0; i < tp.count; ++i) {
+                    uint32_t lo, hi;
+                    scan(i, lo, hi);
+                    k.lo[i] = uint16_t(lo), k.hi[i] = uint16_t(hi);
+                }
+                if (at < v.size() && v[at].offset == offset) v[at] = k;
+                else v.insert(v.begin() + std::ptrdiff_t(at), k);
+                ++g_gpu_counts.made;
+            } else ++g_gpu_counts.kept;
+        } else ++g_gpu_counts.kept;
+        kept = &v[at];
+        g_list_next = at + 1;
+        if (g_check_decode) [[unlikely]]  // (the ranges kept against a scan of the bytes now)
+            for (unsigned i = 0; i < tp.count; ++i) {
+                uint32_t lo, hi;
+                scan(i, lo, hi);
+                if (lo != kept->lo[i] || hi != kept->hi[i])
+                    rt::fatal(nullptr, "RP_CHECK_DECODE: the index range kept for a display list's primitive (%u-%u) is not its indices' (%u-%u)",
+                              unsigned(kept->lo[i]), unsigned(kept->hi[i]), lo, hi);
+            }
+    }
     for (unsigned i = 0; i < tp.count; ++i) {
         const GpuTemplate::Indexed& x = tp.indexed[i];
         uint32_t lo = 0, hi = 255;
         if (x.bytes != 1 || !x.wide) {
-            const uint8_t* p = data + x.at;
-            lo = 0xFFFFFFFFu, hi = 0;
-            if (x.bytes == 1)
-                for (uint32_t v = 0; v < count; ++v, p += size) lo = std::min<uint32_t>(lo, p[0]), hi = std::max<uint32_t>(hi, p[0]);
-            else
-                for (uint32_t v = 0; v < count; ++v, p += size) {
-                    const uint32_t e = be16(p);
-                    lo = std::min(lo, e), hi = std::max(hi, e);
-                }
+            if (kept) lo = kept->lo[i], hi = kept->hi[i];
+            else scan(i, lo, hi);
             if (!x.wide) {
                 const Array& a = dec.format.arrays[kCpArray[x.array]];
-                if (!a.any || hi > a.last) return false;  // (the CPU reads zeros there, and says so)
+                if (!a.any || hi > a.last) return ++g_gpu_counts.range, false;  // (the CPU reads zeros there, and says so)
             }
         }
         const unsigned g = x.array;
         const uint32_t from = t.base[g] + lo * t.stride[g], to = t.base[g] + hi * t.stride[g] + x.element;
         if (from >= tp.from[g] && to <= tp.to[g]) [[likely]] continue;
         const uint32_t p0 = guest_page(from), p1 = guest_page(to - 1);
-        if (p0 >= kGuestPages || p1 >= kGuestPages) return false;
+        if (p0 >= kGuestPages || p1 >= kGuestPages) return ++g_gpu_counts.range, false;
         for (uint32_t pg = p0; pg <= p1; ++pg)
-            if (!take_page(f, pg)) return false;
+            if (!take_page(f, pg)) return ++g_gpu_counts.page, false;
         // The whole pages taken (the next primitives' elements mostly lie in them); two ranges that meet: every page of both.
         const uint32_t page_from = from / kGuestPageBytes * kGuestPageBytes, page_to = (to + kGuestPageBytes - 1) / kGuestPageBytes * kGuestPageBytes;
         if (tp.to[g] > tp.from[g] && page_from <= tp.to[g] && page_to >= tp.from[g])
@@ -1226,6 +1354,7 @@ bool record_gpu_run(const Registers& r, const VertexDecoder& dec, const uint8_t*
     }
     const uint32_t at = uint32_t(f.gpu_stream.size());
     f.gpu_stream.append(data, size * count);
+    if (tp.normal < 0) settle_normal();  // (read: the run carries it)
     // Joining the run before: of the same template, straight after it, and carrying the same normal.
     GpuRun* last = f.gpu_runs.empty() ? nullptr : &f.gpu_runs.back();
     if (last && g_gpu_last_serial == tp.serial && last->first + last->count == first &&
@@ -1239,79 +1368,107 @@ bool record_gpu_run(const Registers& r, const VertexDecoder& dec, const uint8_t*
         g_gpu_last_serial = tp.serial;
     }
     // The normal carried on (decode_fused's: the last vertex's), for the next layout without one.
+    // (Left pending, in the frame's copy of its page: settle_normal.)
     if (tp.normal >= 0) {
         const GpuTemplate::Indexed& x = tp.indexed[tp.normal];
         const uint8_t* p = data + size * (count - 1) + x.at;
-        const Array& a = dec.format.arrays[1];
-        const uint8_t* d = a.host + size_t(x.bytes == 1 ? p[0] : be16(p)) * a.stride;
-        for (unsigned j = 0; j < 3; ++j)
-            g_last_normal[j] = tp.normal_code == kCNrmF ? as_float(be32(d + 4 * j))
-                               : tp.normal_code == kCNrmS8 ? float(static_cast<int8_t>(d[j])) * (1.0f / 64.0f)
-                                                           : float(static_cast<int16_t>(be16(d + 2 * j))) * (1.0f / 16384.0f);
+        // (Its pages taken: inside the range the primitive's indices span.)
+        g_pending_normal = {true, tp.normal_code, t.base[1] + uint32_t(x.bytes == 1 ? p[0] : be16(p)) * t.stride[1]};
     }
+    ++g_gpu_counts.primitives;
     return true;
 }
-// RP_CHECK_DECODE with RP_GPU_VERTICES=1: the run as decode.comp works it out, here from the frame's
-// copies, against what the CPU decoded into the frame (decode_checked's); fatal at a difference.
-uint8_t page_byte(uint32_t physical) {
-    const uint32_t page = guest_page(physical);
-    return g_pages[page].copy->data()[physical % kGuestPageBytes];
-}
-void check_gpu_run(const Frame& f, uint32_t first, uint32_t count) {
-    const GpuRun& run = f.gpu_runs.back();
-    const auto u16 = [](uint32_t a) { return uint32_t(page_byte(a)) << 8 | page_byte(a + 1); };
+// One vertex of a run as decode.comp works it out (its 19 words, SmallVertex's), `byte` reading guest
+// memory as the frame's pages hold it. RP_CHECK_DECODE checks it against the CPU's decoder, and
+// where a device can't take a frame's decode pass (decode_gpu_runs) or the HUD reads a run
+// (settle_gpu_vertices) it stands in for the pass.
+template <class Byte>
+void emulate_gpu_vertex(const GpuRun& run, const uint8_t* p, const Byte& byte, uint32_t w[19]) {
+    const auto u16 = [&](uint32_t a) { return uint32_t(byte(a)) << 8 | byte(a + 1); };
     const auto u32 = [&](uint32_t a) { return u16(a) << 16 | u16(a + 2); };
-    for (uint32_t vi = first; vi < first + count; ++vi) {
-        const uint8_t* p = f.gpu_stream.data() + run.stream + size_t(vi - run.first) * run.size;
-        uint32_t w[19];
-        std::memset(w, 0, sizeof w);
-        std::memcpy(w + 3, run.normal, 12);
-        w[6] = w[7] = 0xFFFFFFFFu;
-        std::memcpy(w + 16, run.matrices, 12);
-        for (unsigned i = 0; i < run.n; ++i) {
-            const uint32_t o = run.ops[i];
-            const Code c = Code(o & 255);
-            const unsigned slot = (o >> 12) & 15, at = o >> 16;
-            if (c == kCPosMtx) {
-                w[16] = (w[16] & ~0xFFu) | (p[at] & 63u);
-                continue;
+    std::memset(w, 0, 19 * 4);
+    std::memcpy(w + 3, run.normal, 12);
+    w[6] = w[7] = 0xFFFFFFFFu;
+    std::memcpy(w + 16, run.matrices, 12);
+    for (unsigned i = 0; i < run.n; ++i) {
+        const uint32_t o = run.ops[i];
+        const Code c = Code(o & 255);
+        const unsigned slot = (o >> 12) & 15, at = o >> 16;
+        if (c == kCPosMtx) {
+            w[16] = (w[16] & ~0xFFu) | (p[at] & 63u);
+            continue;
+        }
+        if (c == kCTexMtx) {
+            const unsigned m = 1 + slot, word = 16 + m / 4, shift = 8 * (m % 4);
+            w[word] = (w[word] & ~(0xFFu << shift)) | ((p[at] & 63u) << shift);
+            continue;
+        }
+        const unsigned g = gpu_array(c, slot);
+        const uint32_t index = ((o >> 8) & 15) == 1 ? p[at] : uint32_t(p[at]) << 8 | p[at + 1];
+        const uint32_t e = run.base[g] + index * run.stride[g];
+        const auto put = [&](unsigned word, float x) { std::memcpy(w + word, &x, 4); };
+        switch (c) {
+            case kCPosF3: for (unsigned j = 0; j < 3; ++j) w[j] = u32(e + 4 * j); break;
+            case kCPosS16: for (unsigned j = 0; j < 3; ++j) put(j, float(int16_t(u16(e + 2 * j))) * run.pos_scale); break;
+            case kCNrmF: for (unsigned j = 0; j < 3; ++j) w[3 + j] = u32(e + 4 * j); break;
+            case kCNrmS8: for (unsigned j = 0; j < 3; ++j) put(3 + j, float(int8_t(byte(e + j))) * (1.0f / 64.0f)); break;
+            case kCNrmS16: for (unsigned j = 0; j < 3; ++j) put(3 + j, float(int16_t(u16(e + 2 * j))) * (1.0f / 16384.0f)); break;
+            case kCColRGBA8: {
+                const uint8_t b[4] = {byte(e), byte(e + 1), byte(e + 2), byte(e + 3)};
+                std::memcpy(w + 6, b, 4), std::memcpy(w + 7, b, 4);
+                break;
             }
-            if (c == kCTexMtx) {
-                const unsigned m = 1 + slot, word = 16 + m / 4, shift = 8 * (m % 4);
-                w[word] = (w[word] & ~(0xFFu << shift)) | ((p[at] & 63u) << shift);
-                continue;
-            }
-            const unsigned g = gpu_array(c, slot);
-            const uint32_t index = ((o >> 8) & 15) == 1 ? p[at] : uint32_t(p[at]) << 8 | p[at + 1];
-            const uint32_t e = run.base[g] + index * run.stride[g];
-            const auto put = [&](unsigned word, float x) { std::memcpy(w + word, &x, 4); };
-            switch (c) {
-                case kCPosF3: for (unsigned j = 0; j < 3; ++j) w[j] = u32(e + 4 * j); break;
-                case kCPosS16: for (unsigned j = 0; j < 3; ++j) put(j, float(int16_t(u16(e + 2 * j))) * run.pos_scale); break;
-                case kCNrmF: for (unsigned j = 0; j < 3; ++j) w[3 + j] = u32(e + 4 * j); break;
-                case kCNrmS8: for (unsigned j = 0; j < 3; ++j) put(3 + j, float(int8_t(page_byte(e + j))) * (1.0f / 64.0f)); break;
-                case kCNrmS16: for (unsigned j = 0; j < 3; ++j) put(3 + j, float(int16_t(u16(e + 2 * j))) * (1.0f / 16384.0f)); break;
-                case kCColRGBA8: {
-                    const uint8_t b[4] = {page_byte(e), page_byte(e + 1), page_byte(e + 2), page_byte(e + 3)};
-                    std::memcpy(w + 6, b, 4), std::memcpy(w + 7, b, 4);
-                    break;
-                }
-                case kCUvF: w[8 + 2 * slot] = u32(e), w[9 + 2 * slot] = u32(e + 4); break;
-                case kCUvS16:
-                    put(8 + 2 * slot, float(int16_t(u16(e))) * run.tc_scale[slot]), put(9 + 2 * slot, float(int16_t(u16(e + 2))) * run.tc_scale[slot]);
-                    break;
-                case kCUvU16: put(8 + 2 * slot, float(u16(e)) * run.tc_scale[slot]), put(9 + 2 * slot, float(u16(e + 2)) * run.tc_scale[slot]); break;
-                default: {  // kCUvU8
-                    const float scale = run.dequant ? run.tc_scale[slot] : 1.0f;
-                    put(8 + 2 * slot, float(page_byte(e)) * scale), put(9 + 2 * slot, float(page_byte(e + 1)) * scale);
-                    break;
-                }
+            case kCUvF: w[8 + 2 * slot] = u32(e), w[9 + 2 * slot] = u32(e + 4); break;
+            case kCUvS16:
+                put(8 + 2 * slot, float(int16_t(u16(e))) * run.tc_scale[slot]), put(9 + 2 * slot, float(int16_t(u16(e + 2))) * run.tc_scale[slot]);
+                break;
+            case kCUvU16: put(8 + 2 * slot, float(u16(e)) * run.tc_scale[slot]), put(9 + 2 * slot, float(u16(e + 2)) * run.tc_scale[slot]); break;
+            default: {  // kCUvU8
+                const float scale = run.dequant ? run.tc_scale[slot] : 1.0f;
+                put(8 + 2 * slot, float(byte(e)) * scale), put(9 + 2 * slot, float(byte(e + 1)) * scale);
+                break;
             }
         }
-        static_assert(sizeof w == sizeof(SmallVertex));
+    }
+}
+static_assert(sizeof(SmallVertex) == 19 * 4);
+// RP_CHECK_DECODE with RP_GPU_VERTICES=1: the run as decode.comp works it out, here from the frame's
+// copies, against what the CPU decoded into the frame (decode_checked's); fatal at a difference, or
+// at a page the frame didn't take (the GPU would read another page's bytes there).
+void check_gpu_run(const Frame& f, uint32_t first, uint32_t count) {
+    const GpuRun& run = f.gpu_runs.back();
+    const auto byte = [](uint32_t physical) {
+        const uint32_t page = guest_page(physical);
+        if (page >= kGuestPages || g_pages[page].taken != g_gpu_frame)
+            rt::fatal(nullptr, "RP_CHECK_DECODE: a vertex decoded for the GPU reads %08X, in a page the frame didn't take", physical);
+        return g_pages[page].copy->data()[physical % kGuestPageBytes];
+    };
+    for (uint32_t vi = first; vi < first + count; ++vi) {
+        uint32_t w[19];
+        emulate_gpu_vertex(run, f.gpu_stream.data() + run.stream + size_t(vi - run.first) * run.size, byte, w);
         if (std::memcmp(w, &f.small[vi], sizeof w) != 0)
             rt::fatal(nullptr, "RP_CHECK_DECODE: vertex %u decoded for the GPU (run at %u, %u vertices) differs", vi, run.first, run.count);
     }
+}
+// The runs [from, to) of the frame decoded on the CPU into `small` (indexed as the frame's own).
+void emulate_gpu_runs(const Frame& f, size_t from, size_t to, SmallVertex* small) {
+    thread_local std::vector<uint32_t> table;  // guest page: its place in the frame's pages (~0u: none)
+    if (table.size() != kGuestPages) table.assign(kGuestPages, ~0u);
+    for (size_t i = 0; i < f.gpu_page_ids.size(); ++i) table[f.gpu_page_ids[i]] = uint32_t(i);
+    const auto byte = [&](uint32_t physical) -> uint8_t {
+        const uint32_t page = guest_page(physical);
+        const uint32_t at = page < kGuestPages ? table[page] : ~0u;
+        return at == ~0u ? 0 : (*f.gpu_pages[at])[physical % kGuestPageBytes];  // (never: a run's pages are the frame's)
+    };
+    for (size_t r = from; r < to; ++r) {
+        const GpuRun& run = f.gpu_runs[r];
+        for (uint32_t k = 0; k < run.count; ++k) {
+            uint32_t w[19];
+            emulate_gpu_vertex(run, f.gpu_stream.data() + run.stream + size_t(k) * run.size, byte, w);
+            std::memcpy(&small[run.first + k], w, sizeof w);
+        }
+    }
+    for (const uint32_t page : f.gpu_page_ids) table[page] = ~0u;
 }
 // Whether the HUD's placement may read the vertices of a draw made under these registers (hud.cpp:
 // flat draws, 3D in a viewport under two fifths of the frame either way, and draws that write no
@@ -1968,27 +2125,33 @@ QILIN_RECORDER_INLINE static void record_primitive_timed(const Registers& r, uin
             // RP_GPU_VERTICES=1: left to the GPU where it can take them (the HUD's question asked again
             // only when a register a draw's state reads changed). With RP_CHECK_DECODE, decoded here too
             // and the run checked against it.
-            if (g_gpu_vertices && plan.fused_small && !g_count_layouts && !g_dff_use) {
+            if (g_gpu_vertices && plan.fused_small && !g_count_layouts && !g_dff_use && g_gpu_device.load(std::memory_order_relaxed)) {
                 if (g_dirty || !g_hud_known) g_hud_reads = hud_reads(r), g_hud_known = true;
-                if (!g_hud_reads && record_gpu_run(r, decoder, data, count, first, f)) {
+                if (g_hud_reads) ++g_gpu_counts.hud;
+                else if (record_gpu_run(r, decoder, data, count, first, f)) {
                     if (g_check_decode) [[unlikely]] {
                         decode_checked(r, fmt, plan, data, count, f.small.data() + first);
                         check_gpu_run(f, first, count);
                     }
                     gpu = true;
                 }
-            }
+            } else if (g_gpu_vertices) ++g_gpu_counts.layout;
             if (!gpu) {
+                settle_normal();
                 if (plain && plan.fused_small) [[likely]] data += plan.fused_small(r, fmt, plan, data, count, f.small.data() + first);
                 else data += decode_checked(r, fmt, plan, data, count, f.small.data() + first);
             }
         } else {
+            settle_normal();
+            if (g_gpu_vertices) ++g_gpu_counts.layout;
             first = uint32_t(f.vertices.size());
             f.vertices.resize(first + count);
             if (plain && plan.fused_full) data += plan.fused_full(r, fmt, plan, data, count, f.vertices.data() + first);
             else data += decode_checked(r, fmt, plan, data, count, f.vertices.data() + first);
         }
     } else {  // the general reader (rare formats), then the layout
+        settle_normal();
+        if (g_gpu_vertices) ++g_gpu_counts.layout;
         first = read_general(r, fmt, data, count, f, has, small);
     }
     if (g_dff_use) [[unlikely]]
@@ -2252,12 +2415,23 @@ static void record_copy_timed(const Registers& r, uint32_t command) {
         textures_end_frame(f);
         f.serial = g_stats.frames.load(std::memory_order_relaxed) + 1;
         f.retrace = g_retraces_seen.load(std::memory_order_relaxed);
+        settle_normal();  // (its bytes are in the frame's pages)
         hud::place(f);  // a wider picture: the frame's shape, its cameras and its flat parts (hud.hpp)
         g_stats.frames.fetch_add(1, std::memory_order_relaxed);
         if (!f.gpu_runs.empty()) {
             uint64_t n = 0;
             for (const GpuRun& run : f.gpu_runs) n += run.count;
             g_stats.gpu_vertices.fetch_add(n, std::memory_order_relaxed);
+        }
+        if (g_gpu_vertices) {  // (the frame's counts: GpuCounts)
+            const auto add = [](std::atomic<uint64_t>& to, uint64_t& n) { if (n) to.fetch_add(n, std::memory_order_relaxed), n = 0; };
+            uint64_t small_n = f.small.size();
+            add(g_stats.small_vertices, small_n), add(g_stats.gpu_primitives, g_gpu_counts.primitives);
+            add(g_stats.cpu_for_hud, g_gpu_counts.hud), add(g_stats.cpu_for_range, g_gpu_counts.range), add(g_stats.cpu_for_page, g_gpu_counts.page);
+            add(g_stats.cpu_for_layout, g_gpu_counts.layout);
+            add(g_stats.pages_taken, g_gpu_counts.taken), add(g_stats.pages_copied, g_gpu_counts.copied);
+            add(g_stats.pages_rewritten, g_gpu_counts.rewritten), add(g_stats.pages_volatile, g_gpu_counts.volatile_pages);
+            add(g_stats.scans_kept, g_gpu_counts.kept), add(g_stats.scans_made, g_gpu_counts.made);
         }
         submit(std::move(g_frame));
         g_frame = spare_frame();
@@ -2286,7 +2460,50 @@ size_t unfused_layouts(LayoutCount* out, size_t max, uint64_t& all_vertices) {
 }
 
 RecorderStats& recorder_stats() { return g_stats; }
+[[maybe_unused]] const bool g_settle_set = (settle_gpu_vertices = &settle_gpu_vertices_in, true);  // (gx.hpp's hook for hud.cpp)
 void set_gpu_vertices(bool on) { g_gpu_vertices = on; }
+bool gpu_vertices_on() { return g_gpu_vertices && g_gpu_device.load(std::memory_order_relaxed); }
+void set_gpu_vertices_device(bool able) { g_gpu_device.store(able, std::memory_order_relaxed); }
+
+uint64_t list_generation(uint32_t physical, uint32_t size) {
+    if (size == 0 || !gpu_vertices_on() || !guest_watch_start()) return 0;
+    if (g_list_watches.size() >= 8192) g_list_watches.clear();  // (lists made and dropped as the game goes)
+    return generation_of(g_list_watches[list_key(physical, size)], physical, size);
+}
+bool list_unwritten(uint32_t physical, uint32_t size, uint64_t generation) {
+    if (!generation) return false;
+    // (The copy's reads before the check: a write they saw was marked before it was made.)
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const auto it = g_list_watches.find(list_key(physical, size));
+    return it != g_list_watches.end() && it->second.generation == generation &&
+           !guest_written_since(list_host(physical), size, it->second.mark);
+}
+void begin_list(const uint8_t* begin, uint32_t physical, uint32_t size, uint64_t generation) {
+    g_list = nullptr;
+    if (!generation || size == 0 || !gpu_vertices_on()) return;
+    if (generation == kListInMemory && !guest_watch_start()) return;
+    if (g_list_scans.size() >= 8192) g_list_scans.clear();
+    ListScans& l = g_list_scans[list_key(physical, size)];
+    if (generation == kListInMemory && !(generation = generation_of(l.watch, physical, size))) return;
+    if (l.generation != generation) l.generation = generation, l.scans.clear();
+    g_list = &l, g_list_begin = begin, g_list_size = size, g_list_next = 0;
+}
+void end_list() { g_list = nullptr; }
+
+void decode_gpu_runs(const Frame& f, SmallVertex* small) { emulate_gpu_runs(f, 0, f.gpu_runs.size(), small); }
+uint32_t settle_gpu_vertices_in(Frame& f, uint32_t lo, uint32_t hi) {
+    // (The runs are in vertex order: those from the last beginning at or before lo, while they begin by hi.)
+    auto& runs = f.gpu_runs;
+    size_t from = size_t(std::upper_bound(runs.begin(), runs.end(), lo, [](uint32_t v, const GpuRun& r) { return v < r.first; }) - runs.begin());
+    if (from > 0 && runs[from - 1].first + runs[from - 1].count > lo) --from;
+    size_t to = from;
+    while (to < runs.size() && runs[to].first <= hi) ++to;
+    if (to == from) return 0;
+    emulate_gpu_runs(f, from, to, f.small.data());
+    runs.erase(from, to);
+    g_stats.hud_settled.fetch_add(to - from, std::memory_order_relaxed);
+    return uint32_t(to - from);
+}
 uint64_t now_ns() {
     return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }

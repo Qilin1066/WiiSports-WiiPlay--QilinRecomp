@@ -19,6 +19,9 @@ inline constexpr VkImageLayout kXfbLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPT
 // built in for every game and those remembered in pipelines.keys, so a first session's scenes find
 // them compiled. Set before the Renderer is made; the bytes must outlive it. None: nothing more.
 void set_pipeline_seed(const uint8_t* data, size_t size);
+// Tests: the vertex decode pass (RP_GPU_VERTICES=1) given at most `bytes` a storage buffer, as a device
+// with a smaller maxStorageBufferRange would (past it, the CPU decodes the frame's runs); 0: the device's.
+void set_decode_range_for_tests(uint64_t bytes);
 
 class Renderer {
 public:

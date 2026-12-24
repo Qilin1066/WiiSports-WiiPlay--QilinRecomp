@@ -994,7 +994,9 @@ void object(Gx& g, const Mat& view, const Mat& model, uint32_t tag, float w = 0.
 // the first frame the colours of the first quad are rewritten after it is drawn, and a third quad
 // then reads them: the first keeps its old colour (the page as it was when it was drawn), the third
 // has the new one (a page written after the frame took it: the CPU decodes what reads it next). In
-// the second frame the first quad reads the new colour (the page copied again).
+// the second frame the first quad reads the new colour (the page copied again). Again with the
+// device's storage-buffer range taken as 64 bytes (rp::set_decode_range_for_tests): the frames'
+// runs, past it, decoded on the CPU by the renderer, to the same pictures.
 void gpu_vertices(Target& t, Gx& g) {
     constexpr uint32_t kPos = 0x00A00000u, kCol = 0x00A01000u, kUv = 0x00A02000u;  // a page each
     const auto store = [](uint32_t address, const void* from, size_t bytes) {
@@ -1031,21 +1033,25 @@ void gpu_vertices(Target& t, Gx& g) {
                                uint8_t(pos + 2), uint8_t(col + 2), 0, uint8_t(pos + 3), uint8_t(col + 3), 0};
         gx::record_primitive(g.regs(), 0x80, v, 4);
     };
-    std::vector<uint8_t> pictures[2][2];
-    uint64_t on_gpu = 0;
-    for (int gpu = 0; gpu < 2; ++gpu) {
+    std::vector<uint8_t> pictures[3][2];
+    uint64_t on_gpu = 0, on_cpu = 0, left = 0;
+    for (int gpu = 0; gpu < 3; ++gpu) {
         gx::set_gpu_vertices(gpu != 0);
+        rp::set_decode_range_for_tests(gpu == 2 ? 64 : 0);
         set_up();
-        const uint64_t before = gx::recorder_stats().gpu_vertices.load();
+        const uint64_t before = gx::recorder_stats().gpu_vertices.load(), cpu_before = gx::recorder_stats().cpu_fallback_vertices.load();
         quad_of(0, 0), quad_of(4, 4);
         colour(0, 0, 0, 255);  // A's colours now blue
         quad_of(8, 0);
         pictures[gpu][0] = t.end_frame(g, false);
         quad_of(0, 0);
         pictures[gpu][1] = t.end_frame(g, false);
-        if (gpu) on_gpu = gx::recorder_stats().gpu_vertices.load() - before;
+        if (gpu == 1) on_gpu = gx::recorder_stats().gpu_vertices.load() - before;
+        if (gpu == 2)  // (fewer than the first time: the colours' page, written in each of three frames in a row, went to the CPU)
+            on_cpu = gx::recorder_stats().cpu_fallback_vertices.load() - cpu_before, left = gx::recorder_stats().gpu_vertices.load() - before;
     }
     gx::set_gpu_vertices(false);
+    rp::set_decode_range_for_tests(0);
     const auto& a = pictures[1][0];
     // (RP_FULL_VERTICES=1, the full layout for every draw: none, as the GPU decodes only the compact one.)
     const char* full = std::getenv("RP_FULL_VERTICES");
@@ -1056,6 +1062,88 @@ void gpu_vertices(Target& t, Gx& g) {
               rgb(at(a, 480, 130)) + " | " + rgb(at(a, 160, 400)) + ")");
     check(near(at(pictures[1][1], 160, 130), 0, 0, 255), "GPU vertices: the next frame reads the page again (" + rgb(at(pictures[1][1], 160, 130)) + ")");
     check(pictures[0][0] == pictures[1][0] && pictures[0][1] == pictures[1][1], "GPU vertices: the same pictures as the CPU's decoder");
+    check(compact ? on_cpu > 0 && on_cpu == left : on_cpu == 0,
+          "GPU vertices: past the device's storage-buffer range the renderer decodes the runs on the CPU (" + std::to_string(on_cpu) + " of " +
+              std::to_string(left) + ")");
+    check(pictures[0][0] == pictures[2][0] && pictures[0][1] == pictures[2][1], "GPU vertices: the CPU's fallback gives the same pictures");
+}
+
+// Display lists' index ranges kept for the GPU's decoding (gx::begin_list): a quad by 16-bit indices
+// read from a "list" in guest memory, called in three frames. Its index ranges are worked out in the
+// first and kept in the third; between the first two its colour indices are rewritten to point a page
+// further on (another colour), which a range kept from before would leave the GPU without: the list's
+// generation changes with the write, so the second frame works its ranges out again and shows the new
+// colour. The pictures are the CPU decoder's.
+void gpu_list_ranges(Target& t, Gx& g) {
+    constexpr uint32_t kPos = 0x00A20000u, kCol = 0x00A21000u, kUv = 0x00A23000u, kList = 0x00A24000u;
+    const auto store = [](uint32_t address, const void* from, size_t bytes) {
+        std::memcpy(rt::guest_ptr(0x80000000u | address), from, bytes);
+    };
+    const auto list_of = [&](uint16_t col) {  // the quad: position, colour and UV indices, 16-bit each
+        std::vector<uint8_t> v;
+        for (uint16_t k = 0; k < 4; ++k) {
+            const uint16_t ix[3] = {k, uint16_t(col + k), 0};
+            for (const uint16_t i : ix) v.push_back(uint8_t(i >> 8)), v.push_back(uint8_t(i));
+        }
+        v.resize(32, 0);
+        store(kList, v.data(), v.size());
+    };
+    const auto set_up = [&] {
+        perspective(g);
+        for (uint32_t i = 0; i < 12; ++i) g.XFf(i, i % 5 == 0 ? 1.0f : 0.0f);
+        g.CP(0x50, (3u << 9) | (3u << 13));  // position and colour 0 by 16-bit indices
+        g.CP(0x60, 3u);                      // texture coordinate 0 too
+        g.CP(0x70, 1u | (4u << 1) | (5u << 14) | (1u << 21) | (4u << 22));
+        g.CP(0xA0, kPos), g.CP(0xB0, 12), g.CP(0xA2, kCol), g.CP(0xB2, 4), g.CP(0xA4, kUv), g.CP(0xB4, 8);
+        for (unsigned k = 0; k < 4; ++k) {
+            const float x = -2.0f + ((k == 1 || k == 2) ? 4.0f : 0.0f), y = -2.0f + (k >= 2 ? 0.0f : 4.0f);
+            std::vector<uint8_t> be;
+            put_be32(be, f2u(x)), put_be32(be, f2u(y)), put_be32(be, f2u(-10.0f));
+            store(kPos + 12 * k, be.data(), 12);
+        }
+        std::vector<uint8_t> uv(8, 0);
+        store(kUv, uv.data(), uv.size());
+        for (unsigned i = 0; i < 4; ++i) {
+            const uint8_t red[4] = {255, 0, 0, 255}, blue[4] = {0, 0, 255, 255};
+            store(kCol + 4 * i, red, 4), store(kCol + 0x1000 + 4 * i, blue, 4);  // indices 0-3 red, 1024-1027 blue
+        }
+        list_of(0);
+    };
+    const auto call = [&] {
+        const uint8_t* bytes = rt::guest_ptr(0x80000000u | kList);
+        gx::begin_list(bytes, kList, 32, gx::kListInMemory);
+        gx::record_primitive(g.regs(), 0x80, bytes, 4);
+        gx::end_list();
+    };
+    std::vector<uint8_t> pictures[2][3];
+    uint64_t kept = 0, made = 0, on_gpu = 0;
+    for (int gpu = 0; gpu < 2; ++gpu) {
+        gx::set_gpu_vertices(gpu != 0);
+        set_up();
+        const auto& st = gx::recorder_stats();
+        const uint64_t k0 = st.scans_kept.load(), m0 = st.scans_made.load(), v0 = st.gpu_vertices.load();
+        call();
+        pictures[gpu][0] = t.end_frame(g, false);
+        list_of(1024);  // (the list's page written: its generation changes)
+        call();
+        pictures[gpu][1] = t.end_frame(g, false);
+        call();
+        pictures[gpu][2] = t.end_frame(g, false);
+        if (gpu) kept = st.scans_kept.load() - k0, made = st.scans_made.load() - m0, on_gpu = st.gpu_vertices.load() - v0;
+    }
+    gx::set_gpu_vertices(false);
+    const char* full = std::getenv("RP_FULL_VERTICES");
+    const bool compact = !(full && *full && *full != '0');
+    if (compact && gx::texture_watch_on()) {
+        check(on_gpu == 12, "GPU list ranges: the list's quads left to the GPU (" + std::to_string(on_gpu) + ")");
+        check(made == 2 && kept == 1, "GPU list ranges: worked out in the first two frames, kept in the third (" + std::to_string(made) +
+                                          " worked out, " + std::to_string(kept) + " kept)");
+    }
+    check(near(at(pictures[1][0], 320, 264), 255, 0, 0) && near(at(pictures[1][1], 320, 264), 0, 0, 255) &&
+              near(at(pictures[1][2], 320, 264), 0, 0, 255),
+          "GPU list ranges: the rewritten list's colour is read (" + rgb(at(pictures[1][0], 320, 264)) + " | " +
+              rgb(at(pictures[1][1], 320, 264)) + " | " + rgb(at(pictures[1][2], 320, 264)) + ")");
+    for (int k = 0; k < 3; ++k) check(pictures[0][k] == pictures[1][k], "GPU list ranges: the same pictures as the CPU's decoder");
 }
 
 // The same two copies in frames kept for pictures between them, and a third to the address after
@@ -1812,6 +1900,8 @@ int main(int argc, char** argv) {
         indirect_offsets(t, g);
         g.setup();
         gpu_vertices(t, g);
+        g.setup();
+        gpu_list_ranges(t, g);
         g.setup();
         copies_reused_between_frames(t, g);
         between_frames(t, g, true);
