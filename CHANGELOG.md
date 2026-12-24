@@ -60,6 +60,26 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
     - the rare layouts;
     - the draws the widescreen HUD placement reads.
 
+- The graphics shaders, the recorder's lights, viewport, depth range and fog terms, and the table that makes logic operations by blending are now the author's own code, from Billy Hatcher QilinRecomp and AV-Flipper QilinRecomp, in place of versions that may have been adapted from Dolphin's (GPL-2.0-or-later; `docs/prior-art.md`). Releases before this one contain the old code. The render test checks them case by case.
+- Pictures that may change with it:
+  - Indirect textures in the 5-, 4- and 3-bit formats take the offset from the high bits of each byte and the bump alpha from the low ones, as the console's library documents them.
+  - A Z texture is the last texture stage's.
+  - A mirrored viewport (a negative width or height) lands exactly where the plain one does, no longer a sixth of a console pixel off.
+  - 16-bit depth copies put their two bytes where a texture of the kind reads them.
+  - A copy of the frame buffer in RGB565 or RGB5A3 has exactly the colours of a texture with the same bits: the top bits repeated below, no longer the nearest fraction of 31 or 63 (one step of 255 in some values).
+  - A half-size copy with the vertical filter on keeps each line it reads inside the copied area, so its first and last rows are filtered as the rest. The box of four pixels could reach a line too far there.
+  - On graphics cards without logic operations, those made by blending are right for black and white in all but two cases (or-reverse and nand).
+- Gamma applies to copies to the frame buffer alone. A copy into a texture took the same bits of its command as a gamma, and came out brighter if a game set them.
+- The floating-point estimates (`fres`, `frsqrte`, `ps_res`, `ps_rsqrte`), `stfs` and `psq_st`'s conversions, `lfs` of a NaN, the 25-bit rounding and the single multiply-add's one rounding are now the author's own code, from AV-Flipper QilinRecomp, in place of code adapted from Dolphin (GPL-2.0-or-later); the `frsqrte` test values from Dolphin's unit tests are replaced by Andrew Church's, on which no copyright is claimed (`docs/prior-art.md`). Compared bit for bit with the old code, everything gives the same results but one case, where the old one was wrong: a single multiply-add with a double operand whose terms nearly cancel and leave a result exactly half way between two singles was sometimes rounded to the wrong neighbour. Releases before this one contain the old code.
+- The sound mixer (`rp/src/ax.cpp`) is new: written on 24 December 2026 from a specification grounded in the games' own sound microcode, by an author who hadn't seen the old file, which followed Dolphin's (`docs/prior-art.md`). On made-up sounds and lists it gives the microcode's output bit for bit. What can sound different, mostly slightly:
+  - the Wii Remotes' speakers: their sound is always converted with the first of the DSP's three filters, as the microcode does, not with the one the voice chose;
+  - a voice's time delay between left and right (up to 1 ms) is played, where it was left out;
+  - a voice louder than full volume is no longer clipped by itself, only in the final mix;
+  - volume changes of the whole mix and of the effects step as the microcode's do (a unit or two of the output), and the compressor starts at its threshold, not just above it;
+  - without a `dsp_coef.bin`, the built-in resampling filter is rounded a little differently.
+
+  The microcodes of Wii Sports (USA, revision 1), Wii Play and Wii Sports Resort are known. The one listed for Wii Sports' European disc (`FA450138`) is played as the USA's, and the log says so: it hasn't been compared with it. Three older ones, which no supported release is known to use, are dropped, and any other stops the game with its hash. New test `rp_ax_test`. Releases before this one contain the old mixer.
+- The DSP's mailboxes, the ROM's loader and the control register (`rp/src/dsp.cpp`) are new too, written the same way from libogc's facts; nothing should sound different. New test `rp_dsp_control_test`.
 - F9's capture no longer stops the picture for about a second: its four PNGs are encoded and the archive written and synced on a file thread of its own, and the banner saying where it went comes when it is done. The ways out (closing the window, the game powering off or restarting, a fatal error) wait for it.
 - Pressing F3 or F11 (or Alt+Enter) in play, and closing the settings menu, no longer stall the picture while the settings file is synced to the disk: it is written on the same file thread, in the order asked, so the newest settings are the ones kept, and a failed write is still said on screen.
 - The HOME Button Menu's speaker volume and rumble are written to wii-remote.txt on the file thread too, not on the game's thread.
