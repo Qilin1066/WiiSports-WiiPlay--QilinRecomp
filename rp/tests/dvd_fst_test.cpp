@@ -334,6 +334,48 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "FAIL a cancelled read beside the game still wrote memory or completed\n");
             ++failures;
         }
+        // The reader's queue: a read of higher priority (a stream's block, 1) asked for while a large
+        // load (2) is being read finishes first, the load read a piece at a time around it; reads of
+        // one priority finish in the order asked. The reader keeps a file it reads from open: the
+        // same file read again isn't opened again.
+        {
+            Bytes two = Bytes(3*12 + 18); two[0] = 1; put(two,8,3);
+            constexpr uint32_t kBig = 16u << 20;
+            put(two,16,0x100); put(two,20,kBig);                                   // big.dat at 0x400
+            put(two,24,8); put(two,28,(0x400 + kBig) / 4); put(two,32,16);        // small.dat after it
+            std::memcpy(two.data()+36, "big.dat\0small.dat", 18);
+            check(two, true, "a large and a small file");
+            { std::ofstream file(folder/"files"/"big.dat",std::ios::binary); const std::string chunk(1u << 20, 'G'); for (int k = 0; k < 16; ++k) file.write(chunk.data(), std::streamsize(chunk.size())); }
+            { std::ofstream file(folder/"files"/"small.dat",std::ios::binary); file.write("SSSSSSSSSSSSSSSS",16); }
+            constexpr uint32_t big_fi = 0x300, small_fi = 0x340;
+            qilin::rt::poke32(big_fi + 0x30, 0x100), qilin::rt::poke32(small_fi + 0x30, (0x400 + kBig) / 4);
+            const auto queue = [&](uint32_t block, uint32_t length, uint32_t prio) {
+                cpu.r[3] = block, cpu.r[4] = buffer, cpu.r[5] = length, cpu.r[6] = 0, cpu.r[7] = 0, cpu.r[8] = prio;
+                rp::DVDReadAsyncPrio(cpu);
+            };
+            const auto finished = [&] {  // the blocks in the order the reader finished them
+                for (int wait = 0; wait < 5000 && rp::g_in_flight.load() > 0; ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                std::vector<uint32_t> order;
+                const std::lock_guard l(rp::g_jobs_lock);
+                for (const auto& j : rp::g_jobs_read) order.push_back(j->block);
+                rp::g_jobs_read.clear();
+                rp::g_any_read.store(false);
+                rp::g_pending_reads.clear();
+                return order;
+            };
+            const uint64_t opens_before = rp::g_open_files.opens();
+            queue(big_fi, kBig, 2), queue(small_fi, 16, 1);
+            const auto ahead = finished();
+            queue(big_fi, kBig, 2), queue(small_fi, 16, 2);
+            const auto in_order = finished();
+            const uint64_t opens = rp::g_open_files.opens() - opens_before;
+            if (ahead != std::vector<uint32_t>{small_fi, big_fi} || in_order != std::vector<uint32_t>{big_fi, small_fi} || opens != 2) {
+                std::fprintf(stderr, "FAIL the reader's queue: a higher-priority read not ahead of a large load (%zu, %zu), one priority out of order, or files opened again (%llu opens)\n",
+                             ahead.size(), in_order.size(), static_cast<unsigned long long>(opens));
+                ++failures;
+            }
+            rp::g_open_files.close_all();  // (so the folder can go)
+        }
         rp::replay_mode = true;
     }
     return failures ? 1 : 0;
