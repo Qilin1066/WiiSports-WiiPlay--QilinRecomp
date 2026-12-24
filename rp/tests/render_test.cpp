@@ -1492,6 +1492,29 @@ int pack_test() {
     check(atlas_again != atlas && frame.composites.size() == 1 && frame.composites[0].count == 2 &&
               patch_is(frame.composites[0].first, eye, 0, 0, 8, 8, 8, 0) && patch_is(frame.composites[0].first + 1, mouth, 0, 0, 16, 4, 16, 4),
           "copies: the CPU writing the atlas beside the copies keeps them");
+    // The copies made again in the same places the next frame (a Mii's face parts each frame in
+    // Boxing), the memory under them as it was: the atlas isn't decoded again, the new copies are
+    // drawn over its picture; a copy in another place is a new texture.
+    gx::textures_end_frame(frame);
+    frame.clear();
+    const int32_t eye2 = gx::texture_from_copy(kAtlas + 32, 8, 8, 8, frame, 128);
+    const int32_t mouth2 = gx::texture_from_copy(kAtlas + 128 + 64, 16, 4, 8, frame, 128);
+    map_atlas(1, 32, 8);
+    const int32_t atlas_kept = gx::texture_for(bp, 0, frame, w, h);
+    const bool uploaded = std::any_of(frame.textures.begin(), frame.textures.end(), [&](const gx::Texture& x) { return x.id == atlas_kept; });
+    check(atlas_kept == atlas_again && !uploaded && frame.composites.size() == 1 && frame.composites[0].texture == atlas_again &&
+              frame.composites[0].count == 2 && patch_is(frame.composites[0].first, eye2, 0, 0, 8, 8, 8, 0) &&
+              patch_is(frame.composites[0].first + 1, mouth2, 0, 0, 16, 4, 16, 4),
+          "copies: copies made again in their places are drawn over the atlas as it is, not decoded again");
+    gx::textures_end_frame(frame);
+    frame.clear();
+    const int32_t moved = gx::texture_from_copy(kAtlas + 128, 8, 4, 8, frame, 128);
+    map_atlas(1, 32, 8);
+    const int32_t atlas_moved = gx::texture_for(bp, 0, frame, w, h);
+    check(atlas_moved != atlas_again && frame.composites.size() == 1 && frame.composites[0].texture == atlas_moved &&
+              std::any_of(frame.textures.begin(), frame.textures.end(), [&](const gx::Texture& x) { return x.id == atlas_moved; }) &&
+              std::any_of(frame.patches.begin(), frame.patches.end(), [&](const gx::Patch& q) { return q.copy == moved; }),
+          "copies: a copy in another place has the atlas decoded again");
     // A smaller copy at an atlas copy's address, its rows as far apart, leaves the rest of the
     // bigger one in place; a copy of all of it replaces both.
     frame.clear();

@@ -829,11 +829,26 @@ const uint8_t* guest(uint32_t phys, uint32_t size) {
     rt::fatal(nullptr, "a texture of %u bytes at %08X is outside MEM1 and MEM2", size, phys);
 }
 
+// Where a texture's patches lie (their rectangles, levels and formats), not which copies fill
+// them: 0 for none.
+uint64_t patch_layout(const std::vector<Patch>& patches) {
+    if (patches.empty()) return 0;
+    uint64_t h = 0xCBF29CE484222325ull;
+    const auto mix = [&](uint64_t v) { h = (h ^ v) * 0x100000001B3ull; };
+    for (const Patch& p : patches) {
+        mix(uint64_t(p.src[0]) | uint64_t(p.src[1]) << 32), mix(uint64_t(p.src[2]) | uint64_t(p.src[3]) << 32);
+        mix(uint64_t(p.dst[0]) | uint64_t(p.dst[1]) << 32), mix(uint64_t(p.from) | uint64_t(p.to) << 8 | uint64_t(p.level) << 16);
+    }
+    return h | 1;
+}
+
 using Key = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t>;  // address, format, w, h, levels, palette
 struct Entry {
     int32_t id;
     uint64_t hash;
     uint64_t used;
+    uint64_t copies = 0;   // the mix of the EFB copies drawn over it (0: none)
+    uint64_t layout = 0;   // where they are drawn over it (patch_layout; 0: no copies)
     PackId pack{};         // its identity, when texture packs are on
     bool waiting = false;  // its replacement is pending or deferred
     size_t bytes = 0;      // decoded (RGBA8, every level)
@@ -1717,6 +1732,18 @@ void packs_take_loaded(PackWorker* w, Frame& frame) {
 }
 }  // namespace
 
+namespace {
+struct PatchesDrawn {
+    Frame& frame;
+    const std::vector<Patch>& patches;
+    const uint8_t* palette;
+    uint32_t palette_bytes;
+    unsigned tlut_format;
+    uint32_t width, height, levels;
+    void over(int32_t id) const;
+};
+}  // namespace
+
 static int32_t texture_lookup(const uint32_t* bp, unsigned map, Frame& frame, uint32_t& w, uint32_t& h, uint32_t mode0,
                               uint32_t mode1, uint32_t image0, uint32_t image3, uint32_t tlut);
 
@@ -1919,15 +1946,47 @@ static int32_t texture_lookup(const uint32_t*, unsigned, Frame& frame, uint32_t&
     st.texture_lookups.fetch_add(1, std::memory_order_relaxed);
     const uint64_t h0 = now_ns();
     // (With copies drawn over it, the copies are part of what it is: another copy, another texture.)
-    const uint64_t hash = hash_texture(address, src, bytes) ^ copies_mix;
+    const uint64_t hash = hash_texture(address, src, bytes);
     st.hash_ns.fetch_add(now_ns() - h0, std::memory_order_relaxed);
     const Key key{address, format, w, h, levels, palette_hash};
     // Keep the insertion point if this texture is missing.
     auto it = g_cache.lower_bound(key);
     const bool found = it != g_cache.end() && !(key < it->first);
-    if (found && it->second.hash == hash) {
+    if (found && it->second.hash == hash && it->second.copies == copies_mix) {
         it->second.used = g_frame;
         return it->second.id;
+    }
+    // Copies drawn over a texture (shadows, a Mii's face parts in Boxing) are mostly made again each
+    // frame, in the same places, over memory that hasn't changed: each one was a new texture,
+    // decoded and uploaded again from memory (Boxing: 14 a frame, 460 KB), only for the copies to be
+    // drawn over it. Its picture on the GPU is already that memory with the last frame's copies over
+    // the same rectangles, which the new copies cover wholly: they are drawn over it again instead.
+    const uint64_t layout = patch_layout(patches);
+    PatchesDrawn drawn{frame, patches, palette, palette_bytes, tf, w, h, levels};
+    if (found && it->second.hash == hash && layout != 0 && it->second.layout == layout) {
+        it->second.used = g_frame, it->second.copies = copies_mix;
+        st.recomposed.fetch_add(1, std::memory_order_relaxed);
+        drawn.over(it->second.id);
+        return it->second.id;
+    }
+    // Why it is decoded, counted for the stats line (and said for the first n decoded from frame f on,
+    // RP_TEXTURE_TRACE=<n>[@<f>]: what the game changes each frame).
+    const char* why = !found ? "new" : it->second.hash != hash ? "its memory written" : "the EFB copies over it changed";
+    (!found ? st.decoded_new : it->second.hash != hash ? st.decoded_written : st.decoded_copies).fetch_add(1, std::memory_order_relaxed);
+    static unsigned long long trace_from = 0;
+    static long trace_left = [] {
+        const char* setting = std::getenv("RP_TEXTURE_TRACE");
+        if (!setting) return 0L;
+        char* after = nullptr;
+        const long count = std::strtol(setting, &after, 10);
+        if (after && *after == '@') trace_from = std::strtoull(after + 1, nullptr, 10);
+        return count;
+    }();
+    if (trace_left > 0 && g_frame >= trace_from) [[unlikely]] {
+        --trace_left;
+        rt::log("textures: frame %llu: decoding %ux%u format %u (%u levels, %u bytes, palette %016llx) at %08X: %s, %zu copies over it",
+                static_cast<unsigned long long>(g_frame), w, h, format, levels, bytes, static_cast<unsigned long long>(palette_hash), address, why,
+                patches.empty() ? size_t{0} : over.size() - first_seen);
     }
     Texture t;
     t.id = g_next_id++;
@@ -1962,7 +2021,7 @@ static int32_t texture_lookup(const uint32_t*, unsigned, Frame& frame, uint32_t&
     if (g_packs.active && patches.empty()) [[unlikely]] waiting = pack_texture(t, pack, format, address, data, bytes, palette, palette_bytes, tf);
     // Count the bytes actually held, including a texture pack's replacement.
     const int32_t id = t.id;
-    const Entry entry{id, hash, g_frame, pack, waiting, std::max(total, t.rgba.size())};
+    const Entry entry{id, hash, g_frame, copies_mix, layout, pack, waiting, std::max(total, t.rgba.size())};
     if (found) {
         frame.released.push_back(it->second.id);
         g_cache_bytes -= it->second.bytes;
@@ -1972,30 +2031,34 @@ static int32_t texture_lookup(const uint32_t*, unsigned, Frame& frame, uint32_t&
     }
     g_cache_bytes += entry.bytes;
     frame.textures.push_back(std::move(t));
-    if (!patches.empty()) {
-        // A palette format's colours for the patches' indices (copy.frag), 256 a row: a texture of
-        // this frame, released with it (the composite keeps none of it).
-        int32_t palette_id = -1;
-        if (palette) {
-            Texture pal;
-            pal.id = palette_id = g_next_id++;
-            const uint32_t entries = palette_bytes / 2;
-            pal.width = std::min(entries, 256u);
-            pal.height = (entries + 255) / 256;
-            pal.levels = 1;
-            pal.rgba.resize(size_t(pal.width) * pal.height * 4);
-            for (uint32_t i = 0; i < entries; ++i) gx::palette(pal.rgba.data() + size_t(i) * 4, palette, i, tf);
-            frame.textures.push_back(std::move(pal));
-            frame.released.push_back(palette_id);
-        }
-        Composite comp{id, w, h, uint32_t(frame.patches.size()), uint32_t(patches.size())};
-        comp.levels = levels;
-        comp.palette = palette_id;
-        frame.composites.push_back(comp);
-        frame.patches.insert(frame.patches.end(), patches.begin(), patches.end());
-        frame.packets.push_back({Packet::kCompose, uint32_t(frame.composites.size() - 1)});
-    }
+    drawn.over(id);
     return id;
+}
+
+// The patches drawn over texture `id` (a composite): a palette format's colours for the patches'
+// indices (copy.frag), 256 a row, made as a texture of this frame, released with it (the
+// composite keeps none of it). Nothing without patches.
+void PatchesDrawn::over(int32_t id) const {
+    if (patches.empty()) return;
+    int32_t palette_id = -1;
+    if (palette) {
+        Texture pal;
+        pal.id = palette_id = g_next_id++;
+        const uint32_t entries = palette_bytes / 2;
+        pal.width = std::min(entries, 256u);
+        pal.height = (entries + 255) / 256;
+        pal.levels = 1;
+        pal.rgba.resize(size_t(pal.width) * pal.height * 4);
+        for (uint32_t i = 0; i < entries; ++i) gx::palette(pal.rgba.data() + size_t(i) * 4, palette, i, tlut_format);
+        frame.textures.push_back(std::move(pal));
+        frame.released.push_back(palette_id);
+    }
+    Composite comp{id, width, height, uint32_t(frame.patches.size()), uint32_t(patches.size())};
+    comp.levels = levels;
+    comp.palette = palette_id;
+    frame.composites.push_back(comp);
+    frame.patches.insert(frame.patches.end(), patches.begin(), patches.end());
+    frame.packets.push_back({Packet::kCompose, uint32_t(frame.composites.size() - 1)});
 }
 
 int32_t texture_from_copy(uint32_t address, uint32_t w, uint32_t h, uint32_t format, Frame& frame, uint32_t stride) {

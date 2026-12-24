@@ -51,6 +51,10 @@ struct RecorderStats {
     std::atomic<uint64_t> texture_lookups{0}, hash_ns{0};  // textures bound, and checking them for changes
     std::atomic<uint64_t> hashed_bytes{0};                 // ... the bytes read to check them
     std::atomic<uint64_t> textures_decoded{0}, texture_bytes{0}, decode_ns{0};  // decoding new ones (bytes of guest data)
+    // ... why each was decoded: never seen (at its address, format, size and palette), its memory
+    // written, or the EFB copies drawn over it changed (a texture with copies in it)
+    std::atomic<uint64_t> decoded_new{0}, decoded_written{0}, decoded_copies{0};
+    std::atomic<uint64_t> recomposed{0};  // textures whose new copies were drawn over their picture as it was, not decoded again
     std::atomic<uint64_t> rendered{0}, render_ns{0};  // the main thread drawing frames
     std::atomic<uint64_t> gpu_wait_ns{0};             // ... of which waiting for the GPU to finish an older frame
     std::atomic<uint64_t> gpu_ns{0}, gpu_timed{0};    // the GPU's own time on frames (timestamps), and how many were timed
