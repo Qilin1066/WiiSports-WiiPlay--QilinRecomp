@@ -402,6 +402,7 @@ struct VertexDecoder {
     uint32_t bases[12]{}, strides[12]{};
     uint32_t matrix_a = 0, matrix_b = 0;
     bool ready = false;
+    uint32_t built = 0;  // counts its rebuilds (what a run on the GPU took from it: record_gpu_run)
 };
 
 VertexDecoder g_decoders[8];
@@ -437,6 +438,7 @@ const VertexDecoder& vertex_decoder(const Registers& r, unsigned vat) {
     decoder.matrix_a = cp[0x30];
     decoder.matrix_b = cp[0x40];
     decoder.ready = true;
+    ++decoder.built;
     return decoder;
 }
 
@@ -1037,6 +1039,289 @@ size_t decode_and_check(const Registers& r, const Format& f, const Plan& pl, con
     if (std::memcmp(after[0], g_last_normal, 12) || std::memcmp(after[1], g_last_tangent, 12) || std::memcmp(after[2], g_last_binormal, 12))
         rt::fatal(nullptr, "RP_CHECK_DECODE: the last normals differ");
     return used;
+}
+
+// ---- vertices decoded on the GPU (gx.hpp's GpuRun; RP_GPU_VERTICES=1)
+//
+// A primitive of a kFused layout leaves its SmallVertex slots to the renderer's compute pass
+// (decode.comp), which works each one out as decode_fused does: from the primitive's raw vertices,
+// copied as they are, and the guest pages its indices point into. A page is copied when it changed
+// since its last copy (the texture cache's write watches tell), so a model's arrays are copied
+// once, not decoded every frame. Not for a draw whose vertices the HUD's placement reads on the CPU
+// (hud.cpp's extent), nor for an index outside memory, nor for a page the game writes every frame.
+bool g_gpu_vertices = [] {
+    const char* e = std::getenv("RP_GPU_VERTICES");
+    return e && *e == '1';
+}();
+bool g_hud_reads = true, g_hud_known = false;  // hud_reads for the registers as they are (record_primitive_timed)
+int g_gpu_watch = -1;      // the watches started (1), can't be (0), not yet asked (-1)
+uint64_t g_gpu_frame = 1;  // frames ended, plus one: when a page was last taken, copied, found written
+struct PageState {
+    std::shared_ptr<GuestPageBytes> copy;  // its bytes when last copied (the frames that read it share them)
+    uint64_t mark = 0;     // the watch's mark then (written since: copy it again)
+    uint64_t taken = 0;    // the frame that last took it (its bytes are in that frame's pages)
+    uint64_t bad = 0;      // the frame in which it was written after being taken: the CPU decodes what reads it
+    uint64_t copied = 0;   // the frame it was last copied in
+    uint64_t quiet_until = 0;  // written in three frames in a row: left unwatched, and to the CPU, until then
+    uint32_t streak = 0;   // frames in a row it was copied in
+};
+std::unique_ptr<PageState[]> g_pages;
+const uint8_t* page_host(uint32_t page) {
+    return rt::guest_ptr(page < kMem1Pages ? 0x80000000u + page * kGuestPageBytes : 0x90000000u + (page - kMem1Pages) * kGuestPageBytes);
+}
+// The page's bytes as the primitive being recorded reads them, into the frame: false where the GPU
+// can't have them.
+bool take_page(Frame& f, uint32_t page) {
+    PageState& s = g_pages[page];
+    if (s.taken == g_gpu_frame) return s.bad != g_gpu_frame;  // (checked for writes since: check_taken_pages)
+    if (s.quiet_until > g_gpu_frame) return false;
+    const uint8_t* host = page_host(page);
+    if (!s.copy || guest_written_since(host, kGuestPageBytes, s.mark)) {
+        if (s.copy) {
+            s.streak = s.copied + 1 == g_gpu_frame ? s.streak + 1 : 1;
+            if (s.streak >= 3) {  // rewritten every frame: copying and taking a fault each time costs more
+                s.quiet_until = g_gpu_frame + 300, s.streak = 0, s.copy.reset();
+                return false;
+            }
+        }
+        s.copied = g_gpu_frame;
+        s.mark = guest_protect(host, kGuestPageBytes);  // (then read: a write after this is seen)
+        if (!s.copy || s.copy.use_count() != 1) s.copy = std::make_shared<GuestPageBytes>();  // (else no frame holds it)
+        std::memcpy(s.copy->data(), host, kGuestPageBytes);
+    }
+    s.taken = g_gpu_frame;
+    f.gpu_page_ids.push_back(page);
+    f.gpu_pages.push_back(s.copy);
+    return true;
+}
+// The watches' faults when the frame's pages were last checked: while none is taken, none of them
+// has been written since it was taken (a page is taken protected). After one, each is checked again:
+// one written since it was taken holds older bytes than a primitive recorded now reads, so what
+// reads it from here on is decoded by the CPU.
+uint64_t g_gpu_faults = 0;
+void check_taken_pages(const Frame& f) {
+    for (const uint32_t page : f.gpu_page_ids) {
+        PageState& s = g_pages[page];
+        if (s.bad != g_gpu_frame && guest_written_since(page_host(page), kGuestPageBytes, s.mark)) s.bad = g_gpu_frame;
+    }
+}
+// GpuRun's arrays: position, normal, colour 0, UV 0-2 (kNoArray: a matrix index, in the vertex).
+constexpr unsigned kNoArray = 6;
+constexpr unsigned gpu_array(Code c, unsigned slot) {
+    return c <= kCTexMtx ? kNoArray : c <= kCPosS16 ? 0 : c <= kCNrmS16 ? 1 : c == kCColRGBA8 ? 2 : 3 + slot;
+}
+constexpr unsigned element_bytes(Code c) {
+    switch (c) {
+        case kCPosF3: case kCNrmF: return 12;
+        case kCPosS16: case kCNrmS16: return 6;
+        case kCNrmS8: return 3;
+        case kCColRGBA8: case kCUvS16: case kCUvU16: return 4;
+        case kCUvF: return 8;
+        case kCUvU8: return 2;
+        default: return 0;
+    }
+}
+constexpr unsigned kCpArray[6] = {0, 1, 2, 4, 5, 6};  // the CP's array for each of GpuRun's
+// What every run of the decoder's layout and arrays shares (made again when the decoder is rebuilt).
+struct GpuTemplate {
+    const VertexDecoder* of = nullptr;
+    uint32_t built = 0;
+    uint32_t serial = 0;  // made the frame's last run, if g_gpu_last_serial is this
+    GpuRun run{};
+    // The attributes by an index: where it is in the vertex, its bytes, the array (GpuRun's) and an
+    // element's bytes; whether every index of its size lies inside the array (then no scan for 8-bit ones).
+    struct Indexed {
+        uint8_t at, bytes, array, element;
+        bool wide;
+    } indexed[8];
+    unsigned count = 0;
+    int normal = -1;  // the normal's entry, if the layout has one (the normal carried on)
+    Code normal_code = kCNrmF;
+    // Each array's bytes [from, to) whose pages were found taken in frame `frame`, with no fault since
+    // (a model's primitives mostly read inside what the first ones did).
+    uint32_t from[6] = {}, to[6] = {};
+    uint64_t frame = 0, faults = 0;
+};
+GpuTemplate g_gpu_template;
+uint32_t g_gpu_serials = 0, g_gpu_last_serial = 0;
+void make_template(const Registers& r, const VertexDecoder& dec, GpuTemplate& tp) {
+    const Plan& pl = dec.plan;
+    const Format& fmt = dec.format;
+    const Fused& k = *pl.layout;
+    GpuRun& t = tp.run;
+    t = GpuRun{};
+    t.size = pl.vertex_size;
+    t.n = k.n;
+    tp.count = 0, tp.normal = -1;
+    for (unsigned i = 0, at = 0; i < k.n; at += op_bytes(k.ops[i]), ++i) {
+        t.ops[i] = uint32_t(k.ops[i]) | at << 16;
+        const Code c = op_code(k.ops[i]);
+        const unsigned g = gpu_array(c, op_slot(k.ops[i]));
+        if (g == kNoArray) continue;
+        const Array& a = fmt.arrays[kCpArray[g]];
+        if (g == 1) tp.normal = int(tp.count), tp.normal_code = c;
+        tp.indexed[tp.count++] = {uint8_t(at), uint8_t(op_index(k.ops[i])), uint8_t(g), uint8_t(element_bytes(c)),
+                                  a.any && a.last >= (op_index(k.ops[i]) == 1 ? 255u : 65535u)};
+    }
+    for (unsigned w = 0; w < 3; ++w)
+        for (unsigned b = 0; b < 4 && 4 * w + b < 9; ++b) t.matrices[w] |= uint32_t(pl.mtx[4 * w + b]) << (8 * b);
+    for (unsigned a = 0; a < 6; ++a) t.base[a] = r.cp[0xA0 + kCpArray[a]] & 0x1FFFFFFFu, t.stride[a] = r.cp[0xB0 + kCpArray[a]];
+    t.pos_scale = fmt.pos_scale;
+    for (unsigned u = 0; u < 3; ++u) t.tc_scale[u] = fmt.tc_scale[u];
+    t.dequant = fmt.dequant ? 1 : 0;
+    tp.serial = ++g_gpu_serials;
+    tp.frame = 0;
+}
+// The primitive's vertices [first, first + count) of the frame's small ones, left to the GPU: false
+// (nothing to undo) where it can't take them.
+bool record_gpu_run(const Registers& r, const VertexDecoder& dec, const uint8_t* data, uint32_t count, uint32_t first, Frame& f) {
+    if (g_gpu_watch < 0) [[unlikely]] {
+        g_gpu_watch = guest_watch_start() ? 1 : 0;
+        if (g_gpu_watch) g_pages = std::make_unique<PageState[]>(kGuestPages);
+        else rt::log("RP_GPU_VERTICES: guest memory can't be watched for writes here; the CPU decodes every vertex");
+    }
+    if (!g_gpu_watch) return false;
+    GpuTemplate& tp = g_gpu_template;
+    if (tp.of != &dec || tp.built != dec.built) make_template(r, dec, tp), tp.of = &dec, tp.built = dec.built;
+    if (const uint64_t faults = texture_watch_faults(); faults != g_gpu_faults) [[unlikely]]
+        check_taken_pages(f), g_gpu_faults = faults;
+    if (tp.frame != g_gpu_frame || tp.faults != g_gpu_faults) [[unlikely]] {
+        tp.frame = g_gpu_frame, tp.faults = g_gpu_faults;
+        std::fill(std::begin(tp.from), std::end(tp.from), 0u), std::fill(std::begin(tp.to), std::end(tp.to), 0u);
+    }
+    const GpuRun& t = tp.run;
+    const size_t size = t.size;
+    // Each array's lowest and highest index (an 8-bit one into an array that holds every index it can
+    // name: all of them), every element inside memory, and the pages they lie in.
+    for (unsigned i = 0; i < tp.count; ++i) {
+        const GpuTemplate::Indexed& x = tp.indexed[i];
+        uint32_t lo = 0, hi = 255;
+        if (x.bytes != 1 || !x.wide) {
+            const uint8_t* p = data + x.at;
+            lo = 0xFFFFFFFFu, hi = 0;
+            if (x.bytes == 1)
+                for (uint32_t v = 0; v < count; ++v, p += size) lo = std::min<uint32_t>(lo, p[0]), hi = std::max<uint32_t>(hi, p[0]);
+            else
+                for (uint32_t v = 0; v < count; ++v, p += size) {
+                    const uint32_t e = be16(p);
+                    lo = std::min(lo, e), hi = std::max(hi, e);
+                }
+            if (!x.wide) {
+                const Array& a = dec.format.arrays[kCpArray[x.array]];
+                if (!a.any || hi > a.last) return false;  // (the CPU reads zeros there, and says so)
+            }
+        }
+        const unsigned g = x.array;
+        const uint32_t from = t.base[g] + lo * t.stride[g], to = t.base[g] + hi * t.stride[g] + x.element;
+        if (from >= tp.from[g] && to <= tp.to[g]) [[likely]] continue;
+        const uint32_t p0 = guest_page(from), p1 = guest_page(to - 1);
+        if (p0 >= kGuestPages || p1 >= kGuestPages) return false;
+        for (uint32_t pg = p0; pg <= p1; ++pg)
+            if (!take_page(f, pg)) return false;
+        // The whole pages taken (the next primitives' elements mostly lie in them); two ranges that meet: every page of both.
+        const uint32_t page_from = from / kGuestPageBytes * kGuestPageBytes, page_to = (to + kGuestPageBytes - 1) / kGuestPageBytes * kGuestPageBytes;
+        if (tp.to[g] > tp.from[g] && page_from <= tp.to[g] && page_to >= tp.from[g])
+            tp.from[g] = std::min(tp.from[g], page_from), tp.to[g] = std::max(tp.to[g], page_to);
+        else tp.from[g] = page_from, tp.to[g] = page_to;
+    }
+    const uint32_t at = uint32_t(f.gpu_stream.size());
+    f.gpu_stream.append(data, size * count);
+    // Joining the run before: of the same template, straight after it, and carrying the same normal.
+    GpuRun* last = f.gpu_runs.empty() ? nullptr : &f.gpu_runs.back();
+    if (last && g_gpu_last_serial == tp.serial && last->first + last->count == first &&
+        (tp.normal >= 0 || std::memcmp(last->normal, g_last_normal, sizeof last->normal) == 0)) {
+        last->count += count;
+    } else {
+        GpuRun& run = f.gpu_runs.emplace_back();
+        run = t;
+        run.first = first, run.count = count, run.stream = at;
+        if (tp.normal < 0) std::memcpy(run.normal, g_last_normal, sizeof run.normal);
+        g_gpu_last_serial = tp.serial;
+    }
+    // The normal carried on (decode_fused's: the last vertex's), for the next layout without one.
+    if (tp.normal >= 0) {
+        const GpuTemplate::Indexed& x = tp.indexed[tp.normal];
+        const uint8_t* p = data + size * (count - 1) + x.at;
+        const Array& a = dec.format.arrays[1];
+        const uint8_t* d = a.host + size_t(x.bytes == 1 ? p[0] : be16(p)) * a.stride;
+        for (unsigned j = 0; j < 3; ++j)
+            g_last_normal[j] = tp.normal_code == kCNrmF ? as_float(be32(d + 4 * j))
+                               : tp.normal_code == kCNrmS8 ? float(static_cast<int8_t>(d[j])) * (1.0f / 64.0f)
+                                                           : float(static_cast<int16_t>(be16(d + 2 * j))) * (1.0f / 16384.0f);
+    }
+    return true;
+}
+// RP_CHECK_DECODE with RP_GPU_VERTICES=1: the run as decode.comp works it out, here from the frame's
+// copies, against what the CPU decoded into the frame (decode_checked's); fatal at a difference.
+uint8_t page_byte(uint32_t physical) {
+    const uint32_t page = guest_page(physical);
+    return g_pages[page].copy->data()[physical % kGuestPageBytes];
+}
+void check_gpu_run(const Frame& f, uint32_t first, uint32_t count) {
+    const GpuRun& run = f.gpu_runs.back();
+    const auto u16 = [](uint32_t a) { return uint32_t(page_byte(a)) << 8 | page_byte(a + 1); };
+    const auto u32 = [&](uint32_t a) { return u16(a) << 16 | u16(a + 2); };
+    for (uint32_t vi = first; vi < first + count; ++vi) {
+        const uint8_t* p = f.gpu_stream.data() + run.stream + size_t(vi - run.first) * run.size;
+        uint32_t w[19];
+        std::memset(w, 0, sizeof w);
+        std::memcpy(w + 3, run.normal, 12);
+        w[6] = w[7] = 0xFFFFFFFFu;
+        std::memcpy(w + 16, run.matrices, 12);
+        for (unsigned i = 0; i < run.n; ++i) {
+            const uint32_t o = run.ops[i];
+            const Code c = Code(o & 255);
+            const unsigned slot = (o >> 12) & 15, at = o >> 16;
+            if (c == kCPosMtx) {
+                w[16] = (w[16] & ~0xFFu) | (p[at] & 63u);
+                continue;
+            }
+            if (c == kCTexMtx) {
+                const unsigned m = 1 + slot, word = 16 + m / 4, shift = 8 * (m % 4);
+                w[word] = (w[word] & ~(0xFFu << shift)) | ((p[at] & 63u) << shift);
+                continue;
+            }
+            const unsigned g = gpu_array(c, slot);
+            const uint32_t index = ((o >> 8) & 15) == 1 ? p[at] : uint32_t(p[at]) << 8 | p[at + 1];
+            const uint32_t e = run.base[g] + index * run.stride[g];
+            const auto put = [&](unsigned word, float x) { std::memcpy(w + word, &x, 4); };
+            switch (c) {
+                case kCPosF3: for (unsigned j = 0; j < 3; ++j) w[j] = u32(e + 4 * j); break;
+                case kCPosS16: for (unsigned j = 0; j < 3; ++j) put(j, float(int16_t(u16(e + 2 * j))) * run.pos_scale); break;
+                case kCNrmF: for (unsigned j = 0; j < 3; ++j) w[3 + j] = u32(e + 4 * j); break;
+                case kCNrmS8: for (unsigned j = 0; j < 3; ++j) put(3 + j, float(int8_t(page_byte(e + j))) * (1.0f / 64.0f)); break;
+                case kCNrmS16: for (unsigned j = 0; j < 3; ++j) put(3 + j, float(int16_t(u16(e + 2 * j))) * (1.0f / 16384.0f)); break;
+                case kCColRGBA8: {
+                    const uint8_t b[4] = {page_byte(e), page_byte(e + 1), page_byte(e + 2), page_byte(e + 3)};
+                    std::memcpy(w + 6, b, 4), std::memcpy(w + 7, b, 4);
+                    break;
+                }
+                case kCUvF: w[8 + 2 * slot] = u32(e), w[9 + 2 * slot] = u32(e + 4); break;
+                case kCUvS16:
+                    put(8 + 2 * slot, float(int16_t(u16(e))) * run.tc_scale[slot]), put(9 + 2 * slot, float(int16_t(u16(e + 2))) * run.tc_scale[slot]);
+                    break;
+                case kCUvU16: put(8 + 2 * slot, float(u16(e)) * run.tc_scale[slot]), put(9 + 2 * slot, float(u16(e + 2)) * run.tc_scale[slot]); break;
+                default: {  // kCUvU8
+                    const float scale = run.dequant ? run.tc_scale[slot] : 1.0f;
+                    put(8 + 2 * slot, float(page_byte(e)) * scale), put(9 + 2 * slot, float(page_byte(e + 1)) * scale);
+                    break;
+                }
+            }
+        }
+        static_assert(sizeof w == sizeof(SmallVertex));
+        if (std::memcmp(w, &f.small[vi], sizeof w) != 0)
+            rt::fatal(nullptr, "RP_CHECK_DECODE: vertex %u decoded for the GPU (run at %u, %u vertices) differs", vi, run.first, run.count);
+    }
+}
+// Whether the HUD's placement may read the vertices of a draw made under these registers (hud.cpp:
+// flat draws, 3D in a viewport under two fifths of the frame either way, and draws that write no
+// depth, which it tests for screen effects). The frame's size isn't known yet: two fifths of the
+// largest EFB (640x528) bounds it for every size.
+bool hud_reads(const Registers& r) {
+    if (r.xf[0x1026] != 0) return true;  // orthographic
+    if (!((r.bp[0x40] >> 4) & 1) || (r.bp[0x43] & 7) >= 3) return true;
+    const float w = std::fabs(2.0f * as_float(r.xf[0x101A])), h = std::fabs(2.0f * as_float(r.xf[0x101B]));
+    return !(w >= 0.4f * 640.0f && h >= 0.4f * 528.0f);
 }
 
 // ---- state
@@ -1676,12 +1961,27 @@ QILIN_RECORDER_INLINE static void record_primitive_timed(const Registers& r, uin
         // (The layout's own decoder called straight when nothing checks, counts or captures the vertices:
         // through decode_checked and decode_best, whose frame held the general decoder's, was 4% of
         // recording a frame of 20,000 primitives.)
-        const bool plain = !g_check_decode && !g_count_layouts && !g_dff_use;
+        bool plain = !g_check_decode && !g_count_layouts && !g_dff_use, gpu = false;
         if (small) {
             first = uint32_t(f.small.size());
             f.small.resize(first + count);
-            if (plain && plan.fused_small) [[likely]] data += plan.fused_small(r, fmt, plan, data, count, f.small.data() + first);
-            else data += decode_checked(r, fmt, plan, data, count, f.small.data() + first);
+            // RP_GPU_VERTICES=1: left to the GPU where it can take them (the HUD's question asked again
+            // only when a register a draw's state reads changed). With RP_CHECK_DECODE, decoded here too
+            // and the run checked against it.
+            if (g_gpu_vertices && plan.fused_small && !g_count_layouts && !g_dff_use) {
+                if (g_dirty || !g_hud_known) g_hud_reads = hud_reads(r), g_hud_known = true;
+                if (!g_hud_reads && record_gpu_run(r, decoder, data, count, first, f)) {
+                    if (g_check_decode) [[unlikely]] {
+                        decode_checked(r, fmt, plan, data, count, f.small.data() + first);
+                        check_gpu_run(f, first, count);
+                    }
+                    gpu = true;
+                }
+            }
+            if (!gpu) {
+                if (plain && plan.fused_small) [[likely]] data += plan.fused_small(r, fmt, plan, data, count, f.small.data() + first);
+                else data += decode_checked(r, fmt, plan, data, count, f.small.data() + first);
+            }
         } else {
             first = uint32_t(f.vertices.size());
             f.vertices.resize(first + count);
@@ -1954,8 +2254,14 @@ static void record_copy_timed(const Registers& r, uint32_t command) {
         f.retrace = g_retraces_seen.load(std::memory_order_relaxed);
         hud::place(f);  // a wider picture: the frame's shape, its cameras and its flat parts (hud.hpp)
         g_stats.frames.fetch_add(1, std::memory_order_relaxed);
+        if (!f.gpu_runs.empty()) {
+            uint64_t n = 0;
+            for (const GpuRun& run : f.gpu_runs) n += run.count;
+            g_stats.gpu_vertices.fetch_add(n, std::memory_order_relaxed);
+        }
         submit(std::move(g_frame));
         g_frame = spare_frame();
+        ++g_gpu_frame;
         g_dirty = true;
         g_join.valid = false;
         std::fill(std::begin(g_slot_load), std::end(g_slot_load), kNoLoad);  // loads don't outlive their frame
@@ -1980,6 +2286,7 @@ size_t unfused_layouts(LayoutCount* out, size_t max, uint64_t& all_vertices) {
 }
 
 RecorderStats& recorder_stats() { return g_stats; }
+void set_gpu_vertices(bool on) { g_gpu_vertices = on; }
 uint64_t now_ns() {
     return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }

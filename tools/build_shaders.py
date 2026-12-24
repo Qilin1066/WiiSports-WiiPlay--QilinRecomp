@@ -61,6 +61,8 @@ SHADERS = [
     ("gx.frag", "kGxFragStages15", ["-DSTAGES=15"]),
     ("gx.frag", "kGxFragStages16", ["-DSTAGES=16"]),
     ("fullscreen.vert", "kFullscreenVert", []),
+    # Vertices decoded on the GPU (RP_GPU_VERTICES=1: recorder.cpp's record_gpu_run).
+    ("decode.comp", "kDecodeComp", []),
     ("clear.frag", "kClearFrag", []),
     ("copy.frag", "kCopyFrag", []),
 ]

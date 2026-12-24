@@ -11,6 +11,19 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+- `RP_GPU_VERTICES=1`, off by default for now: the GPU decodes the vertices of the common layouts.
+  - The CPU copies each primitive's raw vertex bytes and the 4 KB pages of guest memory its arrays lie in. A page is copied only when the game has written it since.
+  - A compute pass then writes the same compact vertices, word for word, before the frame draws.
+  - On captured Wii Sports frames, fastest CPU time over 3 rounds:
+    - Bowling records about 19% faster: 5.59–5.69 M cycles in place of 6.96–7.10 M. 97% of its vertices go to the GPU.
+    - Baseball records 1–4% faster: 5.18–5.53 M in place of 5.22–5.73 M. 92% of its vertices go to the GPU; its primitives are small, and each still pays for its index scan.
+  - The pictures are byte for byte the same.
+  - The CPU still decodes:
+    - a page the game rewrites during the frame, or in every frame;
+    - an index outside memory;
+    - the rare layouts;
+    - the draws the widescreen HUD placement reads.
+
 - F9's capture no longer stops the picture for about a second: its four PNGs are encoded and the archive written and synced on a file thread of its own, and the banner saying where it went comes when it is done. The ways out (closing the window, the game powering off or restarting, a fatal error) wait for it.
 - Pressing F3 or F11 (or Alt+Enter) in play, and closing the settings menu, no longer stall the picture while the settings file is synced to the disk: it is written on the same file thread, in the order asked, so the newest settings are the ones kept, and a failed write is still said on screen.
 - The HOME Button Menu's speaker volume and rumble are written to wii-remote.txt on the file thread too, not on the game's thread.

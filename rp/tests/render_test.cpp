@@ -988,6 +988,76 @@ void object(Gx& g, const Mat& view, const Mat& model, uint32_t tag, float w = 0.
     gx::matrix_loaded(0, g.xf, tag, view.m);
     quad(g, -w, h, w, -h, 0, 255, 255, 255);
 }
+// Vertices decoded on the GPU (RP_GPU_VERTICES=1: gx::set_gpu_vertices, decode.comp): quads drawn
+// in perspective from indexed arrays (position f32, colour RGBA8, UV f32, by 8-bit indices: one of
+// the recorder's common layouts) give the same pictures as the CPU's decoder, byte for byte. In
+// the first frame the colours of the first quad are rewritten after it is drawn, and a third quad
+// then reads them: the first keeps its old colour (the page as it was when it was drawn), the third
+// has the new one (a page written after the frame took it: the CPU decodes what reads it next). In
+// the second frame the first quad reads the new colour (the page copied again).
+void gpu_vertices(Target& t, Gx& g) {
+    constexpr uint32_t kPos = 0x00A00000u, kCol = 0x00A01000u, kUv = 0x00A02000u;  // a page each
+    const auto store = [](uint32_t address, const void* from, size_t bytes) {
+        std::memcpy(rt::guest_ptr(0x80000000u | address), from, bytes);
+    };
+    const auto colour = [&](unsigned first, uint8_t r, uint8_t gr, uint8_t b) {
+        for (unsigned i = first; i < first + 4; ++i) {
+            const uint8_t c[4] = {r, gr, b, 255};
+            store(kCol + 4 * i, c, 4);
+        }
+    };
+    const auto set_up = [&] {
+        perspective(g);
+        for (uint32_t i = 0; i < 12; ++i) g.XFf(i, i % 5 == 0 ? 1.0f : 0.0f);  // position matrix 0: identity
+        g.CP(0x50, (2u << 9) | (2u << 13));  // position and colour 0 by 8-bit indices
+        g.CP(0x60, 2u);                      // texture coordinate 0 too
+        g.CP(0x70, 1u | (4u << 1) | (5u << 14) | (1u << 21) | (4u << 22));
+        g.CP(0xA0, kPos), g.CP(0xB0, 12), g.CP(0xA2, kCol), g.CP(0xB2, 4), g.CP(0xA4, kUv), g.CP(0xB4, 8);
+        // Positions: quad A at the top left, B at the top right, C at the bottom left, ten units ahead.
+        const float corners[3][2] = {{-4, 1}, {1, 1}, {-4, -4}};
+        for (unsigned q = 0; q < 3; ++q)
+            for (unsigned k = 0; k < 4; ++k) {
+                const float x = corners[q][0] + ((k == 1 || k == 2) ? 3.0f : 0.0f), y = corners[q][1] + (k >= 2 ? 0.0f : 3.0f);
+                std::vector<uint8_t> be;
+                put_be32(be, f2u(x)), put_be32(be, f2u(y)), put_be32(be, f2u(-10.0f));
+                store(kPos + 12 * (4 * q + k), be.data(), 12);
+            }
+        std::vector<uint8_t> uv(8 * 12, 0);
+        store(kUv, uv.data(), uv.size());
+        colour(0, 255, 0, 0), colour(4, 0, 255, 0);  // A's red, B's green
+    };
+    const auto quad_of = [&](uint8_t pos, uint8_t col) {
+        const uint8_t v[12] = {uint8_t(pos), col, 0, uint8_t(pos + 1), uint8_t(col + 1), 0,
+                               uint8_t(pos + 2), uint8_t(col + 2), 0, uint8_t(pos + 3), uint8_t(col + 3), 0};
+        gx::record_primitive(g.regs(), 0x80, v, 4);
+    };
+    std::vector<uint8_t> pictures[2][2];
+    uint64_t on_gpu = 0;
+    for (int gpu = 0; gpu < 2; ++gpu) {
+        gx::set_gpu_vertices(gpu != 0);
+        set_up();
+        const uint64_t before = gx::recorder_stats().gpu_vertices.load();
+        quad_of(0, 0), quad_of(4, 4);
+        colour(0, 0, 0, 255);  // A's colours now blue
+        quad_of(8, 0);
+        pictures[gpu][0] = t.end_frame(g, false);
+        quad_of(0, 0);
+        pictures[gpu][1] = t.end_frame(g, false);
+        if (gpu) on_gpu = gx::recorder_stats().gpu_vertices.load() - before;
+    }
+    gx::set_gpu_vertices(false);
+    const auto& a = pictures[1][0];
+    // (RP_FULL_VERTICES=1, the full layout for every draw: none, as the GPU decodes only the compact one.)
+    const char* full = std::getenv("RP_FULL_VERTICES");
+    const bool compact = !(full && *full && *full != '0');
+    check(compact ? on_gpu == 12 : on_gpu == 0, "GPU vertices: the recorder left the vertices it could to the GPU (" + std::to_string(on_gpu) + ")");
+    check(near(at(a, 160, 130), 255, 0, 0) && near(at(a, 480, 130), 0, 255, 0) && near(at(a, 160, 400), 0, 0, 255),
+          "GPU vertices: the first quad keeps its colour, the third reads the rewritten one (" + rgb(at(a, 160, 130)) + " | " +
+              rgb(at(a, 480, 130)) + " | " + rgb(at(a, 160, 400)) + ")");
+    check(near(at(pictures[1][1], 160, 130), 0, 0, 255), "GPU vertices: the next frame reads the page again (" + rgb(at(pictures[1][1], 160, 130)) + ")");
+    check(pictures[0][0] == pictures[1][0] && pictures[0][1] == pictures[1][1], "GPU vertices: the same pictures as the CPU's decoder");
+}
+
 // The same two copies in frames kept for pictures between them, and a third to the address after
 // them, with a model moving so the pictures are drawn: the second copy still takes the first's
 // image, and the third (kept with the frame) takes it too. A picture, which draws the frame's
@@ -1740,6 +1810,8 @@ int main(int argc, char** argv) {
         composite_drawn_again(t, g);
         indirect_scale(t, g);
         indirect_offsets(t, g);
+        g.setup();
+        gpu_vertices(t, g);
         g.setup();
         copies_reused_between_frames(t, g);
         between_frames(t, g, true);

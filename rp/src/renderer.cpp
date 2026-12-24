@@ -180,6 +180,7 @@ struct Slot {
     VkCommandBufferSubmitInfo command_submit{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
     VkSubmitInfo2 submission{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
     Buffer vertices, indices, states, staging;
+    Buffer gpu_runs, gpu_stream, gpu_pages, gpu_table;  // vertices decoded on the GPU (decode_vertices)
     Buffer motion_states;  // FSR 3's motion: the frame's states with the frame before's matrices (draw_motion)
     VkDescriptorPool descriptors = VK_NULL_HANDLE;
     // More descriptor sets for a frame that needs more than `descriptors` holds (made as they're
@@ -565,6 +566,11 @@ struct Renderer::Impl {
     VkShaderModule early_frag, early_stages[16], early_ms, early_stages_ms[16], early_cover, early_cover_stages[kCoverStages];
     VkDescriptorSetLayout states_layout, textures_layout, copy_set_layout;
     VkPipelineLayout gx_layout, clear_layout, copy_layout;
+    // The vertices the recorder left to the GPU (gx.hpp's GpuRun): decode.comp, its set and layout.
+    VkShaderModule decode_comp = VK_NULL_HANDLE;
+    VkDescriptorSetLayout decode_set_layout = VK_NULL_HANDLE;
+    VkPipelineLayout decode_layout = VK_NULL_HANDLE;
+    VkPipeline decode_pipeline = VK_NULL_HANDLE;
     std::map<PipelineKey, VkPipeline> pipelines;  // the ubershader's (main thread)
     // Pipelines specialised to a draw's shape (gx.hpp, gx.frag): compiled by
     // worker threads into a pipeline cache kept on disk, the ubershader's
@@ -981,6 +987,29 @@ struct Renderer::Impl {
         pli.setLayoutCount = 1;
         pli.pSetLayouts = &copy_set_layout;
         check(vkCreatePipelineLayout(gpu.device, &pli, nullptr, &copy_layout), "vkCreatePipelineLayout");
+        {  // decode.comp: the vertex buffer it writes, then the runs, their raw vertices, the pages and their table
+            VkDescriptorSetLayoutBinding db[5];
+            for (uint32_t i = 0; i < 5; ++i) db[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+            VkDescriptorSetLayoutCreateInfo dli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            dli.bindingCount = 5;
+            dli.pBindings = db;
+            check(vkCreateDescriptorSetLayout(gpu.device, &dli, nullptr, &decode_set_layout), "vkCreateDescriptorSetLayout");
+            const VkPushConstantRange dpr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+            VkPipelineLayoutCreateInfo dpli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+            dpli.setLayoutCount = 1;
+            dpli.pSetLayouts = &decode_set_layout;
+            dpli.pushConstantRangeCount = 1;
+            dpli.pPushConstantRanges = &dpr;
+            check(vkCreatePipelineLayout(gpu.device, &dpli, nullptr, &decode_layout), "vkCreatePipelineLayout");
+            decode_comp = module(gpu.device, kDecodeComp, sizeof kDecodeComp);
+            VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            cpi.stage.module = decode_comp;
+            cpi.stage.pName = "main";
+            cpi.layout = decode_layout;
+            check(vkCreateComputePipelines(gpu.device, VK_NULL_HANDLE, 1, &cpi, nullptr, &decode_pipeline), "vkCreateComputePipelines");
+        }
         VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
         sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -1857,7 +1886,7 @@ struct Renderer::Impl {
     }
 
     VkDescriptorPool descriptor_pool() const {
-        const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4},
+        const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4 + 5},  // (+ decode_vertices' set)
                                               {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8 * 4096 + 2 * 260}};  // (a copy's set has two)
         VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         dpi.maxSets = 4096 + 260;
@@ -2489,6 +2518,47 @@ struct Renderer::Impl {
         }
     }
 
+    // The compact vertices the recorder left to the GPU (gx.hpp's GpuRun): decode.comp writes them
+    // into the frame's vertex buffer from its runs, raw vertices and guest pages, before anything
+    // draws (the barrier after the uploads).
+    void decode_vertices(VkCommandBuffer cmd, Slot& s, const gx::Frame& f) {
+        if (f.gpu_runs.empty()) return;
+        static bool said = false;
+        if (!said) rt::log("render: vertices decoded on the GPU (RP_GPU_VERTICES=1): %zu runs in the first frame with them", f.gpu_runs.size());
+        said = true;
+        const size_t runs_bytes = f.gpu_runs.size() * sizeof(gx::GpuRun), stream_bytes = (f.gpu_stream.size() + 3) / 4 * 4;
+        const size_t pages = f.gpu_pages.size();
+        ensure(s.gpu_runs, runs_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        ensure(s.gpu_stream, std::max<size_t>(stream_bytes, 4), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        ensure(s.gpu_pages, std::max<size_t>(pages, 1) * gx::kGuestPageBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        ensure(s.gpu_table, size_t(gx::kGuestPages) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        std::memcpy(s.gpu_runs.mapped, f.gpu_runs.data(), runs_bytes);
+        std::memcpy(s.gpu_stream.mapped, f.gpu_stream.data(), f.gpu_stream.size());
+        auto* table = static_cast<uint32_t*>(s.gpu_table.mapped);  // (only the frame's pages are looked up: the rest may be old)
+        auto* to = static_cast<uint8_t*>(s.gpu_pages.mapped);
+        for (size_t i = 0; i < pages; ++i) {
+            std::memcpy(to + i * gx::kGuestPageBytes, f.gpu_pages[i]->data(), gx::kGuestPageBytes);
+            table[f.gpu_page_ids[i]] = uint32_t(i);
+        }
+        VkDescriptorSet set = allocate(s, decode_set_layout);
+        const VkDescriptorBufferInfo bi[5] = {{s.vertices.buffer, 0, VK_WHOLE_SIZE}, {s.gpu_runs.buffer, 0, VK_WHOLE_SIZE},
+                                              {s.gpu_stream.buffer, 0, VK_WHOLE_SIZE}, {s.gpu_pages.buffer, 0, VK_WHOLE_SIZE},
+                                              {s.gpu_table.buffer, 0, VK_WHOLE_SIZE}};
+        VkWriteDescriptorSet wr[5];
+        for (uint32_t i = 0; i < 5; ++i) {
+            wr[i] = VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            wr[i].dstSet = set, wr[i].dstBinding = i, wr[i].descriptorCount = 1;
+            wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, wr[i].pBufferInfo = &bi[i];
+        }
+        vkUpdateDescriptorSets(gpu.device, 5, wr, 0, nullptr);
+        const uint32_t begin = f.gpu_runs[0].first, end = f.gpu_runs.back().first + f.gpu_runs.back().count;
+        const uint32_t push[4] = {uint32_t(small_at / 4), uint32_t(f.gpu_runs.size()), begin, end};
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, decode_pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, decode_layout, 0, 1, &set, 0, nullptr);
+        vkCmdPushConstants(cmd, decode_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, push);
+        vkCmdDispatch(cmd, (end - begin + 63) / 64, 1, 1);
+    }
+
     void render(gx::Frame& f) {
         apply_msaa();
         if (!keep_replay) discard_held();  // returning to frames as they come ends the history
@@ -2521,13 +2591,21 @@ struct Renderer::Impl {
         const size_t full_bytes = f.vertices.size() * sizeof(gx::Vertex), small_bytes = f.small.size() * sizeof(gx::SmallVertex);
         small_at = full_bytes;
         zeros_at = full_bytes + small_bytes;
-        ensure(s.vertices, zeros_at + 64, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+        ensure(s.vertices, zeros_at + 64, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);  // (decode_vertices writes)
         ensure(s.indices, std::max<size_t>(1, f.indices.size()) * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
         ensure(s.states, std::max<size_t>(1, f.states.size()) * sizeof(gx::State), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         // (An empty vector's data() may be null, which memcpy mustn't be given even for no bytes.)
         const auto put = [](void* to, const void* from, size_t bytes) { if (bytes) std::memcpy(to, from, bytes); };
         put(s.vertices.mapped, f.vertices.data(), full_bytes);
-        put(static_cast<uint8_t*>(s.vertices.mapped) + small_at, f.small.data(), small_bytes);
+        {  // the compact vertices but those the GPU decodes (decode_vertices)
+            uint8_t* const to = static_cast<uint8_t*>(s.vertices.mapped) + small_at;
+            size_t done = 0;
+            for (const gx::GpuRun& run : f.gpu_runs) {
+                put(to + done * sizeof(gx::SmallVertex), f.small.data() + done, (run.first - done) * sizeof(gx::SmallVertex));
+                done = size_t(run.first) + run.count;
+            }
+            put(to + done * sizeof(gx::SmallVertex), f.small.data() + done, (f.small.size() - done) * sizeof(gx::SmallVertex));
+        }
         std::memset(static_cast<uint8_t*>(s.vertices.mapped) + zeros_at, 0, 64);
         put(s.indices.mapped, f.indices.data(), f.indices.size() * 4);
         f.states.resolve_all(static_cast<gx::State*>(s.states.mapped));  // (in order, from the frame's shared blocks)
@@ -2544,6 +2622,7 @@ struct Renderer::Impl {
         }
         if (keep_replay && start_wanted) keep_start(cmd);  // (before anything of this frame is drawn)
         upload(cmd, s, f.textures);
+        decode_vertices(cmd, s, f);
         barrier(cmd);
 
         VkDescriptorSet states_set = allocate(s, states_layout);
@@ -3721,6 +3800,7 @@ struct Renderer::Impl {
             for (auto& own : s.scratch) own.first.destroy(gpu);
             for (VkImageView v : s.views) vkDestroyImageView(gpu.device, v, nullptr);
             s.vertices.destroy(gpu);
+            for (Buffer* b : {&s.gpu_runs, &s.gpu_stream, &s.gpu_pages, &s.gpu_table}) b->destroy(gpu);
             s.indices.destroy(gpu);
             s.states.destroy(gpu);
             s.staging.destroy(gpu);
@@ -3741,6 +3821,10 @@ struct Renderer::Impl {
             if (p) vkDestroyPipeline(gpu.device, p, nullptr);
         for (auto& [k, v] : samplers) vkDestroySampler(gpu.device, v, nullptr);
         vkDestroySampler(gpu.device, efb_sampler, nullptr);
+        vkDestroyPipeline(gpu.device, decode_pipeline, nullptr);
+        vkDestroyPipelineLayout(gpu.device, decode_layout, nullptr);
+        vkDestroyDescriptorSetLayout(gpu.device, decode_set_layout, nullptr);
+        vkDestroyShaderModule(gpu.device, decode_comp, nullptr);
         for (VkPipelineLayout l : {gx_layout, clear_layout, copy_layout}) vkDestroyPipelineLayout(gpu.device, l, nullptr);
         for (VkDescriptorSetLayout l : {states_layout, textures_layout, copy_set_layout}) vkDestroyDescriptorSetLayout(gpu.device, l, nullptr);
         for (VkShaderModule m : {gx_vert, gx_frag, gx_frag_depth, fs_vert, clear_frag, copy_frag}) vkDestroyShaderModule(gpu.device, m, nullptr);

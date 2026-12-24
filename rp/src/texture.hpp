@@ -94,6 +94,12 @@ private:
 bool texture_watch_on();
 // Writes the texture cache's watches have seen (faults taken), for the log.
 uint64_t texture_watch_faults();
+// The same watches for the recorder's vertices decoded on the GPU (gx.hpp's GpuRun): started here
+// if the texture cache hasn't yet (false where they can't be, or RP_TEXTURE_WATCH=0); protect a
+// range of guest memory (inside MEM1 or MEM2) and read it after; whether it was written since.
+bool guest_watch_start();
+uint64_t guest_protect(const uint8_t* p, size_t bytes);
+bool guest_written_since(const uint8_t* p, size_t bytes, uint64_t mark);
 
 // GX's texture formats and their sizes in memory.
 uint32_t texture_bytes(unsigned format, uint32_t width, uint32_t height);

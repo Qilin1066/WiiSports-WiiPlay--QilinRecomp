@@ -71,9 +71,12 @@ struct RecorderStats {
     std::atomic<uint64_t> images_ns{0};               // ... the time creating them took
     std::atomic<uint64_t> textures_made{0}, textures_ns{0};  // ... of them textures (uploaded, never drawn into), and their time
     std::atomic<uint64_t> composites_made{0};         // ... of them textures with EFB copies drawn over them (compose)
+    std::atomic<uint64_t> gpu_vertices{0};            // vertices left to the GPU to decode (RP_GPU_VERTICES=1), counted as frames end
     std::atomic<uint64_t> images_other_size{0};       // ... made while a spare of the same use and levels was there at another size
 };
 RecorderStats& recorder_stats();
+// Vertices decoded on the GPU (gx.hpp's GpuRun): RP_GPU_VERTICES=1 at start, or this (tests).
+void set_gpu_vertices(bool on);
 
 // Counting the vertices of each layout that the general decoder (decode_columns) took, not one of
 // the decoders specialised to a common layout (--bench-record's list: the layouts worth one).

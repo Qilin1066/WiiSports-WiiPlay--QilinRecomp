@@ -433,12 +433,50 @@ private:
 };
 static_assert(States::kBlocks <= 32, "a block mask is 32 bits");
 
+// ---- vertices decoded on the GPU (RP_GPU_VERTICES=1: recorder.cpp's record_gpu_run, decode.comp)
+//
+// A primitive of one of the recorder's common layouts (every attribute by an index) can leave its
+// SmallVertex slots unwritten: the renderer's compute pass writes them, byte for byte as the CPU's
+// decoder would, from the primitive's raw vertex bytes (Frame::gpu_stream) and the guest memory its
+// indices point into, as 4 KB pages copied when they last changed (Frame::gpu_pages). A run is one
+// primitive, or several in a row of one layout over the same arrays.
+constexpr uint32_t kGuestPageBytes = 4096;
+constexpr uint32_t kMem1Pages = 0x01800000u / kGuestPageBytes, kGuestPages = kMem1Pages + 0x04000000u / kGuestPageBytes;
+// A guest physical address's page (MEM1, then MEM2), or kGuestPages for neither.
+inline uint32_t guest_page(uint32_t physical) {
+    if (physical < 0x01800000u) return physical / kGuestPageBytes;
+    if (physical >= 0x10000000u && physical < 0x14000000u) return kMem1Pages + (physical - 0x10000000u) / kGuestPageBytes;
+    return kGuestPages;
+}
+// (decode.comp's Run: keep the two in step. All 32-bit words.)
+struct GpuRun {
+    uint32_t first, count;  // its vertices in Frame::small
+    uint32_t stream;        // where its raw vertices begin in Frame::gpu_stream
+    // From here on, what a primitive must share with the run before to join it.
+    uint32_t size;          // bytes a vertex
+    uint32_t ops[8];        // the layout's steps: code | index bytes << 8 | slot << 12 | offset in the vertex << 16
+    uint32_t n;             // steps
+    uint32_t matrices[3];   // the default matrix indices (SmallVertex::matrices)
+    uint32_t base[6], stride[6];  // the arrays (guest physical): position, normal, colour 0, UV 0-2
+    float pos_scale, tc_scale[3];
+    uint32_t dequant;       // 8-bit UVs scaled
+    float normal[3];        // the normal carried from before, for a layout without one
+};
+static_assert(sizeof(GpuRun) == 36 * 4 && std::is_trivially_copyable_v<GpuRun>);
+using GuestPageBytes = std::array<uint8_t, kGuestPageBytes>;
+
 // One frame: everything from one XFB copy to the next.
 struct Frame {
     // (The recorder writes every byte of each vertex and index it makes room for.)
     PodBuffer<Vertex> vertices;
     PodBuffer<SmallVertex> small;  // draws with PipelineKey::small_vertices index these
     PodBuffer<uint32_t> indices;
+    // Vertices of `small` the GPU decodes (above): the runs in vertex order, their raw vertices, and
+    // the guest pages they read (each page's number, guest_page, and its bytes as they were).
+    PodBuffer<GpuRun> gpu_runs;
+    PodBuffer<uint8_t> gpu_stream;
+    std::vector<uint32_t> gpu_page_ids;
+    std::vector<std::shared_ptr<const GuestPageBytes>> gpu_pages;
     States states;
     std::vector<StateInfo> state_info;  // one for each state (pictures between frames)
     std::vector<Load> loads;            // the position matrices loaded, in order
@@ -461,6 +499,7 @@ struct Frame {
     // member must be reset here too.
     void clear() {
         vertices.clear(), small.clear(), indices.clear(), states.clear(), draws.clear(), copies.clear(), packets.clear();
+        gpu_runs.clear(), gpu_stream.clear(), gpu_page_ids.clear(), gpu_pages.clear();
         state_info.clear(), loads.clear(), views.clear();
         textures.clear(), released.clear(), composites.clear(), patches.clear();
         alpha_target = true;

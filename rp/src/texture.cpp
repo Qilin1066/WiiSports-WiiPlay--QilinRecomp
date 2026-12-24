@@ -760,6 +760,9 @@ PageWatch& watch_of(const uint8_t* p) { return g_watch_mem1.covers(p, 1) ? g_wat
 
 bool texture_watch_on() { return watching(); }
 uint64_t texture_watch_faults() { return g_watch_mem1.faults() + g_watch_mem2.faults(); }
+bool guest_watch_start() { return watching(); }
+uint64_t guest_protect(const uint8_t* p, size_t bytes) { return watch_of(p).protect(p, bytes); }
+bool guest_written_since(const uint8_t* p, size_t bytes, uint64_t mark) { return watch_of(p).written_since(p, bytes, mark); }
 
 namespace {
 
