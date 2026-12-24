@@ -4,7 +4,9 @@
 // through the frame's page table). Big-endian, as the console's memory is: an element's address is
 // its array's base plus the index times the stride; 32-bit floats are their bits, byte-swapped;
 // 16- and 8-bit components are converted exactly and times the format's power-of-two scale (a
-// multiply Vulkan rounds correctly, with no result small enough to be denormal).
+// multiply Vulkan rounds correctly, with no result small enough to be denormal). An attribute with
+// no index (index bytes 0) is direct data: its element is in the vertex itself, as the hardware
+// reads it from the command stream, so it is read from the copied vertex at its offset.
 #version 450
 
 layout(local_size_x = 64) in;
@@ -41,9 +43,11 @@ uint guest_byte(uint a) {
     uint at = table[page] * 4096u + (a & 4095u);
     return (pages[at >> 2] >> ((at & 3u) * 8u)) & 0xFFu;
 }
-uint g16(uint a) { return (guest_byte(a) << 8) | guest_byte(a + 1u); }
-uint g32(uint a) { return (g16(a) << 16) | g16(a + 2u); }
-int s16(uint a) { return int(g16(a) << 16) >> 16; }
+// An element's byte: in guest memory, or (direct) in the vertex stream.
+uint eb(bool direct, uint a) { return direct ? stream_byte(a) : guest_byte(a); }
+uint g16(bool d, uint a) { return (eb(d, a) << 8) | eb(d, a + 1u); }
+uint g32(bool d, uint a) { return (g16(d, a) << 16) | g16(d, a + 2u); }
+int s16(bool d, uint a) { return int(g16(d, a) << 16) >> 16; }
 
 void main() {
     uint vi = pc.begin + gl_GlobalInvocationID.x;
@@ -77,32 +81,34 @@ void main() {
             w[word] = (w[word] & ~(0xFFu << shift)) | ((stream_byte(p + at) & 63u) << shift);
             continue;
         }
-        uint index = ((op >> 8) & 15u) == 1u ? stream_byte(p + at) : (stream_byte(p + at) << 8) | stream_byte(p + at + 1u);
+        uint index_bytes = (op >> 8) & 15u;
+        bool d = index_bytes == 0u;
+        uint index = index_bytes == 1u ? stream_byte(p + at) : d ? 0u : (stream_byte(p + at) << 8) | stream_byte(p + at + 1u);
         uint g = code <= 3u ? 0u : code <= 6u ? 1u : code == 7u ? 2u : 3u + slot;
-        uint e = runs[r].base[g] + index * runs[r].stride[g];
+        uint e = d ? p + at : runs[r].base[g] + index * runs[r].stride[g];
         precise float x;
         if (code == 2u) {  // position, three floats
-            for (uint j = 0u; j < 3u; j++) w[j] = g32(e + 4u * j);
+            for (uint j = 0u; j < 3u; j++) w[j] = g32(d, e + 4u * j);
         } else if (code == 3u) {  // position, three signed 16-bit
-            for (uint j = 0u; j < 3u; j++) { x = float(s16(e + 2u * j)) * runs[r].pos_scale; w[j] = floatBitsToUint(x); }
+            for (uint j = 0u; j < 3u; j++) { x = float(s16(d, e + 2u * j)) * runs[r].pos_scale; w[j] = floatBitsToUint(x); }
         } else if (code == 4u) {  // normal, floats
-            for (uint j = 0u; j < 3u; j++) w[3u + j] = g32(e + 4u * j);
+            for (uint j = 0u; j < 3u; j++) w[3u + j] = g32(d, e + 4u * j);
         } else if (code == 5u) {  // normal, signed 8-bit (6 bits of fraction)
-            for (uint j = 0u; j < 3u; j++) { x = float(int(guest_byte(e + j) << 24) >> 24) * (1.0 / 64.0); w[3u + j] = floatBitsToUint(x); }
+            for (uint j = 0u; j < 3u; j++) { x = float(int(eb(d, e + j) << 24) >> 24) * (1.0 / 64.0); w[3u + j] = floatBitsToUint(x); }
         } else if (code == 6u) {  // normal, signed 16-bit (14 bits of fraction)
-            for (uint j = 0u; j < 3u; j++) { x = float(s16(e + 2u * j)) * (1.0 / 16384.0); w[3u + j] = floatBitsToUint(x); }
+            for (uint j = 0u; j < 3u; j++) { x = float(s16(d, e + 2u * j)) * (1.0 / 16384.0); w[3u + j] = floatBitsToUint(x); }
         } else if (code == 7u) {  // colour 0 RGBA8, the only one: both channels
-            uint c = guest_byte(e) | (guest_byte(e + 1u) << 8) | (guest_byte(e + 2u) << 16) | (guest_byte(e + 3u) << 24);
+            uint c = eb(d, e) | (eb(d, e + 1u) << 8) | (eb(d, e + 2u) << 16) | (eb(d, e + 3u) << 24);
             w[6] = c, w[7] = c;
         } else if (code == 8u) {  // UV, floats
-            w[8u + 2u * slot] = g32(e), w[9u + 2u * slot] = g32(e + 4u);
+            w[8u + 2u * slot] = g32(d, e), w[9u + 2u * slot] = g32(d, e + 4u);
         } else if (code == 9u) {  // UV, signed 16-bit
-            for (uint j = 0u; j < 2u; j++) { x = float(s16(e + 2u * j)) * runs[r].tc_scale[slot]; w[8u + 2u * slot + j] = floatBitsToUint(x); }
+            for (uint j = 0u; j < 2u; j++) { x = float(s16(d, e + 2u * j)) * runs[r].tc_scale[slot]; w[8u + 2u * slot + j] = floatBitsToUint(x); }
         } else if (code == 10u) {  // UV, unsigned 16-bit
-            for (uint j = 0u; j < 2u; j++) { x = float(g16(e + 2u * j)) * runs[r].tc_scale[slot]; w[8u + 2u * slot + j] = floatBitsToUint(x); }
+            for (uint j = 0u; j < 2u; j++) { x = float(g16(d, e + 2u * j)) * runs[r].tc_scale[slot]; w[8u + 2u * slot + j] = floatBitsToUint(x); }
         } else {  // UV, unsigned 8-bit (scaled only when the format says)
             float scale = runs[r].dequant != 0u ? runs[r].tc_scale[slot] : 1.0;
-            for (uint j = 0u; j < 2u; j++) { x = float(guest_byte(e + j)) * scale; w[8u + 2u * slot + j] = floatBitsToUint(x); }
+            for (uint j = 0u; j < 2u; j++) { x = float(eb(d, e + j)) * scale; w[8u + 2u * slot + j] = floatBitsToUint(x); }
         }
     }
     uint out_at = pc.out_at + vi * 19u;

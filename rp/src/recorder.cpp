@@ -28,6 +28,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "gx.hpp"
 #include "hud.hpp"
@@ -353,6 +354,12 @@ struct Plan {
     size_t (*fused_small)(const Registers&, const Format&, const Plan&, const uint8_t*, uint32_t, SmallVertex*) = nullptr;
     size_t (*fused_full)(const Registers&, const Format&, const Plan&, const uint8_t*, uint32_t, Vertex*) = nullptr;
     const Fused* layout = nullptr;  // its entry in kFused (both its decoders: with and without index checks)
+    // The layout as the GPU's decode pass (decode.comp) takes it, whether or not kFused has a decoder
+    // for it: its steps (Op, below), how many (0: not one the pass can take), and its number among the
+    // layouts seen so far (display lists' kept index ranges are told apart by it).
+    uint16_t gpu_ops[8] = {};
+    uint8_t gpu_n = 0;
+    uint16_t gpu_layout = 0;
 };
 void choose_fused(Plan& pl, const Format& f);
 void pick_fused(Plan& pl, const Format& f);
@@ -718,14 +725,27 @@ enum Code : uint8_t {
     kCColRGBA8,          // colour 0, the only one
     kCUvF, kCUvS16, kCUvU16, kCUvU8,  // a pair (component's rules: 8-bit ones scaled only when the format says)
 };
-// A step of a layout: its code, the bytes of its index (1 or 2; a matrix index is its own byte) and,
-// for a texture coordinate or texture matrix, its number.
+// An attribute's element: its bytes, in its array or in the vertex.
+constexpr unsigned element_bytes(Code c) {
+    switch (c) {
+        case kCPosF3: case kCNrmF: return 12;
+        case kCPosS16: case kCNrmS16: return 6;
+        case kCNrmS8: return 3;
+        case kCColRGBA8: case kCUvS16: case kCUvU16: return 4;
+        case kCUvF: return 8;
+        case kCUvU8: return 2;
+        default: return 0;
+    }
+}
+// A step of a layout: its code, the bytes of its index (1 or 2; 0: the element itself is in the vertex,
+// direct data, which only the GPU's pass takes; a matrix index is its own byte) and, for a texture
+// coordinate or texture matrix, its number.
 using Op = uint16_t;
 constexpr Op op(Code c, unsigned index, unsigned slot = 0) { return Op(c | index << 8 | slot << 12); }
 constexpr Code op_code(Op o) { return Code(o & 255); }
 constexpr unsigned op_index(Op o) { return (o >> 8) & 15; }
 constexpr unsigned op_slot(Op o) { return o >> 12; }
-constexpr unsigned op_bytes(Op o) { return op_code(o) <= kCTexMtx ? 1 : op_index(o); }
+constexpr unsigned op_bytes(Op o) { return op_code(o) <= kCTexMtx ? 1 : op_index(o) ? op_index(o) : element_bytes(op_code(o)); }
 template <Op... O>
 constexpr std::array<unsigned, sizeof...(O)> op_offsets() {
     std::array<unsigned, sizeof...(O)> at{};
@@ -898,10 +918,49 @@ constexpr Fused kFused[] = {
     fused<op(kCPosS16, 1), op(kCNrmS8, 1), op(kCColRGBA8, 1), op(kCUvS16, 1)>(),
     fused<op(kCPosF3, 1), op(kCNrmS8, 1), op(kCColRGBA8, 1), op(kCUvS16, 1)>(),
     fused<op(kCPosS16, 2), op(kCNrmS16, 1), op(kCUvS16, 1)>(),
+    // Wii Sports Resort's title, its island flyover (a captured frame: 79% of its 133,000 vertices
+    // took decode_columns, in these), the most vertices first.
+    fused<op(kCPosF3, 1), op(kCNrmS16, 1), op(kCColRGBA8, 1), op(kCUvS16, 1)>(),
+    fused<op(kCPosF3, 2), op(kCNrmS16, 2), op(kCColRGBA8, 1), op(kCUvS16, 2)>(),
+    fused<op(kCPosF3, 2), op(kCNrmS16, 1), op(kCColRGBA8, 1), op(kCUvS16, 2)>(),
+    fused<op(kCPosS16, 1), op(kCNrmS16, 1), op(kCColRGBA8, 1), op(kCUvS16, 1)>(),
+    fused<op(kCPosF3, 1), op(kCNrmF, 1), op(kCUvU16, 1)>(),
+    fused<op(kCPosF3, 1), op(kCNrmS16, 1), op(kCColRGBA8, 1), op(kCUvS16, 1, 0), op(kCUvS16, 1, 1)>(),
+    fused<op(kCPosF3, 2), op(kCNrmS16, 2), op(kCColRGBA8, 1), op(kCUvS16, 2, 0), op(kCUvS16, 2, 1)>(),
+    fused<op(kCPosF3, 2), op(kCNrmS16, 2), op(kCColRGBA8, 1), op(kCUvS16, 1)>(),
+    fused<op(kCPosF3, 2), op(kCNrmS16, 1), op(kCColRGBA8, 1), op(kCUvS16, 2, 0), op(kCUvF, 2, 1)>(),
+    fused<op(kCPosF3, 2), op(kCNrmS16, 2), op(kCColRGBA8, 2), op(kCUvS16, 2)>(),
+    fused<op(kCPosF3, 2), op(kCNrmS16, 2), op(kCUvS16, 2)>(),
+    fused<op(kCPosF3, 1), op(kCNrmS16, 2), op(kCColRGBA8, 1), op(kCUvS16, 1)>(),
 };
+// A layout's number (Plan::gpu_layout) by its steps, the same for the same steps whichever decoder
+// asks; 0 past 65,535 different ones (then the CPU decodes it). Asked each time a decoder's plan is
+// built whole (70-140 times a captured Wii Sports frame), so looked up by a hash first. (The
+// recorder's thread only, as the decoders are.)
+uint16_t gpu_layout_id(const Op* ops, unsigned n) {
+    static std::vector<std::array<Op, 9>> seen;  // the steps, then their count
+    static uint16_t by_hash[256] = {};            // a layout's number by its hash (0: none yet)
+    std::array<Op, 9> key{};
+    std::copy(ops, ops + n, key.begin());
+    key[8] = Op(n);
+    uint32_t h = 2166136261u;
+    for (const Op o : key) h = (h ^ o) * 16777619u;
+    uint16_t& hashed = by_hash[(h ^ (h >> 8) ^ (h >> 16)) & 255u];
+    if (hashed && seen[hashed - 1u] == key) return hashed;
+    uint16_t id = 0;
+    for (size_t i = 0; i < seen.size() && !id; ++i)
+        if (seen[i] == key) id = uint16_t(i + 1);
+    if (!id) {
+        if (seen.size() >= 65535) return 0;
+        seen.push_back(key);
+        id = uint16_t(seen.size());
+    }
+    return hashed = id;
+}
 void choose_fused(Plan& pl, const Format& f) {
     if (!pl.usable || pl.count > 8) return;
     Op ops[8];
+    bool direct = false;  // an attribute in the vertex (no kFused layout has one)
     for (unsigned i = 0; i < pl.count; ++i) {
         const Step& st = pl.steps[i];
         const unsigned index = st.how == 2 ? 1 : st.how == 3 ? 2 : 0;  // the index's bytes (0: inline)
@@ -910,7 +969,7 @@ void choose_fused(Plan& pl, const Format& f) {
             case Step::kTexMtx: ops[i] = op(kCTexMtx, 0, st.slot); continue;
             default: break;
         }
-        if (!index) return;  // (inline attributes: decode_columns)
+        direct = direct || !index;
         switch (st.kind) {
             case Step::kPos:
                 if (st.n != 3 || (st.fmt != 3 && st.fmt != 4)) return;
@@ -931,6 +990,13 @@ void choose_fused(Plan& pl, const Format& f) {
             default: return;
         }
     }
+    // (The GPU's pass works a layout out from its steps alone, so it takes every one made of them,
+    // kFused's or not: Wii Sports Resort's title was 86% layouts kFused didn't have.)
+    if (const uint16_t id = gpu_layout_id(ops, pl.count)) {
+        std::copy(ops, ops + pl.count, pl.gpu_ops);
+        pl.gpu_n = uint8_t(pl.count), pl.gpu_layout = id;
+    }
+    if (direct) return;
     for (const Fused& k : kFused)
         if (k.n == pl.count && std::equal(ops, ops + pl.count, k.ops)) {
             pl.layout = &k;
@@ -957,6 +1023,7 @@ void pick_fused(Plan& pl, const Format& f) {
 // count_unfused_layouts: the layouts decode_columns took, by their words, and every vertex decoded.
 bool g_count_layouts = false;
 std::unordered_map<std::string, uint64_t> g_layout_counts;
+std::unordered_map<std::string, uint64_t> g_gpu_unfit_counts;  // (gpu_unfit_layouts)
 uint64_t g_layout_vertices = 0;
 std::string describe_layout(const Plan& pl) {
     static constexpr const char* kComponent[5] = {"u8", "s8", "u16", "s16", "f"};
@@ -989,8 +1056,12 @@ size_t decode_best(const Registers& r, const Format& f, const Plan& pl, const ui
         bool specialised;
         if constexpr (std::is_same_v<V, SmallVertex>) specialised = pl.fused_small != nullptr;
         else specialised = pl.fused_full != nullptr;
-        if (!specialised || g_dff_use)
-            g_layout_counts[describe_layout(pl) + (std::is_same_v<V, SmallVertex> ? "" : " (full layout)")] += count;
+        const bool gpu_fit = std::is_same_v<V, SmallVertex> && pl.gpu_n;
+        if (!specialised || g_dff_use || !gpu_fit) {
+            const std::string words = describe_layout(pl) + (std::is_same_v<V, SmallVertex> ? "" : " (full layout)");
+            if (!specialised || g_dff_use) g_layout_counts[words] += count;
+            if (!gpu_fit) g_gpu_unfit_counts[words] += count;
+        }
     }
     if (!g_dff_use) [[likely]] {  // (the capture notes the elements read: decode_columns does)
         if constexpr (std::is_same_v<V, SmallVertex>) {
@@ -1043,7 +1114,8 @@ size_t decode_and_check(const Registers& r, const Format& f, const Plan& pl, con
 
 // ---- vertices decoded on the GPU (gx.hpp's GpuRun; RP_GPU_VERTICES=1)
 //
-// A primitive of a kFused layout leaves its SmallVertex slots to the renderer's compute pass
+// A primitive of a layout made of decode.comp's steps (Plan::gpu_n: indexed or direct attributes in
+// the formats Code names) leaves its SmallVertex slots to the renderer's compute pass
 // (decode.comp), which works each one out as decode_fused does: from the primitive's raw vertices,
 // copied as they are, and the guest pages its indices point into. A page is copied when it changed
 // since its last copy (the texture cache's write watches tell), so a model's arrays are copied
@@ -1120,17 +1192,6 @@ constexpr unsigned kNoArray = 6;
 constexpr unsigned gpu_array(Code c, unsigned slot) {
     return c <= kCTexMtx ? kNoArray : c <= kCPosS16 ? 0 : c <= kCNrmS16 ? 1 : c == kCColRGBA8 ? 2 : 3 + slot;
 }
-constexpr unsigned element_bytes(Code c) {
-    switch (c) {
-        case kCPosF3: case kCNrmF: return 12;
-        case kCPosS16: case kCNrmS16: return 6;
-        case kCNrmS8: return 3;
-        case kCColRGBA8: case kCUvS16: case kCUvU16: return 4;
-        case kCUvF: return 8;
-        case kCUvU8: return 2;
-        default: return 0;
-    }
-}
 constexpr unsigned kCpArray[6] = {0, 1, 2, 4, 5, 6};  // the CP's array for each of GpuRun's
 // What every run of the decoder's layout and arrays shares (made again when the decoder is rebuilt).
 struct GpuTemplate {
@@ -1145,8 +1206,10 @@ struct GpuTemplate {
         bool wide;
     } indexed[8];
     unsigned count = 0;
-    int normal = -1;  // the normal's entry, if the layout has one (the normal carried on)
+    int normal = -1;  // the normal's entry, if the layout has one by an index (the normal carried on)
+    int normal_direct = -1;  // else where it is in the vertex, if it has one there
     Code normal_code = kCNrmF;
+    bool has_normal() const { return normal >= 0 || normal_direct >= 0; }
     // Each array's bytes [from, to) whose pages were found taken in frame `frame`, with no fault since
     // (a model's primitives mostly read inside what the first ones did).
     uint32_t from[6] = {}, to[6] = {};
@@ -1157,21 +1220,25 @@ uint32_t g_gpu_serials = 0, g_gpu_last_serial = 0;
 void make_template(const Registers& r, const VertexDecoder& dec, GpuTemplate& tp) {
     const Plan& pl = dec.plan;
     const Format& fmt = dec.format;
-    const Fused& k = *pl.layout;
+    const Op* ops = pl.gpu_ops;
     GpuRun& t = tp.run;
     t = GpuRun{};
     t.size = pl.vertex_size;
-    t.n = k.n;
-    tp.count = 0, tp.normal = -1;
-    for (unsigned i = 0, at = 0; i < k.n; at += op_bytes(k.ops[i]), ++i) {
-        t.ops[i] = uint32_t(k.ops[i]) | at << 16;
-        const Code c = op_code(k.ops[i]);
-        const unsigned g = gpu_array(c, op_slot(k.ops[i]));
+    t.n = pl.gpu_n;
+    tp.count = 0, tp.normal = -1, tp.normal_direct = -1;
+    for (unsigned i = 0, at = 0; i < pl.gpu_n; at += op_bytes(ops[i]), ++i) {
+        t.ops[i] = uint32_t(ops[i]) | at << 16;
+        const Code c = op_code(ops[i]);
+        const unsigned g = gpu_array(c, op_slot(ops[i]));
         if (g == kNoArray) continue;
+        if (!op_index(ops[i])) {  // (direct: in the vertex, copied with it)
+            if (g == 1) tp.normal_direct = int(at), tp.normal_code = c;
+            continue;
+        }
         const Array& a = fmt.arrays[kCpArray[g]];
         if (g == 1) tp.normal = int(tp.count), tp.normal_code = c;
-        tp.indexed[tp.count++] = {uint8_t(at), uint8_t(op_index(k.ops[i])), uint8_t(g), uint8_t(element_bytes(c)),
-                                  a.any && a.last >= (op_index(k.ops[i]) == 1 ? 255u : 65535u)};
+        tp.indexed[tp.count++] = {uint8_t(at), uint8_t(op_index(ops[i])), uint8_t(g), uint8_t(element_bytes(c)),
+                                  a.any && a.last >= (op_index(ops[i]) == 1 ? 255u : 65535u)};
     }
     for (unsigned w = 0; w < 3; ++w)
         for (unsigned b = 0; b < 4 && 4 * w + b < 9; ++b) t.matrices[w] |= uint32_t(pl.mtx[4 * w + b]) << (8 * b);
@@ -1204,7 +1271,7 @@ const uint8_t* list_host(uint32_t physical) { return rt::guest_ptr(0x80000000u |
 struct KeptScan {
     uint32_t offset;
     uint16_t count, size;
-    const Fused* layout;
+    uint16_t layout;  // Plan::gpu_layout
     uint16_t lo[8], hi[8];  // GpuTemplate::indexed's order
 };
 struct ListScans {
@@ -1299,7 +1366,7 @@ bool record_gpu_run(const Registers& r, const VertexDecoder& dec, const uint8_t*
     const KeptScan* kept = nullptr;
     if (g_list && data >= g_list_begin && size_t(data - g_list_begin) + size * count <= g_list_size) {
         const uint32_t offset = uint32_t(data - g_list_begin);
-        const Fused* layout = dec.plan.layout;
+        const uint16_t layout = dec.plan.gpu_layout;
         std::vector<KeptScan>& v = g_list->scans;
         const auto same = [&](const KeptScan& k) { return k.offset == offset && k.count == count && k.size == size && k.layout == layout; };
         size_t at = g_list_next;
@@ -1354,17 +1421,17 @@ bool record_gpu_run(const Registers& r, const VertexDecoder& dec, const uint8_t*
     }
     const uint32_t at = uint32_t(f.gpu_stream.size());
     f.gpu_stream.append(data, size * count);
-    if (tp.normal < 0) settle_normal();  // (read: the run carries it)
+    if (!tp.has_normal()) settle_normal();  // (read: the run carries it)
     // Joining the run before: of the same template, straight after it, and carrying the same normal.
     GpuRun* last = f.gpu_runs.empty() ? nullptr : &f.gpu_runs.back();
     if (last && g_gpu_last_serial == tp.serial && last->first + last->count == first &&
-        (tp.normal >= 0 || std::memcmp(last->normal, g_last_normal, sizeof last->normal) == 0)) {
+        (tp.has_normal() || std::memcmp(last->normal, g_last_normal, sizeof last->normal) == 0)) {
         last->count += count;
     } else {
         GpuRun& run = f.gpu_runs.emplace_back();
         run = t;
         run.first = first, run.count = count, run.stream = at;
-        if (tp.normal < 0) std::memcpy(run.normal, g_last_normal, sizeof run.normal);
+        if (!tp.has_normal()) std::memcpy(run.normal, g_last_normal, sizeof run.normal);
         g_gpu_last_serial = tp.serial;
     }
     // The normal carried on (decode_fused's: the last vertex's), for the next layout without one.
@@ -1374,6 +1441,9 @@ bool record_gpu_run(const Registers& r, const VertexDecoder& dec, const uint8_t*
         const uint8_t* p = data + size * (count - 1) + x.at;
         // (Its pages taken: inside the range the primitive's indices span.)
         g_pending_normal = {true, tp.normal_code, t.base[1] + uint32_t(x.bytes == 1 ? p[0] : be16(p)) * t.stride[1]};
+    } else if (tp.normal_direct >= 0) {  // (the last vertex's own bytes, at hand)
+        normal_from(data + size * (count - 1) + unsigned(tp.normal_direct), tp.normal_code);
+        g_pending_normal.pending = false;
     }
     ++g_gpu_counts.primitives;
     return true;
@@ -1383,9 +1453,7 @@ bool record_gpu_run(const Registers& r, const VertexDecoder& dec, const uint8_t*
 // where a device can't take a frame's decode pass (decode_gpu_runs) or the HUD reads a run
 // (settle_gpu_vertices) it stands in for the pass.
 template <class Byte>
-void emulate_gpu_vertex(const GpuRun& run, const uint8_t* p, const Byte& byte, uint32_t w[19]) {
-    const auto u16 = [&](uint32_t a) { return uint32_t(byte(a)) << 8 | byte(a + 1); };
-    const auto u32 = [&](uint32_t a) { return u16(a) << 16 | u16(a + 2); };
+void emulate_gpu_vertex(const GpuRun& run, const uint8_t* p, const Byte& guest, uint32_t w[19]) {
     std::memset(w, 0, 19 * 4);
     std::memcpy(w + 3, run.normal, 12);
     w[6] = w[7] = 0xFFFFFFFFu;
@@ -1403,9 +1471,13 @@ void emulate_gpu_vertex(const GpuRun& run, const uint8_t* p, const Byte& byte, u
             w[word] = (w[word] & ~(0xFFu << shift)) | ((p[at] & 63u) << shift);
             continue;
         }
-        const unsigned g = gpu_array(c, slot);
-        const uint32_t index = ((o >> 8) & 15) == 1 ? p[at] : uint32_t(p[at]) << 8 | p[at + 1];
-        const uint32_t e = run.base[g] + index * run.stride[g];
+        const unsigned g = gpu_array(c, slot), index_bytes = (o >> 8) & 15;
+        const uint32_t index = index_bytes == 1 ? p[at] : index_bytes == 2 ? uint32_t(p[at]) << 8 | p[at + 1] : 0u;
+        // (Direct data: the element is the vertex's own bytes, from `at`; else in guest memory.)
+        const uint32_t e = index_bytes ? run.base[g] + index * run.stride[g] : at;
+        const auto byte = [&](uint32_t a) -> uint8_t { return index_bytes ? guest(a) : p[a]; };
+        const auto u16 = [&](uint32_t a) { return uint32_t(byte(a)) << 8 | byte(a + 1); };
+        const auto u32 = [&](uint32_t a) { return u16(a) << 16 | u16(a + 2); };
         const auto put = [&](unsigned word, float x) { std::memcpy(w + word, &x, 4); };
         switch (c) {
             case kCPosF3: for (unsigned j = 0; j < 3; ++j) w[j] = u32(e + 4 * j); break;
@@ -2125,7 +2197,7 @@ QILIN_RECORDER_INLINE static void record_primitive_timed(const Registers& r, uin
             // RP_GPU_VERTICES=1: left to the GPU where it can take them (the HUD's question asked again
             // only when a register a draw's state reads changed). With RP_CHECK_DECODE, decoded here too
             // and the run checked against it.
-            if (g_gpu_vertices && plan.fused_small && !g_count_layouts && !g_dff_use && g_gpu_device.load(std::memory_order_relaxed)) {
+            if (g_gpu_vertices && plan.gpu_n && !g_count_layouts && !g_dff_use && g_gpu_device.load(std::memory_order_relaxed)) {
                 if (g_dirty || !g_hud_known) g_hud_reads = hud_reads(r), g_hud_known = true;
                 if (g_hud_reads) ++g_gpu_counts.hud;
                 else if (record_gpu_run(r, decoder, data, count, first, f)) {
@@ -2445,19 +2517,23 @@ static void record_copy_timed(const Registers& r, uint32_t command) {
 
 void count_unfused_layouts(bool on) {
     g_count_layouts = on;
-    if (on) g_layout_counts.clear(), g_layout_vertices = 0;
+    if (on) g_layout_counts.clear(), g_gpu_unfit_counts.clear(), g_layout_vertices = 0;
 }
-size_t unfused_layouts(LayoutCount* out, size_t max, uint64_t& all_vertices) {
-    std::vector<std::pair<std::string, uint64_t>> sorted(g_layout_counts.begin(), g_layout_counts.end());
+static size_t most_vertices(const std::unordered_map<std::string, uint64_t>& counts, LayoutCount* out, size_t max) {
+    std::vector<std::pair<std::string, uint64_t>> sorted(counts.begin(), counts.end());
     std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
     const size_t n = std::min(max, sorted.size());
     for (size_t i = 0; i < n; ++i) {
         std::snprintf(out[i].layout, sizeof out[i].layout, "%s", sorted[i].first.c_str());
         out[i].vertices = sorted[i].second;
     }
-    all_vertices = g_layout_vertices;
     return n;
 }
+size_t unfused_layouts(LayoutCount* out, size_t max, uint64_t& all_vertices) {
+    all_vertices = g_layout_vertices;
+    return most_vertices(g_layout_counts, out, max);
+}
+size_t gpu_unfit_layouts(LayoutCount* out, size_t max) { return most_vertices(g_gpu_unfit_counts, out, max); }
 
 RecorderStats& recorder_stats() { return g_stats; }
 [[maybe_unused]] const bool g_settle_set = (settle_gpu_vertices = &settle_gpu_vertices_in, true);  // (gx.hpp's hook for hud.cpp)

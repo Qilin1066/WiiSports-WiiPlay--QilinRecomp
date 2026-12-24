@@ -739,6 +739,14 @@ int bench_recording(const char* dff_path, unsigned times) {
                 all_vertices ? 100.0 * double(unfused) / double(all_vertices) : 0.0, static_cast<unsigned long long>(all_vertices));
     for (size_t k = 0; k < n; ++k)
         std::printf("  %6.2f%%  %s\n", all_vertices ? 100.0 * double(layouts[k].vertices) / double(all_vertices) : 0.0, layouts[k].layout);
+    // (Whichever decoder took them: what RP_GPU_VERTICES=1 leaves to the CPU beside the HUD's draws.)
+    const size_t unfit_n = gx::gpu_unfit_layouts(layouts, std::size(layouts));
+    uint64_t unfit = 0;
+    for (size_t k = 0; k < unfit_n; ++k) unfit += layouts[k].vertices;
+    std::printf("vertex layouts the GPU's decode pass can't take (RP_GPU_VERTICES=1): %s%.1f%% of the vertices\n",
+                unfit_n == std::size(layouts) ? "at least " : "", all_vertices ? 100.0 * double(unfit) / double(all_vertices) : 0.0);
+    for (size_t k = 0; k < unfit_n; ++k)
+        std::printf("  %6.2f%%  %s\n", all_vertices ? 100.0 * double(layouts[k].vertices) / double(all_vertices) : 0.0, layouts[k].layout);
     gx::count_unfused_layouts(false);
     return 0;
 }

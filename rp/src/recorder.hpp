@@ -122,6 +122,10 @@ struct LayoutCount {
 };
 // The counts so far, the most vertices first, and the vertices every layout took (fused or not).
 size_t unfused_layouts(LayoutCount* out, size_t max, uint64_t& all_vertices);
+// The same for the layouts RP_GPU_VERTICES=1's decode pass can't take (not made of its steps, or the
+// full vertex layout), whichever decoder took them: what is left to the CPU however few the draws
+// the HUD reads.
+size_t gpu_unfit_layouts(LayoutCount* out, size_t max);
 
 // The TEV colour registers and konstants as BP writes (sixteen: register in the
 // top byte, value below), for a frame capture's start: BP memory keeps only

@@ -1146,6 +1146,75 @@ void gpu_list_ranges(Target& t, Gx& g) {
     for (int k = 0; k < 3; ++k) check(pictures[0][k] == pictures[1][k], "GPU list ranges: the same pictures as the CPU's decoder");
 }
 
+// The GPU's decode of layouts the CPU has no decoder of its own for (kFused): a quad with its
+// position and texture coordinate as direct data in the vertex (f32 xyz, s16 pair) and its colour
+// by an 8-bit index, and one by indices in a layout kFused lacks (position by 16-bit indices, colour
+// and an s16 texture coordinate by 8-bit ones). Both are left to the GPU and give the CPU's pictures,
+// byte for byte, each quad its own colours.
+void gpu_layouts(Target& t, Gx& g) {
+    constexpr uint32_t kPos = 0x00A30000u, kCol = 0x00A31000u, kUv = 0x00A32000u;
+    const auto store = [](uint32_t address, const void* from, size_t bytes) {
+        std::memcpy(rt::guest_ptr(0x80000000u | address), from, bytes);
+    };
+    const auto corner = [](unsigned k, float x0, std::vector<uint8_t>& be) {
+        const float x = x0 + ((k == 1 || k == 2) ? 3.0f : 0.0f), y = -1.5f + (k >= 2 ? 0.0f : 3.0f);
+        put_be32(be, f2u(x)), put_be32(be, f2u(y)), put_be32(be, f2u(-10.0f));
+    };
+    const auto set_up = [&] {
+        perspective(g);
+        for (uint32_t i = 0; i < 12; ++i) g.XFf(i, i % 5 == 0 ? 1.0f : 0.0f);
+        // Colours: 0-3 red to yellow, 4-7 green to cyan (each vertex its own).
+        for (unsigned i = 0; i < 8; ++i) {
+            const uint8_t c[4] = {uint8_t(i < 4 ? 255 : 0), uint8_t(i < 4 ? 60 * i : 255), uint8_t(i < 4 ? 0 : 60 * (i - 4)), 255};
+            store(kCol + 4 * i, c, 4);
+        }
+        for (unsigned k = 0; k < 4; ++k) {  // the second quad's positions
+            std::vector<uint8_t> be;
+            corner(k, 1.0f, be);
+            store(kPos + 12 * k, be.data(), 12);
+        }
+        std::vector<uint8_t> uv(4 * 4, 0);
+        store(kUv, uv.data(), uv.size());
+        g.CP(0xA0, kPos), g.CP(0xB0, 12), g.CP(0xA2, kCol), g.CP(0xB2, 4), g.CP(0xA4, kUv), g.CP(0xB4, 4);
+    };
+    const auto draw = [&] {
+        // Direct position and texture coordinate, colour by an 8-bit index: 17 bytes a vertex.
+        g.CP(0x50, (1u << 9) | (2u << 13)), g.CP(0x60, 1u);
+        g.CP(0x70, 1u | (4u << 1) | (5u << 14) | (1u << 21) | (3u << 22));
+        std::vector<uint8_t> v;
+        for (unsigned k = 0; k < 4; ++k) {
+            corner(k, -4.0f, v);
+            v.push_back(uint8_t(k));
+            v.push_back(0), v.push_back(0), v.push_back(0), v.push_back(0);
+        }
+        gx::record_primitive(g.regs(), 0x80, v.data(), 4);
+        // Position by a 16-bit index, colour and texture coordinate (s16) by 8-bit ones: 4 bytes a vertex.
+        g.CP(0x50, (3u << 9) | (2u << 13)), g.CP(0x60, 2u);
+        const uint8_t w[16] = {0, 0, 4, 0, 0, 1, 5, 1, 0, 2, 6, 2, 0, 3, 7, 3};
+        gx::record_primitive(g.regs(), 0x80, w, 4);
+    };
+    std::vector<uint8_t> pictures[2];
+    uint64_t on_gpu = 0;
+    for (int gpu = 0; gpu < 2; ++gpu) {
+        gx::set_gpu_vertices(gpu != 0);
+        set_up();
+        const uint64_t before = gx::recorder_stats().gpu_vertices.load();
+        draw();
+        pictures[gpu] = t.end_frame(g, false);
+        if (gpu) on_gpu = gx::recorder_stats().gpu_vertices.load() - before;
+    }
+    gx::set_gpu_vertices(false);
+    const char* full = std::getenv("RP_FULL_VERTICES");
+    const bool compact = !(full && *full && *full != '0');
+    if (gx::texture_watch_on())
+        check(compact ? on_gpu == 8 : on_gpu == 0, "GPU layouts: direct data and a layout without a CPU decoder of its own left to the GPU (" +
+                                                       std::to_string(on_gpu) + " of 8)");
+    const auto& a = pictures[1];
+    check(at(a, 120, 264)[0] > 200 && at(a, 120, 264)[2] < 40 && at(a, 520, 264)[1] > 200 && at(a, 520, 264)[0] < 40,
+          "GPU layouts: each quad drawn in its own colours (" + rgb(at(a, 120, 264)) + " | " + rgb(at(a, 520, 264)) + ")");
+    check(pictures[0] == pictures[1], "GPU layouts: the same pictures as the CPU's decoder");
+}
+
 // The same two copies in frames kept for pictures between them, and a third to the address after
 // them, with a model moving so the pictures are drawn: the second copy still takes the first's
 // image, and the third (kept with the frame) takes it too. A picture, which draws the frame's
@@ -1902,6 +1971,8 @@ int main(int argc, char** argv) {
         gpu_vertices(t, g);
         g.setup();
         gpu_list_ranges(t, g);
+        g.setup();
+        gpu_layouts(t, g);
         g.setup();
         copies_reused_between_frames(t, g);
         between_frames(t, g, true);

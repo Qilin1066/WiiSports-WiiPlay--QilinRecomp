@@ -11,6 +11,13 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+- `RP_GPU_VERTICES=1` (still off by default) now covers Wii Sports Resort:
+  - The GPU decodes every layout made of the attribute formats it knows, not only the ones the CPU has a decoder of its own for. Attributes sent as direct data in the vertex (not by an index) are decoded on the GPU too.
+  - Resort's title flyover: 85% of its vertices go to the GPU in place of 14%. A captured frame records in 6.30–6.61 M cycles in place of 12.05–12.28 M (fastest CPU time, 3 rounds).
+  - The pictures are byte for byte the same.
+- Wii Sports Resort records faster without the switch too: twelve of its common vertex layouts got decoders of their own. The title flyover's captured frame: 7.22–7.59 M cycles in place of 12.06–12.37 M.
+- `--bench-record` also lists the vertex layouts the GPU decode can't take.
+
 - `RP_GPU_VERTICES=1` (still off by default):
   - Baseball now records about 8% faster with it than before: fastest CPU time 4.79–4.87 M cycles in place of 5.19–5.31 M, and 10–11% under the switch off (5.34–5.44 M), 3 rounds on captured frames. Bowling stays about 20% faster (5.53–5.56 M against 6.94–7.25 M).
   - What changed:
