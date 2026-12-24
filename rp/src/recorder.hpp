@@ -4,9 +4,12 @@
 
 #include <atomic>
 
+#include <cstddef>
 #include <cstdint>
 
 namespace rp::gx {
+
+struct Peek;  // gx.hpp
 
 // The command processor's, XF's and BP's registers as gpu.cpp keeps them.
 struct Registers {
