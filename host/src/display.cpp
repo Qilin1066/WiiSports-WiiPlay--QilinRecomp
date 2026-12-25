@@ -1612,7 +1612,7 @@ bool Display::poll() {
         if (activity) d.others_used = d.polled;
     };
     bool refresh_pads = false;
-    bool rechoose_mode = false;
+    [[maybe_unused]] bool rechoose_mode = false;
     while (SDL_PollEvent(&e)) {
         if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND ||
             (e.type == SDL_EVENT_WINDOW_FOCUS_LOST && e.window.windowID == window_id)) {

@@ -86,7 +86,7 @@ int main() {
     check(call("SCGetProductArea") == rp::kProductAreaUsa && call("SCGetProgressiveMode") == 1 && call("SCGetEuRgb60Mode") == 0,
           "a USA console, progressive scan, no PAL 60");
     rt::poke32(out, 0x12345678u);
-    check(call("SCGetCounterBias", out) == 1 && rt::peek32(out) == 0, "the clock's bias: none, and TRUE");
+    check(call("SCGetCounterBias", out) == 0 && rt::peek32(out) == 0x12345678u, "the clock's bias: none, and nothing written");
     call("SCSetWpadSpeakerVolume", 200);
     check(call("SCGetWpadSpeakerVolume") == 127, "the speaker's volume is kept, at most 127");
     call("SCSetWpadSpeakerVolume", 0x58);

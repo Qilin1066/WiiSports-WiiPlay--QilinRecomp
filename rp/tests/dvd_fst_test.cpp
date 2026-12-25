@@ -8,7 +8,12 @@ namespace { fs::path folder; unsigned failures = 0; }
 namespace qilin::rt {
 [[noreturn]] void fatal(Cpu*, const char*, ...) { throw std::runtime_error("invalid disc table"); }
 void log(const char*, ...) {}
-uint8_t* guest_base() { static uint8_t memory[4096]; return memory; }
+// 4 KB of MEM1 from 80000000, where the test's addresses are (dvd.cpp checks that a read's buffer is
+// in guest memory).
+uint8_t* guest_base() {
+    static uint8_t memory[4096];
+    return reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(memory) - 0x80000000u);
+}
 }
 namespace rp {
 // A game no SDK column names (its addresses 0), with its strings set: sdk_address reads the ID.
@@ -91,7 +96,7 @@ int main(int argc, char** argv) {
     fs::create_directories(folder/"files");
     { std::ofstream file(folder/"files"/"file.dat",std::ios::binary); file.write("ABCD",4); }
     qilin::rt::Cpu cpu;
-    constexpr uint32_t fi = 0x100, buffer = 0x200;
+    constexpr uint32_t fi = 0x80000100u, buffer = 0x80000200u;
     qilin::rt::poke32(fi + 0x30, 0);  // the file's start, as DVDFastOpen leaves it
     const auto read_async = [&](uint32_t callback) {
         cpu.r[3] = fi, cpu.r[4] = buffer, cpu.r[5] = 4, cpu.r[6] = 0, cpu.r[7] = callback, cpu.r[8] = 2;
@@ -348,7 +353,7 @@ int main(int argc, char** argv) {
             check(two, true, "a large and a small file");
             { std::ofstream file(folder/"files"/"big.dat",std::ios::binary); const std::string chunk(1u << 20, 'G'); for (int k = 0; k < 16; ++k) file.write(chunk.data(), std::streamsize(chunk.size())); }
             { std::ofstream file(folder/"files"/"small.dat",std::ios::binary); file.write("SSSSSSSSSSSSSSSS",16); }
-            constexpr uint32_t big_fi = 0x300, small_fi = 0x340;
+            constexpr uint32_t big_fi = 0x80000300u, small_fi = 0x80000340u;
             qilin::rt::poke32(big_fi + 0x30, 0x100), qilin::rt::poke32(small_fi + 0x30, (0x400 + kBig) / 4);
             const auto queue = [&](uint32_t block, uint32_t length, uint32_t prio) {
                 cpu.r[3] = block, cpu.r[4] = buffer, cpu.r[5] = length, cpu.r[6] = 0, cpu.r[7] = 0, cpu.r[8] = prio;
