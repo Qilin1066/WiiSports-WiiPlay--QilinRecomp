@@ -157,7 +157,7 @@ public final class LauncherActivity extends Activity {
         });
         restore = new Button(this); restore.setText("Import saves"); restore.setAllCaps(false); view.addView(restore);
         restore.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("Import saves")
-            .setMessage("Replace this phone's saves with those in a saves zip exported by this app? Saves the zip doesn't hold are kept.")
+            .setMessage("Replace this phone's saves with those in a saves zip exported by this app? Saves the zip doesn't hold are kept. If the import fails, the saves here stay as they were.")
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Choose zip", (dialog, which) -> pick(new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .setType("*/*").addCategory(Intent.CATEGORY_OPENABLE), IMPORT_SAVES))
@@ -167,6 +167,18 @@ public final class LauncherActivity extends Activity {
         cancel.setOnClickListener(v -> BuildService.cancel(this));
         android.widget.ScrollView scroll = new android.widget.ScrollView(this);
         scroll.addView(view); setContentView(scroll);
+        // Android 15 draws apps under the status bar, the navigation bar and a camera's cut-out.
+        scroll.setOnApplyWindowInsetsListener((v, insets) -> {
+            android.graphics.Insets bars = insets.getInsets(
+                android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.displayCutout());
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            return android.view.WindowInsets.CONSUMED;
+        });
+        if (android.os.Build.VERSION.SDK_INT >= 35) {  // the bars' own icons, white on this light screen
+            int dark = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            getWindow().getInsetsController().setSystemBarsAppearance(dark, dark);
+        }
         // CI's check of the toolchain in an emulator (a debug APK only): see DeviceBuild.selfTest.
         // Once per launch: not again when the activity is recreated (a rotation, say).
         boolean selfTest = BuildConfig.DEBUG && state == null && getIntent().getBooleanExtra("qilin.selftest", false);

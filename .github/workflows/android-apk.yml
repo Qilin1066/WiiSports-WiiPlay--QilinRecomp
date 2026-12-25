@@ -124,7 +124,7 @@ jobs:
   release:
     needs: [apk, emulator]
     if: startsWith(github.ref, 'refs/tags/v')
-    timeout-minutes: 60
+    timeout-minutes: 200
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -135,6 +135,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # The Windows download's workflow makes the release: wait for it.
-          for i in $(seq 1 60); do gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 && break; sleep 30; done
-          gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --clobber apk/*-android.apk
+          # The Downloads workflow makes the release once every desktop download is built and checked:
+          # wait three hours for it, rather than giving up after half an hour with the APK never attached.
+          for attempt in $(seq 1 180); do
+            if gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+              exec gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --clobber apk/*-android.apk
+            fi
+            sleep 60
+          done
+          echo "::error::The release $GITHUB_REF_NAME did not appear in three hours: attach the android-apk artifact's APK by hand"
+          exit 1

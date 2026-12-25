@@ -69,10 +69,11 @@ final class SaveArchive {
     }
 
     // An exported zip read back into `root`: every entry unpacked into a staging folder first, so a
-    // damaged or foreign file changes nothing; then each file moved over the one it replaces. Files
-    // the zip doesn't hold are left as they are. Returns how many files were restored.
+    // damaged or foreign file changes nothing; then each file moved over the one it replaces, which is
+    // kept in qilin.before-import (the last import's only) and put back if a later one fails (a full
+    // phone). Files the zip doesn't hold are left as they are. Returns how many files were restored.
     static int restore(InputStream in, Path root) throws IOException {
-        Path staging = root.resolve("qilin.restoring");
+        Path staging = root.resolve("qilin.restoring"), replaced = root.resolve("qilin.before-import");
         clear(staging);
         java.util.Set<Path> files = new java.util.LinkedHashSet<>();  // (a name twice: the last one)
         try {
@@ -93,10 +94,26 @@ final class SaveArchive {
                 }
             }
             if (files.isEmpty()) throw new IOException("This saves file holds no saves.");
-            for (Path relative : files) {
-                Path destination = root.resolve(relative);
-                Files.createDirectories(destination.getParent());
-                Files.move(staging.resolve(relative), destination, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            clear(replaced);
+            java.util.ArrayDeque<Path> moved = new java.util.ArrayDeque<>();
+            try {
+                for (Path relative : files) {
+                    Path destination = root.resolve(relative), before = replaced.resolve(relative);
+                    Files.createDirectories(destination.getParent());
+                    if (Files.exists(destination)) {
+                        Files.createDirectories(before.getParent());
+                        Files.move(destination, before, StandardCopyOption.ATOMIC_MOVE);
+                    }
+                    moved.push(relative);
+                    Files.move(staging.resolve(relative), destination, StandardCopyOption.ATOMIC_MOVE);
+                }
+            } catch (IOException e) {
+                for (Path relative : moved) {
+                    Path destination = root.resolve(relative), before = replaced.resolve(relative);
+                    if (Files.exists(before)) Files.move(before, destination, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                    else Files.deleteIfExists(destination);
+                }
+                throw e;
             }
             return files.size();
         } finally {

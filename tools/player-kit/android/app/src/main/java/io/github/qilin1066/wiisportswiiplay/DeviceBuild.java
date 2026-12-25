@@ -157,7 +157,7 @@ final class DeviceBuild {
     private static void unpack(Context context, Path kit) throws IOException, InterruptedException {
         Path marker = kit.resolve("apk-version");
         String version = kitId(context);
-        if (presentFile(marker) && readText(marker).equals(version) && kitComplete(kit)) return;
+        if (presentFile(marker) && readText(marker).equals(version) && presentFile(kit.resolve("compiler-id")) && kitComplete(kit)) return;
         // An interrupted extraction or an APK update can leave files the new kit no longer supplies.
         clearTree(kit);
         try (ZipInputStream zip = new ZipInputStream(new BufferedInputStream(
@@ -175,6 +175,7 @@ final class DeviceBuild {
             }
         }
         if (!kitComplete(kit)) throw new IOException("The compiler kit is incomplete. Reinstall the app.");
+        writeText(kit.resolve("compiler-id"), compilerId(context, kit));
         writeText(marker, version);
     }
 
@@ -559,6 +560,23 @@ final class DeviceBuild {
         return (int) Math.max(1, Math.min(Math.min(byMemory, cores), Math.min(files, 4)));
     }
 
+    // What the compiled files depend on besides themselves: the compiler, and every header it may read,
+    // by their contents (an app update that brings the same ones keeps the files).
+    private static String compilerId(Context context, Path kit) throws IOException {
+        List<String> parts = new ArrayList<>(Arrays.asList(ObjectCache.digest(tool(context, "qilin_clang").toPath())));
+        for (String folder : Arrays.asList("include", "clang/include", "sysroot/usr/include")) {
+            List<Path> headers;
+            try (Stream<Path> found = Files.walk(kit.resolve(folder))) {
+                headers = found.filter(Files::isRegularFile).sorted().collect(Collectors.toList());
+            }
+            for (Path header : headers) {
+                parts.add(kit.relativize(header).toString());
+                parts.add(ObjectCache.digest(header));
+            }
+        }
+        return ObjectCache.key(parts);
+    }
+
     private static void compileAll(Context context, Path stage, List<List<String>> compiles, List<Path[]> outputs, int jobs,
                                    AtomicInteger finished, int total, Progress progress) throws IOException, InterruptedException {
         ExecutorService pool = Executors.newFixedThreadPool(jobs);
@@ -607,9 +625,10 @@ final class DeviceBuild {
     // The generated code compiled and linked with the runtime into libmain.so in the stage folder:
     // the same steps for the game and for the self-test. An object already in the stage folder is a
     // finished one (each is written beside it and renamed when its compiler is done), kept from a
-    // build that was stopped (buildLocked): only the rest are compiled.
+    // build that was stopped (buildLocked): only the rest are compiled. `cache` (null for the self-test):
+    // the last build's, which an app update that didn't change them brings back.
     private static Path compileAndLink(Context context, Path kit, Path stage, Path generated, String game,
-                                       Progress progress)
+                                       ObjectCache cache, Progress progress)
             throws IOException, InterruptedException {
         List<Path> sources;
         try (Stream<Path> entries = Files.walk(generated)) {
@@ -619,6 +638,24 @@ final class DeviceBuild {
         if (sources.size() < 2) throw new IOException("The recompiler did not generate game code.");
         String clang = tool(context, "qilin_clang").getPath();
         Path include = kit.resolve("sysroot/usr/include");
+        List<String> flags = new ArrayList<>(Arrays.asList("--target=" + PLATFORM,
+            "-std=c++23", "-O2", "-DNDEBUG", "-fPIC", "-ffp-contract=off", "-w", "-nostdinc"));
+        List<String> common = new ArrayList<>(flags);
+        common.addAll(DeviceRecipe.compilerFlags());
+        if (cache != null) {
+            common.add(readText(kit.resolve("compiler-id")));
+            List<Path> headers;
+            try (Stream<Path> entries = Files.walk(generated)) {
+                headers = entries.filter(file -> Files.isRegularFile(file) && !file.toString().endsWith(".cpp")).sorted()
+                    .collect(Collectors.toList());
+            }
+            for (Path header : headers) {
+                common.add(generated.relativize(header).toString());
+                common.add(ObjectCache.digest(header));
+            }
+        }
+        String[] keys = new String[sources.size()];
+        int fromCache = 0;
         List<String> objects = new ArrayList<>();
         List<List<String>> compiles = new ArrayList<>();
         List<Path[]> outputs = new ArrayList<>();
@@ -626,10 +663,22 @@ final class DeviceBuild {
             Path source = sources.get(i);
             Path object = stage.resolve("chunk-" + i + ".o"), partial = stage.resolve("chunk-" + i + ".o.part");
             objects.add(object.toString());
+            if (cache != null) {
+                List<String> parts = new ArrayList<>(common);
+                parts.add(generated.relativize(source).toString());
+                parts.add(ObjectCache.digest(source));
+                keys[i] = ObjectCache.key(parts);
+            }
             if (presentFile(object)) continue;
-            List<String> compile = new ArrayList<>(Arrays.asList(clang, "clang", "--target=" + PLATFORM,
-                "-std=c++23", "-O2", "-DNDEBUG", "-fPIC", "-ffp-contract=off", "-w", "-nostdinc",
-                "-isystem", include.resolve("c++/v1").toString(),
+            Path kept = cache == null ? null : cache.find(keys[i]);
+            if (kept != null) {
+                objects.set(i, kept.toString());
+                ++fromCache;
+                continue;
+            }
+            List<String> compile = new ArrayList<>(Arrays.asList(clang, "clang"));
+            compile.addAll(flags);
+            compile.addAll(Arrays.asList("-isystem", include.resolve("c++/v1").toString(),
                 "-isystem", kit.resolve("clang/include").toString(),
                 "-isystem", include.resolve(TRIPLE).toString(), "-isystem", include.toString(),
                 "-I", kit.resolve("include").toString(), "-I", generated.toString()));
@@ -640,7 +689,7 @@ final class DeviceBuild {
         }
         int total = sources.size();
         AtomicInteger finished = new AtomicInteger(total - compiles.size());
-        if (finished.get() > 0) appendLog(context, "\n" + finished.get() + " of " + total + " files kept from the stopped build\n");
+        if (finished.get() > 0) appendLog(context, "\n" + finished.get() + " of " + total + " files kept from " + (fromCache > 0 ? "an earlier build" : "the stopped build") + "\n");
         progress.step("Compiling " + finished.get() + " of " + total + " files…", finished.get(), total);
         if (!compiles.isEmpty()) {
             int jobs = compileJobs(context, compiles.size());
@@ -655,6 +704,12 @@ final class DeviceBuild {
                 compileAll(context, stage, compiles, outputs, 1, finished, total, progress);
             }
         }
+        // Every file is there: kept for the next build (an app update, the disc copied in again).
+        if (cache != null)
+            for (int i = 0; i < sources.size(); ++i) {
+                Path object = stage.resolve("chunk-" + i + ".o");
+                if (presentFile(object)) objects.set(i, cache.keep(keys[i], object).toString());
+            }
         stopIfCancelled();
         progress.say("Linking the game runtime…");
         Path abiLib = kit.resolve("sysroot/usr/lib").resolve(TRIPLE);
@@ -691,7 +746,7 @@ final class DeviceBuild {
                 Path generated = Files.createDirectory(job.stage.resolve("generated"));
                 DeviceRecipe.selfTest(context, job.stage, generated);
                 Path output = compileAndLink(context, root.resolve("kit"), job.stage, generated,
-                    DeviceRecipe.selfTestGame(), progress);
+                    DeviceRecipe.selfTestGame(), null, progress);
                 if (Files.size(output) == 0) throw new IOException("The self-test linked an empty library.");
             }
         });
@@ -780,7 +835,8 @@ final class DeviceBuild {
             DeviceRecipe.generate(context, game, disc, kit, stage, generated);
             writeText(lifted, "lifted\n");
         }
-        Path output = compileAndLink(context, kit, stage, generated, game, progress);
+        ObjectCache cache = new ObjectCache(work.resolve("objects"));
+        Path output = compileAndLink(context, kit, stage, generated, game, cache, progress);
         if (!input.equals(inputId(context, game))) throw new IOException("The game image changed during compilation.");
         if (Files.size(output) == 0 || !output.toFile().setReadOnly())
             throw new IOException("Could not make the game runtime read-only.");
@@ -790,7 +846,9 @@ final class DeviceBuild {
         Files.move(output, library(context, game).toPath(), StandardCopyOption.REPLACE_EXISTING,
             StandardCopyOption.ATOMIC_MOVE);
         Files.move(receipt, done, StandardCopyOption.ATOMIC_MOVE);
-        // The finished build's working files (the objects, the generated code: hundreds of MB).
+        // The finished build's working files (the generated code: hundreds of MB), and compiled files it
+        // didn't use (an earlier version's).
+        cache.trim();
         try {
             clearTree(stage);
         } catch (IOException e) {

@@ -60,6 +60,7 @@ public final class SaveArchiveTest {
         int restored = SaveArchive.restore(new ByteArrayInputStream(exported.toByteArray()), other);
         check(restored == 3, "the saves, Miis and settings restored: " + restored);
         check(read(other.resolve("qilin/wiisports/nand/save.bin")).equals("scores"), "a save replaces the older one");
+        check(read(other.resolve("qilin.before-import/qilin/wiisports/nand/save.bin")).equals("older"), "and the older one is kept beside");
         check(read(other.resolve("qilin/miis/RFL_DB.dat")).equals("miis"), "the Miis come too");
         check(read(other.resolve("qilin/wiisports/keep.txt")).equals("kept"), "a file the zip doesn't hold is kept");
         check(!Files.exists(other.resolve("qilin/wiisports/wiisports.log")) && !Files.exists(other.resolve("qilin/wiisports/pipelines.cache"))
@@ -81,6 +82,11 @@ public final class SaveArchiveTest {
               && !SaveArchive.leftOut("qilin/wiisports/nand/save.bin"), "a log or capture in a zip is skipped, not restored");
         check(SaveArchive.restore(new ByteArrayInputStream(zip("qilin/b/save.bin", "s", "qilin/b/b.log", "l")), other) == 1
               && !Files.exists(other.resolve("qilin/b/b.log")), "a zip with a log restores the rest");
+        // A later file that can't be put in its place (a folder of its name that holds one): all as before.
+        put(other.resolve("qilin/c/x"), "a file where the zip has a folder");
+        check(refused(zip("qilin/a/save.bin", "new", "qilin/wiisports/nand/save.bin", "new", "qilin/c/x/y", "z"), other)
+              && read(other.resolve("qilin/wiisports/nand/save.bin")).equals("scores") && !Files.exists(other.resolve("qilin/a/save.bin")),
+              "an import that fails half-way puts everything back");
         if (failures != 0) throw new AssertionError(failures + " save archive checks failed");
     }
 }

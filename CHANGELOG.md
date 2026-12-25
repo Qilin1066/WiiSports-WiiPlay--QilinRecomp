@@ -57,6 +57,21 @@ Carried over from the sister projects, for all three games:
 - A damaged GCZ, WIA, RVZ or CISO image, or file table, is refused in words, not with a hang or no memory.
 - `profile_report.py` names the right function for lifted code.
 - The launcher is new (40): the big files can go to another folder or drive, split disc images are joined, the window speaks German, French, Spanish and Italian, and a stopped download goes on where it was. The first start after this update compiles the games once in full; later updates recompile only what changed.
+- A save needs no second try: a full disk is told to the game as one (it was "not allowed"), and the oldest kept copy makes room first.
+- Save history: besides the last five copies of each save, the last one of each of the seven days before is kept.
+- Signing out of Windows or shutting it down closes the game the ordinary way, its saves and settings written first.
+- A crash waits up to two seconds for a save or the settings being written at that moment.
+- A bad address the game hands to the console's functions is refused as the console refuses it, instead of writing into the game's or the program's memory.
+- A game thread stopped from an interrupt, a mutex made again while held, an interrupt nobody handles and a video or sound interrupt that was waiting are treated as on the console.
+- The game's clock catches up after the computer slept or the game was paused for a minute or more.
+- A window that can't be given its images for a moment (a driver restarting, a full screen program, full graphics memory) is tried again for ten seconds instead of ending the game.
+- Anti-aliasing the graphics memory had no room for can be chosen again without a restart.
+- The log says when a software renderer draws the game and that the graphics driver is probably missing.
+- The picture shown at exactly its own size is copied pixel for pixel on every graphics card.
+- Android: an import of saves that fails half-way puts the old ones back, and the ones it replaced are kept beside (`qilin.before-import`).
+- Android: an update of the app compiles only what changed.
+- Android 15: the app's start screen keeps clear of the status and navigation bars.
+- The Android download is attached to a release that takes up to three hours to appear.
 - Android: a compiler the system ended for want of memory is said as that, and the rest is compiled one file at a time; space that Android can free counts as free; a disc in an online folder is waited for, and a file cut short is refused; how the last game stopped is said; the device's Vulkan version is named.
 - Downloads made while building are tried again when a server refuses them; the kits are checked for completeness, the Windows download on Windows, the Android libraries for 16 KB pages; CI builds the Android runtime on every push and names the tests that failed.
 - The licence says that nobody may use the work without the owner's written permission.
