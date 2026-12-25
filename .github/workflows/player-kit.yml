@@ -29,7 +29,7 @@ concurrency:
 jobs:
   package:
     name: windows
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       PACKAGE: WiiSports-WiiPlay--QilinRecomp
