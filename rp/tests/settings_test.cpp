@@ -35,7 +35,8 @@ bool same(const rp::Settings& a, const rp::Settings& b) {
         a.volume != b.volume || a.mute_unfocused != b.mute_unfocused || a.pause_unfocused != b.pause_unfocused || a.pause_on_disconnect != b.pause_on_disconnect || a.pause_asleep != b.pause_asleep || a.language != b.language || a.widescreen != b.widescreen || a.sound != b.sound || a.eurgb60 != b.eurgb60 ||
         a.aspect_w != b.aspect_w || a.aspect_h != b.aspect_h || a.aspect_auto != b.aspect_auto || a.hud != b.hud || a.sound_device != b.sound_device || a.sound_latency_ms != b.sound_latency_ms || a.hud_placement != b.hud_placement || a.hud_inset_x != b.hud_inset_x || a.hud_inset_y != b.hud_inset_y || a.frame_rate != b.frame_rate ||
         a.texture_dump != b.texture_dump || a.texture_load != b.texture_load || a.variable_refresh != b.variable_refresh ||
-        a.sticks != b.sticks || a.nunchuk != b.nunchuk || a.motion_controls != b.motion_controls)
+        a.window_width != b.window_width || a.window_height != b.window_height || a.window_x != b.window_x || a.window_y != b.window_y ||
+        a.window_maximized != b.window_maximized || a.sticks != b.sticks || a.nunchuk != b.nunchuk || a.motion_controls != b.motion_controls)
         return false;
     for (unsigned c = 0; c < rp::kControlCount; ++c) {
         if (a.controls[c].size() != b.controls[c].size()) return false;
@@ -274,6 +275,7 @@ int main() {
     }
     {
         rp::Settings s = d;
+        s.window_width = 1280, s.window_height = 720, s.window_x = -1900, s.window_y = 40, s.window_maximized = true;
         s.fullscreen = true, s.monitor = "DELL U2720Q", s.scaling = qilin::host::Scaling::integer;
         s.smooth = false, s.look = qilin::host::Look::crt, s.scanlines = 80, s.mask = 0, s.scale = 5, s.anisotropy = 8, s.msaa = 8, s.fsr3 = rp::Fsr3::balanced, s.fsr3_frame_generation = true;
         s.vsync = false, s.gpu = "AMD Radeon RX 6600", s.rumble = false, s.second_player = 1, s.speaker = false, s.speaker_spread = true, s.language = 3, s.widescreen = false, s.sound = 0, s.eurgb60 = false;

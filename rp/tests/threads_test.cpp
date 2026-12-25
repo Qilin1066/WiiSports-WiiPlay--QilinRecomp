@@ -390,6 +390,7 @@ const rt::FunctionEntry kFunctions[] = {  // sorted by address
     STUB(kSetResetCallback),
     STUB(kTryLockMutex),
     STUB(kTrkWriteConsole),
+    STUB(kInitThreadQueue),
 };
 #undef STUB
 

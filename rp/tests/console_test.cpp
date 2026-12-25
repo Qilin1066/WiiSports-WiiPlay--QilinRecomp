@@ -40,7 +40,7 @@ int main() {
     long log_read = 0;
     // What was logged since the last look.
     const auto logged = [&] {
-        std::fflush(log_file);
+        rt::flush_log();  // (the lines are written by a thread of their own)
         std::fseek(log_file, log_read, SEEK_SET);
         std::string text;
         char buf[4096];
