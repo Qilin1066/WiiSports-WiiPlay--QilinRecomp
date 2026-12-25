@@ -63,6 +63,7 @@
 #include "qilin/rt/lifted_build.hpp"
 #include "qilin/command_line.hpp"
 #include "qilin/host/paths.hpp"
+#include "qilin/host/session_end.hpp"
 #include "qilin/disc_assets.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
@@ -220,9 +221,12 @@ void on_quit_signal(int) {
     if (g_host_quit.fetch_add(1) >= 2) _exit(130);  // a third: the main loop isn't answering
 }
 void catch_quit_signal(int number) {
-    struct sigaction action {};
+    struct sigaction action {}, before {};
+    // (nohup's, or a shell's for a program in the background: left ignored)
+    if (sigaction(number, nullptr, &before) == 0 && before.sa_handler == SIG_IGN) return;
     action.sa_handler = on_quit_signal;
     sigemptyset(&action.sa_mask);
+    action.sa_flags = SA_RESTART;  // (a read or write under way goes on)
     sigaction(number, &action, nullptr);
 }
 #endif
@@ -1093,6 +1097,12 @@ int main(int argc, char** argv) {
     // The host's other ways of asking the program to end (g_host_quit): from now, the main loop takes them.
 #if defined(_WIN32)
     SetConsoleCtrlHandler(on_console_event, TRUE);
+    // (Signing out and shutting down come to a program with windows as a message instead.)
+    if (display && !headless && !offscreen)
+        qilin::host::watch_session_end([] {
+            g_host_quit_soon.store(true);
+            g_host_quit.fetch_add(1);
+        });
 #elif !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
     // With a window SDL makes SIGINT and SIGTERM its quit event, the window's close; without one, here.
     if (headless || offscreen) catch_quit_signal(SIGINT), catch_quit_signal(SIGTERM);

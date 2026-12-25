@@ -2,7 +2,7 @@
 // Runtime code: no std::format (macOS 10.15, see CMakeLists.txt).
 #include "qilin/rt/system.hpp"
 #include "qilin/rt/report.hpp"
-#include "qilin/rt/file_worker.hpp"
+#include "qilin/rt/writes_under_way.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -62,6 +62,18 @@ public:
 
     void put(const char* text, size_t length) {
         std::unique_lock l(lock_);
+        if (!started_ && !refused_) {
+            try {
+                std::thread([this] { loop(); }).detach();
+                started_ = true;
+            } catch (const std::system_error&) {
+                refused_ = true;  // no thread to be had: each line written by the thread that says it
+            }
+        }
+        if (refused_) {
+            if (std::FILE* f = stream()) std::fputs(text, f), std::fflush(f);
+            return;
+        }
         if (pending_.size() + length > most_) {
             if (!file_) {
                 ++dropped_;
@@ -72,10 +84,6 @@ public:
         }
         pending_.append(text, length);
         ++queued_;
-        if (!started_) {
-            started_ = true;
-            std::thread([this] { loop(); }).detach();
-        }
         l.unlock();
         work_.notify_one();
     }
@@ -128,7 +136,7 @@ private:
     std::string pending_;
     uint64_t queued_ = 0;  // lines queued in all (under lock_)
     size_t dropped_ = 0;   // lines the console was too far behind for (under lock_)
-    bool started_ = false;
+    bool started_ = false, refused_ = false;
     std::atomic<uint64_t> written_{0};  // queued_ as of the last write
 };
 // Never destroyed: their threads are detached and may be writing at exit.
@@ -586,9 +594,9 @@ void fatal(Cpu* c, const char* format, ...) {
     if (!g_log_path.empty()) emit("  this is in the log: %s\n", g_log_path.c_str());
     std::fflush(nullptr);
     va_end(args);
-    // The settings or a capture still being written (file_worker.hpp) end first; not for ever, as the
+    // A save, the settings or a capture still being written (writes_under_way.hpp) end first; not for ever, as the
     // disk may be what failed.
-    (void)wait_for_files(std::chrono::seconds(2));
+    (void)settle_writes(std::chrono::seconds(2));
     if (show) {
         if (!g_fatal_shown.exchange(true, std::memory_order_acq_rel)) {
             show(text);

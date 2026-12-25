@@ -5,6 +5,7 @@
 // there while its handler runs, or begin_report sees it); one on another
 // thread waits for the first report to end the program.
 #include "qilin/rt/report.hpp"
+#include "qilin/rt/writes_under_way.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -57,6 +58,7 @@ void begin_report() {
 // The whole of a crash's report, then the program's end.
 [[noreturn]] void report_and_end(const char* what) {
     report_crash(what);
+    settle_writes();  // (a save or the settings another thread is writing: two seconds at most)
     show_stop(what);
     std::_Exit(70);
 }

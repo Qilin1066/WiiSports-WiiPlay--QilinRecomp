@@ -2,6 +2,7 @@
 // kind and judged by what it prints: a bad access on a named host thread, and
 // a stack overflow, which needs the handler's own stack (prepare_crash_stack).
 // And the log file's size: it stops taking lines at 64 MiB, but a crash's report is still written.
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -12,6 +13,7 @@
 #include <thread>
 
 #include "qilin/rt/file.hpp"
+#include "qilin/rt/file_worker.hpp"
 #include "qilin/rt/report.hpp"
 #include "qilin/rt/system.hpp"
 
@@ -38,7 +40,7 @@ int deeper(int n) {
 int main(int argc, char** argv) {
     namespace rt = qilin::rt;
     if (argc != 2) {
-        std::fprintf(stderr, "usage: qilin_crash_report_test overflow|fault|log\n");
+        std::fprintf(stderr, "usage: qilin_crash_report_test overflow|fault|saving|log\n");
         return 2;
     }
     if (std::strcmp(argv[1], "log") == 0) {
@@ -81,6 +83,13 @@ int main(int argc, char** argv) {
     rt::install_crash_handler();
     rt::set_build("the test's build 1.2.3");  // (named in the report, the platform after it)
     const bool overflow = std::strcmp(argv[1], "overflow") == 0;
+    // A save another thread is writing is waited for (writes_under_way.hpp).
+    if (std::strcmp(argv[1], "saving") == 0)
+        rt::file_worker().post([] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            std::fputs("the save is written\n", stderr);
+            std::fflush(stderr);
+        });
     std::thread([overflow] {
         rt::set_thread_role("the test's thread");
         rt::prepare_crash_stack();

@@ -250,7 +250,7 @@ target_compile_definitions(qilin PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
 
 # ---- Runtime (what players run: no std::format) ----
 add_library(qilin_rt STATIC runtime/src/memory.cpp runtime/src/system.cpp runtime/src/report.cpp runtime/src/file.cpp
-            runtime/src/file_worker.cpp)
+            runtime/src/file_worker.cpp runtime/src/writes_under_way.cpp)
 target_include_directories(qilin_rt PUBLIC runtime/include)
 target_link_libraries(qilin_rt PUBLIC qilin_paths PRIVATE qilin_warnings)
 
@@ -377,7 +377,7 @@ if(QILIN_HOST)
         qilin_fetch_file(${pin_url} "${QILIN_POST_SOURCES}/${pin_path}" ${pin_hash})
     endforeach()
     add_library(qilin_host STATIC host/src/vulkan.cpp host/src/display.cpp host/src/post.cpp host/src/fsr_constants.cpp
-                host/src/audio.cpp host/src/paths.cpp host/src/image.cpp host/src/capture.cpp host/src/cache_file.cpp
+                host/src/audio.cpp host/src/paths.cpp host/src/image.cpp host/src/capture.cpp host/src/cache_file.cpp host/src/session_end.cpp
                 host/src/fsr3/fsr3_upscale.cpp host/src/fsr3/fsr3_fg.cpp host/src/fsr3/fsr3_inputs.cpp)
     # (host/src/fsr3: AMD FSR 3's upscaler, frame generation and inputs, which the renderer runs.)
     target_include_directories(qilin_host PUBLIC host/include host/src/fsr3 PRIVATE runtime/include ${QILIN_POST_SOURCES})  # (qilin/path.hpp)
@@ -401,6 +401,12 @@ if(QILIN_HOST)
     target_link_libraries(qilin_vktest PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
     add_test(NAME qilin_vktest COMMAND qilin_vktest)
     set_tests_properties(qilin_vktest PROPERTIES SKIP_RETURN_CODE 77)
+
+    # Windows signing out (session_end.hpp): its messages, sent to the program's own hidden window only.
+    add_executable(qilin_session_end_test host/tests/session_end_test.cpp)
+    target_link_libraries(qilin_session_end_test PRIVATE qilin_host qilin_warnings)
+    add_test(NAME qilin_session_end_test COMMAND qilin_session_end_test)
+    set_tests_properties(qilin_session_end_test PROPERTIES TIMEOUT 30)
 
     # The data folder from RP_SAVE_DIR named in Japanese and with accents:
     # created where it says, and a file written and read back there.
@@ -543,6 +549,8 @@ if(NOT QILIN_SANITIZE)
     add_test(NAME qilin_crash_report_test_overflow COMMAND qilin_crash_report_test overflow)
     set_tests_properties(qilin_crash_report_test_overflow PROPERTIES TIMEOUT 30
         PASS_REGULAR_EXPRESSION "crashed: (a stack overflow|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread")
+    add_test(NAME qilin_crash_report_test_saving COMMAND qilin_crash_report_test saving)
+    set_tests_properties(qilin_crash_report_test_saving PROPERTIES TIMEOUT 30 PASS_REGULAR_EXPRESSION "the save is written")
     # The log file stops at 64 MiB, but for a crash report after it.
     add_test(NAME qilin_crash_report_test_log COMMAND qilin_crash_report_test log)
     set_tests_properties(qilin_crash_report_test_log PROPERTIES TIMEOUT 120)
