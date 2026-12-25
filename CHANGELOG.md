@@ -13,6 +13,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [0.4.1] - 2026-12-25
 
+- The launcher's Update button finishes (launcher 43): the new version was put in place, but the launcher then stayed at "Unpacking and installing..." for good. 0.4.0 still does that when it updates to this version: end it (on Windows with Task Manager; restarting the computer does it too), then start the launcher again, and the new version is there.
 - Saves: a save that a virus scanner, a cloud program or a backup has open is waited for (two seconds at most). If it is still held then, the game says on screen which file it is, and nothing writes over it, moves it or deletes it before the game has read it: your save stays as it is, and is there again at the next start. Before, a game could take it for damaged and make a new one over it.
 - Miis: the Mii collection the games share is no longer set aside as damaged, with starter Miis put in its place, because another program had it open as the game started.
 - Phones, tablets and iPads: leaving the game for another app or the home screen stops it properly again. The picture, the sound and the game's time stand still, after a save under way is finished (three seconds at most), your settings are written at once, and the game goes on where it was when you come back. The system's message that the app is leaving didn't reach the game before.
