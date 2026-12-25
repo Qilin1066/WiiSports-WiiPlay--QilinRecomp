@@ -814,7 +814,7 @@ void test_identify() {
         CHECK(!i.ok && i.code == 3 && i.title == "Fixture!! (Europe, Australia)" && i.id == "R7PP01" && i.version == "0" && i.plan == "R7PP01_00" &&
               !i.checked);
         CHECK(i.message == "This is Fixture!! (Europe, Australia), disc R7PP01 revision 0, main.dol SHA-256 " + hashes +
-                               ": a build this project has never checked (this project supports Fixture!! (Europe, Australia), disc R7PP01 "
+                               ": a build that isn't officially supported (this project supports Fixture!! (Europe, Australia), disc R7PP01 "
                                "revision 1). The SDK it needs can't be looked for in it: this project has no shapes for that game. Please "
                                "report it with its SHA-256.");
         std::filesystem::remove(d.dir / "disc" / "header.bin");  // no revision known
@@ -831,8 +831,8 @@ void test_identify() {
         d.header("disc/header.bin", "R7PE01", 0, "Fixture");
         const Identity i = identify(d.dir, "", none);
         CHECK(i.code == 3 && i.id == "R7PE01" && i.title == "Fixture!! (North America)" && i.version == "0" && i.plan == "R7PE01_00" &&
-              i.message.starts_with("This is Fixture!! (North America), disc R7PE01 revision 0, main.dol SHA-256 " + hashes + ": a build this "
-                                    "project has never checked"));
+              i.message.starts_with("This is Fixture!! (North America), disc R7PE01 revision 0, main.dol SHA-256 " + hashes + ": a build that "
+                                    "isn't officially supported"));
         d.header("sys/boot.bin", "R7PZ01", 0, "Fixture");
         CHECK(identify(d.dir, "", none).title == "Fixture!! (Europe)");
         d.header("sys/boot.bin", "R7PQ01", 0, "Fixture");
@@ -848,7 +848,7 @@ void test_identify() {
         const Identity planned = identify(d.dir, "", none, known, plans);
         CHECK(planned.ok && planned.code == 0 && !planned.checked && planned.plan == "R7PE01_00" && planned.id == "R7PE01" &&
               planned.message.contains("Every SDK function and variable the game needs was found in its main.dol by its shape.") &&
-              planned.message.ends_with("It has a library plan of its own (data/R7PE01_00/plan.tsv): it is recompiled unchecked, with "
+              planned.message.ends_with("It has a library plan of its own (data/R7PE01_00/plan.tsv): it is recompiled as an experimental build, with "
                                         "Fixture!!'s description at its own addresses; what is known only of Fixture!! (Europe, Australia), "
                                         "disc R7PP01 revision 1 stays off."));
         const Identity unplanned = identify(d.dir, "", none, known, std::span<const std::string_view>(plans, 1));
@@ -876,7 +876,7 @@ void test_identify() {
         const Identity i = identify(disc.dir, "", none, described, {});
         CHECK(i.code == 3 && i.id == "R7PP01" && i.version == "0" && i.plan == "R7PP01_00" &&
               i.message.starts_with("This is Fixture!! (Europe, Australia), disc R7PP01 revision 0, main.dol SHA-256 " + hashes +
-                                    ": described from a decompilation (a fixture map), never played here (this project supports Fixture!! "
+                                    ": described from a decompilation (a fixture map), not officially supported (this project supports Fixture!! "
                                     "(Europe, Australia), disc R7PP01 revision 1).") &&
               i.message.contains("data/R7PP01_00/plan.tsv"));
         const std::string_view plans[] = {"R7PP01_00"};
@@ -970,20 +970,20 @@ void test_identify() {
         const Identity revision = identify(disc.dir / "game.wbfs", "", ours);
         CHECK(revision.ok && revision.code == 0 && revision.version == "0" && !revision.checked && revision.plan == "R7PP01_00" &&
               revision.message ==
-                  "This is Fixture!! (Europe, Australia), disc R7PP01 revision 0, a WBFS image: a build this project has never checked (this "
+                  "This is Fixture!! (Europe, Australia), disc R7PP01 revision 0, a WBFS image: a build that isn't officially supported (this "
                   "project supports Fixture!! (Europe, Australia), disc R7PP01 revision 1). Dolphin's disc tool unpacks it (fetched "
                   "automatically), then its main.dol is checked: whether the SDK the game needs is found in it, and whether there is a "
                   "library plan for it. After extraction, this revision can build if its main.dol exactly matches a supported revision.");
         disc.write("game.rvz", image("rvz", "R7PE01", 0));
         const Identity region = identify(disc.dir / "game.rvz", "", ours);
         CHECK(region.code == 0 && region.id == "R7PE01" && region.title == "Fixture!! (North America)" &&
-              region.message.starts_with("This is Fixture!! (North America), disc R7PE01 revision 0, an RVZ image: a build this project "
-                                         "has never checked") &&
+              region.message.starts_with("This is Fixture!! (North America), disc R7PE01 revision 0, an RVZ image: a build that "
+                                         "isn't officially supported") &&
               region.message.contains("It is read directly, then its main.dol is checked"));
         const sdk::Build map[] = {{0, "R7PE01", 0, "", "", false, "a fixture map"}};
         const std::string_view plans[] = {"R7PE01_00"};
         const Identity mapped = identify(disc.dir / "game.rvz", "", ours, sdk::Fingerprints{map, {}, {}, {}, {}}, plans);
-        CHECK(mapped.code == 0 && mapped.message.contains(": a build described from a decompilation (a fixture map), never played here") &&
+        CHECK(mapped.code == 0 && mapped.message.contains(": a build described from a decompilation (a fixture map), not officially supported") &&
               mapped.message.ends_with("This download has its plan (data/R7PE01_00/plan.tsv)."));
         disc.write("game.iso", image("iso", "RSPP01", 1));
         const Identity game = identify(disc.dir / "game.iso", "", ours);

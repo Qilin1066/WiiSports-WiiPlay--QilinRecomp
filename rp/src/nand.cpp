@@ -363,8 +363,13 @@ void reply(Cpu& c, int32_t result) { c.r[3] = static_cast<uint32_t>(result); }
 uint32_t fd_of(uint32_t info) { return guest_range_ok(info, 4) ? rt::peek32(cached_view(info)) : UINT32_MAX; }
 FILE* file_at(uint32_t fd) { return fd < g_files.size() ? g_files[fd] : nullptr; }
 
+// When the game last changed one of its files (steady_clock's ticks; 0: never), for save_under_way.
+std::atomic<std::chrono::steady_clock::rep> g_changed_at{0};
+void note_change() { g_changed_at.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed); }
+
 // ---- the operations, each giving a NAND result
 int32_t do_create(const std::string& path) {
+    note_change();
     if (odd_path(path)) return kInvalid;
     std::string guest = absolute(path);
     if (guest.size() - guest.rfind('/') - 1 > kNameMax) return kInvalid;
@@ -382,6 +387,7 @@ int32_t do_create(const std::string& path) {
     return std::fclose(f) == 0 ? kOk : failure(errno);
 }
 int32_t do_create_dir(const std::string& path) {
+    note_change();
     if (odd_path(path)) return kInvalid;
     const std::string guest = absolute(path);
     if (guest.size() - guest.rfind('/') - 1 > kNameMax) return kInvalid;  // (12 characters, as a file's: IOS's limit for both)
@@ -417,6 +423,7 @@ int32_t remove_kept(const fs::path& p) {
     return ec ? kAccess : kOk;
 }
 int32_t do_delete(const std::string& path) {
+    note_change();
     if (odd_path(path) || absolute(path) == "/") return kInvalid;
     const fs::path p = host_path(path);
     std::error_code ec;
@@ -453,6 +460,7 @@ void leak_descriptor(size_t fd, uint32_t info) {
 // mode: 1 read, 2 write, 3 both. `safe` (and writing): through a copy, swapped in on close.
 // The descriptor goes to `opened`, for the game's thread to write into the info.
 int32_t do_open(const std::string& path, uint32_t info, uint32_t mode, bool safe, uint32_t& opened) {
+    if (mode > 1) note_change();
     if (!guest_range_ok(info, 4) || mode < 1 || mode > 3 || odd_path(path)) return kInvalid;
     const fs::path p = host_path(path);
     std::error_code ec;
@@ -580,6 +588,7 @@ int32_t do_read(uint32_t fd, uint32_t len, std::vector<uint8_t>& out) {
 }
 // `data`: the guest's bytes, copied as the call was made.
 int32_t do_write(uint32_t fd, const std::vector<uint8_t>& data) {
+    note_change();
     const auto len = static_cast<uint32_t>(data.size());
     FILE* f = file_at(fd);
     if (!f) return kInvalid;
@@ -648,6 +657,7 @@ int32_t do_length(uint32_t fd, uint32_t& out) {
     return kOk;
 }
 int32_t do_move(const std::string& path, const std::string& dir) {
+    note_change();
     if (odd_path(path) || odd_path(dir)) return kInvalid;
     {
         // (The new path, the folder and the name, is what IOS's rename takes, and is held to its 63 too.)
@@ -1161,6 +1171,16 @@ const Hle kReplacements[] = {
 }  // namespace
 
 void nand_init() { init_root(); }
+
+bool save_under_way(std::chrono::milliseconds quiet) {
+    if (g_in_flight.load(std::memory_order_relaxed) > 0) return true;
+    const auto at = g_changed_at.load(std::memory_order_relaxed);
+    return at && std::chrono::steady_clock::now().time_since_epoch() - std::chrono::steady_clock::duration(at) < quiet;
+}
+bool wait_for_saves(std::chrono::milliseconds limit) {
+    std::unique_lock l(g_jobs_lock);
+    return g_jobs_idle.wait_for(l, limit, [] { return g_jobs_waiting.empty() && !g_job_running; });
+}
 
 std::string take_save_warning() {
     if (!g_warning_pending.load(std::memory_order_acquire)) return {};

@@ -178,7 +178,7 @@ void test_made_up_program() {
     const std::vector<uint8_t> moved_file = make_dol(moved);
     const auto other = Dol::parse(moved_file);
     r = sdk::match(*other, "", "TSTP01", f);
-    CHECK(r.ok() && !r.build && r.standing() == "unchecked");
+    CHECK(r.ok() && !r.build && r.standing() == "experimental");
     CHECK(r["A"] == at(5) && r["B"] == at(10) && r["C"] == at(11) && r["D"] == at(16) && r["E"] == at(21) && r["F"] == at(25));
     // Described by SHA-1: checked against its map's pins; a disagreement is named.
     const sdk::Pin described_pins[] = {{1, "A", at(5)}, {1, "E", at(99)}};

@@ -908,7 +908,7 @@ bool known(uint32_t crc) { return crc == kSportsVersion || crc == kResortVersion
 void start(uint32_t crc) {
     if (!known(crc)) rt::fatal(nullptr, "AX: unknown microcode %08X", crc);
     if (crc == kUncomparedVersion) {
-        rt::log("AX: this release's sound program (%08X) hasn't been compared with the mixer: played as %08X", crc, kSportsVersion);
+        rt::log("AX: this release's sound program (%08X) isn't one the mixer has a description of: played as %08X", crc, kSportsVersion);
         crc = kSportsVersion;
     }
     prepare_tables();

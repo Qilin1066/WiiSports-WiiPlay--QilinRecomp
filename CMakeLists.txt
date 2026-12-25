@@ -674,6 +674,12 @@ target_include_directories(rp_settings_test PRIVATE rp/src host/include)
 target_link_libraries(rp_settings_test PRIVATE rp_test_game qilin_rt qilin_warnings)
 qilin_tool(rp_settings_test)
 add_test(NAME rp_settings_test COMMAND rp_settings_test)
+# The app sent to the background: a save under way let finish, then the game parked.
+add_executable(rp_background_test rp/tests/background_test.cpp)
+target_include_directories(rp_background_test PRIVATE rp/src)
+target_link_libraries(rp_background_test PRIVATE qilin_warnings)
+qilin_tool(rp_background_test)
+add_test(NAME rp_background_test COMMAND rp_background_test)
 
 # The wider picture without the game (hud.cpp, enhance.cpp): frames recorded through the real
 # recorder from GX register writes, unwidened and widened, their cameras and flat parts compared.

@@ -127,10 +127,10 @@ void load_game(const std::filesystem::path& given) {
                            "from this disc.",
                   qilin::utf8_path(dol_path).c_str(), g.title, g.region, g.id, unsigned(g.revision), dol->sha256.c_str());
     if (g.standing != Standing::supported)
-        rt::log("disc: %s (%s, %s revision %u) is %s: not tried with this port, its addresses found by their shape when it was "
+        rt::log("disc: %s (%s, %s revision %u) is %s: not officially supported, its addresses found by their shape when it was "
                 "built. Anything that goes wrong may be this build's own.",
                 g.title, g.region, g.id, unsigned(g.revision),
-                g.standing == Standing::described ? "a build described from a decompilation's map" : "a build taken unchecked");
+                g.standing == Standing::described ? "a build described from a decompilation's map" : "an experimental build");
     // The image covers every section and the BSS; bytes outside the sections are zero.
     std::memcpy(rt::guest_ptr(dol->base()), dol->image().data(), dol->image().size());
 

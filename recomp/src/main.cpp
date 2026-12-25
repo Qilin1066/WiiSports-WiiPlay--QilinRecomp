@@ -382,7 +382,7 @@ sdk::Result find_sdk(const Dol& dol, const std::string& sha1, const Disc& disc, 
 }
 // What the game needs and wasn't found, by name; where a known build's table says otherwise.
 std::string sdk_failure(const sdk::Result& r, const Disc& disc) {
-    std::string text = std::format("{} revision {} ({} {} build", disc.id, revision_text(disc.revision), r.standing() == "unchecked" ? "an" : "a", r.standing());
+    std::string text = std::format("{} revision {} ({} {} build", disc.id, revision_text(disc.revision), r.standing() == "experimental" ? "an" : "a", r.standing());
     if (r.build) text += std::format(": {}", r.build->source);
     text += ")";
     if (!r.missing.empty()) {
@@ -411,7 +411,7 @@ int cmd_sdk(const Args& a) {
     if (disc.revision < 0 && r.build) disc.revision = static_cast<int>(r.build->revision);
     Output out(a.out);
     std::println(out.get(), "// {} revision {}, main.dol SHA-256 {}: {} {} build{}", disc.id, revision_text(disc.revision), dol.sha256,
-                 r.standing() == "unchecked" ? "an" : "a", r.standing(),
+                 r.standing() == "experimental" ? "an" : "a", r.standing(),
                  r.build ? std::format(" ({})", r.build->source) : std::string());
     for (const auto& [name, address] : r.found) std::println(out.get(), "{{\"{}\", 0x{:08X}u}},", name, address);
     out.finish();
@@ -618,7 +618,7 @@ int cmd_lift(const Args& given) {
             throw Failure{std::format("{} revision {} ({} {} build, main.dol SHA-256 {}): its SDK was found by its shape, but the "
                                       "library plan {} is the supported build's address ranges, and this build needs its own "
                                       "(tools/analysis/identify_libraries.py --plan-out, from this main.dol)",
-                                      disc.id, disc.revision, sdk_found->standing() == "unchecked" ? "an" : "a", sdk_found->standing(), dol.sha256, *a.plan)};
+                                      disc.id, disc.revision, sdk_found->standing() == "experimental" ? "an" : "a", sdk_found->standing(), dol.sha256, *a.plan)};
     }
     take_plan(a, dol, disc);  // (without a disc header: a supported build's, by its SHA-256)
     Cfg cfg(dol);
