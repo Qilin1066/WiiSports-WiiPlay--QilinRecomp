@@ -58,7 +58,7 @@ public final class LauncherActivity extends Activity {
     // A chosen disc image's copy, while it is unpacked into incoming (BuildService.importImage), and the
     // folder the unpacking writes before it is renamed to incoming (qilin extract's): both cleared at the
     // app's start if the app was closed in the middle (DeviceBuild.clearInterruptedImports).
-    static File incomingImage(Context c) { return new File(discs(c), "disc.image"); }
+    static File incomingImage(Context c) { return new File(discs(c), "disc-image.rvz"); }
     private static File incomingPartial(Context c) { return new File(discs(c), ".disc.incoming.partial"); }
     // Touch controls are on by default where there is a touchscreen: on a TV box or a console-like
     // device without one (a controller's only), the overlay covered the picture until it was switched off.
