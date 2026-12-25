@@ -1,5 +1,6 @@
 // The settings menu (menu.hpp). Runtime code: no std::format.
 #include "menu.hpp"
+#include "controls.hpp"
 
 #include <utility>
 #include <array>
@@ -102,19 +103,21 @@ float menu_scale(SDL_Window* window) {
     dpi = std::max(1.0f, dpi);
 #endif
     return dpi;
-}// The style at that scale, made again from the start (ScaleAllSizes multiplies what is there).
-void scale_style(float dpi) {
+}
+// The style at that scale and the player's own size (menu_scale), made again from the start
+// (ScaleAllSizes multiplies what is there).
+void scale_style(float dpi, unsigned percent) {
     ImGuiStyle style;
     ImGui::StyleColorsDark(&style);
-    style.ScaleAllSizes(1.25f * dpi);
-    style.FontScaleMain = 1.25f;
+    style.FontScaleMain = 1.25f * float(std::clamp(percent, kMenuScaleLeast, kMenuScaleMost)) / 100.0f;
+    style.ScaleAllSizes(style.FontScaleMain * dpi);
     style.FontScaleDpi = dpi;
     ImGui::GetStyle() = style;
 }
 // Again when the window has moved to a display with another scale (the menu's own Display
 // choice, a drag), or its display's scale was changed: the menu was left at the first one's.
-void follow_scale(SDL_Window* window, float& dpi) {
-    if (const float now = menu_scale(window); now != dpi) dpi = now, scale_style(now);
+void follow_scale(SDL_Window* window, float& dpi, unsigned& scaled_for, unsigned percent) {
+    if (const float now = menu_scale(window); now != dpi || scaled_for != percent) dpi = now, scaled_for = percent, scale_style(now, percent);
 }
 
 // A binding as the menu shows it, a key as the keyboard's layout labels it: the settings keep SDL's
@@ -131,6 +134,21 @@ std::string input_label(const Binding& b) {
     return label;
 }
 
+// A button that asks before it puts defaults back: true once they are wanted.
+bool ask_defaults(const char* button, const char* title, const char* question) {
+    if (ImGui::Button(button)) ImGui::OpenPopup(title);
+    bool yes = false;
+    if (ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove)) {
+        ImGui::TextUnformatted(question);
+        if (ImGui::Button("Keep mine")) ImGui::CloseCurrentPopup();
+        ImGui::SetItemDefaultFocus();
+        ImGui::SameLine();
+        if (ImGui::Button("Back to the defaults##yes")) yes = true, ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    return yes;
+}
+
 }  // namespace
 
 Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path folder)
@@ -145,7 +163,8 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
     io.LogFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
     dpi_ = menu_scale(window);
-    scale_style(dpi_);
+    scaled_for_ = s_.menu_scale;
+    scale_style(dpi_, scaled_for_);
 
     sdl_backend_ = ImGui_ImplSDL3_InitForVulkan(window);
     // Every controller works the menu, not only the first one SDL lists
@@ -491,7 +510,7 @@ void Menu::tick() {
         }
     }
     if (open_) {
-        follow_scale(static_cast<SDL_Window*>(display_.sdl_window()), dpi_);
+        follow_scale(static_cast<SDL_Window*>(display_.sdl_window()), dpi_, scaled_for_, s_.menu_scale);
         ImGui_ImplVulkan_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         if (!display_.focused() || peek_ || preview_input_.waiting())
@@ -523,7 +542,7 @@ void Menu::tick() {
     no_controls_ = display_.controllers().empty() && !SDL_HasKeyboard();
 #endif
     if (hint_ || banner || no_controls_ || s_.performance_overlay) {
-        follow_scale(static_cast<SDL_Window*>(display_.sdl_window()), dpi_);
+        follow_scale(static_cast<SDL_Window*>(display_.sdl_window()), dpi_, scaled_for_, s_.menu_scale);
         ImGui_ImplVulkan_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         if (!display_.focused() || peek_ || preview_input_.waiting())
@@ -886,7 +905,9 @@ void Menu::controls_page() {
         if (used(player)) select_pad(kPlaces[player], player);
     if (ImGui::Button("Reset automatic player order")) display_.reset_player_order();
     ImGui::Checkbox("Pause when a playing controller is disconnected", &s_.pause_on_disconnect);
-    ImGui::Checkbox("Pause when the computer has slept", &s_.pause_asleep);
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // (there the app's own pause does it)
+    ImGui::Checkbox("Pause when the computer has slept or its screen went dark", &s_.pause_asleep);
+#endif
     for (const std::string& name : display_.refused_pads())
         ImGui::TextWrapped("%s: connected, but this account may not read it. Install the steam-devices package (or its udev rules), then "
                            "connect it again.", name.c_str());
@@ -899,6 +920,10 @@ void Menu::controls_page() {
     percent("Trigger press threshold", s_.trigger_threshold, 5, 95);
     percent("Pointer dead zone", s_.pointer_deadzone, 0, 95);
     percent("Rumble strength", s_.rumble_strength, 0, 100);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!s_.rumble || s_.rumble_strength == 0);
+    if (ImGui::Button("Try it")) display_.set_rumble_strength(s_.rumble_strength), try_rumble();
+    ImGui::EndDisabled();
     percent("Playback volume", s_.volume, 0, 100);
     ImGui::Checkbox("Mute when unfocused", &s_.mute_unfocused);
     if (ImGui::BeginCombo("Sound device (from the next start)", s_.sound_device.empty() ? "The system's default" : s_.sound_device.c_str())) {
@@ -1041,7 +1066,7 @@ void Menu::controls_page() {
         ImGui::EndTable();
     }
     if (!note_.empty()) ImGui::TextUnformatted(note_.c_str());
-    if (ImGui::Button("Back to the defaults")) {
+    if (ask_defaults("Back to the defaults", "Back to the defaults?", "Put every control back to its default inputs? The ones you set are lost.")) {
         const Settings d = default_settings();
         for (unsigned c = 0; c < kControlCount; ++c) s_.controls[c] = d.controls[c];
         controls_changed_ = true;
@@ -1081,6 +1106,9 @@ void Menu::display_page() {
         if (ImGui::Button("Desktop")) apply_preset(s_, "desktop");
         ImGui::SameLine();
         ImGui::TextDisabled("(low-end: 1x, the console's shape and frame rate; desktop: auto resolution, 16x filtering, 4x MSAA, the screen's shape, the display's frame rate)");
+        if (ask_defaults("Picture back to the defaults", "Picture back to the defaults?",
+                         "Put every picture setting back to its default? The window, the display, the graphics device and the texture packs stay."))
+            picture_defaults(s_);
         if (s_.scale != running_scale_ && s_.scale != 0) ImGui::TextDisabled("The internal resolution changes at the next start.");
     }
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // iPadOS and Android: the whole screen, always
@@ -1220,11 +1248,16 @@ void Menu::display_page() {
         const unsigned hz = retrace_hz();
         char original_rate[32];
         std::snprintf(original_rate, sizeof original_rate, "%u (original)", hz);
-        const char* rates[] = {original_rate, "The display's refresh rate", "Unlimited"};
+        const char* rates[] = {original_rate, "The display's refresh rate", "Unlimited", "A number of my own"};
         const bool can = interp::supported();
         int rate = int(s_.frame_rate);
         ImGui::BeginDisabled(!can);
-        if (ImGui::Combo("Frame rate", &rate, rates, 3)) s_.frame_rate = FrameRate(rate);
+        if (ImGui::Combo("Frame rate", &rate, rates, 4)) s_.frame_rate = FrameRate(rate);
+        if (s_.frame_rate == FrameRate::own) {
+            int own = int(std::clamp(s_.frame_rate_hz, kFrameRateLeast, kFrameRateMost));
+            if (ImGui::SliderInt("Pictures a second", &own, int(kFrameRateLeast), int(kFrameRateMost), "%d", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic))
+                s_.frame_rate_hz = unsigned(own);
+        }
         ImGui::EndDisabled();
         // The game draws its 60 (or 50) frames a second whatever is chosen; more are pictures drawn between them.
         const unsigned frame_ms = (1000 + hz / 2) / hz;
@@ -1233,6 +1266,8 @@ void Menu::display_page() {
             ImGui::TextDisabled("(pictures drawn between the game's %u frames, one for each refresh of a faster display; one frame, %u ms, later)", hz, frame_ms);
         else if (s_.frame_rate == FrameRate::unlimited)
             ImGui::TextDisabled("(pictures between the game's %u frames as fast as they draw, without vsync; one frame, %u ms, later)", hz, frame_ms);
+        else if (s_.frame_rate == FrameRate::own)
+            ImGui::TextDisabled("(pictures drawn between the game's %u frames; with vsync no more than the display's refresh; one frame, %u ms, later)", hz, frame_ms);
         else
             ImGui::TextDisabled("(each of the game's frames as it comes, as on the console)");
     }
@@ -1245,6 +1280,12 @@ void Menu::display_page() {
         ImGui::TextDisabled("(this graphics device can't wait for a frame to reach the screen)");
     }
     ImGui::Checkbox("Frame times (F3)", &s_.performance_overlay);
+    {
+        int size = int(menu_size_shown_ ? menu_size_shown_ : s_.menu_scale);
+        // (Taken once let go: the slider would move away under the mouse.)
+        if (ImGui::SliderInt("Menu size", &size, int(kMenuScaleLeast), int(kMenuScaleMost), "%d%%", ImGuiSliderFlags_AlwaysClamp)) menu_size_shown_ = unsigned(size);
+        if (menu_size_shown_ && !ImGui::IsItemActive()) s_.menu_scale = menu_size_shown_, menu_size_shown_ = 0;
+    }
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
     ImGui::Checkbox("Pause when another window has the focus", &s_.pause_unfocused);
 #endif
@@ -1348,6 +1389,8 @@ void Menu::display_page() {
         ImGui::EndCombo();
     }
     ImGui::TextDisabled("In use: %s. A change takes effect the next time the game starts.", display_.device_name().c_str());
+    if (const std::string& why = display_.gpu().not_preferred; !why.empty())
+        ImGui::TextWrapped("The one chosen isn't in use: %s.", why.c_str());
 
     ImGui::SeparatorText("Texture packs");
     ImGui::Checkbox("Load texture packs", &s_.texture_load);
@@ -1364,7 +1407,7 @@ void Menu::display_page() {
 
 void Menu::game_page() {
     ImGui::SeparatorText("Save recovery");
-    ImGui::TextWrapped("The five latest previous copies of each save are kept. Restore restarts the game; the current save is backed up first.");
+    ImGui::TextWrapped("The five latest previous copies of each save are kept, and the last of each of the seven days before. Restore restarts the game; the current save is backed up first.");
     if (ImGui::TreeNode("Previous saves")) {
         if (!history_loaded_ || ImGui::Button("Refresh previous saves")) { save_history_ = save_backups(folder_); history_loaded_ = true; }
         const auto& backups = save_history_;

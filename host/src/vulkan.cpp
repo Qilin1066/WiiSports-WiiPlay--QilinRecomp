@@ -1,5 +1,6 @@
 // Vulkan 1.3 device setup (vulkan.hpp).
 #include "qilin/host/vulkan.hpp"
+#include "qilin/host/card_choice.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -314,8 +315,10 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
         VkPhysicalDeviceProperties properties;
         VkPhysicalDeviceFeatures have;
         VkBool32 shader_demote;
+        std::string label;
     };
     std::vector<Candidate> candidates;
+    std::vector<Card> cards;  // the candidates', in their order
     std::string rejected;
     for (VkPhysicalDevice pd : devices) {
         VkPhysicalDeviceProperties p;
@@ -358,19 +361,32 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
             reject(surface ? "no queue for graphics, compute and presentation" : "no queue for graphics and compute");
             continue;
         }
-        g.usable.push_back(p.deviceName);
-        const int score = !g_preferred.empty() && g_preferred == p.deviceName           ? 10
-                          : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU   ? 3
+        Card card;
+        card.name = p.deviceName;
+        VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+        VkPhysicalDeviceProperties2 with_id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id};
+        vkGetPhysicalDeviceProperties2(pd, &with_id);
+        std::copy(std::begin(id.deviceUUID), std::end(id.deviceUUID), card.id.begin());
+        cards.push_back(std::move(card));
+        const int score = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU   ? 3
                           : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2
                           // (A software renderer last: one listed before a virtual machine's GPU was chosen, at
                           // a few frames a second.)
                           : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? 0
                                                                         : 1;
-        candidates.push_back({pd, static_cast<uint32_t>(family), score, p, f2.features, f13.shaderDemoteToHelperInvocation});
+        candidates.push_back({pd, static_cast<uint32_t>(family), score, p, f2.features, f13.shaderDemoteToHelperInvocation, {}});
     }
     if (candidates.empty())
         die("no GPU here has what the renderer needs (Vulkan 1.3 with dynamic rendering and synchronization2)%s",
             rejected.empty() ? ": no Vulkan devices at all" : rejected.c_str());
+    // Two of one name are told apart ("X", "X (2)"), and the settings' own comes first.
+    label_cards(cards);
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        candidates[i].label = cards[i].label;
+        if (std::find(g.usable.begin(), g.usable.end(), cards[i].label) != g.usable.end()) continue;  // (one card, listed twice)
+        g.usable.push_back(cards[i].label);
+        if (!g_preferred.empty() && cards[i].label == g_preferred) candidates[i].score = 10;
+    }
     std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) { return a.score > b.score; });
     // The first whose driver makes a device: one that refuses (a half-installed driver, a GPU another program holds, one
     // just unplugged) no longer ends the game where another could draw it. QILIN_REFUSE_GPUS=n refuses the first n, for tests.
@@ -382,7 +398,7 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
         trying.physical = c.device;
         trying.family = c.family;
         trying.properties = c.properties;
-        trying.name = c.properties.deviceName;
+        trying.name = c.label;
         const VkResult made = i < refuse ? VK_ERROR_INITIALIZATION_FAILED
                                          : trying.open_device(c.have, c.shader_demote, want_swapchain, surface_maintenance);
         if (made == VK_SUCCESS) {
@@ -419,11 +435,11 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
         const std::string prefix = "\n  " + g_preferred + ": ";
         if (const size_t at = rejected.find(prefix); at != std::string::npos) {
             const std::string why = rejected.substr(at + prefix.size(), rejected.find('\n', at + 1) - (at + prefix.size()));
-            std::fprintf(stderr, "the settings' graphics device \"%s\" is here but can't be used (%s): using %s\n", g_preferred.c_str(),
-                         why.c_str(), g.name.c_str());
+            g.not_preferred = "it is here but can't be used: " + why;
         } else {
-            std::fprintf(stderr, "the settings' graphics device \"%s\" isn't here: using %s\n", g_preferred.c_str(), g.name.c_str());
+            g.not_preferred = "it isn't here";
         }
+        std::fprintf(stderr, "the settings' graphics device \"%s\": %s. Using %s\n", g_preferred.c_str(), g.not_preferred.c_str(), g.name.c_str());
     }
     return g;
 }

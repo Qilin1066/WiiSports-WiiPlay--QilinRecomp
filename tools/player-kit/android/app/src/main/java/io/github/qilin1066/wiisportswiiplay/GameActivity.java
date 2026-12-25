@@ -23,6 +23,7 @@ public final class GameActivity extends SDLActivity {
     // Whether the touch controls are shown, from LauncherActivity's "Use touch controls" (its own setting,
     // which this process never reads: each process holds its own copy of a preferences file).
     static final String TOUCH = "io.github.qilin1066.wiisportswiiplay.touch";
+    static final String TOUCH_SIZE = TOUCH + "Size", TOUCH_OPACITY = TOUCH + "Opacity";  // (percent, the launcher's too)
     // The game process's own settings (the overlay's Tap): written by it alone.
     private static final String GAME_CONTROLS = "game-controls";
     // How long the game's own ending (rp/src/main.cpp's before_exit: the saves' last write) is waited for
@@ -62,7 +63,8 @@ public final class GameActivity extends SDLActivity {
         boolean tapA = own.contains("tapA") ? own.getBoolean("tapA", true)
             : getSharedPreferences("controls", MODE_PRIVATE).getBoolean("tapA", true);
         nativeConfigure(touch, tapA);
-        controls = new TouchControls(this, touch, tapA);
+        controls = new TouchControls(this, touch, tapA,
+            getIntent().getIntExtra(TOUCH_SIZE, 100), getIntent().getIntExtra(TOUCH_OPACITY, 100));
         mLayout.addView(controls, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         float density=getResources().getDisplayMetrics().density;
         settings=new Button(this); settings.setText("Settings"); settings.setAllCaps(false); settings.setTextSize(12);

@@ -97,6 +97,8 @@ struct Gpu {
     float max_anisotropy = 1.0f;
     // Every device here that could draw (the settings menu offers them).
     std::vector<std::string> usable;
+    // Why the device asked for (prefer) isn't the one in use; empty: it is, or none was asked for.
+    std::string not_preferred;
 
     // `instance_extensions`: what the window system needs (none when headless).
     // `surface`: if given, the queue must be able to present to it.

@@ -64,7 +64,9 @@ enum class HudPlacement : uint8_t { original, custom };
 // Pictures a second: the game's own 60 (each frame shown as it comes), the
 // display's refresh rate, or as many as the computer draws. Above the game's
 // own they are pictures drawn between its frames (interp.hpp).
-enum class FrameRate : uint8_t { original, display, unlimited };
+enum class FrameRate : uint8_t { original, display, unlimited, own };  // own: Settings::frame_rate_hz of them
+constexpr unsigned kFrameRateLeast = 61, kFrameRateMost = 500;
+constexpr unsigned kMenuScaleLeast = 75, kMenuScaleMost = 200;
 // AMD FSR 3 (docs/enhancements.md, C): the 3D scene smoothed over frames at the internal
 // resolution (native), or drawn 1.5, 1.7 or 2 times smaller and made whole (quality, balanced,
 // performance).
@@ -127,8 +129,10 @@ struct Settings {
     bool vsync = true;                // at the display's refresh (no tearing); off: the lowest latency
     bool low_latency = true;          // with vsync: at most one frame waiting for the display
     FrameRate frame_rate = FrameRate::original;  // above 60: pictures between the game's frames (off by default)
+    unsigned frame_rate_hz = 90;      // own: pictures a second, kFrameRateLeast to kFrameRateMost
     std::string gpu;                  // the graphics device's name (empty: the best one)
     bool performance_overlay = false; // frame rate, 1% and 0.1% lows and frame times in a corner (F3 switches it)
+    unsigned menu_scale = 100;        // the settings menu's and the overlay's size, percent
     bool variable_refresh = false;    // a G-Sync/FreeSync/VRR display: no mode switch, no locking to the refresh
     bool texture_dump = false;        // texture packs: every texture the game draws saved to textures/dump in the data folder
     bool texture_load = true;         // ... the replacements in textures/load drawn in their place
@@ -180,6 +184,9 @@ bool apply_preset(Settings& s, const std::string& name);
 // The running game's frame rate (60, or 50: a European console set to 50 Hz, as it started), for
 // picture_of's full-screen mode choice.
 void set_guest_rate(uint32_t hz);
+// The picture and its enhancements as a new installation has them; the window, the displays, the graphics
+// device, the texture packs and everything else as they are.
+void picture_defaults(Settings& s);
 void set_original_display(Settings& s, bool original);
 // The picture as the display takes it.
 qilin::host::Picture picture_of(const Settings& s);

@@ -223,6 +223,18 @@ Settings default_settings() {
     return s;
 }
 
+void picture_defaults(Settings& s) {
+    const Settings d = default_settings();
+    s.aspect_w = d.aspect_w, s.aspect_h = d.aspect_h, s.aspect_auto = d.aspect_auto;
+    s.hud = d.hud, s.hud_placement = d.hud_placement, s.hud_inset_x = d.hud_inset_x, s.hud_inset_y = d.hud_inset_y;
+    s.scaling = d.scaling, s.smooth = d.smooth, s.smaa = d.smaa, s.fsr = d.fsr, s.sharpness = d.sharpness;
+    s.look = d.look, s.scanlines = d.scanlines, s.mask = d.mask;
+    s.scale = d.scale, s.anisotropy = d.anisotropy, s.msaa = d.msaa, s.fsr3 = d.fsr3, s.fsr3_frame_generation = d.fsr3_frame_generation;
+    s.draw_distance = d.draw_distance, s.lod_bias = d.lod_bias, s.true_color = d.true_color;
+    s.vsync = d.vsync, s.low_latency = d.low_latency, s.frame_rate = d.frame_rate, s.frame_rate_hz = d.frame_rate_hz;
+    s.variable_refresh = d.variable_refresh;
+}
+
 void set_original_display(Settings& s, bool original) {
     if (original == bool(s.enhanced_display)) return;
     if (original) {
@@ -341,7 +353,7 @@ std::string lod_text(int quarters) {
     return text;
 }
 // The frame rates, in FrameRate's order.
-constexpr const char* kFrameRates[] = {"original", "display", "unlimited"};
+constexpr const char* kFrameRates[] = {"original", "display", "unlimited", "own"};
 
 // A file saved as UTF-16 with its byte-order mark (Notepad's "Unicode" and "Unicode big endian",
 // PowerShell 5's Out-File) as UTF-8, and one whose lines end in a carriage return alone (an old
@@ -578,9 +590,13 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!boolean(s.low_latency)) return false;
             } else if (name == "frame_rate") {
                 unsigned pick = 0;
-                while (pick < 3 && v != kFrameRates[pick]) ++pick;
-                if (pick == 3) return fail("frame_rate is original, display or unlimited");
+                while (pick < 4 && v != kFrameRates[pick]) ++pick;
+                if (pick == 4) return fail("frame_rate is original, display, unlimited or own");
                 s.frame_rate = FrameRate(pick);
+            } else if (name == "frame_rate_hz") {
+                if (!number(s.frame_rate_hz, kFrameRateLeast, kFrameRateMost)) return false;
+            } else if (name == "menu_scale") {
+                if (!number(s.menu_scale, kMenuScaleLeast, kMenuScaleMost)) return false;
             } else if (name == "gpu") {
                 s.gpu = value;
             } else if (name == "performance_overlay") {
@@ -620,8 +636,8 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!boolean(s.pause_unfocused)) return false;
             } else {
                 return fail("[display] has no '" + name +
-                            "' (fullscreen monitor aspect hud hud_placement hud_inset_x hud_inset_y scaling smooth smaa fsr sharpness look scanlines mask internal_scale anisotropy msaa fsr3 fsr3_frame_generation draw_distance texture_lod_bias true_color vsync low_latency frame_rate gpu "
-                            "performance_overlay variable_refresh texture_dump texture_load window_width window_height window_x window_y window_maximized pause_unfocused)");
+                            "' (fullscreen monitor aspect hud hud_placement hud_inset_x hud_inset_y scaling smooth smaa fsr sharpness look scanlines mask internal_scale anisotropy msaa fsr3 fsr3_frame_generation draw_distance texture_lod_bias true_color vsync low_latency frame_rate frame_rate_hz gpu "
+                            "performance_overlay menu_scale variable_refresh texture_dump texture_load window_width window_height window_x window_y window_maximized pause_unfocused)");
             }
             return true;
         }
@@ -849,7 +865,7 @@ std::string settings_text(const Settings& s) {
         "# AMD FSR 3 in its place: off; native (the 3D scene smoothed over frames); or quality, balanced or\n"
         "# performance (the scene drawn 1.5, 1.7 or 2 times smaller and made whole). Only where internal_scale\n"
         "# is at least 2 (native), 3 (quality) or 4 (balanced, performance); below that msaa is used.\n"
-        "# fsr3_frame_generation: with frame_rate display or unlimited, FSR 3's frames made halfway between\n"
+        "# fsr3_frame_generation: with frame_rate not original, FSR 3's frames made halfway between\n"
         "# the game's are the pictures between them.\n"
         "fsr3 = " + fsr3_name(s.fsr3) + "\n"
         "fsr3_frame_generation = " + b(s.fsr3_frame_generation) + "\n"
@@ -866,14 +882,17 @@ std::string settings_text(const Settings& s) {
         "vsync = " + b(s.vsync) + "\n"
         "low_latency = " + b(s.low_latency) + "\n"
         "# Pictures a second: original (the game's own 60, each shown as it comes), display (pictures drawn\n"
-        "# between the game's frames, one for each refresh of a faster display) or unlimited (as fast as they\n"
-        "# draw, without vsync). The last two show the game one frame (17 ms) later, and moving things\n"
+        "# between the game's frames, one for each refresh of a faster display), unlimited (as fast as they\n"
+        "# draw, without vsync) or own (frame_rate_hz of them, 61 to 500). The last three show the game one frame (17 ms) later, and moving things\n"
         "# between its frames may not all be placed right: see docs/enhancements.md.\n"
         "frame_rate = " + kFrameRates[unsigned(s.frame_rate)] + "\n"
+        "frame_rate_hz = " + std::to_string(s.frame_rate_hz) + "\n"
         "# The graphics device, by name (empty: the best one).\n"
         "gpu = " + q(s.gpu) + "\n"
         "# Frame rate, 1% and 0.1% lows and recent frame times in a corner (F3 switches it).\n"
         "performance_overlay = " + b(s.performance_overlay) + "\n"
+        "# The settings menu's and the overlay's size, in percent (75 to 200).\n"
+        "menu_scale = " + std::to_string(s.menu_scale) + "\n"
         "# A G-Sync, FreeSync or VRR display with it on in its driver: no switch and no locking to the\n"
         "# refresh; the display follows the game's cadence.\n"
         "variable_refresh = " + b(s.variable_refresh) + "\n"
@@ -900,7 +919,7 @@ std::string settings_text(const Settings& s) {
         "volume = " + std::to_string(s.volume) + "\n"
         "mute_unfocused = " + b(s.mute_unfocused) + "\n"
         "# The settings menu opens, pausing the game, when a controller that was playing is disconnected (its\n"
-        "# battery, a cable), and when the computer has slept.\n"
+        "# battery, a cable), and when the computer has slept or its screen went dark.\n"
         "pause_on_disconnect = " + b(s.pause_on_disconnect) + "\n"
         "pause_asleep = " + b(s.pause_asleep) + "\n"
         "# The sound device by its name, from the next start; empty: the system's default (and one that\n"

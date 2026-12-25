@@ -73,3 +73,17 @@ All enhancements live behind a settings file with presets, e.g.:
 7. **Widescreen 16:9 → 21:9:** Hor+ projection, layout panes re-anchored, pillarboxing where a scene can't widen.
 8. **High refresh rate:** pictures between frames (`enhancements.md`, B), offered per game once its matrix-load sites are described: the games' logic runs on the retrace's 60 Hz tick.
 9. **Extras:** texture replacement packs (hash on upload), etc.
+
+## Later
+Known and wanted, not done yet, with what each takes:
+
+- **A lost graphics device made again while the game runs.** Now it is named in the log and the game ends in order. Everything the renderer holds (images, pipelines, uploads) would have to be made again from the console's memory.
+- **Touch controls on iPad**, and the touch buttons moved to places of the player's own. Android has the overlay, its size and its strength; the iPad's needs the same layout in the app there, with the tablet's motion.
+- **The menu and the Android app's screens in the player's language.** About 130 phrases of the menu and 150 of the app, which are written in the code now, moved to tables and translated.
+- **Zip, 7z and other archives as a disc.** The disc reader and the launcher's file filter have to learn them together.
+- **At most 30 pictures a second while a phone is hot** (the system's thermal state), **a game removed from the Android app** without its saves, and an error at the next start where a crash couldn't show a message (Linux, macOS, phones).
+- **Brightness, contrast, gamma and an aid for colour blindness** in the last pass; **night mode, mono and balance** before the sound queue.
+- **Turning textures between frames** blended as a turn, as the matrices of models are.
+- **A copy of the last settings that worked**, read when the file is found empty; **the callers' addresses** in the program's own crash report.
+- **The lifted files' includes** (`<cmath>`, `<limits>`, the SIMD headers): one file's compile measured first, and changed only if it pays.
+- **The size and CRC-32 of the known good dumps** in `recomplauncher.json`: they aren't written down in this project yet.

@@ -119,6 +119,7 @@
 #include <signal.h>
 #include <unistd.h>
 #endif
+#include "qilin/rt/needed_thread.hpp"
 #include "qilin/host/sleep_watch.hpp"  // (after windows.h as it is asked for above)
 
 #ifndef RP_VERSION  // (CMake's project version)
@@ -379,13 +380,16 @@ static void starting_done() {
 
 // Passes of the main loop, for the watchdog.
 static std::atomic<uint64_t> g_main_passes{0};
+// What it is doing, for the watchdog's lines.
+static std::atomic<const char*> g_main_doing{"starting"};
+static void main_doing(const char* what) { g_main_doing.store(what, std::memory_order_relaxed); }
 
 // A thread that only watches: says in the log when the game draws no new
 // frame for 10 s while not paused (stuck, or a long load), and when the main
 // loop (input, drawing, presenting) stops for 5 s, and when each goes again.
 // It changes nothing: the log is for working out what happened.
 static void start_watchdog() {
-    std::thread([] {
+    qilin::rt::needed_thread([] {
         namespace rt = qilin::rt;
         rp::set_this_thread_priority(rp::Priority::background);
         rt::set_thread_role("the watchdog");
@@ -399,7 +403,8 @@ static void start_watchdog() {
                 if (game_still >= 10) rt::log("watchdog: the game draws again, after %u s without a new frame", game_still);
                 frames = f, game_still = 0;
             } else if (++game_still == 10) {
-                rt::log("watchdog: the game has drawn no new frame for 10 s (stuck, or a long load)");
+                rt::log("watchdog: the game has drawn no new frame for 10 s (stuck, or a long load); the main loop: %s",
+                        g_main_doing.load(std::memory_order_relaxed));
                 if (rp::replay())
                     for (int i = 0; i < 3; ++i) {  // (RP_REPLAY: whether its clock moves, and where the game is)
                         rt::log("watchdog: guest clock %.6f s, %s", double(rp::replay_clock()) / double(rp::kTimerHz),
@@ -412,7 +417,7 @@ static void start_watchdog() {
                 if (main_still >= 5) rt::log("watchdog: the main loop runs again, after %u s stopped", main_still);
                 passes = p, main_still = 0;
             } else if (++main_still == 5) {
-                rt::log("watchdog: the main loop (input, drawing, presenting) has been stopped for 5 s");
+                rt::log("watchdog: the main loop has been stopped for 5 s: %s", g_main_doing.load(std::memory_order_relaxed));
             }
         }
     }).detach();
@@ -1175,7 +1180,7 @@ int main(int argc, char** argv) {
         });
     if (display) start_watchdog();
     int joined_pads = 0;  // the controllers playing at the last pass (pause_on_disconnect)
-    qilin::host::SleepWatch sleep_watch;
+    [[maybe_unused]] qilin::host::SleepWatch sleep_watch;
     [[maybe_unused]] bool focus_paused = false;  // pause_unfocused: the game parked while the window hasn't the focus
     if (display && display->sdl_window())
         for (const std::string& name : display->refused_pads())
@@ -1315,7 +1320,9 @@ int main(int argc, char** argv) {
         g_main_passes.store(++main_passes, std::memory_order_relaxed);  // this thread is the only writer
         if (exit_after > 0 && steady::now() - loop_start >= std::chrono::duration<double>(exit_after)) close_now("RP_EXIT_AFTER: the time is up, closing");
         if (audio) audio->set_volume(settings.volume, settings.mute_unfocused && display && display->sdl_window() && !display->focused());
+        main_doing("the window's events");
         if (display && !display->poll()) leave("window closed");
+        main_doing("input and settings");
         if (const int asked = g_host_quit.load(); asked != host_quits_taken) {
             host_quits_taken = asked;
             leave("the system asked the program to end (Ctrl+C, the console closed, a signal)");
@@ -1358,11 +1365,15 @@ int main(int argc, char** argv) {
                 menu->notify("A controller was disconnected: the game is paused. Connect it again, then close this menu (Esc).");
             }
             joined_pads = joined;
-            if (sleep_watch.woke(qilin::host::slept_ms()) && settings.pause_asleep && !menu->is_active() && !rp::replay()) {
-                rt::log("the computer slept: the settings menu opens (pause_asleep)");
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // (there the app's own pause and resume do it)
+            const bool slept = sleep_watch.woke(qilin::host::slept_ms()), dark = qilin::host::screen_went_dark();
+            if ((slept || dark) && settings.pause_asleep && !menu->is_active() && !rp::replay()) {
+                rt::log("%s: the settings menu opens (pause_asleep)", slept ? "the computer slept" : "the screen went dark");
                 menu->request_toggle();
-                menu->notify("The computer slept: the game is paused. Close this menu (Esc) to go on.");
+                menu->notify(slept ? "The computer slept: the game is paused. Close this menu (Esc) to go on."
+                                   : "The screen went dark: the game is paused. Close this menu (Esc) to go on.");
             }
+#endif
         }
         // Full screen as last left (F11, Alt+Enter), kept for the next start.
         if (display && display->take_fullscreen_changed() && display->fullscreen() != settings.fullscreen) {
@@ -1474,20 +1485,25 @@ int main(int argc, char** argv) {
         // display's rate (or as fast as they draw, without vsync). The display's refresh as last
         // looked at (below), or RP_PRESENT_HZ's stand-in.
         double present_hz = 0;
-        bool unlimited = false, between = false;
+        bool unlimited = false, between = false, own_rate = false;
         if (can_interpolate) {
             present_hz = present_hz_override > 0 ? present_hz_override : rp::g_display_hz.load(std::memory_order_relaxed);
-            rp::interp::set_frame_rate(settings.frame_rate, present_hz);
+            // The player's own number: paced by the clock below, and with vsync no more than the display's.
+            own_rate = settings.frame_rate == rp::FrameRate::own && present_hz_override <= 0 &&
+                       (present_hz <= 0 || !display->picture().vsync || double(settings.frame_rate_hz) < present_hz - 0.5);
+            if (own_rate) present_hz = double(settings.frame_rate_hz);
+            const rp::FrameRate rate = settings.frame_rate == rp::FrameRate::own ? rp::FrameRate::display : settings.frame_rate;
+            rp::interp::set_frame_rate(rate, present_hz);
             unlimited = settings.frame_rate == rp::FrameRate::unlimited;
             // At the display's rate on a display no faster than the game, there is no picture to insert.
-            between = !rp::replay() && (unlimited || (settings.frame_rate == rp::FrameRate::display && present_hz > double(rp::retrace_hz()) + 0.5));
+            between = !rp::replay() && (unlimited || (rate == rp::FrameRate::display && present_hz > double(rp::retrace_hz()) + 0.5));
         }
         if (between != was_between) {
             renderer->discard_held();
             arrived_ns = next_present_ns = 0;
             rp::interp::frame_arrived(0);
             rt::log(between ? "frame rate: pictures between the game's frames (%s)" : "frame rate: the game's own%s",
-                    !between ? "" : unlimited ? "unlimited, no vsync" : "the display's refresh rate");
+                    !between ? "" : unlimited ? "unlimited, no vsync" : own_rate ? "the player's own number" : "the display's refresh rate");
             was_between = between;
         }
         if (unlimited && display->sdl_window() && display->picture().vsync) {  // unlimited presents without waiting for the retrace
@@ -1538,6 +1554,7 @@ int main(int argc, char** argv) {
                         ms(parts.destroy_ns - parts0.destroy_ns));
             }
         };
+        main_doing("waiting for the game's frame, or drawing it");
         for (int i = 0; i < 2; ++i)  // what's queued (two at most), then on to showing
             if (auto f = waiting_frame ? std::move(waiting_frame) : rp::gx::next_frame(between ? 0 : i == 0 ? 4 : 0, vi_ahead)) {
                 for (const auto& c : f->copies)
@@ -1601,6 +1618,7 @@ int main(int argc, char** argv) {
             // Every second: frame timing for F3, also logged every five seconds.
             report_timing(display.get(), menu.get(), audio.get(), t);
         }
+        main_doing("showing the picture");
         uint32_t xfb, w, h;
         const bool vi_new = rp::take_xfb(&sequence, 0, xfb, w, h);
         if (vi_new) vi_xfb = xfb, vi_h = h;
@@ -1611,7 +1629,7 @@ int main(int argc, char** argv) {
         const rp::gx::Frame* newest = between ? renderer->held() : nullptr;
         bool presented = false;
         if (newest && vi_xfb) {
-            const bool vsynced = display->sdl_window() && display->picture().vsync && !display->picture().variable_refresh;
+            const bool vsynced = !own_rate && display->sdl_window() && display->picture().vsync && !display->picture().variable_refresh;
             uint64_t now = clock_ns(), seen = now;
             if (unlimited) {
                 // as fast as they draw
@@ -1629,7 +1647,7 @@ int main(int argc, char** argv) {
                 // variable refresh, 3% under its fastest: presented at the fastest itself, a picture
                 // now and then came before the display was ready and waited a whole refresh (or tore),
                 // the stutter variable refresh is there to take away.
-                const bool vrr = display->sdl_window() && display->picture().variable_refresh;
+                const bool vrr = !own_rate && display->sdl_window() && display->picture().variable_refresh;
                 const double rate = (present_hz > 0 ? present_hz : 60.0) * (vrr ? 0.97 : 1.0);
                 const uint64_t period = static_cast<uint64_t>(1e9 / rate);
                 if (next_present_ns == 0 || now > next_present_ns + 4 * period) next_present_ns = now;  // the start, or after a stall

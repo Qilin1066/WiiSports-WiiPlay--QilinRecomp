@@ -9,6 +9,8 @@
 #include <mutex>
 #include <string>
 
+#include <SDL3/SDL_timer.h>
+
 #include "game.hpp"
 #include "input.hpp"
 #include "qilin/host/display.hpp"
@@ -23,6 +25,7 @@ namespace host = qilin::host;
 namespace rt = qilin::rt;
 
 namespace {
+std::atomic<uint64_t> g_try_rumble_until{0};  // (SDL_GetTicks)
 
 // WPAD's core buttons.
 enum : uint16_t {
@@ -458,7 +461,8 @@ void Controls::release_all(host::Display* display) {
         p.grip_until = 0;
         p.centre_since = -1;
     }
-    if (display) display->rumble(false);
+    // (The menu is open, or the game is out of sight: still but for a try from the menu.)
+    if (display) display->rumble(SDL_GetTicks() < g_try_rumble_until.load(std::memory_order_relaxed));
 }
 
 void Controls::update(const Settings& s, host::Display* display, double seconds) {
@@ -1203,5 +1207,7 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         }
     }
 }
+
+void try_rumble() { g_try_rumble_until.store(SDL_GetTicks() + 500, std::memory_order_relaxed); }
 
 }  // namespace rp

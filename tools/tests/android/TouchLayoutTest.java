@@ -56,6 +56,11 @@ public final class TouchLayoutTest {
         l.move(6,l.tilt.x,l.tilt.y+l.tilt.radius*.8f);
         check(l.held == TouchLayout.TILT_FORWARD,"down: tilted forward");
         l.up(6);
+        // The player's own size: smaller as asked, never larger than the screen holds.
+        TouchLayout small=new TouchLayout(1920,1080,2,0,0,0,0,.5f), usual=new TouchLayout(1920,1080,2,0,0,0,0),
+            large=new TouchLayout(1920,1080,2,0,0,0,0,1.5f);
+        check(Math.abs(small.scale-usual.scale*.5f) < .001f && small.stick.radius < usual.stick.radius,"half the size");
+        check(large.scale > usual.scale && large.scale <= 1920f/800,"larger, within the screen");
         // The Nunchuk's buttons only with one.
         TouchLayout.Button c=button(l,TouchLayout.C);
         check(!l.down(7,c.x,c.y) && l.held == 0,"without a Nunchuk, C isn't there (a touch there is the pointer)");

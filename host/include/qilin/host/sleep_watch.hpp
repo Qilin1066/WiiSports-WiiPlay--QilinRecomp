@@ -53,4 +53,8 @@ private:
     int64_t before_ = -1;
 };
 
+// Windows: whether the session's screens went dark since the last call (their time-out, a laptop's lid, a
+// modern standby, which the two clocks may not show). False elsewhere. Dark from the start isn't gone dark.
+bool screen_went_dark();
+
 }  // namespace qilin::host

@@ -49,8 +49,11 @@ final class TouchControls extends View {
         int tool = event.getToolType(i);
         return tool == MotionEvent.TOOL_TYPE_FINGER || tool == MotionEvent.TOOL_TYPE_UNKNOWN;
     }
-    TouchControls(Context context, boolean enabled, boolean tapA) {
+    // The player's own size and strength of the overlay (LauncherActivity's sliders), as parts of the usual.
+    private final float size, opacity;
+    TouchControls(Context context, boolean enabled, boolean tapA, int sizePercent, int opacityPercent) {
         super(context); this.enabled=enabled; this.tapA=tapA;
+        size=Math.max(50,Math.min(150,sizePercent))/100f; opacity=Math.max(20,Math.min(100,opacityPercent))/100f;
         setContentDescription("Game controls and settings");
         setFocusable(false);
         setVisibility(enabled ? VISIBLE : INVISIBLE);
@@ -58,7 +61,7 @@ final class TouchControls extends View {
     private void rebuild() {
         release();
         if (getWidth() <= 0 || getHeight() <= 0) return;
-        layout = new TouchLayout(getWidth(),getHeight(),getResources().getDisplayMetrics().density,safe.left,safe.top,safe.right,safe.bottom);
+        layout = new TouchLayout(getWidth(),getHeight(),getResources().getDisplayMetrics().density,safe.left,safe.top,safe.right,safe.bottom,size);
         layout.tapA = tapA;
         layout.mode(enabled,menu);
         layout.nunchuk(nunchuk);
@@ -136,12 +139,13 @@ final class TouchControls extends View {
         send(); invalidate(); return true;
     }
     @Override public boolean performClick() { super.performClick(); return true; }
+    private int shade(int alpha, int red, int green, int blue) { return Color.argb(Math.round(alpha*opacity),red,green,blue); }
     private void button(Canvas canvas, TouchLayout.Button b, String label, boolean pressed) {
         paint.setStyle(Paint.Style.FILL);
-        paint.setColor(pressed ? Color.argb(215,70,145,110)
-            : b.code == TouchLayout.A ? Color.argb(185,35,48,65) : Color.argb(145,24,28,35));
+        paint.setColor(pressed ? shade(215,70,145,110)
+            : b.code == TouchLayout.A ? shade(185,35,48,65) : shade(145,24,28,35));
         canvas.drawCircle(b.x,b.y,b.radius,paint);
-        paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(1.5f*layout.scale); paint.setColor(Color.argb(210,240,240,245));
+        paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(1.5f*layout.scale); paint.setColor(shade(210,240,240,245));
         canvas.drawCircle(b.x,b.y,b.radius,paint);
         if (label.isEmpty()) return;
         paint.setStyle(Paint.Style.FILL); paint.setTextAlign(Paint.Align.CENTER); paint.setTextSize(b.radius*.55f);
@@ -153,7 +157,7 @@ final class TouchControls extends View {
         super.onDraw(canvas);
         if (layout == null || !enabled || layout.menu || idle) return;
         button(canvas,layout.stick,layout.stickLabel(),false);
-        paint.setColor(Color.argb(200,220,225,235));
+        paint.setColor(shade(200,220,225,235));
         canvas.drawCircle(layout.stick.x+layout.stickX/100f*layout.stick.radius*.6f,
                           layout.stick.y-layout.stickY/100f*layout.stick.radius*.6f,25*layout.scale,paint);
         int swings=TouchLayout.SWING_LEFT|TouchLayout.SWING_RIGHT|TouchLayout.SWING_UP|TouchLayout.SWING_DOWN;

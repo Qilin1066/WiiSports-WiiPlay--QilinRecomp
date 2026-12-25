@@ -29,6 +29,9 @@ class Display;
 
 namespace rp {
 
+// The rumble tried from the menu: the controllers buzz for half a second, by Controls::release_all.
+void try_rumble();
+
 class Controls {
 public:
     // Reads RP_INPUT, RP_INPUT2, RP_POINTER, RP_POINTER2.

@@ -285,7 +285,7 @@ int main() {
         s.smaa = true, s.fsr = true, s.sharpness = 35;
         s.sound_device = "Speakers (High Definition Audio Device)", s.sound_latency_ms = 15;
         s.hud_placement = rp::HudPlacement::custom, s.hud_inset_x = 5, s.hud_inset_y = 25;
-        s.aspect_w = 64, s.aspect_h = 27, s.hud = rp::Hud::middle, s.frame_rate = rp::FrameRate::unlimited;
+        s.aspect_w = 64, s.aspect_h = 27, s.hud = rp::Hud::middle, s.frame_rate = rp::FrameRate::unlimited, s.frame_rate_hz = 144, s.menu_scale = 125;
         s.low_latency = false, s.variable_refresh = true, s.performance_overlay = true;
         s.texture_dump = true, s.texture_load = false, s.draw_distance = 16, s.lod_bias = -3, s.true_color = false;
         s.controller3 = "guid:n:70616433:0", s.controller4 = "guid:n:70616434:0", s.nunchuk = 2, s.motion_controls = false;
@@ -341,9 +341,16 @@ int main() {
         check(error_of("[display]\naspect = wide\n").find("aspect is console, auto") != std::string::npos, "an aspect that isn't one");
         check(error_of("[display]\nhud = left\n").find("hud is edges, middle or stretched") != std::string::npos, "a HUD place that isn't one");
         check(d.frame_rate == rp::FrameRate::original, "the game's own frame rate by default");
+        check(rp::parse_settings("[display]\nframe_rate = own\nframe_rate_hz = 75\nmenu_scale = 150\n", s, e) &&
+                  s.frame_rate == rp::FrameRate::own && s.frame_rate_hz == 75 && s.menu_scale == 150, "a frame rate of one's own, a larger menu");
+        s.gpu = "Mine", s.monitor = "Left", s.msaa = 8, s.volume = 30;
+        rp::picture_defaults(s);
+        check(s.frame_rate == d.frame_rate && s.msaa == d.msaa && s.gpu == "Mine" && s.monitor == "Left" && s.volume == 30 && s.menu_scale == 150,
+              "the picture's defaults leave the device, the display and the rest alone");
+        s = d;
         check(rp::parse_settings("[display]\nframe_rate = display\n", s, e) && s.frame_rate == rp::FrameRate::display,
               "frame_rate display");
-        check(error_of("[display]\nframe_rate = 120\n").find("frame_rate is original, display or unlimited") != std::string::npos,
+        check(error_of("[display]\nframe_rate = 120\n").find("frame_rate is original, display, unlimited or own") != std::string::npos,
               "a frame rate that isn't one");
     }
     {

@@ -11,6 +11,7 @@
 #include "qilin/host/display.hpp"
 #include "qilin/host/linux_pads.hpp"
 #include "qilin/host/vulkan.hpp"
+#include "qilin/host/card_choice.hpp"
 #include "qilin/host/sleep_watch.hpp"
 #include "../src/fsr3/device_rules.hpp"
 #include "../src/show_watch.hpp"
@@ -80,6 +81,25 @@ int main() {
     }
     // Other programs' overlay layers, by name.
     CHECK(qilin::host::Gpu::overlay_layer("VK_LAYER_VALVE_steam_overlay") && !qilin::host::Gpu::overlay_layer("VK_LAYER_KHRONOS_validation"));
+    // The graphics card: the best, two of one make told apart, one that won't start left out.
+    {
+        using qilin::host::Card;
+        std::vector<Card> cards(4);
+        cards[0].name = "llvmpipe", cards[0].software = true, cards[0].score = 1, cards[0].id[0] = 1;
+        cards[1].name = "Built-in", cards[1].score = 3, cards[1].id[0] = 2;
+        cards[2].name = "Big", cards[2].score = 4, cards[2].id[0] = 3;
+        cards[3].name = "Big", cards[3].score = 4, cards[3].id[0] = 4;
+        qilin::host::label_cards(cards);
+        CHECK(cards[0].label == "llvmpipe" && cards[2].label == "Big" && cards[3].label == "Big (2)");
+        CHECK(qilin::host::choose_card(cards, "") == 2 && qilin::host::choose_card(cards, "Big (2)") == 3);
+        CHECK(qilin::host::choose_card(cards, "gone") == 2 && qilin::host::choose_card(cards, "llvmpipe") == 0);
+        cards[2].score = cards[3].score = 0;  // (their driver won't start)
+        CHECK(qilin::host::choose_card(cards, "Big") == 1);
+        cards[1].score = 0;
+        CHECK(qilin::host::choose_card(cards, "") == 0);
+        cards[0].score = 0;
+        CHECK(qilin::host::choose_card(cards, "") == -1);
+    }
     // The computer slept: from the two clocks' difference.
     {
         qilin::host::SleepWatch w;

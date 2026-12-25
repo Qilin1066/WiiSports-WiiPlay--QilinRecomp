@@ -45,8 +45,12 @@ final class TouchLayout {
     boolean menu, enabled, nunchuk, analog, steer, tapA = true;
     int held, stickX, stickY;
     TouchLayout(float width, float height, float density, float left, float top, float right, float bottom) {
+        this(width, height, density, left, top, right, bottom, 1);
+    }
+    // `size`: the player's own, times the usual; never larger than the screen holds.
+    TouchLayout(float width, float height, float density, float left, float top, float right, float bottom, float size) {
         float w = width-left-right, h = height-top-bottom, edge = height-bottom, end = width-right, middle = left+w/2;
-        float s = scale = Math.min(density*1.1f, Math.min(w/800, h/420)), row = top+32*s;
+        float fit = Math.min(w/800, h/420), s = scale = Math.min(fit, Math.min(density*1.1f, fit)*size), row = top+32*s;
         stick = new Button("", STICK, left+96*s, edge-104*s, 74*s, false);
         tilt = new Button("Tilt", TILT, left+96*s, edge-252*s, 46*s, false);
         swing = new Button("Swing", SWING, end-184*s, edge-160*s, 46*s, false);

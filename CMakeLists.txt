@@ -377,7 +377,7 @@ if(QILIN_HOST)
         qilin_fetch_file(${pin_url} "${QILIN_POST_SOURCES}/${pin_path}" ${pin_hash})
     endforeach()
     add_library(qilin_host STATIC host/src/vulkan.cpp host/src/display.cpp host/src/post.cpp host/src/fsr_constants.cpp
-                host/src/audio.cpp host/src/paths.cpp host/src/image.cpp host/src/capture.cpp host/src/cache_file.cpp host/src/session_end.cpp
+                host/src/audio.cpp host/src/paths.cpp host/src/image.cpp host/src/capture.cpp host/src/cache_file.cpp host/src/session_end.cpp host/src/screen_dark.cpp
                 host/src/fsr3/fsr3_upscale.cpp host/src/fsr3/fsr3_fg.cpp host/src/fsr3/fsr3_inputs.cpp)
     # (host/src/fsr3: AMD FSR 3's upscaler, frame generation and inputs, which the renderer runs.)
     target_include_directories(qilin_host PUBLIC host/include host/src/fsr3 PRIVATE runtime/include ${QILIN_POST_SOURCES})  # (qilin/path.hpp)
@@ -555,6 +555,14 @@ if(NOT QILIN_SANITIZE)
     add_test(NAME qilin_crash_report_test_log COMMAND qilin_crash_report_test log)
     set_tests_properties(qilin_crash_report_test_log PROPERTIES TIMEOUT 120)
 endif()
+# Damaged and made-up disc images, from a fixed seed (runtime/tests/fuzz.hpp); the time limit is for a
+# reader that never ends.
+add_executable(qilin_disc_fuzz_test recomp/tests/disc_fuzz_test.cpp)
+target_include_directories(qilin_disc_fuzz_test PRIVATE runtime/tests recomp/src)
+target_link_libraries(qilin_disc_fuzz_test PRIVATE qilin_core qilin_bzip2 qilin_warnings)
+qilin_tool(qilin_disc_fuzz_test)
+add_test(NAME qilin_disc_fuzz_test COMMAND qilin_disc_fuzz_test)
+set_tests_properties(qilin_disc_fuzz_test PROPERTIES TIMEOUT 300)
 # The file worker (runtime/src/file_worker.cpp): settings and captures written off the presenting and
 # game threads, in order, waited for at exit.
 add_executable(qilin_file_worker_test runtime/tests/file_worker_test.cpp)
@@ -925,7 +933,20 @@ function(rp_game exe description id title lift_files dol_variable)
     endif()
     message(STATUS "${title}: ${exe} is built from ${dol}")
 endfunction()
-set(QILIN_MSVC_MP 6 CACHE STRING "Files of a game MSVC compiles at once (/MP<n>)")
+# As many at once as the processor has threads and the memory holds at 1 GB each beside about 3 GB for
+# Windows and Visual Studio, six at most: with 8 GB, six ran out.
+cmake_host_system_information(RESULT qilin_memory_mb QUERY TOTAL_PHYSICAL_MEMORY)
+cmake_host_system_information(RESULT qilin_threads QUERY NUMBER_OF_LOGICAL_CORES)
+math(EXPR qilin_mp "(${qilin_memory_mb} - 3000) / 1000")
+foreach(most IN ITEMS ${qilin_threads} 6)
+    if(qilin_mp GREATER most)
+        set(qilin_mp ${most})
+    endif()
+endforeach()
+if(qilin_mp LESS 1)
+    set(qilin_mp 1)
+endif()
+set(QILIN_MSVC_MP ${qilin_mp} CACHE STRING "Files of a game MSVC compiles at once (/MP<n>)")
 foreach(exe IN LISTS rp_games)
     rp_game(${exe} ${rp_game_${exe}_args})
     # With the player's main.dol: the SDK found by its shape there is the table's, exactly (qilin sdk).
@@ -963,6 +984,12 @@ if(QILIN_PLAYER_KIT)
                      LIBRARIES rp_runtime qilin_rt qilin_dol qilin_host qilin_imgui qilin_volk SDL3-static)
 endif()
 
+# Texture packs in the common format of file names (rp/src/pack_format.hpp).
+add_executable(rp_pack_format_test rp/tests/pack_format_test.cpp)
+target_include_directories(rp_pack_format_test PRIVATE rp/src)
+target_link_libraries(rp_pack_format_test PRIVATE qilin_warnings)
+qilin_tool(rp_pack_format_test)
+add_test(NAME rp_pack_format_test COMMAND rp_pack_format_test)
 add_executable(rp_save_history_test rp/tests/save_history_test.cpp rp/src/save_history.cpp)
 target_include_directories(rp_save_history_test PRIVATE rp/src)
 target_link_libraries(rp_save_history_test PRIVATE qilin_rt qilin_warnings)

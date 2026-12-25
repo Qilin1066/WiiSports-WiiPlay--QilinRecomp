@@ -6,6 +6,7 @@
 // and 14-bit indices into a palette in TMEM; CMPR as 2x2 DXT1-like blocks
 // with the console's own blends.
 #include "texture.hpp"
+#include "pack_format.hpp"
 #include "recorder.hpp"
 
 #include <algorithm>
@@ -1240,6 +1241,14 @@ struct PackFile {
 };
 using PackFiles = std::unordered_map<PackId, PackFile, PackIdHash>;
 
+// The identity of a file named in the common format (pack_format.hpp), kept beside our own names' in
+// PackFiles: the shape and the format are mixed in, so that neither can be taken for the other.
+PackId common_id(const CommonPackName& n) {
+    const uint64_t shape = 0x74657831ull << 32 | uint64_t(n.format) << 24 | uint64_t(n.width) << 12 | n.height;
+    return {pack_hash(reinterpret_cast<const uint8_t*>(&n.texture), sizeof n.texture, shape),
+            !has_palette(n.format) ? 0 : n.any_palette ? 0x24ull : std::max<uint64_t>(n.palette, 0x25ull)};
+}
+
 // A replacement made ready: every level, the largest first.
 struct Replacement {
     uint32_t width = 0, height = 0, levels = 1;
@@ -1335,6 +1344,7 @@ public:
         uint64_t generation = 0;
         uint64_t dump_generation = 0;
         std::shared_ptr<const PackFiles> files;  // null: loading off
+        bool common_names = false;               // some named in the common format (pack_format.hpp)
         std::filesystem::path load;              // the folder they were read from
         std::filesystem::path dump;              // empty: dumping off
         std::vector<PackId> failed_dumps;
@@ -1516,9 +1526,14 @@ private:
             }
             if (!it->is_regular_file(entry_error)) continue;
             PackId id;
-            if (!parse_pack_name(utf8(it->path().filename()), id)) {
-                ++others;
-                continue;
+            if (const std::string name = utf8(it->path().filename()); !parse_pack_name(name, id)) {
+                CommonPackName common;
+                if (!parse_common_pack_name(name, common)) {
+                    ++others;
+                    continue;
+                }
+                id = common_id(common);
+                c.common_names = true;
             }
             const auto stamp = it->last_write_time(entry_error);
             if (entry_error) continue;
@@ -1619,6 +1634,7 @@ std::mutex& g_worker_lock = *new std::mutex;  // (never destroyed, as the worker
 struct Packs {
     uint64_t generation = 0, dump_generation = 0;
     std::shared_ptr<const PackFiles> files;
+    bool common_names = false;  // some of them named in the common format
     std::filesystem::path load, dump;
     bool active = false;  // files to replace, or dumping: textures are hashed for their identity
     std::unordered_set<PackId, PackIdHash> dumped, requested;
@@ -1683,6 +1699,18 @@ bool pack_texture(Texture& t, PackId& id, unsigned format, uint32_t address, con
     if (g_packs.files && t.levels > 1 && !g_packs.files->contains(id)) {
         const PackId old_id = pack_id(format, t.width, t.height, t.levels, data, bytes, palette, palette_bytes, palette_format);
         if (g_packs.files->contains(old_id)) id = old_id;
+    }
+    if (g_packs.files && g_packs.common_names && !g_packs.files->contains(id)) {  // a ready pack's name for it
+        CommonPackName n;
+        n.format = format, n.width = t.width, n.height = t.height, n.texture = xxh64(data, first_level);
+        if (has_palette(format) && palette) {
+            const auto [least, most] = palette_used(format, data, first_level);
+            const size_t from = std::min(size_t(least) * 2, palette_bytes), to = std::min((size_t(most) + 1) * 2, palette_bytes);
+            n.palette = xxh64(palette + from, to - from);
+        }
+        PackId common = common_id(n);
+        if (has_palette(format) && !g_packs.files->contains(common)) n.any_palette = true, common = common_id(n);
+        if (g_packs.files->contains(common)) id = common;
     }
     g_pack_hashed.fetch_add(1, std::memory_order_relaxed);
     g_pack_hash_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
@@ -1874,7 +1902,7 @@ void packs_end_frame(Frame& frame) {
         if (was && g_packs.files && c.files && c.load == g_packs.load &&
             c.dump_generation == g_packs.dump_generation && c.dump == g_packs.dump) {
             packs_reread(*c.files, c.failed_dumps, frame);
-            g_packs.generation = c.generation, g_packs.files = std::move(c.files);
+            g_packs.generation = c.generation, g_packs.files = std::move(c.files), g_packs.common_names = c.common_names;
             g_packs.active = !g_packs.files->empty() || !g_packs.dump.empty();
             if (!g_packs.active) {  // (nothing left to replace: textures are no longer hashed)
                 release_cached_textures(frame);
@@ -1884,6 +1912,7 @@ void packs_end_frame(Frame& frame) {
             return;
         }
         g_packs.generation = c.generation, g_packs.dump_generation = c.dump_generation;
+        g_packs.common_names = c.common_names;
         g_packs.files = std::move(c.files), g_packs.load = std::move(c.load), g_packs.dump = std::move(c.dump);
         g_packs.active = (g_packs.files && !g_packs.files->empty()) || !g_packs.dump.empty();
         g_packs.dumped.clear(), g_packs.requested.clear(), g_packs.ready.clear(), g_packs.order.clear(), g_packs.places.clear();

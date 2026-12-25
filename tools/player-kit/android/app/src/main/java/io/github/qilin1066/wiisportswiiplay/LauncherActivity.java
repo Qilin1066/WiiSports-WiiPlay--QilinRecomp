@@ -62,6 +62,22 @@ public final class LauncherActivity extends Activity {
     private static File incomingPartial(Context c) { return new File(discs(c), ".disc.incoming.partial"); }
     // Touch controls are on by default where there is a touchscreen: on a TV box or a console-like
     // device without one (a controller's only), the overlay covered the picture until it was switched off.
+    // A slider for a percentage of the touch controls' looks (100: as they come), with its value in words.
+    private void percent(LinearLayout view, android.content.SharedPreferences preferences, String key, String name, int least, int most) {
+        TextView words = new TextView(this); view.addView(words);
+        android.widget.SeekBar bar = new android.widget.SeekBar(this); bar.setContentDescription(name); view.addView(bar);
+        int now = Math.max(least, Math.min(most, preferences.getInt(key, 100)));
+        words.setText(name + ": " + now + "%");
+        bar.setMax((most - least) / 5); bar.setProgress((now - least) / 5);
+        bar.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar b, int step, boolean byPlayer) {
+                words.setText(name + ": " + (least + step * 5) + "%");
+                if (byPlayer) preferences.edit().putInt(key, least + step * 5).apply();
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar b) {}
+            @Override public void onStopTrackingTouch(android.widget.SeekBar b) {}
+        });
+    }
     private boolean touchDefault() { return getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN); }
     static File gameFolder(Context c, String game) {
         File data = new File(discRoot(c, game), "DATA");
@@ -121,6 +137,8 @@ public final class LauncherActivity extends Activity {
         CheckBox touch = new CheckBox(this); touch.setText("Use touch controls");
         touch.setChecked(preferences.getBoolean("touch", touchDefault())); view.addView(touch);
         touch.setOnCheckedChangeListener((button, checked) -> preferences.edit().putBoolean("touch", checked).apply());
+        percent(view, preferences, "touchSize", "Size of the touch controls", 50, 150);
+        percent(view, preferences, "touchOpacity", "Strength of the touch controls", 20, 100);
         Button help = new Button(this); help.setText("Controls & setup help"); help.setAllCaps(false); view.addView(help);
         help.setOnClickListener(v -> message("Playing " + title(),
             "Game folder: extract your own disc (USA, revision 1) with Dolphin on your PC (right-click the game, Properties, "
@@ -360,7 +378,9 @@ public final class LauncherActivity extends Activity {
                 refresh();
                 // The touch switch goes with the game: the game's process never reads this one's settings.
                 if (start) startActivity(new Intent(this, GameActivity.class).putExtra(GameActivity.GAME, game)
-                    .putExtra(GameActivity.TOUCH, getSharedPreferences("controls", MODE_PRIVATE).getBoolean("touch", touchDefault())));
+                    .putExtra(GameActivity.TOUCH, getSharedPreferences("controls", MODE_PRIVATE).getBoolean("touch", touchDefault()))
+                    .putExtra(GameActivity.TOUCH_SIZE, getSharedPreferences("controls", MODE_PRIVATE).getInt("touchSize", 100))
+                    .putExtra(GameActivity.TOUCH_OPACITY, getSharedPreferences("controls", MODE_PRIVATE).getInt("touchOpacity", 100)));
                 else message("Could not start the game", "The last game is still closing. Try again in a moment.");
             });
         }, "game-start").start();

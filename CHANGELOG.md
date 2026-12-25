@@ -68,6 +68,18 @@ Carried over from the sister projects, for all three games:
 - Anti-aliasing the graphics memory had no room for can be chosen again without a restart.
 - The log says when a software renderer draws the game and that the graphics driver is probably missing.
 - The picture shown at exactly its own size is copied pixel for pixel on every graphics card.
+- "Try it" beside the rumble's strength, "Menu size" (75 to 200 percent), and "A number of my own" for the pictures a second (61 to 500).
+- "Picture back to the defaults" leaves the window, the display, the graphics device and the texture packs alone; it and the controls' "Back to the defaults" ask first.
+- Texture packs named the common way for GameCube and Wii games (`tex1_64x64_..._14.png`) load as they are, beside the program's own names.
+- Two graphics cards of one name are told apart, and the menu says why the one chosen isn't in use.
+- "Pause when the computer has slept" also takes a screen that went dark (Windows); phones and tablets leave it to the system's own pause.
+- A camera that cuts by zooming or by its depth is no longer blended across the cut, with pictures between frames.
+- A picture that changes its pixel format and back, or to the depth format, keeps its colours.
+- Windows: a restart from the menu starts the new game from the program's own file and hands it nothing but its input and output.
+- The log's line about a game that draws no picture, or a program that stands still, says what the program was doing.
+- The recompiler: more loops that wait on memory rest the processor between looks: one with a time-out, and one whose way out holds an error message.
+- Windows: building the game takes as many compilers at once as the computer's memory holds.
+- Android: the touch controls' size and strength are set on the app's start screen.
 - Android: an import of saves that fails half-way puts the old ones back, and the ones it replaced are kept beside (`qilin.before-import`).
 - Android: an update of the app compiles only what changed.
 - Android 15: the app's start screen keeps clear of the status and navigation bars.
