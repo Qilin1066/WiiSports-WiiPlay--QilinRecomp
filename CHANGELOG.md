@@ -21,7 +21,7 @@ Carried over from the sister projects, for all three games:
 - Back+Start opens the menu without Back or Start reaching the game first.
 - Alt+Enter works with the keypad's Enter too.
 - Paddles, the Share button and the touchpad's button can be bound as controls.
-- "Pause when another window has the focus", "Pause when a playing controller is disconnected" and "Pause when the computer has slept" in the settings menu, all off unless chosen.
+- "Pause when another window has the focus", "Pause when a playing controller is disconnected" (both off unless chosen) and "Pause when the computer has slept" (on) in the settings menu.
 - F12 saves a screenshot to the data folder's `screenshots` (unless F12 is a control); on a phone or tablet the button is under About.
 - "Open the data folder" and "Copy details for a report" under About.
 - The hint that says how to open the settings menu is shown at the first start only.
