@@ -67,6 +67,16 @@ public final class SaveArchiveTest {
               && !Files.exists(other.resolve("qilin/wiisports/captures")), "logs, the pipeline cache and captures are never exported");
         check(!Files.exists(other.resolve("qilin.restoring")), "no staging folder left behind");
 
+        // A file that can't be put in its place: a folder has its name, or a file stands where its folder goes.
+        Path stuck = Files.createTempDirectory("saves-stuck");
+        put(stuck.resolve("qilin/a.bin"), "mine");
+        put(stuck.resolve("qilin/folder/inside"), "x");
+        put(stuck.resolve("qilin/file"), "y");
+        for (String last : new String[] {"qilin/folder", "qilin/file/save.bin"})
+            check(refused(zip("qilin/a.bin", "theirs", "qilin/new.bin", "n", last, "z"), stuck) && read(stuck.resolve("qilin/a.bin")).equals("mine")
+                  && !Files.exists(stuck.resolve("qilin/new.bin")) && read(stuck.resolve("qilin/folder/inside")).equals("x")
+                  && read(stuck.resolve("qilin/file")).equals("y"), "an import that fails at " + last + " changes nothing");
+
         // Anything but an export of this app's is refused, and changes nothing.
         check(refused(zip("../evil.so", "x"), other) && !Files.exists(other.getParent().resolve("evil.so")), "a path out of the folder is refused");
         check(refused(zip("qilin/../../evil", "x"), other), "a path that climbs out of qilin/ is refused");
