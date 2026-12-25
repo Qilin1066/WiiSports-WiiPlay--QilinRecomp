@@ -17,6 +17,7 @@ const Game& game() {
     return selected;
 }
 const fs::path& game_folder() { return folder; }
+std::string guest_string(uint32_t, size_t) { return {}; }  // (the paths a game asks for: not asked for here)
 std::vector<std::function<void(rt::Cpu&)>> posted;  // the interrupts, run when the test says
 std::vector<std::pair<uint32_t, int32_t>> called;    // guest callbacks: (function, result)
 void post_interrupt(std::function<void(rt::Cpu&)> work) { posted.push_back(std::move(work)); }
