@@ -300,18 +300,33 @@ int main() {
               "backups with matching timestamps have a stable path order");
     }
     {
-        // A merged history's collision suffixes: shown newest first as the pruning orders them
-        // ("-2" after the plain name, "-10" after "-2"), not by the names' characters.
-        const fs::path test_folder = folder / "suffixes";
-        const fs::path history = test_folder / "save-backups" / "title/game/save.dat.history";
+        // Besides the newest five, the newest copy of each of the seven days before is kept: a game
+        // that saves several times a session had all five from the last session.
+        const fs::path daily = nand / "title/game/daily.dat", history = folder / "save-backups/title/game/daily.dat.history";
         fs::create_directories(history);
-        const char* names[] = {"00000000000000000005-000000.bak", "00000000000000000005-000000-2.bak", "00000000000000000005-000000-10.bak",
-                               "00000000000000000004-000000.bak"};
-        for (const char* name : names) std::ofstream(history / name, std::ios::binary) << name;
-        const auto listed = rp::save_backups(test_folder);
-        check(listed.size() == 4 && listed[0].file.filename() == names[2] && listed[1].file.filename() == names[1] &&
-                  listed[2].file.filename() == names[0] && listed[3].file.filename() == names[3],
-              "collision-suffixed copies are listed newest first, as they are pruned");
+        const long long now = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        const auto name = [&](int days_ago) {
+            char text[32];
+            std::snprintf(text, sizeof text, "%020lld-000000.bak", now - days_ago * 86400LL * 1000000LL);
+            return history / text;
+        };
+        for (int d = 1; d <= 10; ++d) std::ofstream(name(d), std::ios::binary) << "day " << d;
+        for (int i = 0; i < 6; ++i) {
+            std::ofstream(daily, std::ios::binary) << "today " << i;
+            check(rp::backup_save(nand, daily, error), "a backup of today's save");
+        }
+        const auto count = std::distance(fs::directory_iterator(history), fs::directory_iterator());
+        check(count == 12 && fs::exists(name(1)) && fs::exists(name(7)) && !fs::exists(name(8)) && !fs::exists(name(10)),
+              "the newest five and one a day for the week before are kept");
+        // An empty file (made, not yet written) keeps no copy: it took a place, and restoring it wiped the save.
+        std::ofstream(daily, std::ios::binary | std::ios::trunc).close();
+        check(rp::backup_save(nand, daily, error) && std::distance(fs::directory_iterator(history), fs::directory_iterator()) == count,
+              "an empty file keeps no copy");
+        // Listed folder by folder: all of them.
+        const size_t listed = rp::save_backups(folder).size();
+        check(listed >= 12, "every save's copies are listed");
+        fs::remove_all(history);
+        fs::remove(daily);
     }
     fs::remove_all(folder);
     return failures ? 1 : 0;

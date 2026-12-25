@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <algorithm>
 #include <map>
+#include <set>
+#include <vector>
 #include <mutex>
 #include <atomic>
 #include <array>
@@ -90,7 +92,10 @@ bool is_backup_entry(const fs::directory_entry& entry, int64_t* saved_at = nullp
     return backup_name(entry.path(), saved_at) && fs::is_regular_file(entry.symlink_status(ec));
 }
 
-constexpr size_t kKeep = 5;
+// The newest five copies of each save, and the newest copy of each of the seven days before them
+// that has one: a game that saves several times a session had all five from the last one, and a save
+// that went wrong one day couldn't be taken back to the day before. (From Wii Fit's.)
+constexpr size_t kKeep = 5, kDays = 7;
 constexpr const char* kSuffix = ".history";
 bool fail(std::string& error, const std::string& text, const std::error_code& ec = {}) {
     error = text + (ec ? ": " + ec.message() : ""); return false;
@@ -225,18 +230,48 @@ bool read_restore_backup(const fs::path& folder, const fs::path& request, fs::pa
 // thread): a copy chosen while a save pruned it was deleted after the prune had read that no
 // request named it, and the next start's restore failed with "backup is missing".
 std::mutex g_choice_lock;
-bool prune(const fs::path& folder, const fs::path& dir, std::string& error, size_t keep = kKeep) {
+// `make_room`: the disk is full; the oldest copy goes too, while more than kKeep - 1 are kept.
+bool prune(const fs::path& folder, const fs::path& dir, std::string& error, bool make_room = false) {
     const std::lock_guard hold(g_choice_lock);
     std::error_code ec;
-    // The copies past the newest five go, as far as they can: the new copy is kept already, and an
-    // old one that can't be removed (held open by another program, say) mustn't refuse the save it
-    // was made for (and every later one); it is tried again at the next.
+    // The copies past those kept (kKeep, kDays) go, as far as they can: the new copy is kept already,
+    // and an old one that can't be removed (held open by another program, say) mustn't refuse the
+    // save it was made for (and every later one); it is tried again at the next. A listing cut short
+    // prunes nothing (it can't tell which copies are the newest).
     std::vector<fs::path> backups;
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
         if (is_backup_entry(*it)) backups.push_back(it->path());
-    // The directory prefix is shared and validated backup names are ASCII.
+    if (ec) { error.clear(); return true; }
     std::sort(backups.begin(), backups.end(), backup_older);
-    if (backups.size() > keep) {
+    std::vector<bool> keep(backups.size());
+    {
+        std::set<int64_t> days;
+        size_t daily = 0;
+        for (size_t k = 0; k < backups.size(); ++k) {
+            const size_t i = backups.size() - 1 - k;  // newest first
+            int64_t ticks = 0;
+            backup_name(backups[i], &ticks);
+            // The local calendar day, as the Saves page labels it (a UTC day split an evening's saves in two
+            // west of Greenwich, and kept the wrong one of a local day's copies).
+            int64_t day = ticks / (int64_t{86400} * 1000000);
+            if (ticks >= 0 && std::in_range<std::time_t>(ticks / 1000000)) {
+                const auto seconds = static_cast<std::time_t>(ticks / 1000000);
+                std::tm local{};
+#if defined(_WIN32)
+                const bool converted = localtime_s(&local, &seconds) == 0;
+#else
+                const bool converted = localtime_r(&seconds, &local) != nullptr;
+#endif
+                if (converted) day = int64_t{local.tm_year} * 400 + local.tm_yday;
+            }
+            if (k < kKeep || (daily < kDays && !days.contains(day))) {
+                if (k >= kKeep) ++daily;
+                keep[i] = true;
+                days.insert(day);
+            }
+        }
+    }
+    if (make_room || std::count(keep.begin(), keep.end(), false) > 0) {
         // A save can rotate history between selection and the next startup.
         // Keep both requests while they wait to be consumed.
         fs::path selected[2];
@@ -247,9 +282,13 @@ bool prune(const fs::path& folder, const fs::path& dir, std::string& error, size
             read_restore_backup(folder, pending, selected[0], ignored);
         if (fs::is_regular_file(fs::symlink_status(applying, ec)))
             read_restore_backup(folder, applying, selected[1], ignored);
-        for (size_t i = 0; i + keep < backups.size(); ++i) {
-            if (backups[i] != selected[0] && backups[i] != selected[1])
+        for (size_t i = 0; i < backups.size(); ++i) {
+            if (backups[i] == selected[0] || backups[i] == selected[1]) continue;
+            if (!keep[i]) {
                 fs::remove(backups[i], ec);
+            } else if (make_room && backups.size() - i >= kKeep) {  // (oldest first: one that would be kept)
+                make_room = !fs::remove(backups[i], ec);
+            }
         }
     }
     error.clear(); return true;
@@ -391,12 +430,12 @@ bool make_snapshot(const fs::path& nand, const fs::path& file, Snapshot& snapsho
     const auto temporary = staged.directory / "save";
     std::error_code copy_error;
     if (!copy_flushed(file, temporary, error, &copy_error)) {
-        // A disk too full for one more copy, with the five kept before taking their room: the copy
+        // A disk too full for one more copy, with the copies kept before taking their room: the copy
         // failed, and with it the save it was made for (a write isn't made without its copy), where
         // the pruning after it would have freed the room. The oldest goes first, and it is tried again.
         if (!no_space(copy_error)) return false;
         std::string ignored;
-        prune(nand.parent_path(), dir, ignored, kKeep - 1);
+        prune(nand.parent_path(), dir, ignored, true);
         if (!copy_flushed(file, temporary, error)) return false;
     }
     for (unsigned sequence = 0; sequence <= 999999; ++sequence) {

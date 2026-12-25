@@ -291,7 +291,7 @@ void list(Editor& e) {
 void history_part(Editor& e) {
     if (!ImGui::CollapsingHeader("Earlier copies of these Miis")) return;
     if (!e.history_loaded) e.history = mii::shared_history(e.dir), e.history_loaded = true;
-    ImGui::TextWrapped("The last five, each kept when the Miis were replaced: by an import, a save here, or a game sharing "
+    ImGui::TextWrapped("The last five and the last of each of the seven days before, each kept when the Miis were replaced: by an import, a save here, or a game sharing "
                        "the Miis it met. Going back keeps the Miis now as a copy too.");
     if (e.history.empty()) ImGui::TextDisabled("None yet.");
     ImGui::BeginDisabled(e.dirty);
