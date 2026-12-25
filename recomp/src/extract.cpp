@@ -424,7 +424,7 @@ Extracted extract_image(const fs::path& image, const fs::path& given_out) {
     for (const auto& [leaf, bytes] : system)
         if (auto r = write_file(scratch.path / "sys" / leaf, *bytes); !r) return write_failed(r.error());
     for (const auto& [e, bytes] : extra_bytes) {
-        const fs::path path = scratch.path / fs::path(e->path);
+        const fs::path path = scratch.path / fs::path(e->path).make_preferred();  // (a \\?\ path takes no '/')
         if (!made(path.parent_path())) return done(2, "Can't create a folder in " + shown(scratch.path) + ": " + ec.message() + ".");
         if (auto r = write_file(path, bytes); !r) return write_failed(r.error());
     }

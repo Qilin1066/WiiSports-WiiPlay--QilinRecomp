@@ -98,7 +98,7 @@ std::filesystem::path disc_folder(const std::filesystem::path& given) {
         missing += part;
     };
     for (const char* part : {"sys/boot.bin", "sys/fst.bin"})
-        if (!file(folder / part)) lacks(part);
+        if (!file(folder / qilin::native_path(part))) lacks(part);
     if (!fs::is_directory(qilin::disc_assets(folder), ec)) lacks("files");
     if (!missing.empty())
         rt::fatal(nullptr, "%s has the game's main.dol but not the rest of the disc (no %s): extract the whole disc again "
@@ -115,7 +115,7 @@ void load_game(const std::filesystem::path& given) {
     const std::filesystem::path folder = disc_folder(given);
     if (folder != given) rt::log("disc: %s (the partition folder inside the one given)", qilin::utf8_path(folder).c_str());
     set_game_folder(folder);
-    const auto dol_path = folder / program.dol;
+    const auto dol_path = folder / qilin::native_path(program.dol);
     auto dol = qilin::Dol::load(dol_path);
     if (!dol) rt::fatal(nullptr, "%s: %s", qilin::utf8_path(dol_path).c_str(), dol.error().c_str());
     // The build is the one the program was lifted from (game.hpp's choose_game): its main.dol, byte for byte.

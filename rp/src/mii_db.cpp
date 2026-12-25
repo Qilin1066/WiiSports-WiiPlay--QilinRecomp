@@ -978,7 +978,7 @@ void prepare(const fs::path& nand, const fs::path& data_folder, const fs::path& 
         log("Miis: the shared database could not be locked; this game's copy is unchanged");
         return;
     }
-    const fs::path file = shared_file(shared_dir), target = nand / kDatabasePath;
+    const fs::path file = shared_file(shared_dir), target = database_file(nand);
     std::error_code ec;
     fs::create_directories(file.parent_path(), ec);
     fs::create_directories(target.parent_path(), ec);
@@ -1136,7 +1136,7 @@ void game_wrote(const Log& log) {
     }
     std::vector<uint8_t> game, shared;
     std::string why;
-    if (!read_all(g_nand / kDatabasePath, game) || !valid_database(game, why)) {
+    if (!read_all(database_file(g_nand), game) || !valid_database(game, why)) {
         log("Miis: the game's database isn't whole after its write (" + why + "): the shared one is kept");
         return;
     }
@@ -1168,7 +1168,7 @@ std::vector<uint8_t> load_shared(const fs::path& shared_dir) {
     if (read_valid(shared_file(shared_dir), d, &unread, kMenuWait)) return whole(d);
     // (Held by another program: the game's own copy shows the same Miis; what is changed is put into the
     // shared one once that can be read, save_shared_edits.)
-    if (unread && !g_nand.empty() && read_valid(g_nand / kDatabasePath, d, nullptr, kMenuWait)) return whole(d);
+    if (unread && !g_nand.empty() && read_valid(database_file(g_nand), d, nullptr, kMenuWait)) return whole(d);
     return starter_database();
 }
 
@@ -1341,7 +1341,7 @@ std::vector<SharedCopy> shared_history(const fs::path& shared_dir) {
 bool restore_shared(const fs::path& shared_dir, const fs::path& copy, std::string& error) {
     std::lock_guard hold(g_lock);
     int64_t micros = 0;
-    if (copy.parent_path().lexically_normal() != history_folder(shared_dir).lexically_normal() || !copy_time(copy, micros)) {
+    if (qilin::normal_path(copy.parent_path()) != qilin::normal_path(history_folder(shared_dir)) || !copy_time(copy, micros)) {
         error = "that isn't one of the shared database's earlier copies";
         return false;
     }

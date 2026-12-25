@@ -1023,6 +1023,7 @@ target_include_directories(rp_nand_test PRIVATE rp/src host/include)
 target_link_libraries(rp_nand_test PRIVATE rp_test_game qilin_rt qilin_warnings)
 qilin_tool(rp_nand_test)
 add_test(NAME rp_nand_test COMMAND rp_nand_test)
+add_test(NAME rp_nand_test_deep COMMAND rp_nand_test deep)  # its data folder very deep in others
 
 # The console's settings (sc.cpp) and WiiConnect24 offline (nwc24.cpp): what the games are told,
 # the language a disc doesn't have, the MotionPlus movie's mark, and the Message Board's letters in the log.

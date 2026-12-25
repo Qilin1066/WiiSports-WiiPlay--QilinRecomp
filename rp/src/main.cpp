@@ -878,7 +878,7 @@ int main(int argc, char** argv) {
         // The Miis restored: shared by the three games from now (nand_init's mii::prepare), not put back.
         std::error_code same_error;
         if (!restored_file.empty() &&
-            std::filesystem::equivalent(restored_file, qilin::host::user_folder() / "nand" / rp::mii::kDatabasePath, same_error))
+            std::filesystem::equivalent(restored_file, rp::mii::database_file(qilin::host::user_folder() / "nand"), same_error))
             rp::mii::restored_from_history();
     }
     // The settings first: the console's (sc.cpp) are in the low memory load_game writes (its TV format).

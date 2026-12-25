@@ -202,7 +202,8 @@ std::string one_home(std::string path) {
     }
     return path;
 }
-fs::path host_path(const std::string& guest) { return g_root / one_home(absolute(guest)).substr(1); }
+// (With Windows' own separators: a \\?\C:\... folder takes no '/'.)
+fs::path host_path(const std::string& guest) { return (g_root / one_home(absolute(guest)).substr(1)).make_preferred(); }
 // A path with a character a host reads as a separator or a drive ('\\', ':'): `..\..\x` or `C:x`
 // would leave the flash's folder on Windows. The console's own names have neither; the callers
 // answer as for any malformed path (as Rhythm Heaven Fever's NAND does).
@@ -342,7 +343,7 @@ void init_root() {
         g_current = home_dir();
     }
     std::error_code ec;
-    fs::create_directories(g_root / one_home(home_dir()).substr(1), ec);
+    fs::create_directories((g_root / one_home(home_dir()).substr(1)).make_preferred(), ec);
     if (!ec) fs::create_directories(g_root / "tmp", ec);  // (not over the first's error: it clears ec when it succeeds)
     if (ec) rt::fatal(nullptr, "can't create the save folder %s: %s", qilin::utf8_path(g_root).c_str(), ec.message().c_str());
     // A safe write cut short last time: its copy goes, the save it would have replaced stays.
@@ -390,7 +391,7 @@ int32_t do_create(const std::string& path) {
     if (odd_path(path)) return kInvalid;
     std::string guest = absolute(path);
     if (guest.size() - guest.rfind('/') - 1 > kNameMax) return kInvalid;
-    const fs::path p = g_root / one_home(std::move(guest)).substr(1);
+    const fs::path p = (g_root / one_home(std::move(guest)).substr(1)).make_preferred();
     std::error_code ec;
     if (const int32_t there = look(p); there != kNoExists) return there == kOk ? kExists : there;
     if (!fs::is_directory(p.parent_path(), ec)) return kNoExists;
@@ -467,7 +468,7 @@ void leak_descriptor(size_t fd, uint32_t info) {
     std::error_code ec;
     if (safe) fs::remove(safe_copy(g_safe_targets[fd], fd), ec);
     else if (!ok) rt::log("saves: %s: what the open left behind wrote may not be on the disk", qilin::utf8_path(g_paths[fd]).c_str());
-    if (ok && dirty && g_paths[fd].lexically_normal() == (g_root / mii::kDatabasePath).lexically_normal())
+    if (ok && dirty && qilin::normal_path(g_paths[fd]) == qilin::normal_path(mii::database_file(g_root)))
         mii::game_wrote([](const std::string& line) { rt::log("%s", line.c_str()); });
     g_safe_targets[fd].clear();
     g_files[fd] = nullptr;
@@ -569,7 +570,7 @@ int32_t do_close(uint32_t fd) {
         // (A failed write was said as it failed; one that only the flush or close finds is said here.)
         if (!ok && !g_warned[fd]) save_failed(g_paths[fd], "flushing it to the disk failed: " + errno_text(error));
         // The Mii database written (its hidden part): shared with the other games (mii_db.hpp).
-        if (ok && g_dirty[fd] && g_paths[fd].lexically_normal() == (g_root / mii::kDatabasePath).lexically_normal())
+        if (ok && g_dirty[fd] && qilin::normal_path(g_paths[fd]) == qilin::normal_path(mii::database_file(g_root)))
             mii::game_wrote([](const std::string& line) { rt::log("%s", line.c_str()); });
         return ok ? kOk : failure(error);
     }
@@ -602,7 +603,7 @@ int32_t do_close(uint32_t fd) {
         fs::remove(copy, ec);
         return result;
     }
-    if (target.lexically_normal() == (g_root / mii::kDatabasePath).lexically_normal())
+    if (qilin::normal_path(target) == qilin::normal_path(mii::database_file(g_root)))
         mii::game_wrote([](const std::string& line) { rt::log("%s", line.c_str()); });
     return kOk;
 }
@@ -749,7 +750,7 @@ int32_t do_move(const std::string& path, const std::string& dir) {
     if (ec) return kAccess;
     // The Mii database put in place by a move (made in /tmp, moved home): shared as a written one is,
     // else the next start's shared copy went over it.
-    if (to.lexically_normal() == (g_root / mii::kDatabasePath).lexically_normal())
+    if (qilin::normal_path(to) == qilin::normal_path(mii::database_file(g_root)))
         mii::game_wrote([](const std::string& line) { rt::log("%s", line.c_str()); });
     return kOk;
 }
@@ -757,7 +758,7 @@ int32_t do_change_dir(const std::string& path) {
     if (odd_path(path)) return kInvalid;
     const std::string a = absolute(path);
     std::error_code ec;
-    if (!fs::is_directory(g_root / one_home(a).substr(1), ec)) return kNoExists;
+    if (!fs::is_directory((g_root / one_home(a).substr(1)).make_preferred(), ec)) return kNoExists;
     const std::lock_guard l(g_current_lock);
     g_current = a;
     return kOk;
