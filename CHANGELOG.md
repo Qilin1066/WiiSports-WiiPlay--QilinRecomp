@@ -13,6 +13,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 Carried over from the sister projects, for all three games:
 
+- Closing the window, the menu's Quit and Ctrl+C can no longer end in a crash report when a game's own shut-down cancels its main thread first (from Wii Party).
 - Android: importing saves is all or nothing. If the phone runs full or a file can't be replaced half-way, the saves you had are put back, and a folder where a save belongs is left alone.
 - A frame no longer hangs now and then when the game changes a texture while it is being read.
 - Starting the game again (a reset, a change of settings) also works from a long path on a network folder, and where the console window's output can't be handed on.

@@ -139,6 +139,7 @@ constexpr uint32_t kFnHigh = 0x80004000u, kFnLowSender = 0x80004010u, kFnMutexTa
 constexpr uint32_t kFnResumeA = 0x800040F0u, kFnLoopingHandler = 0x80004100u, kFnSwitch = 0x80004110u;
 constexpr uint32_t kFnJoiner = 0x80004120u, kFnSelfCancel = 0x80004130u, kFnSleeper = 0x80004140u;
 constexpr uint32_t kFnCancelInterrupted = 0x80004150u, kFnCancelledByAlarm = 0x80004160u, kFnMutexKeeper = 0x80004170u;
+constexpr uint32_t kFnCancelMain = 0x800041F0u;
 constexpr uint32_t kFnPeriodic = 0x80004200u, kFnInterrupt = 0x80004210u, kFnWake = 0x80004220u,
                    kFnWhichAlarm = 0x80004230u, kFnPower = 0x80004240u, kFnReset = 0x80004250u, kFnTryLocker = 0x80004260u,
                    kFnTryExiter = 0x80004270u, kFnBurner = 0x80004280u, kFnQueueSleeper = 0x80004290u;
@@ -309,6 +310,11 @@ void fn_sleeper(Cpu& c) {  // sleeps a second
     os(c, kSleepTicks, 0, static_cast<uint32_t>(rp::kTimerHz));
     note("woke");
 }
+void fn_cancel_main(Cpu& c) {  // Wii Party's shut-down: the main thread cancelled, then the console off
+    os(c, kCancelThread, kDefaultThread);
+    os(c, kSleepTicks, 0, rp::kTimerHz / 10);  // (long enough for the main thread's host to wake to its end)
+    rt::call(c, kShutdownSystem);
+}
 void fn_self_cancel(Cpu& c) {
     os(c, kCancelThread, os(c, kGetCurrentThread));
     note("FAIL a thread went on after cancelling itself");
@@ -361,6 +367,7 @@ const rt::FunctionEntry kFunctions[] = {  // sorted by address
     {kFnResumeA, fn_resume_a}, {kFnLoopingHandler, fn_looping_handler}, {kFnSwitch, fn_switch},
     {kFnJoiner, fn_joiner}, {kFnSelfCancel, fn_self_cancel}, {kFnSleeper, fn_sleeper},
     {kFnCancelInterrupted, fn_cancel_interrupted}, {kFnCancelledByAlarm, fn_cancelled_by_alarm}, {kFnMutexKeeper, fn_mutex_keeper},
+    {kFnCancelMain, fn_cancel_main},
     {kFnPeriodic, fn_periodic}, {kFnInterrupt, fn_interrupt}, {kFnWake, fn_wake},
     {kFnWhichAlarm, fn_which_alarm}, {kFnPower, fn_power}, {kFnReset, fn_reset}, {kFnTryLocker, fn_try_locker},
     {kFnTryExiter, fn_try_exiter}, {kFnBurner, fn_burner}, {kFnQueueSleeper, fn_queue_sleeper},
@@ -1244,9 +1251,17 @@ int main(int argc, char** argv) {
     // The game's way out (OSShutdownSystem and the rest) closes the program;
     // its reset starts it again with the same command line. Each is a ctest of
     // its own (CMakeLists.txt): the first must exit cleanly, the second must
-    // come back and pass.
+    // come back and pass. cancel-main: the way out from another thread, which cancels the main one first.
     if (const char* mode = std::getenv("THREADS_TEST_LEAVE")) {
         if (std::strcmp(mode, "shutdown") == 0) rt::call(c, kShutdownSystem);
+        if (std::strcmp(mode, "cancel-main") == 0) {
+            create(c, kThreadA, kFnCancelMain, 0, kStackA, 8);
+            os(c, kResumeThread, kThreadA);
+            os(c, kSleepTicks, 0, rp::kTimerHz * 10);
+            std::printf("FAIL the main thread ran on after it was cancelled\n");
+            std::fflush(nullptr);
+            std::_Exit(1);
+        }
         if (std::strcmp(mode, "restart") == 0) {
 #if defined(_WIN32)
             _putenv("THREADS_TEST_LEAVE=restarted");
