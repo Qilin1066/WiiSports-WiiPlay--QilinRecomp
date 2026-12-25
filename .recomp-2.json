@@ -52,5 +52,5 @@
     "wii",
     "shared-runtime"
   ],
-  "notes": "Wii Sports, Wii Play and Wii Sports Resort share one runtime and one download in this repository. The game boots, loads its minigames and plays Find Mii; the pointer, twist, sideways steering, Fishing and Billiards inputs are provided from the controls. The Mac download can also build the game for an iPad or iPhone (Play on iPad, with the player's own Apple ID). Android is experimental: each release has an APK that builds the game on the phone; it has not been tested on a real device by the maintainer."
+  "notes": "Wii Sports, Wii Play and Wii Sports Resort share one runtime and one download in this repository. The game boots, loads its minigames and plays Find Mii; the pointer, twist, sideways steering, Fishing and Billiards inputs are provided from the controls. The Mac download can also build the game for an iPad or iPhone (Play on iPad, with the player's own Apple ID). Android is experimental: each release has an APK that builds the game on the phone."
 }
