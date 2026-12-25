@@ -460,6 +460,7 @@ struct Renderer::Impl {
     static constexpr unsigned kResolveColor = 1, kResolveDepth = 2, kResolveAll = 3;
     uint32_t samples = 1, wanted_samples = 1, max_samples = 1;
     uint32_t samples_refused = UINT32_MAX;  // this many and more didn't fit in the graphics memory
+    uint32_t asked_samples = 0;             // set_msaa's last
     bool between_refused = false;           // nor did the images for pictures between frames
     VkSampleCountFlags sample_counts = VK_SAMPLE_COUNT_1_BIT;  // the device's (create)
     Image efb_ms, efb_depth_ms, efb_ms_between, efb_depth_ms_between;
@@ -872,6 +873,15 @@ struct Renderer::Impl {
         if (usage == kUploaded) stats.textures_ns.fetch_add(took, std::memory_order_relaxed);
         return made;
     }
+    // The spare images given back to the driver, but for the one shown (the GPU idle).
+    void give_back_spares() {
+        const std::lock_guard lock(image_lock);
+        std::erase_if(spares, [this](Spare& sp) {
+            if (sp.image.image == shown) return false;
+            sp.image.destroy(gpu);
+            return true;
+        });
+    }
     // A spare image of this size and use (not `not_this`), taken; or none, and whether one of another size was there.
     Image spare(uint32_t w, uint32_t h, uint32_t levels, VkImageUsageFlags usage, bool shared, VkImage not_this, bool& other_size) {
         std::lock_guard lock(image_lock);
@@ -1170,7 +1180,7 @@ struct Renderer::Impl {
     template <class F>
     void one_time(F&& record) {
         Slot& s = slots[0];
-        host::wait_fence(gpu.device, s.fence, "a frame");
+        host::wait_fence(gpu.device, s.fence, "a frame", gpu.software);
         check(vkResetFences(gpu.device, 1, &s.fence), "vkResetFences");
         check(vkResetCommandBuffer(s.cmd, 0), "vkResetCommandBuffer");
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -1181,7 +1191,7 @@ struct Renderer::Impl {
     }
 
     void submit(const Slot& s) {
-        check(vkQueueSubmit2(gpu.queue, 1, &s.submission, s.fence), "vkQueueSubmit2");
+        host::queue_submit(gpu, s.submission, s.fence, [this] { give_back_spares(); });
     }
 
     VkPipeline make_pipeline(VkShaderModule vs, VkShaderModule fs, VkPipelineLayout layout, bool vertices, VkPrimitiveTopology topology,
@@ -2929,7 +2939,7 @@ struct Renderer::Impl {
     // Every slot's frame finished, and its times read (--render-dff's totals: the last frames' too).
     void collect_times() {
         for (unsigned sl = 0; sl < slot_count(); ++sl) {
-            host::wait_fence(gpu.device, slots[sl].fence, "a frame");
+            host::wait_fence(gpu.device, slots[sl].fence, "a frame", gpu.software);
             read_times(sl);
         }
     }
@@ -2940,13 +2950,13 @@ struct Renderer::Impl {
         collect_specialized();
         // Pictures between frames read the slots' buffers, sets and images: none may be left drawing.
         if (held) {
-            for (const Slot& b : between) host::wait_fence(gpu.device, b.fence, "a picture between frames");
+            for (const Slot& b : between) host::wait_fence(gpu.device, b.fence, "a picture between frames", gpu.software);
         }
         if (keep_replay) replay.assign(f.draws.size(), Replay{}), replay_keys.clear();
         if (++slot == slot_count()) slot = 0;
         Slot& s = slots[slot];
         const uint64_t w0 = gx::now_ns();  // the GPU finishing the frame slot_count() frames back
-        host::wait_fence(gpu.device, s.fence, "a frame");
+        host::wait_fence(gpu.device, s.fence, "a frame", gpu.software);
         gx::recorder_stats().gpu_wait_ns.fetch_add(gx::now_ns() - w0, std::memory_order_relaxed);
         read_times(slot);  // the frame this slot drew last: done (its fence passed)
         hand_peeks(s);
@@ -3441,10 +3451,18 @@ struct Renderer::Impl {
                 // (The pipeline cache is safe to share with the threads compiling the game's pipelines.)
                 const bool fg = fsr3_fg_wanted && fg_ready < 0;
                 const uint32_t n_slots = slot_count();
-                fsr3_warm = std::async(std::launch::async, [this, fg, n_slots] {
+                const auto warm = [this, fg, n_slots] {
                     host::fsr3_upscale_prepare();
                     if (fg) fg_warm = host::fsr3_fg_init(gpu.physical, gpu.device, pipeline_cache, n_slots, &fg_warm_why) ? 1 : 0;
-                });
+                };
+                try {
+                    fsr3_warm = std::async(std::launch::async, warm);
+                } catch (const std::system_error&) {  // (no thread to be had: here, then)
+                    warm();
+                    std::promise<void> done;
+                    done.set_value();
+                    fsr3_warm = done.get_future();
+                }
             }
         }
         return fsr3_ready == 1;
@@ -3921,7 +3939,7 @@ struct Renderer::Impl {
         // Replay commands read the held frame's slot buffers and descriptors.
         // Finish them before an ordinary frame can reuse either slot.
         if (held) {
-            for (const Slot& b : between) host::wait_fence(gpu.device, b.fence, "a picture between frames");
+            for (const Slot& b : between) host::wait_fence(gpu.device, b.fence, "a picture between frames", gpu.software);
         }
         if (held_prev) gx::recycle_frame(std::move(held_prev));
         if (held) gx::recycle_frame(std::move(held));
@@ -4015,7 +4033,7 @@ struct Renderer::Impl {
         const gx::Frame& f = *held;
         between_slot ^= 1u;
         Slot& s = between[between_slot];
-        host::wait_fence(gpu.device, s.fence, "a frame");
+        host::wait_fence(gpu.device, s.fence, "a frame", gpu.software);
         recycle(s);  // (a picture made again at a new size left its old image here)
         const unsigned q = 2 * kMaxSlots + 2 * between_slot;
         if (between_timed[between_slot]) {
@@ -4323,7 +4341,12 @@ Renderer::Renderer(host::Gpu& gpu, unsigned scale, unsigned anisotropy, unsigned
 void Renderer::set_anisotropy(unsigned level) { impl_->set_anisotropy(level); }
 void Renderer::set_lod_bias(float bias) { impl_->set_lod_bias(bias); }
 void Renderer::set_true_color(bool on) { impl_->true_color = on; }
-void Renderer::set_msaa(unsigned samples) { impl_->wanted_samples = impl_->supported_samples(samples); }
+void Renderer::set_msaa(unsigned samples) {
+    // Another number asked for: what had no room before may have it now (another program closed, a
+    // smaller window). A refusal held until the game was started again.
+    if (std::exchange(impl_->asked_samples, samples) != samples) impl_->samples_refused = UINT32_MAX;
+    impl_->wanted_samples = impl_->supported_samples(samples);
+}
 void Renderer::set_fsr3(Fsr3 mode, bool frame_generation, float sharpness) {
     Impl& m = *impl_;
     const float div = fsr3_allowed(mode, m.scale) ? fsr3_ratio(mode) : 0.0f;

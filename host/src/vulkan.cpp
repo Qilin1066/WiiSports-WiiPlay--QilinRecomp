@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <thread>
 
 #if defined(QILIN_IOS)
 #include "qilin/host/ios.hpp"
@@ -93,7 +94,27 @@ void check(VkResult r, const char* what) {
     die("Vulkan: %s failed with %s (%d)%s", what, result_name(r), static_cast<int>(r), hint);
 }
 
-void wait_fence(VkDevice device, VkFence fence, const char* what) {
+void queue_submit(const Gpu& gpu, const VkSubmitInfo2& info, VkFence fence, const std::function<void()>& make_room) {
+    constexpr int kTries = 60;  // 50 ms apart
+    const auto no_memory = [](VkResult r) { return r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY; };
+    VkResult r = vkQueueSubmit2(gpu.queue, 1, &info, fence);
+    for (int k = 0; no_memory(r) && k < kTries; ++k) {
+        if (!k) {
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true))
+                std::fprintf(stderr, "%s: Vulkan: %s has no memory for a frame's work just now: trying again for %d seconds (said once). "
+                         "Other programs may be using the graphics card's memory\n", g_program_name, gpu.name.c_str(), kTries / 20);
+            check(vkDeviceWaitIdle(gpu.device), "vkDeviceWaitIdle before a submission is tried again");
+            if (make_room) make_room();
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        r = vkQueueSubmit2(gpu.queue, 1, &info, fence);
+    }
+    check(r, "vkQueueSubmit2");
+}
+
+void wait_fence(VkDevice device, VkFence fence, const char* what, bool software) {
     // In one-second waits, counted (not the clock: a PC asleep part way through isn't the GPU's time).
     constexpr unsigned kSaid = 5, kGiveUp = 30;
     for (unsigned waited = 0;; ++waited) {
@@ -105,7 +126,7 @@ void wait_fence(VkDevice device, VkFence fence, const char* what) {
         if (r != VK_TIMEOUT) check(r, what);
         if (waited + 1 == kSaid)
             std::fprintf(stderr, "%s: Vulkan: the GPU hasn't finished %s in %u s (still waiting)\n", g_program_name, what, kSaid);
-        if (waited + 1 == kGiveUp)
+        if (waited + 1 == kGiveUp && !software)
             die("Vulkan: the GPU hasn't finished %s in %u s: the graphics driver has hung, or a Vulkan layer of another "
                 "program's (an overlay or recorder: Steam's, OBS's, RivaTuner's...; the log lists them) holds the GPU. "
                 "Start the game again; if it happens again, close those programs or start the game with "
@@ -374,6 +395,10 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
         std::fprintf(stderr, "%s: Vulkan: %s can't be used: %s%s\n", g_program_name, trying.name.c_str(), why.c_str(),
                      i + 1 < candidates.size() ? "; trying the next graphics device" : "");
     }
+    g.software = g.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+    if (g.software)
+        std::fprintf(stderr, "%s: Vulkan: %s draws on the processor, not on a graphics card, and the game will be slow: is the graphics "
+                     "card's driver installed?\n", g_program_name, g.name.c_str());
     if (!g.device) die("no graphics driver here would start:%s\nupdate or reinstall the graphics driver, or restart the PC", refused.c_str());
     {
         // The driver as its maker numbers it ("NVIDIA 566.36"), the Vulkan it gives, and the loader's.
@@ -940,8 +965,8 @@ std::vector<uint8_t> read_image(const Gpu& gpu, const Image& image, VkImageLayou
     VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
     si.commandBufferInfoCount = 1;
     si.pCommandBufferInfos = &cbi;
-    check(vkQueueSubmit2(gpu.queue, 1, &si, fence), "vkQueueSubmit2");
-    wait_fence(gpu.device, fence, "copying the picture");
+    queue_submit(gpu, si, fence);
+    wait_fence(gpu.device, fence, "copying the picture", gpu.software);
     const auto* bytes = static_cast<const uint8_t*>(out.mapped);
     std::vector<uint8_t> pixels(bytes, bytes + out.size);
     vkDestroyFence(gpu.device, fence, nullptr);

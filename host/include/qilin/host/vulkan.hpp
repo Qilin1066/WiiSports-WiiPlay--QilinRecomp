@@ -10,7 +10,10 @@
 
 #include <volk.h>
 
+#include <chrono>
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -23,7 +26,8 @@ const char* result_name(VkResult r);       // "VK_ERROR_DEVICE_LOST", or "an unk
 // Waits for `fence`, the GPU's work named by `what` ("the frame's drawing"): said at 5 seconds, and at 30 the
 // program ends with what a player can do (a hung driver, or a Vulkan layer of another program's that holds the
 // queue), instead of a window that never moves again.
-void wait_fence(VkDevice device, VkFence fence, const char* what);
+// `software`: the device is a software renderer (Gpu::software), which may only be slow: said, never ended for it.
+void wait_fence(VkDevice device, VkFence fence, const char* what, bool software = false);
 // Where die's message goes instead of only stderr: the program's own fatal
 // path (its log), which doesn't return. Unset, die writes to stderr and exits.
 void set_fatal_handler(void (*handler)(const char* message));
@@ -62,6 +66,7 @@ struct Gpu {
     VkPhysicalDeviceProperties properties{};
     VkPhysicalDeviceMemoryProperties memory{};
     std::string name;
+    bool software = false;  // a software renderer (llvmpipe, SwiftShader): the processor draws everything
     // For the log: the driver's name and version with the Vulkan it gives, and the layers the loader offers
     // (another program's implicit ones, an overlay or a recorder, load into the game unasked).
     std::string driver;
@@ -134,6 +139,30 @@ struct SaveFailures {
         in_a_row = saved ? 0 : in_a_row + 1;
         return given_up();
     }
+};
+
+// One submission, as vkQueueSubmit2. On Windows a submission is where a card another program has filled
+// says so (out of memory): nothing of it has run then, and it may go through once the frames before are
+// done, or in a moment. So those are waited for, `make_room` gives back what it can, and it is tried
+// again for three seconds before the game ends. The caller must be the one thread submitting to gpu.queue.
+void queue_submit(const Gpu& gpu, const VkSubmitInfo2& info, VkFence fence, const std::function<void()>& make_room = {});
+
+// How long something has gone on failing, counting only while it is tried: a break of two seconds or
+// more (the window minimised, the PC asleep) starts the time anew. One refused try, a minute away from
+// the game and one more refused would else have ended the game as if it had been refused for a minute.
+class FailingFor {
+public:
+    using Time = std::chrono::steady_clock::time_point;
+    std::chrono::steady_clock::duration failed(Time now) {
+        if (!since_ || now - last_ > std::chrono::seconds(2)) since_ = now;
+        last_ = now;
+        return now - *since_;
+    }
+    void worked() { since_.reset(); }
+
+private:
+    std::optional<Time> since_;
+    Time last_{};
 };
 
 // A buffer with its own memory; an image with its own or a range of a shared block.
