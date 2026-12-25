@@ -50,6 +50,7 @@
 #include "qilin/rt/writes_under_way.hpp"
 #include "os.hpp"
 #include "mii_db.hpp"
+#include "qilin/host/held_save.hpp"
 #include "qilin/host/paths.hpp"
 #include "sdk.hpp"
 #include "threads.hpp"
@@ -253,6 +254,22 @@ fs::path safe_copy(const fs::path& target, size_t fd) {
 // INVALID for a longer one, and Dolphin refuses it too). A host takes longer, so a game could make
 // a file here a console couldn't, and its save would not copy back to one.
 constexpr size_t kNameMax = 12;
+// What is at a path: OK (a file or a folder), NOEXISTS only where there is nothing, and ACCESS where
+// the system can't say. (A file that couldn't be looked at was one that isn't there, and the game
+// made a new save over it.)
+int32_t look(const fs::path& p) {
+    std::error_code ec;
+    const fs::file_type type = fs::status(p, ec).type();
+    return type == fs::file_type::not_found ? kNoExists : type == fs::file_type::none ? kAccess : kOk;
+}
+// A save the game couldn't read, as another program holds it, isn't written, replaced, moved or
+// deleted before the game has read it (qilin/host/held_save.hpp, as the other ports have it).
+bool refuses(const fs::path& p) {
+    if (!qilin::saves::unread_saves().refuses(p)) return false;
+    rt::log("saves: %s isn't changed: the game couldn't read it, and hasn't since", qilin::utf8_path(p).c_str());
+    return true;
+}
+
 // A save file opened for the game. On Windows shared for deletion and renaming too (CRT fopen shares
 // only reading and writing): as on the console, a file the game holds open, say a save it reads,
 // can then still be replaced by a safe close or a move, or deleted (swap_in). Elsewhere fopen.
@@ -375,7 +392,7 @@ int32_t do_create(const std::string& path) {
     if (guest.size() - guest.rfind('/') - 1 > kNameMax) return kInvalid;
     const fs::path p = g_root / one_home(std::move(guest)).substr(1);
     std::error_code ec;
-    if (fs::exists(p, ec)) return kExists;
+    if (const int32_t there = look(p); there != kNoExists) return there == kOk ? kExists : there;
     if (!fs::is_directory(p.parent_path(), ec)) return kNoExists;
     FILE* f = rt::open_file(p, "wbx");
     if (!f) {
@@ -393,7 +410,7 @@ int32_t do_create_dir(const std::string& path) {
     if (guest.size() - guest.rfind('/') - 1 > kNameMax) return kInvalid;  // (12 characters, as a file's: IOS's limit for both)
     const fs::path p = host_path(path);
     std::error_code ec;
-    if (fs::exists(p, ec)) return kExists;
+    if (const int32_t there = look(p); there != kNoExists) return there == kOk ? kExists : there;
     if (!fs::is_directory(p.parent_path(), ec)) return kNoExists;
     if (fs::create_directory(p, ec) && !ec) return kOk;
     save_failed(p, "creating its folder failed: " + ec.message());
@@ -426,8 +443,8 @@ int32_t do_delete(const std::string& path) {
     note_change();
     if (odd_path(path) || absolute(path) == "/") return kInvalid;
     const fs::path p = host_path(path);
-    std::error_code ec;
-    if (!fs::exists(p, ec)) return kNoExists;
+    if (const int32_t there = look(p); there != kOk) return there;
+    if (refuses(p)) return kAccess;
     return remove_kept(p);
 }
 // A NANDFileInfo opened again while it is still open. The SDK's NANDOpen (and its private, async
@@ -464,7 +481,9 @@ int32_t do_open(const std::string& path, uint32_t info, uint32_t mode, bool safe
     if (!guest_range_ok(info, 4) || mode < 1 || mode > 3 || odd_path(path)) return kInvalid;
     const fs::path p = host_path(path);
     std::error_code ec;
-    if (!fs::is_regular_file(p, ec)) return fs::exists(p, ec) ? kInvalid : kNoExists;
+    if (const int32_t there = look(p); there != kOk) return there;
+    if (!fs::is_regular_file(p, ec)) return kInvalid;
+    if (mode == 2 && refuses(p)) return kAccess;
     size_t fd = 0;
     while (fd < g_files.size() && (g_files[fd] || g_leaked[fd])) ++fd;
     if (fd >= g_owners.size()) return kMaxFd;  // the Wii's limit on open files
@@ -472,9 +491,25 @@ int32_t do_open(const std::string& path, uint32_t info, uint32_t mode, bool safe
     g_write_failed[fd] = g_dirty[fd] = g_warned[fd] = false;
     safe = safe && mode != 1;
     fs::path open_path = p;
+    // Another program (a virus scanner, a cloud folder) can hold the save: waited for, two seconds at
+    // most, and then ACCESS, said on screen: told so at once, a game takes its save for damaged.
+    bool held = false;
+    const auto held_too_long = [&] {
+        rt::log("saves: %s can't be opened: another program holds it", qilin::utf8_path(p).c_str());
+        if (mode & 1) qilin::saves::unread_saves().add(p);
+        else qilin::saves::unread_saves().not_written(p);
+        return kAccess;
+    };
     if (safe) {
         open_path = safe_copy(p, fd);
-        fs::copy_file(p, open_path, fs::copy_options::overwrite_existing, ec);
+        const bool copied = qilin::saves::open_waiting(p, false, &held, [&] {
+            fs::copy_file(p, open_path, fs::copy_options::overwrite_existing, ec);
+            return !ec || ec == std::errc::no_space_on_device;  // (a full disk: no second try)
+        });
+        if (!copied && held) {
+            fs::remove(open_path, ec);
+            return held_too_long();
+        }
         if (ec) {
             const std::error_code why = ec;
             fs::remove(open_path, ec);  // (a copy cut short isn't left for the next start to report)
@@ -485,10 +520,21 @@ int32_t do_open(const std::string& path, uint32_t info, uint32_t mode, bool safe
         // then couldn't be opened to write: the copy is the game's to write, whatever the save was.
         fs::permissions(open_path, fs::perms::owner_write, fs::perm_options::add, ec);
     }
-    FILE* f = open_save(open_path, mode == 1 ? "rb" : "r+b");
+    FILE* f = nullptr;
+    int open_error = 0;
+    (void)qilin::saves::open_waiting(open_path, mode != 1, &held, [&] {
+        errno = 0;
+        f = open_save(open_path, mode == 1 ? "rb" : "r+b");
+        open_error = errno;
+        return f != nullptr;
+    });
+    if (!f && held) {
+        if (safe) fs::remove(open_path, ec);
+        return held_too_long();
+    }
     if (!f) {
         // (A save the game can't open to write is said on screen, as a write that fails is.)
-        if (mode != 1) save_failed(p, "opening it for writing failed: " + errno_text(errno));
+        if (mode != 1) save_failed(p, "opening it for writing failed: " + errno_text(open_error));
         // The safe copy made for it goes too: left in tmp, the next start took it for a save cut short.
         if (safe) fs::remove(open_path, ec);
         return kAccess;
@@ -584,7 +630,9 @@ int32_t do_read(uint32_t fd, uint32_t len, std::vector<uint8_t>& out) {
         if (got < want) break;
     }
     out.resize(n);
-    return std::ferror(f) ? kAccess : static_cast<int32_t>(n);
+    if (std::ferror(f)) return kAccess;
+    qilin::saves::unread_saves().read(g_paths[fd]);  // (the game's again to write: refuses)
+    return static_cast<int32_t>(n);
 }
 // `data`: the guest's bytes, copied as the call was made.
 int32_t do_write(uint32_t fd, const std::vector<uint8_t>& data) {
@@ -594,6 +642,7 @@ int32_t do_write(uint32_t fd, const std::vector<uint8_t>& data) {
     if (!f) return kInvalid;
     if (!(g_modes[fd] & 2)) return kAccess;
     if (!len) return 0;
+    if (!g_dirty[fd] && refuses(g_paths[fd])) return kAccess;  // (opened to read and write, and not read)
     if (!g_dirty[fd] && g_safe_targets[fd].empty() && !in_tmp(g_paths[fd])) {
         std::string error;
         if (!backup_save(g_root, g_paths[fd], error)) {
@@ -667,13 +716,19 @@ int32_t do_move(const std::string& path, const std::string& dir) {
     const fs::path from = host_path(path), destination = host_path(dir);
     const fs::path to = destination / from.filename();
     std::error_code ec;
-    if (!fs::exists(from, ec) || !fs::is_directory(destination, ec)) return kNoExists;
+    if (const int32_t there = look(from); there != kOk) return there;
+    if (const int32_t there = look(destination); there == kAccess) return there;
+    if (!fs::is_directory(destination, ec)) return kNoExists;
+    if (refuses(from)) return kAccess;
     // Onto a name that is taken: the console's rename replaces what is there when it's of the same
     // kind, a file over a file, a folder over a folder (IOS's FS; Dolphin's HostFileSystem::Rename,
     // "if there is already something of the same type at the new path, delete it"), and refuses a
     // file over a folder or the other way (INVALID). It said EXISTS, so a save the game made in /tmp
     // and moved home over the one before never arrived. What is replaced goes to the save history.
-    if (fs::exists(to, ec)) {
+    const int32_t taken = look(to);
+    if (taken == kAccess) return taken;
+    if (taken == kOk) {
+        if (refuses(to)) return kAccess;
         if (fs::equivalent(from, to, ec)) return kOk;
         const bool file = fs::is_regular_file(from, ec);
         if (file != fs::is_regular_file(to, ec) || (!file && fs::is_directory(from, ec) != fs::is_directory(to, ec))) return kInvalid;
@@ -712,7 +767,7 @@ int32_t do_get_type(const std::string& path, uint32_t& type) {  // 1 file, 2 dir
     if (odd_path(path)) return kInvalid;
     const fs::path p = host_path(path);
     std::error_code ec;
-    if (!fs::exists(p, ec)) return kNoExists;
+    if (const int32_t there = look(p); there != kOk) return there;
     type = fs::is_directory(p, ec) ? 2 : 1;
     return kOk;
 }
@@ -720,8 +775,7 @@ int32_t do_get_type(const std::string& path, uint32_t& type) {  // 1 file, 2 dir
 // the game's own: read and write for everyone, the group the disc's maker's.
 int32_t do_get_status(const std::string& path) {
     if (odd_path(path)) return kInvalid;
-    std::error_code ec;
-    return fs::exists(host_path(path), ec) ? kOk : kNoExists;
+    return look(host_path(path));
 }
 void put_status(uint32_t status) {
     const char* id = game().id;
@@ -1183,6 +1237,7 @@ bool wait_for_saves(std::chrono::milliseconds limit) {
 }
 
 std::string take_save_warning() {
+    if (std::string note = qilin::saves::unread_saves().take_note(); !note.empty()) return note;
     if (!g_warning_pending.load(std::memory_order_acquire)) return {};
     const std::lock_guard lock(g_warning_lock);
     g_warning_pending.store(false, std::memory_order_release);
