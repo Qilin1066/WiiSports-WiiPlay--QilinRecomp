@@ -14,6 +14,10 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 - When another program (a virus scanner, a cloud folder, a backup) holds two of your saves at once, the message names both, where it named only the last. A held save very deep in folders is recognised as well, and not taken for one that isn't there.
 - Sound: on a device of a low rate (a Bluetooth headset while its microphone is in use, some old or simple devices), music and voices no longer have a harsh ringing over them. Tones such a device can't play came back as false ones; they are now taken out first. Every other device gets exactly the sound it did.
 - The download has the full licence texts of the Vulkan headers beside the page that names them.
+- Android: a phone that went off just after a build could be left with "Ready to play" and a game that never started. The game is now on the storage before the app calls it ready, and one that isn't whole is built again.
+- Android: when the phone runs short of memory and ends the recompiler or the linker, the build starts that step again, up to twice, instead of stopping.
+- Android: a new copy of the game is on the storage before the old one is removed, so a phone that goes off right after copying keeps a whole game.
+- Android: in split screen or an upright window the touch buttons are as wide as a thumb, where they had shrunk to half of that. Tilt, Tap, Thrust, Flick, Shake, Sideways and Recentre wait behind a More button there; the size you chose counts there too.
 
 ## [0.4.1] - 2026-12-25
 

@@ -163,8 +163,9 @@ final class TouchControls extends View {
         int swings=TouchLayout.SWING_LEFT|TouchLayout.SWING_RIGHT|TouchLayout.SWING_UP|TouchLayout.SWING_DOWN;
         int tilts=TouchLayout.TWIST_LEFT|TouchLayout.TWIST_RIGHT|TouchLayout.TILT_FORWARD|TouchLayout.TILT_BACK;
         button(canvas,layout.swing,layout.swing.label,(layout.held & swings) != 0);
-        button(canvas,layout.tilt,layout.tilt.label,(layout.held & tilts) != 0);
-        button(canvas,layout.tap,layout.tapA ? "Tap: A" : "Tap: aim",false);
+        if (layout.extra != null) button(canvas,layout.extra,layout.extraLabel(),layout.page != 0);
+        if (layout.shown(layout.tilt)) button(canvas,layout.tilt,layout.tilt.label,(layout.held & tilts) != 0);
+        if (layout.shown(layout.tap)) button(canvas,layout.tap,layout.tapA ? "Tap: A" : "Tap: aim",false);
         for (TouchLayout.Button b : layout.buttons) if (layout.shown(b)) button(canvas,b,b.label,(layout.held & b.code) != 0);
     }
     @Override protected void onDetachedFromWindow() { release(); super.onDetachedFromWindow(); }

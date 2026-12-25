@@ -134,9 +134,8 @@ final class DeviceBuild {
     static boolean ready(Context context, String game) {
         if (!installed(context)) return true;
         try {
-            File built = library(context, game);
-            return DeviceRecipe.identityFile(context, game).exists() && built.isFile() && built.length() > 0 &&
-                   readText(work(context, game).resolve("complete")).equals(inputId(context, game));
+            return DeviceRecipe.identityFile(context, game).exists() &&
+                   Durable.whole(library(context, game).toPath(), work(context, game).resolve("complete"), inputId(context, game));
         } catch (IOException e) {
             return false;
         }
@@ -182,7 +181,7 @@ final class DeviceBuild {
     // Android ends a program with SIGKILL when memory runs short, and the compiler said nothing itself:
     // the build failed with a bare "(137)".
     private static final int KILLED = 128 + 9;
-    static final class KilledException extends IOException {
+    static final class KilledException extends Durable.Killed {
         KilledException(String stage) {
             super(stage + " was ended by Android because the device ran short of memory. Close your other apps, then "
                 + "start the build again: it goes on where it stopped.");
@@ -194,6 +193,13 @@ final class DeviceBuild {
         int code = start(context, directory, stage, args, null);
         if (code == KILLED) throw new KilledException(stage);
         if (code != 0) throw new IOException(stage + " failed (" + code + "). See the build log.");
+    }
+
+    // As run, for the long steps beside the compilers: one that Android ends for want of memory is started again (Durable).
+    // `into`: the folder it writes its files to, or null.
+    static void runAgain(Context context, Path directory, String stage, List<String> args, Path into)
+            throws IOException, InterruptedException {
+        Durable.again(stage, into, line -> appendLog(context, line), () -> run(context, directory, stage, args));
     }
 
     // The free space in a folder's storage, with what Android can free there: other apps' cached data
@@ -477,9 +483,11 @@ final class DeviceBuild {
             copy.copy(staged.toFile());
             if (!Files.isDirectory(staged) && !presentFile(staged))
                 throw new IOException("The game copy is empty or missing.");
+            Durable.force(staged);  // (the copy it replaces goes right after)
             Files.move(staged, next, StandardCopyOption.ATOMIC_MOVE);
             copied = true;
             writeText(receipt, nextSelection);
+            Durable.force(receipt);
             Files.move(receipt, root.resolve("image-selection"), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         } catch (IOException | InterruptedException | RuntimeException error) {
             discardFailedImport(staged, error);
@@ -727,7 +735,7 @@ final class DeviceBuild {
             "-l:libc++abi.a", "-l:libunwind.a", kit.resolve("builtins.a").toString(),
             "--end-group", "-ldl", "-lm", "-lc", apiLib.resolve("crtend_so.o").toString()));
         Files.deleteIfExists(output);  // (a stopped build's, made read-only)
-        run(context, stage, "Native linker", link);
+        runAgain(context, stage, "Native linker", link, null);
         return output;
     }
 
@@ -833,6 +841,7 @@ final class DeviceBuild {
             Files.createDirectory(generated);
             progress.say("Recompiling your game image…");
             DeviceRecipe.generate(context, game, disc, kit, stage, generated);
+            Durable.force(generated);  // (a build that goes on takes it as it is)
             writeText(lifted, "lifted\n");
         }
         ObjectCache cache = new ObjectCache(work.resolve("objects"));
@@ -841,7 +850,10 @@ final class DeviceBuild {
         if (Files.size(output) == 0 || !output.toFile().setReadOnly())
             throw new IOException("Could not make the game runtime read-only.");
         Path receipt = stage.resolve("complete");
-        writeText(receipt, input);
+        // On the storage before the receipt that vouches for it: a phone that went off just after the
+        // build could keep the receipt and a cut library, "Ready" and never starting.
+        Durable.force(output);
+        writeText(receipt, Durable.receipt(input, output));
         Files.deleteIfExists(done);
         Files.move(output, library(context, game).toPath(), StandardCopyOption.REPLACE_EXISTING,
             StandardCopyOption.ATOMIC_MOVE);
