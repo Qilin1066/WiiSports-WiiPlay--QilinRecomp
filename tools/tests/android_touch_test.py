@@ -23,6 +23,11 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.wiisportswiiplay.SaveArchiveTest'],check=True)
     # The compiled files kept between builds (ObjectCache.java).
     subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.wiisportswiiplay.ObjectCacheTest'],check=True)
+    # A card or drive taken out, told as that (LostSource).
+    subprocess.run([a.javac,'-encoding','UTF-8','-d',tmp,
+                    str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/wiisportswiiplay/LostSource.java'),
+                    str(root/'tools/tests/android/LostSourceTest.java')],check=True)
+    subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.wiisportswiiplay.LostSourceTest'],check=True)
     # What a power cut or a program Android ends would spoil (Durable).
     subprocess.run([a.javac,'-encoding','UTF-8','-d',tmp,
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/wiisportswiiplay/Durable.java'),

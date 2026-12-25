@@ -20,6 +20,10 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 - Android: when the phone runs short of memory and ends the recompiler or the linker, the build starts that step again, up to twice, instead of stopping.
 - Android: a new copy of the game is on the storage before the old one is removed, so a phone that goes off right after copying keeps a whole game.
 - Android: in split screen or an upright window the touch buttons are as wide as a thumb, where they had shrunk to half of that. Tilt, Tap, Thrust, Flick, Shake, Sideways and Recentre wait behind a More button there; the size you chose counts there too.
+- Android: a second tap on Play while the game's screen opens no longer ends the game that is starting.
+- Android: when the game is opened from the recent apps after it was removed, or after an update that needs a new build, the app's own screen comes up and says what to do. An error in Android's own words came up instead.
+- Android: when the device doesn't give the app its shared storage, the app says that your game is on it. It asked for the game again, as if you had never added it.
+- Android: when an SD card or a USB drive is taken out during a copy, the app says in plain words what to do.
 
 ## [0.4.1] - 2026-12-25
 

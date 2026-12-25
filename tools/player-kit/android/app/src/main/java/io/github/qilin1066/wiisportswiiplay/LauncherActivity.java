@@ -40,6 +40,7 @@ public final class LauncherActivity extends Activity {
     // chosen meanwhile: the picker's answer can reach a recreated activity before that work is done
     // (its process ended while the picker was open), and it was dropped without a word.
     private boolean starting;
+    private boolean leaving;  // a game was started and its screen isn't there yet: a second tap ended it again
     private int pendingRequest;
     private Intent pendingData;
     private TextView status;
@@ -233,6 +234,7 @@ public final class LauncherActivity extends Activity {
     // What went wrong, in words: an exception's own message (some have none, and an empty box said
     // nothing), a full phone said as such rather than as "ENOSPC".
     static String reason(Throwable e) {
+        if (LostSource.is(e)) return LostSource.TEXT;
         String text = e.getMessage();
         if (text == null || text.isEmpty()) text = e.toString();
         if (text.contains("ENOSPC") || text.contains("No space left"))
@@ -276,11 +278,13 @@ public final class LauncherActivity extends Activity {
     private boolean busy() { return copying || BuildService.running(); }
     @Override protected void onStart() {
         super.onStart();
+        leaving = false;
         BuildService.listen(this::refresh);
         refresh();
     }
     @Override protected void onResume() {
         super.onResume();
+        if (leaving) { leaving = false; refresh(); }
         // (Android notes a process's end a moment after it.)
         choose.postDelayed(this::tellGameExit, 1000);
     }
@@ -311,6 +315,12 @@ public final class LauncherActivity extends Activity {
         if (result.failed) message(result.title, result.text);
         else status.setText(result.text);
     }
+    // The game was built here and its disc's copy is on the shared storage, which Android doesn't give now. The app
+    // asked for the disc again, as if it had never been there.
+    private boolean storageAway() {
+        return getExternalFilesDir(null) == null && DeviceRecipe.games(this).stream().anyMatch(game -> DeviceBuild.library(this, game).isFile());
+    }
+    static final String STORAGE_AWAY = "The device's storage isn't available right now, and the game is on it. If this stays so, restart the device.";
     private void update() {
         boolean busy = busy();
         choose.setEnabled(!busy); image.setEnabled(!busy); log.setEnabled(!copying);
@@ -329,10 +339,12 @@ public final class LauncherActivity extends Activity {
             Button play = games.get(i);
             play.setVisibility(has ? android.view.View.VISIBLE : android.view.View.GONE);
             play.setText((DeviceBuild.installed(this) && !built ? "Build " : "Play ") + DeviceRecipe.title(this, game));
-            play.setEnabled(supported && has);
+            play.setEnabled(supported && has && !leaving);
         }
+        boolean away = imported == 0 && storageAway();
+        if (away) { choose.setEnabled(false); image.setEnabled(false); }
         status.setText(!supported ? VulkanSupport.status(vulkan)
-            : imported == 0 ? "Choose your game's folder to get started" : ready == imported ? "Ready to play" : "Ready to build your game");
+            : away ? STORAGE_AWAY : imported == 0 ? "Choose your game's folder to get started" : ready == imported ? "Ready to play" : "Ready to build your game");
         choose.setText(imported == 0 ? "Choose game folder" : DeviceBuild.installed(this) ? "Add or change a game folder" : "Change game folder");
     }
     // The system's folder or file picker; a device without one (some TV boxes have no Files app) said
@@ -375,6 +387,7 @@ public final class LauncherActivity extends Activity {
             runOnUiThread(() -> {
                 copying = false;
                 if (gone()) return;
+                leaving = start;
                 refresh();
                 // The touch switch goes with the game: the game's process never reads this one's settings.
                 if (start) startActivity(new Intent(this, GameActivity.class).putExtra(GameActivity.GAME, game)
