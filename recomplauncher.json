@@ -36,6 +36,13 @@
           "type": "file",
           "extensions": ["dol"]
         }
+      ],
+      "dumps": [
+        {
+          "name": "Wii Sports (USA) (Rev 1)",
+          "size": 4699979776,
+          "crc32": "7335fb54"
+        }
       ]
     },
     {
@@ -70,6 +77,13 @@
           "type": "file",
           "extensions": ["dol"]
         }
+      ],
+      "dumps": [
+        {
+          "name": "Wii Play (USA, Canada) (Rev 1)",
+          "size": 4699979776,
+          "crc32": "c73e458a"
+        }
       ]
     },
     {
@@ -103,6 +117,13 @@
         {
           "type": "file",
           "extensions": ["dol"]
+        }
+      ],
+      "dumps": [
+        {
+          "name": "Wii Sports Resort (USA) (En,Fr,Es) (Rev 1)",
+          "size": 4699979776,
+          "crc32": "21b4e2ae"
         }
       ]
     },
@@ -297,6 +318,11 @@
         "step": 1
       }
     }
+  ],
+  "saves": [
+    "{data}/wiisports/nand",
+    "{data}/wiiplay/nand",
+    "{data}/wiisportsresort/nand"
   ],
   "games": [
     {
