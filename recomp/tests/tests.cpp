@@ -958,6 +958,12 @@ void test_identify() {
             CHECK(i.ok && i.code == 0 && i.id == "R7PP01" && i.version == "1" &&
                   i.message == "This is Fixture!! (Europe, Australia), disc R7PP01 revision 1, " + article + upper +
                                    " image: the right disc. " + how + ", and its main.dol is checked then.");
+            // The same image under names that don't say what it is: known by its contents.
+            for (const char* plain : {"copy.image", "copy"}) {
+                disc.write(plain, image(format, "R7PP01", 1));
+                const Identity renamed = identify(disc.dir / plain, "", ours);
+                CHECK(renamed.ok && renamed.code == 0 && renamed.message == i.message);
+            }
         }
         // The same game in another revision or region: not refused before it is unpacked (its folder is checked then).
         disc.write("game.wbfs", image("wbfs", "R7PP01", 0));
@@ -2700,6 +2706,10 @@ void test_poll_loops() {
     CHECK(!timed(0x38000000));  // li r0,0: nothing but the clock, a delay
     // mftb r4; subf r0,r3,r4; cmplwi r0,100; blt back: a delay.
     CHECK(!loop({0x7C8C42E6, 0x7C032050, 0x28000064, 0x4180FFF4}));
+    // mftb r3; lwz r0,-14408(r13); cmpw r0,r3; blt back: a clock against a deadline in memory, which
+    // another thread or an interrupt may move: it may sleep. Against one on its own stack: a delay.
+    CHECK(loop({0x7C6C42E6, 0x800DC7B8, 0x7C001800, 0x4180FFF4}));
+    CHECK(!loop({0x7C6C42E6, 0x80010008, 0x7C001800, 0x4180FFF4}));
     // lwz r0,0(r13); adde r3,r3,r0; cmpwi; beq back: a sum; and a carry from the pass before (subfe r4,r5,r5).
     CHECK(!loop({0x800D0000, 0x7C630114, 0x2C000000, 0x4182FFF4}));
     CHECK(!loop({0x800D0000, 0x7C852910, 0x2C000000, 0x4182FFF4}));

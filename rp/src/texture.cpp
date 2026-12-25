@@ -38,6 +38,7 @@
 #endif
 #include <windows.h>
 #else
+#include <sched.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -665,9 +666,23 @@ bool PageWatch::start(uint8_t* base, size_t bytes) {
     return false;  // (all in use)
 }
 
+// The watch's lock is taken in the fault handler too, so it spins. The thread that holds it may have
+// lost its processor meanwhile (few cores, a busy machine): after a while of spinning the processor is
+// given up, where each waiter burned its whole time slice. (Both calls may be made in the handler.)
+void PageWatch::take_lock() {
+    for (unsigned spins = 0; lock_.test_and_set(std::memory_order_acquire); ++spins) {
+        if (spins < 256) continue;
+#if defined(_WIN32)
+        SwitchToThread();
+#else
+        sched_yield();
+#endif
+    }
+}
+
 void PageWatch::stop() {
     if (!on()) return;
-    while (lock_.test_and_set(std::memory_order_acquire)) {}
+    take_lock();
     os_protect(base_, pages_ * page_, true);
     for (size_t i = 0; i < pages_; ++i) protected_[i].store(0, std::memory_order_relaxed);
     lock_.clear(std::memory_order_release);
@@ -680,7 +695,7 @@ void PageWatch::stop() {
 
 uint64_t PageWatch::protect(const uint8_t* p, size_t bytes) {
     const size_t first = size_t(p - base_) / page_, last = (size_t(p - base_) + std::max<size_t>(bytes, 1) - 1) / page_;
-    while (lock_.test_and_set(std::memory_order_acquire)) {}
+    take_lock();
     const uint64_t mark = ticks_.load(std::memory_order_relaxed);
     for (size_t i = first; i <= last && i < pages_;) {  // (runs of pages not yet protected, a call each)
         if (protected_[i].load(std::memory_order_relaxed)) {
@@ -712,7 +727,7 @@ bool PageWatch::fault(const void* address) {
     uint8_t* base = base_;
     if (!base || a < base || a >= base + pages_ * page_) return false;
     const size_t i = size_t(a - base) / page_;
-    while (lock_.test_and_set(std::memory_order_acquire)) {}
+    take_lock();
     if (protected_[i].load(std::memory_order_relaxed)) {
         // Marked first, then writable (see above): the page's run, each page of it still protected.
         const Run run = run_[i];
@@ -1859,7 +1874,8 @@ void packs_retry_deferred(PackWorker* w) {
 // The same folders read again (the menu's Reload): only the textures whose file is new, edited or
 // gone are made again, and those whose replacement was still being read (asked again under the new
 // generation); the replacements read and the textures drawn from them stay.
-void packs_reread(const PackFiles& now, const std::vector<PackId>& failed_dumps, Frame& frame) {
+// `common_names`: files named in the common format are or were in it.
+void packs_reread(const PackFiles& now, bool common_names, const std::vector<PackId>& failed_dumps, Frame& frame) {
     std::unordered_set<PackId, PackIdHash> changed;
     size_t gone = 0;
     for (const auto& [id, file] : now)
@@ -1882,8 +1898,11 @@ void packs_reread(const PackFiles& now, const std::vector<PackId>& failed_dumps,
         g_packs.dumped.erase(id);
         changed.insert(id);
     }
+    // (A texture without a replacement is kept under its own identity, not a foreign name's: with such files new,
+    // edited or gone, each of those is looked for again.)
+    const bool look_again = common_names && !changed.empty();
     for (auto it = g_cache.begin(); it != g_cache.end();)
-        if (changed.contains(it->second.pack)) {
+        if (changed.contains(it->second.pack) || (look_again && !now.contains(it->second.pack))) {
             it = release_cached_texture(frame, it);
         } else {
             ++it;
@@ -1901,7 +1920,7 @@ void packs_end_frame(Frame& frame) {
         const bool was = g_packs.active;
         if (was && g_packs.files && c.files && c.load == g_packs.load &&
             c.dump_generation == g_packs.dump_generation && c.dump == g_packs.dump) {
-            packs_reread(*c.files, c.failed_dumps, frame);
+            packs_reread(*c.files, c.common_names || g_packs.common_names, c.failed_dumps, frame);
             g_packs.generation = c.generation, g_packs.files = std::move(c.files), g_packs.common_names = c.common_names;
             g_packs.active = !g_packs.files->empty() || !g_packs.dump.empty();
             if (!g_packs.active) {  // (nothing left to replace: textures are no longer hashed)

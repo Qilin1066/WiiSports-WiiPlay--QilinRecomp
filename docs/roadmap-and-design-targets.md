@@ -78,6 +78,7 @@ All enhancements live behind a settings file with presets, e.g.:
 Known and wanted, not done yet, with what each takes:
 
 - **A lost graphics device made again while the game runs.** Now it is named in the log and the game ends in order. Everything the renderer holds (images, pipelines, uploads) would have to be made again from the console's memory.
+- **Undo for a saves import on Android.** What an import replaced is kept in the app's folder; WiiParty QilinRecomp's start screen has the button that puts it back, here it has to be copied by hand.
 - **Touch controls on iPad**, and the touch buttons moved to places of the player's own. Android has the overlay, its size and its strength; the iPad's needs the same layout in the app there, with the tablet's motion.
 - **The menu and the Android app's screens in the player's language.** About 130 phrases of the menu and 150 of the app, which are written in the code now, moved to tables and translated.
 - **Zip, 7z and other archives as a disc.** The disc reader and the launcher's file filter have to learn them together.

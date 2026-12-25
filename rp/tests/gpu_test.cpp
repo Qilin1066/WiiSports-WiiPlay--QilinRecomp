@@ -173,8 +173,13 @@ int pages() {
             }
         }
     };
+    // A store that faulted is made again when the handler returns, and a page protected again before
+    // that faults it once more. Protected without end by a thread that never waits, the writers can stand
+    // still for as long as it wins that race. So the pages are protected a bounded number of times, with
+    // a pause between the rounds: every store lands.
     std::thread watcher([&] {
-        while (!done.load()) check_all(), ++rounds;
+        constexpr unsigned kRounds = 2000;
+        while (!done.load() && rounds < kRounds) check_all(), ++rounds, std::this_thread::yield();
     });
     for (auto& t : writers) t.join();
     done = true;

@@ -237,10 +237,13 @@ void load_wii_remote_settings() {
         const std::vector<uint8_t> d(bytes.begin(), bytes.end());
         uint32_t v = 0;
         unsigned taken = 0;
-        if (sysconf_number(d, "BT.BAR", v)) g_settings.sensor_bar_top = v != 0, ++taken;
-        if (sysconf_number(d, "BT.SENS", v) && v >= 1 && v <= 5) g_settings.ir_sensitivity = static_cast<uint8_t>(v), ++taken;
-        if (sysconf_number(d, "BT.MOT", v)) g_settings.rumble = v != 0, ++taken;
-        if (sysconf_number(d, "BT.SPKV", v) && v <= 127) g_settings.speaker_volume = static_cast<uint8_t>(v), ++taken;
+        // A console's own has its language. One without it was written by a game of an earlier version of
+        // this port, from settings that were never loaded: its empty values muted the Wii Remote.
+        const bool consoles = sysconf_number(d, "IPL.LNG", v);
+        if (consoles && sysconf_number(d, "BT.BAR", v)) g_settings.sensor_bar_top = v != 0, ++taken;
+        if (consoles && sysconf_number(d, "BT.SENS", v) && v >= 1 && v <= 5) g_settings.ir_sensitivity = static_cast<uint8_t>(v), ++taken;
+        if (consoles && sysconf_number(d, "BT.MOT", v)) g_settings.rumble = v != 0, ++taken;
+        if (consoles && sysconf_number(d, "BT.SPKV", v) && v <= 127) g_settings.speaker_volume = static_cast<uint8_t>(v), ++taken;
         rt::log("console: %u Wii Remote settings taken from %s", taken, qilin::utf8_path(sysconf).c_str());
     }
     // The player's own, over those.

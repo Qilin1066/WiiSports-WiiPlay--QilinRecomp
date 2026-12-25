@@ -13,6 +13,12 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 Carried over from the sister projects, for all three games:
 
+- Android: importing saves is all or nothing. If the phone runs full or a file can't be replaced half-way, the saves you had are put back, and a folder where a save belongs is left alone.
+- A frame no longer hangs now and then when the game changes a texture while it is being read.
+- Starting the game again (a reset, a change of settings) also works from a long path on a network folder, and where the console window's output can't be handed on.
+- Texture packs: Reload also finds newly added files with the common names (`tex1_...`).
+- A copied disc image without its file ending is recognised by its contents.
+- Short timed waits of the game are no longer mistaken for idling. (It takes effect when the game is built again.)
 - A sound device chosen by name and unplugged no longer leaves the game silent: the system's own device takes over, and the chosen one again when it is back.
 - Sound that keeps running dry on a busy computer holds a little more, and goes back to less once it has been quiet for a while.
 - A Bluetooth headset waking up no longer holds the picture.
