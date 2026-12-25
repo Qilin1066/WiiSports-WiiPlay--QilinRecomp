@@ -98,13 +98,15 @@ int main() {
     };
     check(call("NANDInit") == 0, "NAND starts in temporary tree");
     // Whether a save would fit: by the disk's free space. One block fits; 0xFFFFFFFF blocks (64 TiB)
-    // doesn't, and is said so (NAND_CHECK_SYS_INSSPACE) rather than "fits" (as it was, whatever the disk).
+    // doesn't, and is said so (both the home's and the system's space: 1 and 4) rather than "fits" (as it was, whatever the disk).
     rt::poke32(result, 0xEEEEEEEEu);
     check(call("NANDCheck", 1, 1, result) == 0 && rt::peek32(result) == 0, "a save the disk can hold fits");
-    check(call("NANDCheck", 0xFFFFFFFFu, 1, result) == 0 && rt::peek32(result) == 4, "one the disk can't hold doesn't");
+    check(call("NANDCheck", 0xFFFFFFFFu, 1, result) == 0 && rt::peek32(result) == 5, "one the disk can't hold doesn't");
     rt::poke32(result, 0xEEEEEEEEu);
-    check(call("NANDCheckAsync", 0xFFFFFFFFu, 1, result, 123, block) == 0 && rt::peek32(result) == 4, "nor asked asynchronously");
+    check(call("NANDCheckAsync", 0xFFFFFFFFu, 1, result, 123, block) == 0 && rt::peek32(result) == 5, "nor asked asynchronously");
     pending.clear();
+    check(call("NANDCheck", 1, 1, 0) == -8 && call("NANDCreate", 0) == -8 && call("NANDOpen", 0, info, 1) == -8,
+          "answers and paths at null are refused as invalid");
     rt::poke32(buffer, 0x12345678u);
     check(call("ESP_SeekContentFile", 1, 0, 0) == -1017 && call("ESP_ReadContentFile", 1, buffer, 32) == -1017 &&
               rt::peek32(buffer) == 0x12345678u, "ESP content calls report the missing IOS service and leave the buffer alone");
@@ -201,6 +203,18 @@ int main() {
     check(call("NANDWrite", info, buffer + 16, 1) == 1 && now_reads("oldXsave"), "a write after a read lands where the read ended");
     std::memcpy(rt::guest_ptr(buffer + 16), "-", 1);
     check(call("NANDSeek", info, 3, 0) == 3 && call("NANDWrite", info, buffer + 16, 1) == 1 && now_reads("old-save"), "and put back");
+    // Buffers in the uncached mirror (valid on the console, which DMAs by the physical address) are
+    // read into and answered through their cached view; a null one is refused, not written through.
+    {
+        const uint32_t uncached = 0xC0000000u | (buffer & 0x1FFFFFFFu);
+        std::memset(rt::guest_ptr(buffer + 48), 0, 8);
+        check(call("NANDSeek", info, 0, 0) == 0 && call("NANDRead", info, uncached + 48, 8) == 8 &&
+                  std::memcmp(rt::guest_ptr(buffer + 48), "old-save", 8) == 0,
+              "a read into an uncached buffer lands in the same memory");
+        check(call("NANDGetLength", info, 0xC0000000u | (result & 0x1FFFFFFFu)) == 0 && rt::peek32(result) == 8,
+              "a length answered into an uncached word");
+        check(call("NANDRead", info, 0, 8) == -8 && call("NANDGetLength", info, 0) == -8, "null buffers are refused as invalid");
+    }
     check(call("NANDClose", info) == 0 && rt::peek32(info) == 0xFFFFFFFFu, "close invalidates descriptor");
     check(call("NANDClose", info) == -8 && call("NANDRead", info, buffer, 1) == -8 &&
               call("NANDSeek", info, 0, 0) == -8 && call("NANDGetLength", info, result) == -8,
@@ -535,7 +549,7 @@ int main() {
         // The free-space question goes through the queue too: it sleeps, and its answer comes back.
         rp::slept = 0;
         rt::poke32(result, 0xEEEEEEEEu);
-        check(call("NANDCheck", 0xFFFFFFFFu, 1, result) == 0 && rp::slept == 1 && rt::peek32(result) == 4,
+        check(call("NANDCheck", 0xFFFFFFFFu, 1, result) == 0 && rp::slept == 1 && rt::peek32(result) == 5,
               "beside: NANDCheck sleeps its thread and wakes with the answer");
         rt::poke32(result, 0xEEEEEEEEu);
         const unsigned told_check = callbacks;

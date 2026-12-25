@@ -15,6 +15,7 @@
 
 #include "boot.hpp"
 #include "game.hpp"
+#include "os.hpp"
 #include "sc.hpp"
 #include "sdk.hpp"
 #include "qilin/host/paths.hpp"
@@ -68,10 +69,10 @@ void SCGetProgressiveMode(Cpu& c) { c.r[3] = pal50() ? 0 : kProgressive; }  // (
 void SCGetSoundMode(Cpu& c) { c.r[3] = g_settings.sound; }
 void SCGetProductArea(Cpu& c) { c.r[3] = product_area(); }
 void SCGetDisplayOffsetH(Cpu& c) { c.r[3] = 0; }  // the picture's sideways shift: none
-void SCGetCounterBias(Cpu& c) {                   // (u32* bias) -> TRUE: the clock's offset, here none
-    rt::poke32(c.r[3], 0);
-    c.r[3] = 1;
-}
+// () -> u32: the seconds the console's clock is set off its counter, here none. It takes no
+// argument and returns the bias itself: it was taken as (u32* bias) -> TRUE, so it wrote a zero
+// wherever r3 happened to point and returned a bias of 1 second.
+void SCGetCounterBias(Cpu& c) { c.r[3] = 0; }
 void SCGetBtDpdSensibility(Cpu& c) { c.r[3] = g_settings.ir_sensitivity; }
 void SCGetWpadSensorBarPosition(Cpu& c) { c.r[3] = g_settings.sensor_bar_top ? 1 : 0; }
 void SCGetWpadSpeakerVolume(Cpu& c) { c.r[3] = g_settings.speaker_volume; }
@@ -114,7 +115,12 @@ void SCGetSimpleAddressRegionIdHi(Cpu& c) { c.r[3] = 0; }  // (u8* id) -> BOOL
 
 // (SCIdleMode*: WiiConnect24 on in standby, the slot's light) -> TRUE: both off, as on a console never set up for them.
 void SCGetIdleMode(Cpu& c) {
-    if (c.r[3]) rt::poke8(c.r[3], 0), rt::poke8(c.r[3] + 1, 0);
+    if (!guest_range_ok(c.r[3], 2)) {  // (written through into the host's memory)
+        c.r[3] = 0;
+        return;
+    }
+    rt::poke8(cached_view(c.r[3]), 0);
+    rt::poke8(cached_view(c.r[3]) + 1, 0);
     c.r[3] = 1;
 }
 void SCGetScreenSaverMode(Cpu& c) { c.r[3] = 1; }  // the console's dimming: on, as it comes

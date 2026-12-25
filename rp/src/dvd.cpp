@@ -399,9 +399,9 @@ bool file_missing(const std::filesystem::path& path) {
 #endif
 }
 
-// The file whose FST start is `start`, for a read of `length` bytes at `offset`, checked as the SDK
-// checks it (on the game's thread, so a wrong read stops there with the game's registers).
-const Entry& entry_for_read(Cpu& c, uint32_t start, uint32_t length, uint32_t offset) {
+// The file whose FST start is `start`, for a read of `length` bytes at `offset` into `addr`, checked as
+// the SDK checks it (on the game's thread, so a wrong read stops there with the game's registers).
+const Entry& entry_for_read(Cpu& c, uint32_t start, uint32_t& addr, uint32_t length, uint32_t offset) {
     const auto it = g_by_start.find(start);
     if (it == g_by_start.end()) rt::fatal(&c, "DVD read from %09llX, which starts no file",
                                              static_cast<unsigned long long>(uint64_t{start} << 2));  // (past 4 GB on a Wii disc)
@@ -411,6 +411,12 @@ const Entry& entry_for_read(Cpu& c, uint32_t start, uint32_t length, uint32_t of
     // console, the drive returning what follows the file, where this stopped the game.
     if (uint64_t{offset} + length >= uint64_t{e.size} + 32)
         rt::fatal(&c, "DVD read past the end of %s (%u bytes at %u)", e.path.c_str(), length, offset);
+    if (length == 0) return e;
+    // Written through the cached view: the drive's DMA takes any view of the memory, but only the
+    // cached ones are at rt::guest_ptr (an uncached buffer, valid on the console, faulted here).
+    if (!guest_range_ok(addr, length))
+        rt::fatal(&c, "DVD read of %s into %08X (%u bytes), outside the console's memory", e.path.c_str(), addr, length);
+    addr = cached_view(addr);
     return e;
 }
 
@@ -515,7 +521,7 @@ bool read_bytes(const Entry& e, uint8_t* out, uint32_t length, uint32_t offset, 
 // Read from the file whose FST start is `start` into guest memory, on the game's thread: what the
 // drive would return.
 int32_t read_file(Cpu& c, uint32_t start, uint32_t addr, uint32_t length, uint32_t offset) {
-    const Entry& e = entry_for_read(c, start, length, offset);
+    const Entry& e = entry_for_read(c, start, addr, length, offset);
     const HostWaitTimer waited(HostWait::disc);
     std::string failure;
     if (!read_bytes(e, rt::guest_ptr(addr), length, offset, failure)) rt::fatal(&c, "%s", failure.c_str());
@@ -665,7 +671,7 @@ void DVDInit(Cpu&) { load_fst(); }
 
 void DVDConvertPathToEntrynum(Cpu& c) {
     load_fst();
-    c.r[3] = static_cast<uint32_t>(path_to_entry(reinterpret_cast<const char*>(rt::guest_ptr(c.r[3]))));
+    c.r[3] = static_cast<uint32_t>(path_to_entry(guest_string(c.r[3], 1024).c_str()));
 }
 
 void DVDFastOpen(Cpu& c) {  // (entrynum, fileInfo) -> TRUE, or FALSE for a directory or a bad number
@@ -687,7 +693,7 @@ void DVDFastOpen(Cpu& c) {  // (entrynum, fileInfo) -> TRUE, or FALSE for a dire
 
 void DVDOpen(Cpu& c) {  // (path, fileInfo) -> TRUE, or FALSE if there's no such file
     load_fst();
-    const int32_t n = path_to_entry(reinterpret_cast<const char*>(rt::guest_ptr(c.r[3])));
+    const int32_t n = path_to_entry(guest_string(c.r[3], 1024).c_str());
     c.r[3] = n < 0 ? 0 : static_cast<uint32_t>(n);
     DVDFastOpen(c);
 }
@@ -726,7 +732,7 @@ void DVDReadPrio(Cpu& c) {  // (fileInfo, addr, length, offset, prio) -> bytes r
     static uint32_t next_key = 0;
     auto job = std::make_shared<ReadJob>();
     job->block = fi, job->addr = c.r[4], job->length = c.r[5], job->offset = c.r[6], job->sync = true, job->prio = std::min(c.r[7], 3u);
-    job->entry = &entry_for_read(c, rt::peek32(fi + 0x30), job->length, job->offset);
+    job->entry = &entry_for_read(c, rt::peek32(fi + 0x30), job->addr, job->length, job->offset);
     job->id = 0x7D000000u | (next_key++ & 0x00FFFFFFu);
     const uint32_t addr = fi, length = job->length;
     rt::put32(rt::Mem{rt::guest_base(), c}, fi + 0x0C, 1);  // busy
@@ -741,7 +747,7 @@ void DVDReadAsyncPrio(Cpu& c) {  // (fileInfo, addr, length, offset, callback, p
     if (reads_beside() && c.r[5] != 0) {
         auto job = std::make_shared<ReadJob>();
         job->block = fi, job->addr = c.r[4], job->length = c.r[5], job->offset = c.r[6], job->prio = std::min(c.r[8], 3u);
-        job->entry = &entry_for_read(c, rt::peek32(fi + 0x30), job->length, job->offset);
+        job->entry = &entry_for_read(c, rt::peek32(fi + 0x30), job->addr, job->length, job->offset);
         const rt::Mem memory{rt::guest_base(), c};
         rt::put32(memory, fi + 0x20, 0);
         rt::put32(memory, fi + 0x38, callback);

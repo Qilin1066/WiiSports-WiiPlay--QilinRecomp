@@ -138,6 +138,7 @@ constexpr uint32_t kFnHigh = 0x80004000u, kFnLowSender = 0x80004010u, kFnMutexTa
                    kFnSelf = 0x80004060u, kFnHolder = 0x80004070u, kFnWanter = 0x80004080u, kFnMiddle = 0x80004090u, kFnCancelled = 0x800040A0u, kFnOldSleep = 0x800040B0u, kFnNewSleep = 0x800040C0u, kFnChain = 0x800040D0u, kFnChainWaiter = 0x800040E0u;
 constexpr uint32_t kFnResumeA = 0x800040F0u, kFnLoopingHandler = 0x80004100u, kFnSwitch = 0x80004110u;
 constexpr uint32_t kFnJoiner = 0x80004120u, kFnSelfCancel = 0x80004130u, kFnSleeper = 0x80004140u;
+constexpr uint32_t kFnCancelInterrupted = 0x80004150u, kFnCancelledByAlarm = 0x80004160u, kFnMutexKeeper = 0x80004170u;
 constexpr uint32_t kFnPeriodic = 0x80004200u, kFnInterrupt = 0x80004210u, kFnWake = 0x80004220u,
                    kFnWhichAlarm = 0x80004230u, kFnPower = 0x80004240u, kFnReset = 0x80004250u, kFnTryLocker = 0x80004260u,
                    kFnTryExiter = 0x80004270u, kFnBurner = 0x80004280u, kFnQueueSleeper = 0x80004290u;
@@ -312,6 +313,24 @@ void fn_self_cancel(Cpu& c) {
     os(c, kCancelThread, os(c, kGetCurrentThread));
     note("FAIL a thread went on after cancelling itself");
 }
+void fn_cancel_interrupted(Cpu& c) {  // an alarm handler that cancels thread A, which it interrupted
+    note("alarm-cancels");
+    os(c, kCancelThread, kThreadA);
+    note("handler-done");
+}
+void fn_cancelled_by_alarm(Cpu& c) {  // loops until an alarm's handler cancels it
+    note("looping");
+    os(c, kCreateAlarm, kAlarm);
+    c.r[3] = kAlarm, c.r[4] = 0, c.r[5] = 0, c.r[6] = static_cast<uint32_t>(rp::kTimerHz / 500), c.r[7] = kFnCancelInterrupted;
+    rt::call(c, kSetAlarm);
+    lifted_loop(c, 5000);
+    note("FAIL a thread cancelled by an interrupt ran on");
+}
+void fn_mutex_keeper(Cpu& c) {  // ends holding the mutex, made again and taken by main meanwhile
+    os(c, kLockMutex, kMutex);
+    os(c, kSuspendThread, os(c, kGetCurrentThread));
+    note("keeper-ends");
+}
 void fn_looping_handler(Cpu& c) {  // one that readies A, then loops: nothing may switch inside it
     os(c, kResumeThread, kThreadA);
     lifted_loop(c, 10);
@@ -341,6 +360,7 @@ const rt::FunctionEntry kFunctions[] = {  // sorted by address
     {kFnChain, fn_chain}, {kFnChainWaiter, fn_chain_waiter},
     {kFnResumeA, fn_resume_a}, {kFnLoopingHandler, fn_looping_handler}, {kFnSwitch, fn_switch},
     {kFnJoiner, fn_joiner}, {kFnSelfCancel, fn_self_cancel}, {kFnSleeper, fn_sleeper},
+    {kFnCancelInterrupted, fn_cancel_interrupted}, {kFnCancelledByAlarm, fn_cancelled_by_alarm}, {kFnMutexKeeper, fn_mutex_keeper},
     {kFnPeriodic, fn_periodic}, {kFnInterrupt, fn_interrupt}, {kFnWake, fn_wake},
     {kFnWhichAlarm, fn_which_alarm}, {kFnPower, fn_power}, {kFnReset, fn_reset}, {kFnTryLocker, fn_try_locker},
     {kFnTryExiter, fn_try_exiter}, {kFnBurner, fn_burner}, {kFnQueueSleeper, fn_queue_sleeper},
@@ -664,6 +684,48 @@ void test_priority_detach_switch(Cpu& c) {
     expect("OSSetThreadPriority, OSIsThreadTerminated, OSDetachThread and the switch callback",
            {"A waits", "high 1", "set 1", "terminated 1", "bad 0", "join 0", "before 0", "switch main>B", "high 2",
             "switch B>main"});
+}
+
+// An alarm's handler cancels the thread it interrupted: the handler runs to its end, then the thread
+// ends (its joiner reads the -1 it was created with), and interrupts go on being delivered after it.
+void test_cancel_from_interrupt(Cpu& c) {
+    create(c, kThreadA, kFnCancelledByAlarm, 0, kStackA, 8);
+    os(c, kResumeThread, kThreadA);  // above main: it runs at once, until the alarm's handler cancels it
+    const uint32_t joined = os(c, kJoinThread, kThreadA, kOut);
+    note("joined " + std::to_string(joined) + " " + std::to_string(static_cast<int32_t>(rt::peek32(kOut))));
+    create(c, kThreadA, kFnHigh, 7, kStackA, 8);
+    os(c, kCreateAlarm, kAlarm);
+    c.r[3] = kAlarm, c.r[4] = 0, c.r[5] = 0, c.r[6] = static_cast<uint32_t>(rp::kTimerHz / 1000), c.r[7] = kFnResumeA;
+    rt::call(c, kSetAlarm);
+    lifted_loop_until(c, "high 7");
+    os(c, kJoinThread, kThreadA, 0);
+    expect("a thread cancelled by an interrupt's handler ends when the interrupt is over; interrupts go on",
+           {"looping", "alarm-cancels", "handler-done", "joined 1 -1", "high 7"});
+}
+
+// A mutex made again while a thread held it: that thread's end leaves it to whoever holds it by then.
+void test_mutex_made_again(Cpu& c) {
+    os(c, kInitMutex, kMutex);
+    create(c, kThreadA, kFnMutexKeeper, 0, kStackA, 8);
+    os(c, kResumeThread, kThreadA);
+    os(c, kInitMutex, kMutex);
+    os(c, kLockMutex, kMutex);
+    os(c, kResumeThread, kThreadA);
+    os(c, kJoinThread, kThreadA, 0);
+    note(rt::peek32(kMutex + 8) == kDefaultThread && rt::peek32(kMutex + 0xC) == 1 ? "still main's" : "FAIL the mutex was released");
+    os(c, kUnlockMutex, kMutex);
+    expect("a mutex made again is no longer its old holder's to release", {"keeper-ends", "still main's"});
+}
+
+// An interrupt nothing handles is dropped (it ended the game).
+void test_no_handler(Cpu& c) {
+    os(c, kSetInterruptHandler, 21, 0);
+    os(c, kUnmaskInterrupts, 0x80000000u >> 21);
+    rp::raise_interrupt(21);
+    os(c, kRestoreInterrupts, 1);
+    os(c, kMaskInterrupts, 0x80000000u >> 21);
+    note("goes on");
+    expect("an interrupt with no handler is dropped", {"goes on"});
 }
 
 void test_cancellation(Cpu& c) {
@@ -1207,6 +1269,9 @@ int main(int argc, char** argv) {
     test_guest_cpu(c);
     test_priority_detach_switch(c);
     test_cancellation(c);
+    test_cancel_from_interrupt(c);
+    test_mutex_made_again(c);
+    test_no_handler(c);
     test_donation_withdrawal(c);
     test_buttons(c);
     test_alarm_and_sleep(c);

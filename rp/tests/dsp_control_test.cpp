@@ -54,6 +54,8 @@ void add_timer_source(std::function<void()>, std::function<uint64_t()>, bool) {}
 uint64_t time_base() { return now; }
 void note_register_change(uint64_t) {}
 uint32_t interrupt_mask() { return 0; }
+void raise_interrupt(uint32_t) {}
+void note_deadline(uint64_t) {}
 uint64_t fifo_wait_ns() { return 0; }  // (no GPU, disc or guest threads here)
 uint64_t catch_up_wait_ns() { return 0; }
 uint64_t host_wait_ns(HostWait) { return 0; }

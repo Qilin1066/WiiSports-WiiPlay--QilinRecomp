@@ -1466,6 +1466,10 @@ void write_reg(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
             if (v & 4) g_token_pending = g_token_raised = false;
             if (v & 8) g_finish_pending = g_finish_raised = false;
             g_pe[i] = static_cast<uint16_t>(v & 3);
+            // The interrupt line is status and enable: one already pending is raised when its enable is
+            // turned on (it waited for the next event, a frame late or never).
+            if ((v & 2) && g_finish_pending && !g_finish_raised) g_finish_raised = true, raise_interrupt(19);
+            if ((v & 1) && g_token_pending && !g_token_raised) g_token_raised = true, raise_interrupt(18);
             return;
         }
         g_pe[i] = static_cast<uint16_t>(v);

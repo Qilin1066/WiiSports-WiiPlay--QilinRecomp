@@ -122,7 +122,7 @@ void TRKWriteConsole(Cpu& c) {
     c.r[3] = 0;
 }
 
-void OSRegisterVersion(Cpu& c) { rt::log("%s", reinterpret_cast<const char*>(rt::guest_ptr(c.r[3]))); }
+void OSRegisterVersion(Cpu& c) { rt::log("%s", guest_string(c.r[3], 256).c_str()); }
 
 void OSPanic(Cpu& c) {  // OSPanic(file, line, format, ...): the message as the console would print it
     const std::string file = guest_string(c.r[3], 256), message = format_guest(c, c.r[5], 6);
@@ -288,24 +288,51 @@ void PPCMtwpar(Cpu& c) {
 // ---- caches: the host's are coherent, so only dcbz's zeroing is left to do.
 void nothing(Cpu&) {}
 void DCZeroRange(Cpu& c) {
-    const uint32_t start = c.r[3] & ~31u, end = (c.r[3] + c.r[4] + 31) & ~31u;
-    if (c.r[4]) std::memset(rt::guest_ptr(start), 0, end - start);
+    const uint32_t start = c.r[3] & ~31u;
+    const uint64_t end = (uint64_t{c.r[3]} + c.r[4] + 31) & ~uint64_t{31};
+    if (!c.r[4]) return;
+    // (A range outside MEM1 and MEM2, or one wrapping past 4 GB, was zeroed in the host's memory.)
+    if (end - start > 0xFFFFFFFFu || !guest_range_ok(start, uint32_t(end - start)))
+        rt::fatal(&c, "DCZeroRange(%08X, %u) is outside the console's memory", c.r[3], c.r[4]);
+    std::memset(rt::guest_ptr(cached_view(start)), 0, size_t(end - start));  // (an uncached range at its cached view)
 }
 
 // ---- the locked cache: 16 KB at 0xE0000000 (the runtime backs it). Its DMA
 // is a copy, done at once, so there's never a queue to wait for.
 uint32_t blocks(uint32_t n) { return n == 0 ? 128 : n; }  // 0 means 128 blocks of 32 bytes
-void LCLoadBlocks(Cpu& c) { std::memmove(rt::guest_ptr(c.r[3]), rt::guest_ptr(c.r[4] | 0x80000000u), 32 * blocks(c.r[5])); }
-void LCStoreBlocks(Cpu& c) { std::memmove(rt::guest_ptr(c.r[3] | 0x80000000u), rt::guest_ptr(c.r[4]), 32 * blocks(c.r[5])); }
+// The DMA takes main memory's physical address, as the SDK hands it over (masked to 0x1FFFFFFF): a
+// pointer in the uncached mirror (0xC0000000, how the GPU's buffers are often named) works on the
+// console, and was used here as it came, past the guest's memory. A range off the end of RAM or
+// of the locked cache stops with the call's name rather than overrunning host memory.
+uint32_t dma_memory(Cpu& c, const char* call, uint32_t address, uint32_t bytes) {
+    const uint32_t a = (address & 0x1FFFFFFFu) | 0x80000000u, physical = a & 0x1FFFFFFFu;
+    const bool mem1 = physical + uint64_t{bytes} <= 0x01800000u;
+    const bool mem2 = physical >= 0x10000000u && physical + uint64_t{bytes} <= 0x14000000u;
+    if (!mem1 && !mem2) rt::fatal(&c, "%s: %u bytes at %08X are outside MEM1 and MEM2", call, bytes, address);
+    return a;
+}
+uint32_t locked_cache(Cpu& c, const char* call, uint32_t address, uint32_t bytes) {
+    if (address < 0xE0000000u || address - 0xE0000000u + uint64_t{bytes} > 0x4000u)
+        rt::fatal(&c, "%s: %u bytes at %08X are outside the locked cache (16 KB at E0000000)", call, bytes, address);
+    return address;
+}
+void LCLoadBlocks(Cpu& c) {  // (destLC, srcAddr, blocks)
+    const uint32_t n = 32 * blocks(c.r[5]);
+    std::memmove(rt::guest_ptr(locked_cache(c, "LCLoadBlocks", c.r[3], n)), rt::guest_ptr(dma_memory(c, "LCLoadBlocks", c.r[4], n)), n);
+}
+void LCStoreBlocks(Cpu& c) {  // (destAddr, srcLC, blocks)
+    const uint32_t n = 32 * blocks(c.r[5]);
+    std::memmove(rt::guest_ptr(dma_memory(c, "LCStoreBlocks", c.r[3], n)), rt::guest_ptr(locked_cache(c, "LCStoreBlocks", c.r[4], n)), n);
+}
 void LCStoreData(Cpu& c) {  // (dest, srcLC, bytes) -> DMA transactions issued
-    const uint32_t n = (c.r[5] + 31) / 32;
-    std::memmove(rt::guest_ptr(c.r[3] | 0x80000000u), rt::guest_ptr(c.r[4]), 32 * n);
+    const uint32_t n = uint32_t((uint64_t{c.r[5]} + 31) / 32);  // (a count near 4 GB wrapped to none, past the bounds check)
+    std::memmove(rt::guest_ptr(dma_memory(c, "LCStoreData", c.r[3], 32 * n)), rt::guest_ptr(locked_cache(c, "LCStoreData", c.r[4], 32 * n)), 32 * n);
     c.r[3] = (n + 127) / 128;
 }
 
 // ---- time: the time base counts at a quarter of the bus clock, from 1 January 2000 (time_base).
 void OSGetTime(Cpu& c) {
-    const uint64_t t = time_base();
+    const uint64_t t = date_base();
     c.r[3] = static_cast<uint32_t>(t >> 32);
     c.r[4] = static_cast<uint32_t>(t);
 }
@@ -317,7 +344,9 @@ void OSGetTick(Cpu& c) { c.r[3] = static_cast<uint32_t>(time_base()); }
 // usec.
 void OSTicksToCalendarTime(Cpu& c) {
     const int64_t ticks = static_cast<int64_t>(uint64_t(c.r[3]) << 32 | c.r[4]);
-    const uint32_t td = c.r[5];
+    if (!guest_range_ok(c.r[5], 40))  // (ten words written through into the host's memory)
+        rt::fatal(&c, "OSTicksToCalendarTime into %08X, outside the console's memory", c.r[5]);
+    const uint32_t td = cached_view(c.r[5]);
     constexpr int64_t kPerSecond = int64_t(kTimerHz), kPerDay = kPerSecond * 86400;
     int64_t days = ticks / kPerDay, rest = ticks % kPerDay;
     if (rest < 0) rest += kPerDay, --days;
@@ -525,7 +554,9 @@ void NETCalcCRC32(Cpu& c) {
         else return uint32_t{p[0]} | uint32_t{p[1]} << 8 | uint32_t{p[2]} << 16 | uint32_t{p[3]} << 24;
     };
     uint32_t crc = 0xFFFFFFFFu;
-    const uint8_t* p = rt::guest_ptr(c.r[3]);
+    if (c.r[4] && !guest_range_ok(c.r[3], c.r[4]))  // (read on into the host's memory)
+        rt::fatal(&c, "NETCalcCRC32 of %u bytes at %08X, outside the console's memory", c.r[4], c.r[3]);
+    const uint8_t* p = rt::guest_ptr(cached_view(c.r[3]));
     uint32_t remaining = c.r[4];
     // Each table combines one byte at its position in an eight-byte block.
     for (; remaining >= 8; remaining -= 8, p += 8) {
@@ -571,7 +602,14 @@ void post_interrupt(std::function<void(Cpu&)> work) { g_pending.push(std::move(w
 bool call_interrupt_handler(Cpu& c, uint32_t n) {
     if (g_mask & (0x80000000u >> n)) return false;
     const uint32_t h = g_handlers[n];
-    if (!h) rt::fatal(&c, "interrupt %u has no handler", n);
+    if (!h) {
+        // Unmasked with no handler set: dropped, as the console's OS returns from one it has nothing
+        // for. Stopping the game for it helped nobody. Said once for each interrupt.
+        static uint32_t said = 0;
+        if (!(said & (0x80000000u >> n))) rt::log("interrupt %u came with no handler set: dropped", n);
+        said |= 0x80000000u >> n;
+        return true;
+    }
     guest_callback(c, h, n, rt::peek32(0x800000D4u));
     return true;
 }
@@ -673,6 +711,30 @@ uint64_t time_base() {
     if (ns <= UINT64_MAX / 243u) return g_epoch + ns * 243u / 4000u;
     // At 60.75 MHz, split the quotient and remainder once the product would overflow.
     return g_epoch + ns / 4000u * 243u + ns % 4000u * 243u / 4000u;
+}
+
+uint64_t date_base() {
+    const uint64_t t = time_base();
+    return t + date_offset();
+}
+
+uint64_t date_offset() {
+    if (replay()) return 0;
+    // The time left out of the guest's clock (the menu's pauses, the PC asleep) is the date's all the same:
+    // put back once it reaches a minute, in one step, as a console's clock moves on under a long HOME Menu.
+    // Without it the game's date fell behind (a Mii's records and a day's fitness test on the wrong day after
+    // a night asleep with the game open); OSGetTick and the alarms keep the steady clock.
+    static std::atomic<int64_t> applied{0};
+    int64_t ns = applied.load(std::memory_order_relaxed);
+    if (const int64_t left = g_clock.host_at(0); left - ns >= int64_t{60'000'000'000}) {
+        if (applied.compare_exchange_strong(ns, left, std::memory_order_relaxed)) {
+            rt::log("the game's date moves on %.0f s, the time it didn't run (its clock for timing stays as it was)",
+                    double(left - ns) / 1e9);
+            ns = left;
+        }
+    }
+    const auto u = static_cast<uint64_t>(std::max<int64_t>(ns, 0));
+    return u / 4000u * 243u + u % 4000u * 243u / 4000u;
 }
 
 namespace {

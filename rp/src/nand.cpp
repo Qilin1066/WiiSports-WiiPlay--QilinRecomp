@@ -47,6 +47,7 @@
 #include "save_history.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
+#include "qilin/rt/writes_under_way.hpp"
 #include "os.hpp"
 #include "mii_db.hpp"
 #include "qilin/host/paths.hpp"
@@ -73,7 +74,21 @@ namespace fs = std::filesystem;
 namespace {
 
 // NAND_RESULT_* (nand.h).
-constexpr int32_t kOk = 0, kAccess = -1, kExists = -6, kInvalid = -8, kMaxFd = -10, kNoExists = -12;
+constexpr int32_t kOk = 0, kAccess = -1, kExists = -6, kInvalid = -8, kMaxBlocks = -9, kMaxFd = -10, kNoExists = -12;
+// A failed write or create as the console says it: a full disk is its flash's MAXBLOCKS (the game's "not
+// enough room" path), anything else ACCESS. (Every failure was ACCESS: no room read as refused.)
+int32_t failure(int error) {
+#if defined(EDQUOT)
+    if (error == EDQUOT) return kMaxBlocks;
+#endif
+    return error == ENOSPC ? kMaxBlocks : kAccess;
+}
+int32_t failure(const std::error_code& ec) {
+#if defined(EDQUOT)
+    if (ec == std::error_code(EDQUOT, std::generic_category())) return kMaxBlocks;
+#endif
+    return ec == std::errc::no_space_on_device ? kMaxBlocks : kAccess;
+}
 // The game's home directory.
 std::string home_dir() {
     char dir[40];
@@ -120,7 +135,18 @@ void save_failed(const fs::path& file, const std::string& why) {
 // What the last failed write's errno says (a full disk, a folder made read-only).
 std::string errno_text(int error) { return error ? std::strerror(error) : "the system gave no reason"; }
 
-std::string guest_string(uint32_t a) { return reinterpret_cast<const char*>(rt::guest_ptr(a)); }
+// A guest path, read no further than the console's NAND_MAX_PATH (64 with its end): one with no end
+// there (or a bad pointer) comes back too long, which odd_path refuses as invalid, as the console does.
+std::string guest_path(uint32_t a) {
+    std::string s;
+    for (uint32_t i = 0; i < 65; ++i) {
+        if (!guest_range_ok(a + i, 1)) return std::string(65, 'x');
+        const char ch = static_cast<char>(*rt::guest_ptr(cached_view(a + i)));
+        if (!ch) return s;
+        s += ch;
+    }
+    return s;
+}
 
 // A guest path, absolute or relative to the current directory, normalised:
 // "." and ".." resolved, at most up to the root. Empty if it's malformed.
@@ -269,7 +295,11 @@ void swap_in(const fs::path& from, const fs::path& to, std::error_code& ec) {
                 const std::wstring& name = target.native();
                 std::vector<unsigned char> buffer(sizeof(FILE_RENAME_INFO) + name.size() * sizeof(wchar_t));
                 auto* info = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
-                info->Flags = 0x1 | 0x2;  // FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS
+                // FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS |
+                // FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE: a save made read-only (a copy from a CD, a
+                // restore) is replaced as on the console; it failed every save. (Windows before 10 1809
+                // refuses the flag, and the rename below is tried.)
+                info->Flags = 0x1 | 0x2 | 0x40;
                 info->RootDirectory = nullptr;
                 info->FileNameLength = static_cast<DWORD>(name.size() * sizeof(wchar_t));
                 std::memcpy(info->FileName, name.data(), name.size() * sizeof(wchar_t));
@@ -329,8 +359,8 @@ void init_root() {
 void reply(Cpu& c, int32_t result) { c.r[3] = static_cast<uint32_t>(result); }
 
 // The descriptor a NANDFileInfo holds, read on the game's thread as the call is made (as the SDK
-// reads it to pass to IOS); none for a null info.
-uint32_t fd_of(uint32_t info) { return info ? rt::peek32(info) : UINT32_MAX; }
+// reads it to pass to IOS); none for an info outside its memory.
+uint32_t fd_of(uint32_t info) { return guest_range_ok(info, 4) ? rt::peek32(cached_view(info)) : UINT32_MAX; }
 FILE* file_at(uint32_t fd) { return fd < g_files.size() ? g_files[fd] : nullptr; }
 
 // ---- the operations, each giving a NAND result
@@ -345,10 +375,11 @@ int32_t do_create(const std::string& path) {
     FILE* f = rt::open_file(p, "wbx");
     if (!f) {
         if (errno == EEXIST) return kExists;
-        save_failed(p, "creating it failed: " + errno_text(errno));
-        return kAccess;
+        const int error = errno;
+        save_failed(p, "creating it failed: " + errno_text(error));
+        return failure(error);
     }
-    return std::fclose(f) == 0 ? kOk : kAccess;
+    return std::fclose(f) == 0 ? kOk : failure(errno);
 }
 int32_t do_create_dir(const std::string& path) {
     if (odd_path(path)) return kInvalid;
@@ -360,7 +391,7 @@ int32_t do_create_dir(const std::string& path) {
     if (!fs::is_directory(p.parent_path(), ec)) return kNoExists;
     if (fs::create_directory(p, ec) && !ec) return kOk;
     save_failed(p, "creating its folder failed: " + ec.message());
-    return kAccess;
+    return failure(ec);
 }
 // A host file or folder removed, each file in it kept in the save history first, as a write's old
 // file is (and a delete on the GameCube ports' memory cards): a game that deletes its save before
@@ -422,7 +453,7 @@ void leak_descriptor(size_t fd, uint32_t info) {
 // mode: 1 read, 2 write, 3 both. `safe` (and writing): through a copy, swapped in on close.
 // The descriptor goes to `opened`, for the game's thread to write into the info.
 int32_t do_open(const std::string& path, uint32_t info, uint32_t mode, bool safe, uint32_t& opened) {
-    if (!info || mode < 1 || mode > 3 || odd_path(path)) return kInvalid;
+    if (!guest_range_ok(info, 4) || mode < 1 || mode > 3 || odd_path(path)) return kInvalid;
     const fs::path p = host_path(path);
     std::error_code ec;
     if (!fs::is_regular_file(p, ec)) return fs::exists(p, ec) ? kInvalid : kNoExists;
@@ -437,10 +468,10 @@ int32_t do_open(const std::string& path, uint32_t info, uint32_t mode, bool safe
         open_path = safe_copy(p, fd);
         fs::copy_file(p, open_path, fs::copy_options::overwrite_existing, ec);
         if (ec) {
-            const std::string why = ec.message();
+            const std::error_code why = ec;
             fs::remove(open_path, ec);  // (a copy cut short isn't left for the next start to report)
-            save_failed(p, "its copy for writing couldn't be made: " + why);
-            return kAccess;
+            save_failed(p, "its copy for writing couldn't be made: " + why.message());
+            return failure(why);
         }
         // The copy takes a read-only save's attribute along (one copied from a disc or an archive), and
         // then couldn't be opened to write: the copy is the game's to write, whatever the save was.
@@ -480,17 +511,20 @@ int32_t do_close(uint32_t fd) {
         errno = 0;
         bool ok = !g_write_failed[fd] && (!g_dirty[fd] || rt::sync_file(f));
         ok = std::fclose(f) == 0 && ok;
+        const int error = errno;
         // (A failed write was said as it failed; one that only the flush or close finds is said here.)
-        if (!ok && !g_warned[fd]) save_failed(g_paths[fd], "flushing it to the disk failed: " + errno_text(errno));
+        if (!ok && !g_warned[fd]) save_failed(g_paths[fd], "flushing it to the disk failed: " + errno_text(error));
         // The Mii database written (its hidden part): shared with the other games (mii_db.hpp).
         if (ok && g_dirty[fd] && g_paths[fd].lexically_normal() == (g_root / mii::kDatabasePath).lexically_normal())
             mii::game_wrote([](const std::string& line) { rt::log("%s", line.c_str()); });
-        return ok ? kOk : kAccess;
+        return ok ? kOk : failure(error);
     }
     // A safe write: on the disk first, then one rename makes it the save.
     const fs::path copy = safe_copy(target, fd);
+    errno = 0;
     bool synced = rt::sync_file(f) && !g_write_failed[fd];
     synced = std::fclose(f) == 0 && synced;
+    const int error = errno;
     std::error_code ec;
     // Nothing written: the save is as it was, whether or not its unused copy can go now (a scanner
     // holding it): told a failure, the game reported a save error for a close with nothing to save.
@@ -502,16 +536,17 @@ int32_t do_close(uint32_t fd) {
         return kOk;
     }
     if (synced && !in_tmp(target)) {
-        std::string error;
-        if (!backup_save(g_root, target, error)) { rt::log("saves: %s", error.c_str()); synced = false; }
+        std::string why;
+        if (!backup_save(g_root, target, why)) { rt::log("saves: %s", why.c_str()); synced = false; }
     }
     if (synced) swap_in(copy, target, ec);
     if (!synced || ec) {
         if (!g_warned[fd])
             save_failed(target, (synced ? "replacing it failed: " + ec.message() : std::string("writing, flushing or backing it up failed")) +
                                     "; the one before it is kept");
+        const int32_t result = ec ? failure(ec) : failure(error);
         fs::remove(copy, ec);
-        return kAccess;
+        return result;
     }
     if (target.lexically_normal() == (g_root / mii::kDatabasePath).lexically_normal())
         mii::game_wrote([](const std::string& line) { rt::log("%s", line.c_str()); });
@@ -560,24 +595,26 @@ int32_t do_write(uint32_t fd, const std::vector<uint8_t>& data) {
         }
     }
     // A write that fails is said once per open (save_failed), with what the system says of it.
-    const auto failed = [&](const char* what) {
+    const auto failed = [&](const char* what, int error) {
         g_write_failed[fd] = true;
-        if (!g_warned[fd]) save_failed(g_paths[fd], what + errno_text(errno));
+        if (!g_warned[fd]) save_failed(g_paths[fd], what + errno_text(error));
         g_warned[fd] = true;
+        return failure(error);
     };
     // A write after a read needs the stream positioned between them (C's rule for a FILE opened for
     // both: without it the write may land elsewhere or fail); a write is flushed below, so a read
     // after one needs nothing more.
     errno = 0;
     if (!rt::seek_file(f, 0, SEEK_CUR)) {
-        failed("positioning it failed: ");
-        return kAccess;
+        return failed("positioning it failed: ", errno);
     }
+    errno = 0;
     const size_t n = std::fwrite(data.data(), 1, len, f);
     const bool flushed = std::fflush(f) == 0;
+    const int error = errno;
     g_dirty[fd] = true;
-    if (!flushed || n != len) failed("writing it failed: ");
-    return flushed && n == len ? static_cast<int32_t>(n) : kAccess;
+    if (!flushed || n != len) return failed("writing it failed: ", error);
+    return static_cast<int32_t>(n);
 }
 int32_t do_seek(uint32_t fd, int32_t offset, uint32_t whence) {  // 0 start, 1 current, 2 end
     FILE* f = file_at(fd);
@@ -743,6 +780,7 @@ void nand_thread() {
             g_job_running = true;
         }
         {
+            const rt::WriteRunning writing;  // (a crash meanwhile waits for it)
             const std::lock_guard w(g_work_lock);
             job->result = job->work(*job);
         }
@@ -798,6 +836,7 @@ void start_job(JobPtr job) {
                 });
         }
         g_in_flight.fetch_add(1, std::memory_order_relaxed);
+        rt::write_posted();
         g_jobs_waiting.push_back(std::move(job));
     }
     g_jobs_cv.notify_one();
@@ -815,6 +854,8 @@ void run_in_place(Cpu& c, NandJob& job) {
     wait_for_queue();
     {
         const HostWaitTimer waited(HostWait::nand);
+        rt::write_posted();
+        const rt::WriteRunning writing;
         const std::lock_guard w(g_work_lock);
         job.result = job.work(job);
     }
@@ -858,7 +899,8 @@ void call(Cpu& c, const char* name, Work work, Give give = {}) {
 }
 // An asynchronous call: OK now, the result to cb(result, block) as an interrupt once the work is done.
 void call_async(Cpu& c, uint32_t cb, uint32_t block, Work work, Give give = {}) {
-    rt::poke32(block + 4, cb);
+    if (!guest_range_ok(block, 8)) return reply(c, kInvalid);  // (written through into the host's memory)
+    rt::poke32(cached_view(block) + 4, cb);
     auto job = std::make_shared<NandJob>();
     job->work = std::move(work);
     job->give = std::move(give);
@@ -872,24 +914,33 @@ void call_async(Cpu& c, uint32_t cb, uint32_t block, Work work, Give give = {}) 
     c.r[3] = static_cast<uint32_t>(kOk);
 }
 
+// An answer's or a buffer's place outside the console's memory: the call is refused as invalid, with
+// nothing done (it was written through, or read, in the host's memory). An uncached one is reached
+// at its cached view, where the host has it.
+Work into(uint32_t out, uint32_t size, Work work) {
+    if (guest_range_ok(out, size)) return work;
+    return [](NandJob&) { return kInvalid; };
+}
 // What each call does, and gives back: (the arguments read on the game's thread, as the call is made).
 Work create_work(std::string path) { return [path = std::move(path)](NandJob&) { return do_create(path); }; }
 Work create_dir_work(std::string path) { return [path = std::move(path)](NandJob&) { return do_create_dir(path); }; }
 Work delete_work(std::string path) { return [path = std::move(path)](NandJob&) { return do_delete(path); }; }
 Work change_dir_work(std::string path) { return [path = std::move(path)](NandJob&) { return do_change_dir(path); }; }
-Work read_work(uint32_t info, uint32_t len) {
+Work read_work(uint32_t info, uint32_t buf, uint32_t len) {
+    if (len && !guest_range_ok(buf, len)) return [](NandJob&) { return kInvalid; };
     return [fd = fd_of(info), len](NandJob& j) { return do_read(fd, len, j.bytes); };
 }
 Give read_give(uint32_t buf) {
     return [buf](Cpu&, const NandJob& j) {
-        if (j.result > 0) std::memcpy(rt::guest_ptr(buf), j.bytes.data(), static_cast<size_t>(j.result));
+        if (j.result > 0) std::memcpy(rt::guest_ptr(cached_view(buf)), j.bytes.data(), static_cast<size_t>(j.result));
     };
 }
 // (The bytes copied now: the game may reuse its buffer once a synchronous write returns.)
 Work write_work(uint32_t info, uint32_t buf, uint32_t len) {
     std::vector<uint8_t> data;
     if (len) {
-        const auto* from = static_cast<const uint8_t*>(rt::guest_ptr(buf));
+        if (!guest_range_ok(buf, len)) return [](NandJob&) { return kInvalid; };
+        const auto* from = static_cast<const uint8_t*>(rt::guest_ptr(cached_view(buf)));
         data.assign(from, from + len);
     }
     return [fd = fd_of(info), data = std::move(data)](NandJob&) { return do_write(fd, data); };
@@ -902,18 +953,18 @@ Work length_work(uint32_t info) {
 }
 Give value32_give(uint32_t out) {
     return [out](Cpu&, const NandJob& j) {
-        if (j.result == kOk) rt::poke32(out, j.value);
+        if (j.result == kOk) rt::poke32(cached_view(out), j.value);
     };
 }
 Work open_work(std::string path, uint32_t info, uint32_t mode, bool safe) {
-    return [path = std::move(path), info, mode, safe](NandJob& j) { return do_open(path, info, mode, safe, j.value); };
+    return [path = std::move(path), info = cached_view(info), mode, safe](NandJob& j) { return do_open(path, info, mode, safe, j.value); };
 }
 Work close_work(uint32_t info) {
     return [fd = fd_of(info)](NandJob&) { return do_close(fd); };
 }
 Give close_give(uint32_t info) {
     return [info](Cpu&, const NandJob& j) {
-        if (j.result != kInvalid) rt::poke32(info, 0xFFFFFFFFu);
+        if (j.result != kInvalid) rt::poke32(cached_view(info), 0xFFFFFFFFu);
     };
 }
 Work type_work(std::string path) {
@@ -921,7 +972,7 @@ Work type_work(std::string path) {
 }
 Give type_give(uint32_t out) {
     return [out](Cpu&, const NandJob& j) {
-        if (j.result == kOk) rt::poke8(out, static_cast<uint8_t>(j.value));
+        if (j.result == kOk) rt::poke8(cached_view(out), static_cast<uint8_t>(j.value));
     };
 }
 Work status_work(std::string path) {
@@ -929,7 +980,7 @@ Work status_work(std::string path) {
 }
 Give status_give(uint32_t out) {
     return [out](Cpu&, const NandJob& j) {
-        if (j.result == kOk) put_status(out);
+        if (j.result == kOk) put_status(cached_view(out));
     };
 }
 
@@ -938,15 +989,15 @@ void NANDInit(Cpu& c) {
     init_root();
     reply(c, kOk);
 }
-void NANDCreate(Cpu& c) { call(c, "NANDCreate", create_work(guest_string(c.r[3]))); }                        // (path, perm, attr)
-void NANDCreateAsync(Cpu& c) { call_async(c, c.r[6], c.r[7], create_work(guest_string(c.r[3]))); }  // (path, perm, attr, cb, block)
+void NANDCreate(Cpu& c) { call(c, "NANDCreate", create_work(guest_path(c.r[3]))); }                        // (path, perm, attr)
+void NANDCreateAsync(Cpu& c) { call_async(c, c.r[6], c.r[7], create_work(guest_path(c.r[3]))); }  // (path, perm, attr, cb, block)
 // (path, perm, attr), and with (cb, block) for the asynchronous one
-void NANDCreateDir(Cpu& c) { call(c, "NANDCreateDir", create_dir_work(guest_string(c.r[3]))); }
-void NANDCreateDirAsync(Cpu& c) { call_async(c, c.r[6], c.r[7], create_dir_work(guest_string(c.r[3]))); }
-void NANDDelete(Cpu& c) { call(c, "NANDDelete", delete_work(guest_string(c.r[3]))); }
-void NANDDeleteAsync(Cpu& c) { call_async(c, c.r[4], c.r[5], delete_work(guest_string(c.r[3]))); }  // (path, cb, block)
-void NANDRead(Cpu& c) { call(c, "NANDRead", read_work(c.r[3], c.r[5]), read_give(c.r[4])); }                 // (info, buf, len)
-void NANDReadAsync(Cpu& c) { call_async(c, c.r[6], c.r[7], read_work(c.r[3], c.r[5]), read_give(c.r[4])); }
+void NANDCreateDir(Cpu& c) { call(c, "NANDCreateDir", create_dir_work(guest_path(c.r[3]))); }
+void NANDCreateDirAsync(Cpu& c) { call_async(c, c.r[6], c.r[7], create_dir_work(guest_path(c.r[3]))); }
+void NANDDelete(Cpu& c) { call(c, "NANDDelete", delete_work(guest_path(c.r[3]))); }
+void NANDDeleteAsync(Cpu& c) { call_async(c, c.r[4], c.r[5], delete_work(guest_path(c.r[3]))); }  // (path, cb, block)
+void NANDRead(Cpu& c) { call(c, "NANDRead", read_work(c.r[3], c.r[4], c.r[5]), read_give(c.r[4])); }                 // (info, buf, len)
+void NANDReadAsync(Cpu& c) { call_async(c, c.r[6], c.r[7], read_work(c.r[3], c.r[4], c.r[5]), read_give(c.r[4])); }
 // The console's flash takes its time to write (about 2 MB a second, and a millisecond's round trip
 // to IOS): the calling thread waits that long (io_wait), as the game's save code expects.
 uint64_t write_ticks(int32_t written) {
@@ -962,50 +1013,56 @@ void NANDWriteAsync(Cpu& c) { call_async(c, c.r[6], c.r[7], write_work(c.r[3], c
 void NANDSeek(Cpu& c) { call(c, "NANDSeek", seek_work(c.r[3], static_cast<int32_t>(c.r[4]), c.r[5])); }       // (info, offset, whence)
 void NANDSeekAsync(Cpu& c) { call_async(c, c.r[6], c.r[7], seek_work(c.r[3], static_cast<int32_t>(c.r[4]), c.r[5])); }
 void NANDMove(Cpu& c) {  // (path, destDir)
-    call(c, "NANDMove", [path = guest_string(c.r[3]), dir = guest_string(c.r[4])](NandJob&) { return do_move(path, dir); });
+    call(c, "NANDMove", [path = guest_path(c.r[3]), dir = guest_path(c.r[4])](NandJob&) { return do_move(path, dir); });
 }
-void NANDGetLength(Cpu& c) { call(c, "NANDGetLength", length_work(c.r[3]), value32_give(c.r[4])); }               // (info, u32*)
-void NANDGetLengthAsync(Cpu& c) { call_async(c, c.r[5], c.r[6], length_work(c.r[3]), value32_give(c.r[4])); }
-void NANDSetUserData(Cpu& c) { rt::poke32(c.r[3], c.r[4]); }
-void NANDGetUserData(Cpu& c) { c.r[3] = rt::peek32(c.r[3]); }
-void NANDOpen(Cpu& c) { call(c, "NANDOpen", open_work(guest_string(c.r[3]), c.r[4], c.r[5], false), value32_give(c.r[4])); }  // (path, info, mode)
-void NANDOpenAsync(Cpu& c) { call_async(c, c.r[6], c.r[7], open_work(guest_string(c.r[3]), c.r[4], c.r[5], false), value32_give(c.r[4])); }
+void NANDGetLength(Cpu& c) { call(c, "NANDGetLength", into(c.r[4], 4, length_work(c.r[3])), value32_give(c.r[4])); }               // (info, u32*)
+void NANDGetLengthAsync(Cpu& c) { call_async(c, c.r[5], c.r[6], into(c.r[4], 4, length_work(c.r[3])), value32_give(c.r[4])); }
+void NANDSetUserData(Cpu& c) {
+    if (guest_range_ok(c.r[3], 4)) rt::poke32(cached_view(c.r[3]), c.r[4]);
+}
+void NANDGetUserData(Cpu& c) { c.r[3] = guest_range_ok(c.r[3], 4) ? rt::peek32(cached_view(c.r[3])) : 0; }
+void NANDOpen(Cpu& c) { call(c, "NANDOpen", open_work(guest_path(c.r[3]), c.r[4], c.r[5], false), value32_give(c.r[4])); }  // (path, info, mode)
+void NANDOpenAsync(Cpu& c) { call_async(c, c.r[6], c.r[7], open_work(guest_path(c.r[3]), c.r[4], c.r[5], false), value32_give(c.r[4])); }
 void NANDClose(Cpu& c) { call(c, "NANDClose", close_work(c.r[3]), close_give(c.r[3])); }
 void NANDCloseAsync(Cpu& c) { call_async(c, c.r[4], c.r[5], close_work(c.r[3]), close_give(c.r[3])); }  // (info, cb, block)
 // (path, info, mode, buf, len, cb, block): see the note at the top on "safe".
 void NANDPrivateSafeOpenAsync(Cpu& c) {
-    call_async(c, c.r[8], c.r[9], open_work(guest_string(c.r[3]), c.r[4], c.r[5], true), value32_give(c.r[4]));
+    call_async(c, c.r[8], c.r[9], open_work(guest_path(c.r[3]), c.r[4], c.r[5], true), value32_give(c.r[4]));
 }
 void NANDSafeCloseAsync(Cpu& c) { call_async(c, c.r[4], c.r[5], close_work(c.r[3]), close_give(c.r[3])); }
-void NANDGetHomeDir(Cpu& c) {
-    std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(c.r[3])), home_dir().c_str());
+// (char path[NAND_MAX_PATH]): a buffer outside the console's memory is refused, not written through.
+void copy_path_out(Cpu& c, const std::string& path) {
+    const auto size = static_cast<uint32_t>(path.size() + 1);
+    if (!guest_range_ok(c.r[3], size)) return reply(c, kInvalid);
+    std::memcpy(rt::guest_ptr(cached_view(c.r[3])), path.c_str(), size);
     reply(c, kOk);
 }
+void NANDGetHomeDir(Cpu& c) { copy_path_out(c, home_dir()); }
 // (As the SDK keeps it: what the last NANDChangeDir done made it.)
-void NANDGetCurrentDir(Cpu& c) {
-    std::strcpy(reinterpret_cast<char*>(rt::guest_ptr(c.r[3])), current_dir().c_str());
-    reply(c, kOk);
-}
-void NANDChangeDir(Cpu& c) { call(c, "NANDChangeDir", change_dir_work(guest_string(c.r[3]))); }
-void NANDChangeDirAsync(Cpu& c) { call_async(c, c.r[4], c.r[5], change_dir_work(guest_string(c.r[3]))); }  // (path, cb, block)
-void NANDGetType(Cpu& c) { call(c, "NANDGetType", type_work(guest_string(c.r[3])), type_give(c.r[4])); }  // (path, u8* type)
+void NANDGetCurrentDir(Cpu& c) { copy_path_out(c, current_dir()); }
+void NANDChangeDir(Cpu& c) { call(c, "NANDChangeDir", change_dir_work(guest_path(c.r[3]))); }
+void NANDChangeDirAsync(Cpu& c) { call_async(c, c.r[4], c.r[5], change_dir_work(guest_path(c.r[3]))); }  // (path, cb, block)
+void NANDGetType(Cpu& c) { call(c, "NANDGetType", into(c.r[4], 1, type_work(guest_path(c.r[3]))), type_give(c.r[4])); }  // (path, u8* type)
 // (path, u8* type, cb, block): the Mii library asks this way when it makes its folder. Not replaced,
 // it went on to the SDK's own, which talks to an IOS that isn't here.
-void NANDPrivateGetTypeAsync(Cpu& c) { call_async(c, c.r[5], c.r[6], type_work(guest_string(c.r[3])), type_give(c.r[4])); }
-void NANDGetStatus(Cpu& c) { call(c, "NANDGetStatus", status_work(guest_string(c.r[3])), status_give(c.r[4])); }  // (path, NANDStatus*)
-void NANDPrivateGetStatusAsync(Cpu& c) { call_async(c, c.r[5], c.r[6], status_work(guest_string(c.r[3])), status_give(c.r[4])); }
+void NANDPrivateGetTypeAsync(Cpu& c) { call_async(c, c.r[5], c.r[6], into(c.r[4], 1, type_work(guest_path(c.r[3]))), type_give(c.r[4])); }
+void NANDGetStatus(Cpu& c) { call(c, "NANDGetStatus", into(c.r[4], 8, status_work(guest_path(c.r[3]))), status_give(c.r[4])); }  // (path, NANDStatus*)
+void NANDPrivateGetStatusAsync(Cpu& c) { call_async(c, c.r[5], c.r[6], into(c.r[4], 8, status_work(guest_path(c.r[3]))), status_give(c.r[4])); }
 // (NANDBanner*, flags, title, subtitle): a save's banner, blank, with its two
 // lines (UTF-16, 32 characters each; an empty one becomes a space).
 void NANDInitBanner(Cpu& c) {
-    const uint32_t b = c.r[3];
+    if (!guest_range_ok(c.r[3], 0xF0A0)) return;  // (cleared through into the host's memory)
+    const uint32_t b = cached_view(c.r[3]);
     std::memset(rt::guest_ptr(b), 0, 0xF0A0);  // sizeof(NANDBanner): 8 icon frames
     rt::poke32(b, 0x5749424Eu);  // 'WIBN'
     rt::poke32(b + 4, c.r[4]);
     const auto copy = [](uint32_t to, uint32_t from) {
-        if (rt::peek16(from) == 0) {
+        // (No string, as a subtitle may be, or one outside guest RAM: a blank, not a read of address 0.)
+        if (!guest_range_ok(from, 64) || rt::peek16(cached_view(from)) == 0) {
             rt::poke16(to, 0x20);
             return;
         }
+        from = cached_view(from);
         for (uint32_t i = 0; i < 32; ++i) {  // wcsncpy: up to the end, then zeros (already there)
             const uint16_t ch = rt::peek16(from + 2 * i);
             if (!ch) break;
@@ -1023,10 +1080,12 @@ void NANDInitBanner(Cpu& c) {
 // whatever the disk had.) Files have no limit here.
 uint32_t check_answer(uint32_t blocks) {
     constexpr uint64_t kBlockBytes = 16 * 1024;  // NAND_FSBLOCK_SIZE
-    constexpr uint32_t kSystemFull = 0x4;  // NAND_CHECK_SYS_INSSPACE
+    // NAND_CHECK_HOME_INSSPACE | NAND_CHECK_SYS_INSSPACE: with the disk full the title's home can't
+    // take the blocks either (only the system bit was set, and a game testing the home's saw room).
+    constexpr uint32_t kFull = 0x1 | 0x4;
     std::error_code ec;
     const fs::space_info room = fs::space(g_root, ec);
-    return !ec && room.available / kBlockBytes < blocks ? kSystemFull : 0;
+    return !ec && room.available / kBlockBytes < blocks ? kFull : 0;
 }
 // (Asked of the disk on the NAND thread, after the writes queued before it, as the other calls are:
 // a free-space query can take as long as a write on a busy or network drive.)
@@ -1036,8 +1095,8 @@ Work check_work(uint32_t blocks) {
         return kOk;
     };
 }
-void NANDCheck(Cpu& c) { call(c, "NANDCheck", check_work(c.r[3]), value32_give(c.r[5])); }
-void NANDCheckAsync(Cpu& c) { call_async(c, c.r[6], c.r[7], check_work(c.r[3]), value32_give(c.r[5])); }
+void NANDCheck(Cpu& c) { call(c, "NANDCheck", into(c.r[5], 4, check_work(c.r[3])), value32_give(c.r[5])); }
+void NANDCheckAsync(Cpu& c) { call_async(c, c.r[6], c.r[7], into(c.r[5], 4, check_work(c.r[3])), value32_give(c.r[5])); }
 
 // The console's settings written back to SYSCONF on the flash (SCFlushAsync(cb): the HOME Button
 // Menu, after it sets the speaker's volume). Kept in wii-remote.txt here (sc.cpp), so the write is done

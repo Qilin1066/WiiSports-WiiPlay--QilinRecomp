@@ -23,7 +23,7 @@ namespace {
 // part of this port: the setting is marked and the game starts again at once,
 // as it does once the movie ends.
 void OSExecl(Cpu& c) {
-    const std::string dol = reinterpret_cast<const char*>(rt::guest_ptr(c.r[3]));
+    const std::string dol = guest_string(c.r[3], 256);
     for (const Program& p : game().programs)
         if (!p.built && std::string("files/") + dol == p.dol) {
             rt::log("OSExecl(%s): the %s program isn't part of this port; the game starts again as after it", dol.c_str(), p.name);

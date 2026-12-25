@@ -24,7 +24,7 @@ std::vector<std::function<void(rt::Cpu&)>> pending;
 std::vector<std::pair<std::function<void()>, std::function<uint64_t()>>> sources;
 std::vector<int16_t> played;
 uint64_t now = 1000;
-unsigned interrupts = 0;
+unsigned interrupts = 0, raised = 0;
 int failures = 0;
 
 // DSP control as the test keeps it: halted, not reset (the microcode's side isn't under test).
@@ -70,6 +70,8 @@ uint64_t time_base() { return now; }
 uint64_t register_change = UINT64_MAX;  // the soonest note_register_change since the test cleared it
 void note_register_change(uint64_t t) { register_change = std::min(register_change, t); }
 uint32_t interrupt_mask() { return 0; }
+void raise_interrupt(uint32_t n) { check(n == 5, "the sample counter uses interrupt 5"); ++raised; }
+void note_deadline(uint64_t) {}
 uint64_t fifo_wait_ns() { return 0; }  // (no GPU here)
 uint64_t catch_up_wait_ns() { return 0; }
 uint64_t host_wait_ns(HostWait) { return 0; }

@@ -113,6 +113,12 @@ void on_wpar_write(void (*reset)());
 // The guest's time base: 60.75 MHz (a quarter of the bus clock) since boot,
 // less the time the game spent paused.
 uint64_t time_base();
+// The game's date and time (OSGetTime): time_base() with the time left out of it (the menu's pauses,
+// the computer asleep) put back once it reaches a minute, so the date is right after a night asleep.
+// OSGetTick and the alarms keep time_base()'s steady clock.
+uint64_t date_base();
+// date_base() less time_base(): what the date has put back (0 until a minute or more was left out).
+uint64_t date_offset();
 
 // RP_REPLAY=1: the same run every time, to compare two builds by
 // (RP_PICTURE_HASHES; docs/testing.md). The time base is the guest's
@@ -124,6 +130,18 @@ uint64_t time_base();
 // the ubershader alone (none compiled meanwhile), and the scripted input is
 // sampled at each retrace (g_on_retrace, main.cpp) on the guest's thread.
 bool replay();
+// The cached view of a guest address in an uncached mirror (0xC0000000 MEM1, 0xD0000000 MEM2): the same
+// memory, but rt::guest_ptr adds an address to the host's base as it is, and only the cached views are
+// there. A buffer the SDK takes may be in either (the console's DMA goes by the physical address).
+inline uint32_t cached_view(uint32_t at) { return (at >> 28) == 0xC || (at >> 28) == 0xD ? at - 0x40000000u : at; }
+// Guest RAM (MEM1 or MEM2, cached or uncached) holds all of [at, at + size): a buffer the game passes,
+// checked before the host reads or writes it (through cached_view). A physical address, null among
+// them, isn't one the host has.
+inline bool guest_range_ok(uint32_t at, uint32_t size) {
+    const uint32_t a = at & 0x3FFFFFFFu;
+    const auto inside = [&](uint32_t lo, uint32_t hi) { return a >= lo && a < hi && size <= hi - a; };
+    return at >= 0x80000000u && (inside(0, 0x01800000u) || inside(0x10000000u, 0x14000000u));
+}
 uint64_t replay_clock();  // its ticks so far, read without moving it (the watchdog's log)
 inline constexpr uint64_t kReplayReadTicks = 30;  // half a microsecond a reading
 // Called on the guest's thread at each retrace, its count just raised, before the game's callbacks.

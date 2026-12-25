@@ -99,6 +99,9 @@ uint32_t g_dma_rate = 32000, g_dma_active_rate = 32000;
 // AI.
 uint32_t g_ai_control = 0, g_ai_volume = 0, g_ai_counter = 0, g_ai_timing = 0;
 uint64_t g_ai_counter_t0 = 0;
+uint32_t g_ai_seen = 0;  // the counter as the interrupt timing was last compared with it (ai_poll)
+constexpr uint32_t kAiRun = 1u << 0, kAiIntEnable = 1u << 2, kAiInt = 1u << 3, kAiIntValid = 1u << 4;
+constexpr uint32_t kAiInterrupt = 8;  // __OS_INTERRUPT_AI_AI
 
 constexpr uint64_t kDmaStall = kTimerHz / 10;
 
@@ -122,6 +125,41 @@ void start_dma_clock(uint64_t now, uint64_t progress = 0) {
     g_dma_emitted = 0;
 }
 unsigned ai_stream_rate() { return (g_ai_control & 2) ? 48000 : 32000; }
+
+uint32_t ai_counter();
+
+// --- the AI's interrupt ---
+// The running sample counter reaching the interrupt timing raises the AI's flag (control bit 3,
+// cleared by writing it 1) unless "valid" (bit 4) holds it as it is; the flag with its enable (bit
+// 2) is OS interrupt 8, the SDK's stream trigger (AISetStreamTrigger). Every count passed since the
+// last look is compared, as the hardware compares at each step: a look that comes late still sees
+// it. (Enabling it stopped the game.)
+bool ai_compares() { return (g_ai_control & kAiRun) && !(g_ai_control & kAiIntValid); }
+void ai_raise() {
+    if (g_ai_control & kAiInt) return;  // (one interrupt until the flag is cleared)
+    g_ai_control |= kAiInt;
+    if (g_ai_control & kAiIntEnable) raise_interrupt(kAiInterrupt);
+}
+void ai_poll() {
+    if (!ai_compares() || (g_ai_control & kAiInt)) return;
+    const uint32_t now = ai_counter();
+    if (now == g_ai_seen) return;
+    const uint32_t from = g_ai_seen + 1;
+    g_ai_seen = now;
+    if (uint32_t(g_ai_timing - from) <= uint32_t(now - from)) ai_raise();
+}
+// When the counter next reaches the timing (UINT64_MAX: not while it can't).
+uint64_t ai_deadline() {
+    if (!ai_compares() || (g_ai_control & kAiInt)) return UINT64_MAX;
+    const uint32_t ahead = g_ai_timing - g_ai_seen;  // counts after the last look (0: a whole turn away)
+    if (ahead == 0) return UINT64_MAX;
+    const uint64_t rate = ai_stream_rate();
+    // The counter is g_ai_counter + elapsed * rate / kTimerHz: the first tick at which it has counted
+    // to the timing. (Counted on from the last look in 64 bits: wrapped to 32, a timing passed while
+    // "valid" held it came out as a deadline already gone, and the timer spun on it.)
+    const uint64_t needed = uint64_t{uint32_t(g_ai_seen - g_ai_counter)} + ahead;
+    return g_ai_counter_t0 + (needed * kTimerHz + rate - 1) / rate;
+}
 
 // --- interrupts ---
 
@@ -365,6 +403,7 @@ uint64_t host_clock_ns() {
 }
 
 void poll() {
+    ai_poll();
     const uint64_t gpu_waited = fifo_wait_ns(), gpu_wait = gpu_waited - g_gpu_waited_ns;
     const uint64_t caught_up = catch_up_wait_ns(), catch_up = caught_up - g_gpu_caught_up_ns;
     g_gpu_waited_ns = gpu_waited, g_gpu_caught_up_ns = caught_up;
@@ -423,8 +462,8 @@ void poll() {
     raise_flag(kAid);
 }
 uint64_t deadline() {
-    uint64_t t = UINT64_MAX;
-    if (dma_on()) t = g_dma_deadline;
+    uint64_t t = ai_deadline();
+    if (dma_on()) t = std::min(t, g_dma_deadline);
     return t;
 }
 
@@ -458,8 +497,18 @@ void dsp_write16(Cpu& c, uint32_t off, uint16_t v) {
             g_cpu_mail = (g_cpu_mail & 0xFFFF0000u) | v;
             mail_to_dsp(c, g_cpu_mail);
             return;
-        case 0x0A:
-            if (v & 0xF000) rt::fatal(&c, "DSP control written with %04X: the top bits must be 0", v);
+        case 0x04: case 0x06: {
+            // The mailbox from the DSP is the DSP's to write: the CPU's stores to it go nowhere and the
+            // mail waiting stays as it is, as on the console (this stopped the game). Said once.
+            static bool said = false;
+            if (!std::exchange(said, true)) rt::log("dsp: the CPU wrote %04X to the DSP's outgoing mailbox (%02X): ignored", v, off);
+            return;
+        }
+        case 0x0A: {
+            // Bits 12-15 have nothing behind them: written, they do nothing (this stopped the game). Said once.
+            static bool said_top = false;
+            if ((v & 0xF000) && !std::exchange(said_top, true)) rt::log("dsp: DSP control written with %04X: its top four bits do nothing", v);
+            v &= 0x0FFF;
             // A flag written 1 is cleared; the enables are as written.
             g_control = static_cast<uint16_t>((v & (kFlags << 1)) | (g_control & kFlags & ~v));
             if (v & kReset) {  // (a reset stops the audio DMA as well)
@@ -469,6 +518,7 @@ void dsp_write16(Cpu& c, uint32_t off, uint16_t v) {
             write_dsp_bits(v);
             update_line();
             return;
+        }
         case 0x30: g_dma_source = (g_dma_source & 0xFFFF) | (uint32_t(v & 0x1FFF) << 16); return;
         case 0x32: g_dma_source = (g_dma_source & 0xFFFF0000u) | (v & 0xFFE0); return;
         case 0x36: {
@@ -544,11 +594,18 @@ void ai_write(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
     if (size != 4) rt::fatal(&c, "store of %u bytes to AI register %08X", size, a);
     switch (a & 0x1F) {
         case 0x00: {
-            if (v & 4) rt::fatal(&c, "the AI's sample-counter interrupt was enabled (%08X): not handled", v);
+            ai_poll();  // (counts reached before this write, under the old setting)
             const uint32_t counter = ai_counter();
             if ((v ^ g_ai_control) & 3) ai_counter_restart(counter);  // run, stop or stream-rate change, keeping the count
-            g_ai_control = (v & 0x57) & ~0x08u;
+            const bool was_enabled = (g_ai_control & kAiIntEnable) != 0;
+            // The flag stays unless written 1 (it was cleared by every write).
+            const uint32_t flag = (v & kAiInt) ? 0 : (g_ai_control & kAiInt);
+            g_ai_control = (v & 0x57 & ~kAiInt) | flag;
             if (v & 0x20) ai_counter_restart(0);
+            g_ai_seen = ai_counter();
+            note_deadline(ai_deadline());
+            // Enabled while raised: the line is up at once (a level, as the PI sees it).
+            if (!was_enabled && (g_ai_control & kAiIntEnable) && (g_ai_control & kAiInt)) raise_interrupt(kAiInterrupt);
             const unsigned rate = (v & 0x40) ? 32000 : 48000;
             if (rate != g_dma_rate) {
                 change_dma_rate(rate);
@@ -557,8 +614,8 @@ void ai_write(Cpu& c, uint32_t a, uint32_t v, unsigned size) {
             return;
         }
         case 0x04: g_ai_volume = v; return;
-        case 0x08: ai_counter_restart(v); return;
-        case 0x0C: g_ai_timing = v; return;
+        case 0x08: ai_poll(); ai_counter_restart(v); g_ai_seen = v; note_deadline(ai_deadline()); return;
+        case 0x0C: ai_poll(); g_ai_timing = v; note_deadline(ai_deadline()); return;
         default: rt::fatal(&c, "store of %08X to AI register %08X: not handled", v, a);
     }
 }
@@ -570,9 +627,7 @@ void push_mail(uint32_t mail, bool interrupt) { queue_dsp_mail(mail, interrupt);
 void reset_to_rom() { set_dsp_program(DspProgram::Rom); }
 uint8_t* physical(Cpu* c, uint32_t address, uint32_t size) {
     const uint32_t a = address & 0x1FFFFFFFu;  // the DSP's DMA ignores the cached/uncached segment bits
-    const uint32_t end = a + size;
-    if (a < 0x01800000u && end <= 0x01800000u) return rt::guest_ptr(0x80000000u | a);
-    if (a >= 0x10000000u && end <= 0x14000000u) return rt::guest_ptr(0x80000000u | a);
+    if (guest_range_ok(0x80000000u | a, size)) return rt::guest_ptr(0x80000000u | a);  // (a size that wraps past 4 GB isn't)
     rt::fatal(c, "the DSP reached %u bytes at %08X: outside MEM1 and MEM2", size, address);
 }
 AudioStats& stats() { return g_stats; }
