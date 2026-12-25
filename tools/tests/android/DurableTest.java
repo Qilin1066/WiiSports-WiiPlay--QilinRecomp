@@ -63,6 +63,9 @@ final class DurableTest {
         } catch (IOException e) {
             check(runs[0] == 1 && e.getMessage().equals("wrong"), "one run");
         }
+        try (java.util.stream.Stream<Path> made = Files.walk(folder)) {
+            made.sorted(java.util.Comparator.reverseOrder()).forEach(one -> one.toFile().delete());
+        }
         System.out.println("DurableTest: ok");
     }
 }
