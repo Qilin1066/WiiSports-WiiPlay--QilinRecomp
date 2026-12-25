@@ -281,7 +281,7 @@ int main() {
         s.vsync = false, s.gpu = "AMD Radeon RX 6600", s.rumble = false, s.second_player = 1, s.speaker = false, s.speaker_spread = true, s.language = 3, s.widescreen = false, s.sound = 0, s.eurgb60 = false;
         s.controller1 = "guid:n:70616431:0", s.controller2 = "guid:n:70616432:0";
         s.stick_threshold = 20, s.trigger_threshold = 30, s.pointer_deadzone = 10, s.rumble_strength = 45;
-        s.volume = 65, s.mute_unfocused = true, s.pause_unfocused = true, s.pause_on_disconnect = true, s.pause_asleep = true;
+        s.volume = 65, s.mute_unfocused = true, s.pause_unfocused = true, s.pause_on_disconnect = true, s.pause_asleep = false;
         s.smaa = true, s.fsr = true, s.sharpness = 35;
         s.sound_device = "Speakers (High Definition Audio Device)", s.sound_latency_ms = 15;
         s.hud_placement = rp::HudPlacement::custom, s.hud_inset_x = 5, s.hud_inset_y = 25;

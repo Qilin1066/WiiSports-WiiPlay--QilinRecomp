@@ -143,7 +143,7 @@ struct Settings {
     unsigned volume = 100;
     bool mute_unfocused = false;
     bool pause_on_disconnect = false;  // the settings menu opens (pausing) when a playing controller is unplugged
-    bool pause_asleep = false;         // ... and when the computer has slept (sleep_watch.hpp)
+    bool pause_asleep = true;          // ... and when the computer has slept (sleep_watch.hpp)
     std::string sound_device;  // a playback device by name (Billy Hatcher's); empty: the system's default. From the next start.
     unsigned sound_latency_ms = qilin::host::AudioOut::kDefaultLatencyMs;  // queued ahead of the device, 10-200 (raised to what it can be kept fed with). From the next start.
     bool rumble = true;  // the Wii Remote's rumble on the controller
