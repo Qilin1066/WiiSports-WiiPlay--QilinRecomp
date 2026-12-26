@@ -1805,6 +1805,31 @@ void test_lift() {
     const std::string framed = lift(frame).code;
     CHECK(framed.contains("lr = 0x80003008u;\n    write32_stack(m, r11 - 8u, r30);\n    write32_stack(m, r11 - 4u, r31);") && !framed.contains("is_slow_n("));
     CHECK(lift(no_frame).code.contains("if (is_slow_n(r11 - 8u, 8u)) [[unlikely]] {"));
+    // A small function done in place (leaf_body): cmpwi r3,0; beqlr; bne +8; li r3,1; lwz r3,4(r3); blr.
+    std::vector<std::pair<uint32_t, ppc::Insn>> small;
+    for (const uint32_t w : {0x2C030000u, 0x4D820020u, 0x40820008u, 0x38600001u, 0x80630004u, 0x4E800020u})
+        small.emplace_back(0x80004000u + 4 * static_cast<uint32_t>(small.size()), ppc::decode(w));
+    const std::vector<ppc::Insn> body = leaf_body(0x80004000u, small);
+    CHECK(body.size() == 6 && body[1].word == 0x41820010u && body[2].word == 0x40820008u && body[5].word == 0x60000000u);
+    LiftInput leaf_call = no_frame;
+    leaf_call.insns = {{0x80003000, ppc::decode(0x48001001u)}, {0x80003004, ppc::decode(0x4E800020u)}};
+    leaf_call.not_calls.clear(), leaf_call.joins.clear(), leaf_call.rows.clear();
+    calls_in_place(leaf_call, [&body](uint32_t, bool&) { return body; });
+    const std::string in_place = lift(leaf_call).code;
+    CHECK(in_place.contains("lr = 0x80003004u;") && in_place.contains("goto L_00100014;") && in_place.contains("L_00100014:\n") && !in_place.contains("fn_80004000"));
+    // Not one that loops, calls, writes LR, traps or has more than 20 instructions.
+    for (const uint32_t w : {0x4082FFF8u, 0x48000101u, 0x7C6803A6u, 0x7FE00008u}) {
+        auto other = small;
+        other[3].second = ppc::decode(w);
+        CHECK(leaf_body(0x80004000u, other).empty());
+    }
+    small.assign(22, {0, ppc::decode(0x38630001u)});
+    for (size_t k = 0; k < small.size(); ++k) small[k].first = 0x80004000u + 4 * static_cast<uint32_t>(k);
+    small.back().second = ppc::decode(0x4E800020u);
+    CHECK(leaf_body(0x80004000u, small).empty());
+    small.erase(small.begin()), small[0].first = 0x80004000u;
+    for (size_t k = 0; k < small.size(); ++k) small[k].first = 0x80004000u + 4 * static_cast<uint32_t>(k);
+    CHECK(leaf_body(0x80004000u, small).size() == 21);
     // Floating point: ps0 locals, single-precision results in both halves.
     LiftInput fp;
     fp.start = 0x80003000;

@@ -9,7 +9,7 @@
 //   qilin cfg     <main.dol> [--json out.json]   function discovery + control flow, summary
 //   qilin coverage <main.dol> [--list]           word accounting of the text: code / padding / unknown
 //   qilin suspects <main.dol>                    functions with problems, for review
-//   qilin lift    <main.dol> -o <dir> [--plan plan.tsv | --plans <dir>] [--files n] [--leaf-single] [--no-ps-vectors] [--no-pipe-runs] [--full-sync]
+//   qilin lift    <main.dol> -o <dir> [--plan plan.tsv | --plans <dir>] [--files n] [--leaf-single] [--no-ps-vectors] [--no-pipe-runs] [--no-leaves] [--full-sync]
 //                                                the game's code as C++ (--out is -o), and build_record.cpp:
 //                                                the build, its start-up addresses and its SDK
 //                                                functions found by their shape (sdk_match.hpp);
@@ -84,7 +84,7 @@ int usage() {
                "  qilin cfg     <main.dol> [--json out.json]\n"
                "  qilin coverage <main.dol> [--list]\n"
                "  qilin suspects <main.dol>\n"
-               "  qilin lift    <main.dol> -o <dir> [--plan plan.tsv | --plans <dir>] [--files n] [--game ID] [--leaf-single] [--no-ps-vectors] [--no-pipe-runs] [--full-sync]\n"
+               "  qilin lift    <main.dol> -o <dir> [--plan plan.tsv | --plans <dir>] [--files n] [--game ID] [--leaf-single] [--no-ps-vectors] [--no-pipe-runs] [--no-leaves] [--full-sync]\n"
                "  qilin sdk     <main.dol> [--game ID] [--from ID] [-o out.inc]\n"
                "  qilin identify <disc image or extracted disc folder> [--json] [--build <title>]\n"
                "  qilin extract <image> --out <folder>\n"
@@ -97,7 +97,7 @@ struct Args {
     std::optional<std::string> game, from;
     std::optional<std::string> out, json, plan, plans;
     uint32_t base = 0, files = 0;
-    bool list = false, leaf_single = false, full_sync = false, no_ps_vectors = false, no_pipe_runs = false;
+    bool list = false, leaf_single = false, full_sync = false, no_ps_vectors = false, no_pipe_runs = false, no_leaves = false;
 };
 
 uint32_t parse_u32(std::string_view s) {
@@ -135,6 +135,7 @@ Args parse_args(std::span<char*> argv) {
         else if (arg == "--full-sync") a.full_sync = true;
         else if (arg == "--no-ps-vectors") a.no_ps_vectors = true;
         else if (arg == "--no-pipe-runs") a.no_pipe_runs = true;
+        else if (arg == "--no-leaves") a.no_leaves = true;
         else if (arg.starts_with("-")) throw Failure{std::format("unknown option {}", arg)};
         else if (a.input.empty()) a.input = arg;
         else throw Failure{std::format("unexpected argument {}", arg)};
@@ -677,13 +678,18 @@ int cmd_lift(const Args& given) {
         const PlanRange* r = plan_of(start);
         return !r || r->plan == "lift";
     };
+    // Small functions done in place where they're called (small_leaves): lifted code, none of it with a
+    // native version. Each stays as a function for every other way to it.
+    const SmallLeaves leaves = a.full_sync || a.no_leaves ? SmallLeaves{} : small_leaves(cfg, [&](uint32_t start) {
+        return lifted_code(start) && start != boot.main && !native_helper(dol, cfg.functions().at(start));
+    });
     // What each lifted function, with everything it calls, may touch of the Cpu: a call's
     // write-backs and reads are cut down to that (lift.hpp, RegSet). Code the plan doesn't lift
     // has no summary, which makes it, and whatever can reach it, "everything".
     std::map<uint32_t, CallSummary> summaries;
     if (!a.full_sync)
         for (const auto& [start, f] : cfg.functions())
-            if (lifted_code(start)) summaries[start] = summarize(lift_input(cfg, f, lifted_code));
+            if (lifted_code(start)) summaries[start] = summarize(lift_input(cfg, f, lifted_code, leaves.functions));
     const std::map<uint32_t, RegSet> effects = close_over_calls(summaries);
     const auto callee_regs = [&effects](uint32_t callee) {
         const auto it = effects.find(callee);
@@ -730,7 +736,7 @@ int cmd_lift(const Args& given) {
             if (++n % kChunk == 0) flush();
             continue;
         }
-        LiftInput input = a.full_sync ? lift_input(cfg, f) : lift_input(cfg, f, lifted_code);
+        LiftInput input = a.full_sync ? lift_input(cfg, f) : lift_input(cfg, f, lifted_code, leaves.functions);
         input.single_leaf_only = a.leaf_single;  // (single mode as it was, to measure against)
         input.paired_vectors = !a.no_ps_vectors;  // (paired singles as two floats each, to measure against)
         input.pipe_runs = !a.no_pipe_runs;       // (each store to the pipe by itself, to measure against)
@@ -782,6 +788,8 @@ int cmd_lift(const Args& given) {
         std::println("{} functions: {} lifted ({}), {} stubs; {} of {} instructions lifted ({}); {} files",
                      n, lifted, percent(lifted, n, 1), stubs, lifted_insns, insns, percent(lifted_insns, insns, 1), files + 3);
     }
+    if (!leaves.functions.empty())
+        std::println("  {} calls of {} small functions done in place ({} instructions)", leaves.calls, leaves.functions.size(), leaves.instructions);
     std::vector<std::pair<size_t, std::string>> by;
     for (const auto& [why, k] : reasons) by.emplace_back(k, why);
     std::ranges::sort(by, std::greater{});

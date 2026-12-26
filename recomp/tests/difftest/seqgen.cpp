@@ -409,7 +409,7 @@ int main(int argc, char** argv) {
         std::println(stderr, "seqtest_gen: {} psq instructions in the slice, not 8", g_psq_pool.size());
         return 1;
     }
-    unsigned single = 0, vector = 0, runs = 0, rows = 0, in_callers = 0;
+    unsigned single = 0, vector = 0, runs = 0, rows = 0, in_callers = 0, leaves = 0;
     std::string fns, table;
     for (unsigned k = 0; k < count + fp_count + psq_count + pipe_count; ++k) {
         const unsigned pipe_from = count + fp_count + psq_count;
@@ -428,6 +428,14 @@ int main(int argc, char** argv) {
         // call's write-backs down to what the callee may touch.
         LiftInput caller_in = input_for(start, w, callee), callee_in = input_for(callee, cw, 0);
         callee_in.save_row = row;
+        // Every other callee the lifter could do in place where it's called (leaf_body) is: mostly not by
+        // itself, so that the test sees what no game's functions do.
+        if (callee && !row && k % 2) {
+            const std::vector<Insn> body = leaf_body(callee, input_for(callee, cw, 0).insns);
+            const size_t before = caller_in.insns.size();
+            calls_in_place(caller_in, [&body](uint32_t, bool&) { return body; });
+            leaves += caller_in.insns.size() > before;
+        }
         std::vector<Insn> in_place;  // a row without li: for half of them the caller does it in place (calls_in_place)
         for (size_t i = 0; row && i + 1 < cw.size(); ++i) in_place.push_back(ppc::decode(cw[i]));
         if (row && std::ranges::none_of(in_place, [](const Insn& i) { return i.op == Op::addi; }) && below(2)) {
@@ -494,7 +502,7 @@ int main(int argc, char** argv) {
         std::println(stderr, "seqtest_gen: cannot write {}", argv[1]);
         return 1;
     }
-    std::println("seqtest_gen: {} programs; {} functions in single mode, {} of them with paired singles as vectors; {} with runs of stores to the pipe; {} rows of saves or restores, {} programs with them in place",
-                 count + fp_count + psq_count + pipe_count, single, vector, runs, rows, in_callers);
+    std::println("seqtest_gen: {} programs; {} functions in single mode, {} of them with paired singles as vectors; {} with runs of stores to the pipe; {} rows of saves or restores, {} programs with them in place, {} with a small function in place",
+                 count + fp_count + psq_count + pipe_count, single, vector, runs, rows, in_callers, leaves);
     return 0;
 }

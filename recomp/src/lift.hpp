@@ -106,7 +106,20 @@ std::map<uint32_t, RegSet> close_over_calls(const std::map<uint32_t, CallSummary
 // like) are one row of stores, or loads, with an entry before each, here each entry a function that
 // falls into the next. Each entry then runs to the row's blr itself instead of calling the next, and
 // a call of one is done in place, on the caller's own locals.
-LiftInput lift_input(const Cfg& cfg, const Function& f, const std::function<bool(uint32_t)>& lifted = {});
+// `leaves` (small_leaves): the small functions whose calls are done in place too.
+LiftInput lift_input(const Cfg& cfg, const Function& f, const std::function<bool(uint32_t)>& lifted = {}, const std::set<uint32_t>& leaves = {});
+
+// The functions whose direct calls the lifter does in place: up to 20 instructions, straight or with
+// branches forwards only, that call nothing and touch nothing but registers and memory. All of
+// those with a call's own size; a larger one while its copies stay under a limit together.
+struct SmallLeaves {
+    std::set<uint32_t> functions;
+    size_t calls = 0, instructions = 0;  // the calls to them, and what those copies come to
+};
+SmallLeaves small_leaves(const Cfg& cfg, const std::function<bool(uint32_t)>& eligible);
+// Such a function's instructions as they go behind the `bl`: its returns are branches to the end, the
+// last one that end (a nop). Empty: it isn't such a function.
+std::vector<ppc::Insn> leaf_body(uint32_t start, const std::vector<std::pair<uint32_t, ppc::Insn>>& insns);
 
 // Does calls in place: `body_of` gives the instructions to put behind a `bl` (empty: it stays a call),
 // and says if they are a save or restore helper's row.

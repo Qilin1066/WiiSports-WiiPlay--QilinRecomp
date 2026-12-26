@@ -543,6 +543,8 @@ bool keeps_stack(const Insn& in) {
     return !((s.flags & (ppc::kRaNonZero | ppc::kRaNotZeroOrRd)) && in.ra() == 1);
 }
 
+constexpr uint32_t kNop = 0x60000000u, kBlr = 0x4E800020u;
+
 class Emitter {
 public:
     // With `single`, the function in single mode (the caller has checked it can be).
@@ -1681,7 +1683,10 @@ private:
         case Op::eqv: arith(a, std::format("~({} ^ {})", R(d), R(b))); return true;
         case Op::andi_rc: line(std::format("{0} = {1} & {2}u; {3} = record({0}, {4});", R(a), R(d), in.uimm(), CR(0), SO())); return true;
         case Op::andis_rc: line(std::format("{0} = {1} & {2}u; {3} = record({0}, {4});", R(a), R(d), in.uimm() << 16, CR(0), SO())); return true;
-        case Op::ori: arith(a, std::format("{} | {}u", R(d), in.uimm())); return true;
+        case Op::ori:
+            if (in.word == kNop && f_.joins.contains(pc)) return true;  // (the end of a function done in place: leaf_body)
+            arith(a, std::format("{} | {}u", R(d), in.uimm()));
+            return true;
         case Op::oris: arith(a, std::format("{} | {}u", R(d), in.uimm() << 16)); return true;
         case Op::xori: arith(a, std::format("{} ^ {}u", R(d), in.uimm())); return true;
         case Op::xoris: arith(a, std::format("{} ^ {}u", R(d), in.uimm() << 16)); return true;
@@ -2297,6 +2302,61 @@ std::vector<Insn> save_row_at(const Cfg& cfg, uint32_t target, const std::functi
 }
 }  // namespace
 
+std::vector<Insn> leaf_body(uint32_t start, const std::vector<std::pair<uint32_t, Insn>>& insns) {
+    constexpr size_t kMost = 20;  // (and the blr)
+    if (insns.size() < 2 || insns.size() > kMost + 1 || insns.back().second.word != kBlr) return {};
+    const uint32_t end = start + 4 * static_cast<uint32_t>(insns.size() - 1);
+    std::vector<Insn> body;
+    for (const auto& [a, i] : insns) {
+        if (a != start + 4 * static_cast<uint32_t>(body.size())) return {};
+        const uint32_t flags = ppc::spec(i.op).flags;
+        Insn out = i;
+        switch (i.op) {
+        case Op::b: case Op::bc: {
+            const uint32_t t = i.branch_target(a);
+            if (i.lk() || (i.word & 2) || t <= a || t > end) return {};
+            break;
+        }
+        case Op::bclr:  // a return: to the end
+            if (i.lk()) return {};
+            if (a == end) out = ppc::decode(kNop);
+            else if ((i.rd() & 0x14) == 0x14) out = ppc::decode(0x48000000u | (end - a));
+            else out = ppc::decode(0x40000000u | (i.word & 0x03FF0000u) | (end - a));
+            break;
+        case Op::mfspr: case Op::mtspr:  // CTR and XER, and LR read: anything else is more than registers and memory
+            if (i.spr() != 9 && i.spr() != 1 && !(i.op == Op::mfspr && i.spr() == 8)) return {};
+            break;
+        // Traps, the reservation, the time base, the string forms and the FPSCR's own.
+        case Op::sc: case Op::tw: case Op::twi: case Op::lwarx: case Op::stwcx_rc: case Op::eciwx: case Op::ecowx: case Op::mftb:
+        case Op::lswi: case Op::lswx: case Op::stswi: case Op::stswx: case Op::mffs: case Op::mtfsf: case Op::mtfsfi: case Op::mtfsb0:
+        case Op::mtfsb1: case Op::mcrfs:
+            return {};
+        default:
+            if (flags & (ppc::kBranch | ppc::kPrivileged | ppc::kCache | ppc::kSync)) return {};
+            break;
+        }
+        body.push_back(out);
+    }
+    return body;
+}
+
+SmallLeaves small_leaves(const Cfg& cfg, const std::function<bool(uint32_t)>& eligible) {
+    constexpr size_t kCallSize = 6, kMostTogether = 256;  // instructions
+    std::map<uint32_t, size_t> sites;
+    for (const auto& [start, f] : cfg.functions())
+        for (const uint32_t a : f.insns)
+            if (const Insn i = cfg.insn(a); i.op == Op::b && i.lk()) ++sites[i.branch_target(a)];
+    SmallLeaves out;
+    for (const auto& [target, count] : sites) {
+        const auto at = cfg.functions().find(target);
+        if (at == cfg.functions().end() || at->second.falls_into || !at->second.jtabs.empty() || at->second.insns.size() > 21 || !eligible(target)) continue;
+        const size_t size = leaf_body(target, lift_input(cfg, at->second).insns).size();
+        if (size == 0 || (size - 1 > kCallSize && (size - 1) * count > kMostTogether)) continue;
+        out.functions.insert(target), out.calls += count, out.instructions += (size - 1) * count;
+    }
+    return out;
+}
+
 // Calls done in place: the `bl` stays, as one that only sets LR, and the callee's body goes behind it,
 // at addresses no code has (from 0x00100000 on, 64 instructions a call), so that its branches stay within it.
 void calls_in_place(LiftInput& in, const std::function<std::vector<Insn>(uint32_t target, bool& row)>& body_of) {
@@ -2318,7 +2378,7 @@ void calls_in_place(LiftInput& in, const std::function<std::vector<Insn>(uint32_
     in.insns = std::move(out);
 }
 
-LiftInput lift_input(const Cfg& cfg, const Function& f, const std::function<bool(uint32_t)>& lifted) {
+LiftInput lift_input(const Cfg& cfg, const Function& f, const std::function<bool(uint32_t)>& lifted, const std::set<uint32_t>& leaves) {
     LiftInput in;
     in.start = f.start;
     for (uint32_t a : f.insns) {
@@ -2342,10 +2402,22 @@ LiftInput lift_input(const Cfg& cfg, const Function& f, const std::function<bool
     };
     if (lifted) {
         follow_save_row(in, cfg, lifted);
-        calls_in_place(in, [&](uint32_t target, bool& row) {
-            row = true;
-            return save_row_at(cfg, target, lifted);
-        });
+        enum { kAll, kNoPairs, kIntegers } most = kAll;  // of the leaves
+        const auto body_of = [&](uint32_t target, bool& row) {
+            if (!leaves.contains(target)) return row = true, save_row_at(cfg, target, lifted);
+            std::vector<Insn> body = leaf_body(target, lift_input(cfg, cfg.functions().at(target)).insns);
+            for (const Insn& i : body)
+                if (ppc::spec(i.op).flags & (most == kNoPairs ? ppc::kPaired : most == kIntegers ? ppc::kFloat | ppc::kPaired : 0u)) return std::vector<Insn>{};
+            return body;
+        };
+        // Floating point from a leaf must not cost the caller its own mode: scalar code stays scalar,
+        // and single mode stays possible.
+        const LiftInput as_calls = in;
+        calls_in_place(in, body_of);
+        if (!leaves.empty()) {
+            if (paired_work(in) && !paired_work(as_calls)) in = as_calls, most = kNoPairs, calls_in_place(in, body_of);
+            if (analyse_single(as_calls).ok && !analyse_single(in).ok) in = as_calls, most = kIntegers, calls_in_place(in, body_of);
+        }
     }
     return in;
 }
