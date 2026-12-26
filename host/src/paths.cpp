@@ -170,8 +170,8 @@ bool copy_folder(const fs::path& from, const fs::path& to, std::error_code& ec) 
         const fs::path target = to / it->path().lexically_relative(from);
         const fs::file_status status = it->symlink_status(ec);
         if (ec) return false;
-        const std::u8string name = it->path().filename().u8string();
-        if (it.depth() == 0 && (it->path().extension() == ".lock" || name.starts_with(u8"copied-to-"))) {
+        const std::string name = utf8_path(it->path().filename());  // (never throws, as u8string() can)
+        if (it.depth() == 0 && (it->path().extension() == ".lock" || name.starts_with("copied-to-"))) {
             if (fs::is_directory(status)) it.disable_recursion_pending();
             continue;
         }
@@ -225,7 +225,7 @@ std::filesystem::path move_old_folder(const std::filesystem::path& before, const
     // A copy cut short before. (Stepped with an error code: a range-for's step throws on an error.)
     std::vector<fs::path> cut_short;
     for (fs::directory_iterator it(now.parent_path(), ec), end; !ec && it != end; it.increment(ec))
-        if (it->path().filename().u8string().starts_with(staging_prefix)) cut_short.push_back(it->path());
+        if (it->path().filename().native().starts_with(fs::path(staging_prefix).native())) cut_short.push_back(it->path());
     for (const fs::path& path : cut_short) {
         std::error_code ignored;
         fs::remove_all(path, ignored);

@@ -364,7 +364,7 @@ void init_root() {
     // removed, as nothing else ever does (one game at a time has this folder: its lock).
     std::vector<fs::path> partial;
     for (fs::recursive_directory_iterator it(g_root, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec))
-        if (it->path().filename().u8string().starts_with(u8".qilin.tmp.write.")) partial.push_back(it->path());
+        if (it->path().filename().native().starts_with(fs::path(".qilin.tmp.write.").native())) partial.push_back(it->path());
     ec.clear();
     for (const fs::path& leftover : partial) {
         std::error_code removed;

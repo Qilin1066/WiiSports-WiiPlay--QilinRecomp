@@ -1,5 +1,6 @@
 // `qilin identify` (identify.hpp). Developer tool code: std::format is fine here.
 #include "identify.hpp"
+#include "qilin/path.hpp"
 
 #include "compressed_disc.hpp"
 #include "qilin/disc_assets.hpp"
@@ -53,8 +54,7 @@ bool opens(const fs::path& file) {
 constexpr const char* kHeld = "another program may have it open, or it isn't yours to read.";
 
 std::string shown(const fs::path& p) {
-    const std::u8string text = p.u8string();
-    return {text.begin(), text.end()};
+    return qilin::utf8_path(p);
 }
 
 // "Wii Play (USA), disc RHAE01 revision 1"
@@ -610,7 +610,8 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
     if (!boot) {
         i.code = 2;
         i.ok = false;
-        i.message = "This folder has the right main.dol but sys/boot.bin is missing or damaged." + extract;
+        i.message = opens(sys / "boot.bin") ? "This folder has the right main.dol but sys/boot.bin is missing or damaged." + extract
+                                            : std::string("Can't read sys/boot.bin in this folder: ") + kHeld;
         return i;
     }
     if (boot->id != build->disc_id) {

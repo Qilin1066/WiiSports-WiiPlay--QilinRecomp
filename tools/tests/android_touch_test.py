@@ -15,6 +15,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/wiisportswiiplay/TouchLayout.java'),
                     str(root/'tools/tests/android/TouchLayoutTest.java'),
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/wiisportswiiplay/SaveArchive.java'),
+                    str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/wiisportswiiplay/WholeZip.java'),
                     str(root/'tools/tests/android/SaveArchiveTest.java'),
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/wiisportswiiplay/ObjectCache.java'),
                     str(root/'tools/tests/android/ObjectCacheTest.java')],check=True)

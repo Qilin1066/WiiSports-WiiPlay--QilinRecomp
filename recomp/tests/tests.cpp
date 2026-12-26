@@ -773,6 +773,19 @@ void test_identify() {
     CHECK(right.message == "This is Fixture!! (Europe, Australia), disc R7PP01 revision 1: the right disc.");
     CHECK(identify(disc.dir, "Fixture!! (Europe, Australia)", ours).code == 0);
     CHECK(identify(disc.dir, "No Such Build", ours).code == 2);
+#if defined(_WIN32)
+    {
+        // Half a UTF-16 pair in a file's name (Windows allows it): the disc beside it is read, and the file itself answered for.
+        FakeDisc beside("odd-name");
+        const std::filesystem::path odd = beside.dir / std::filesystem::path(L"odd\xD83D.sav");
+        std::ofstream(odd) << "x";
+        CHECK(identify(beside.dir, "", ours).code == 0);
+        CHECK(identify(odd, "", ours).code == 2);
+        CHECK(!Dol::load(odd).has_value());
+        std::error_code gone;
+        std::filesystem::remove(odd, gone);
+    }
+#endif
     {
         FakeDisc reissue("reissue");
         reissue.header("disc/header.bin", "R7PP01", 99, "Fixture");
@@ -922,11 +935,11 @@ void test_identify() {
 #if defined(_WIN32)
         d.header("held.iso", "R7PP01", 1, "Fixture");
         d.header("held.img", "R7PP01", 1, "Fixture");
-        for (const char* name : {"held.iso", "held.img", "sys/main.dol"}) {
+        for (const char* name : {"held.iso", "held.img", "sys/main.dol", "sys/boot.bin"}) {
             const std::filesystem::path file = d.dir / native_path(name);
             const HANDLE held = CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
             CHECK(held != INVALID_HANDLE_VALUE);
-            const Identity i = identify(std::string_view(name) == "sys/main.dol" ? d.dir : file, "", ours);
+            const Identity i = identify(std::string_view(name).starts_with("sys/") ? d.dir : file, "", ours);
             CHECK(i.code == 2 && i.message.starts_with("Can't read ") && i.message.contains("another program may have it open"));
             if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
         }
