@@ -40,9 +40,9 @@ struct Surface {
 
 // One index selects both matrices: the normal matrix's rows are 32 to memory, and wrap (observed).
 vec3 turned(uint row, vec3 v) {
-    return vec3(dot(uintBitsToFloat(state(false, AT_NORMAL_MATRICES + (row & 31u))).xyz, v),
-                dot(uintBitsToFloat(state(false, AT_NORMAL_MATRICES + ((row + 1u) & 31u))).xyz, v),
-                dot(uintBitsToFloat(state(false, AT_NORMAL_MATRICES + ((row + 2u) & 31u))).xyz, v));
+    return vec3(dot(uintBitsToFloat(state_in(false, 1u, AT_NORMAL_MATRICES + (row & 31u))).xyz, v),
+                dot(uintBitsToFloat(state_in(false, 1u, AT_NORMAL_MATRICES + ((row + 1u) & 31u))).xyz, v),
+                dot(uintBitsToFloat(state_in(false, 1u, AT_NORMAL_MATRICES + ((row + 2u) & 31u))).xyz, v));
 }
 
 // ---- lights
@@ -160,6 +160,12 @@ vec3 texgen_input(uint reg) {
     return vec3(number(v.x), number(v.y), number(v.z));
 }
 
+// (The 64 rows lie in two parts of the state's blocks.)
+vec4 dual_row(uint row) {
+    uint v = AT_DUAL_MATRICES + (row & 63u);
+    return uintBitsToFloat(v < 128u ? state_in(false, 1u, v) : state_in(false, 2u, v));
+}
+
 void make_coordinates(Surface s, ivec4 lit[2]) {
     uint count = state(false, AT_XF + 1u).z;
     bool dual = (state(false, AT_XF + 1u).y & 1u) != 0u;
@@ -189,9 +195,9 @@ void make_coordinates(Surface s, ivec4 lit[2]) {
         if (dual) {
             uint second = state(false, AT_XF + 4u + (i >> 2u))[i & 3u];
             if ((second & 0x100u) != 0u) c = unit(c);
-            c = vec3(times_point(uintBitsToFloat(state(false, AT_DUAL_MATRICES + (second & 63u))), c),
-                     times_point(uintBitsToFloat(state(false, AT_DUAL_MATRICES + ((second + 1u) & 63u))), c),
-                     times_point(uintBitsToFloat(state(false, AT_DUAL_MATRICES + ((second + 2u) & 63u))), c));
+            c = vec3(times_point(dual_row(second), c),
+                     times_point(dual_row(second + 1u), c),
+                     times_point(dual_row(second + 2u), c));
         }
         // Observed: a transformed coordinate that ends with no q.
         if (kind == TEXGEN_REGULAR && c.z == 0.0) c.xy = clamp(c.xy * 0.5, vec2(-1.0), vec2(1.0));

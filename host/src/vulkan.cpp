@@ -752,6 +752,34 @@ Buffer mapped_buffer(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage
 Buffer Buffer::host_visible(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage) { return mapped_buffer(gpu, size, usage, false); }
 Buffer Buffer::readback(const Gpu& gpu, VkDeviceSize size) { return mapped_buffer(gpu, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true); }
 
+Buffer Buffer::host_visible_local(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage) {
+    constexpr VkMemoryPropertyFlags kWanted =
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    Buffer b;
+    b.size = size;
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = size;
+    bci.usage = usage;
+    check(vkCreateBuffer(gpu.device, &bci, nullptr, &b.buffer), "vkCreateBuffer");
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(gpu.device, b.buffer, &req);
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = req.size;
+    for (uint32_t i = 0; i < gpu.memory.memoryTypeCount; ++i) {
+        if (!(req.memoryTypeBits & (1u << i)) || (gpu.memory.memoryTypes[i].propertyFlags & kWanted) != kWanted) continue;
+        mai.memoryTypeIndex = i;
+        if (vkAllocateMemory(gpu.device, &mai, nullptr, &b.memory) != VK_SUCCESS) {
+            b.memory = VK_NULL_HANDLE;
+            break;  // (full)
+        }
+        check(vkBindBufferMemory(gpu.device, b.buffer, b.memory, 0), "vkBindBufferMemory");
+        if (vkMapMemory(gpu.device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped) == VK_SUCCESS) return b;
+        break;
+    }
+    b.destroy(gpu);
+    return host_visible(gpu, size, usage);
+}
+
 void Buffer::destroy(const Gpu& gpu) {
     if (buffer) vkDestroyBuffer(gpu.device, buffer, nullptr);
     if (memory) vkFreeMemory(gpu.device, memory, nullptr);

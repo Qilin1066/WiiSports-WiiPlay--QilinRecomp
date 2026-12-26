@@ -1,10 +1,12 @@
 // What the GX shaders (gx.vert, gx.frag) and FSR 3's motion pass (fsr3/motion.vert) share: a draw's
 // push constants, its state in the states' buffer, and the arithmetic of a vertex's position.
 //
-// First the project's part, the layout: it is the C++'s (renderer.cpp's Push, and gx.hpp's State).
+// First the project's part, the layout: it is the C++'s (renderer.cpp's Push, and gx.hpp's State and
+// States).
 // From "the position" on it is the console's arithmetic, and the same for any project.
 
-// A state is 312 vectors of 16 bytes; the vectors where its members start:
+// A state is 312 vectors of 16 bytes, cut into 20 blocks of 16 (the last of 8); neighbouring blocks may
+// lie anywhere, so every vector is looked up by itself. The vectors where its members start:
 const uint STATE_SIZE = 312u;
 const uint AT_MATRICES = 0u;          // 64 rows: positions and texture coordinates
 const uint AT_NORMAL_MATRICES = 64u;  // 32 rows
@@ -24,15 +26,18 @@ const uint AT_FOG_COLOR = 304u;
 const uint AT_FOG = 307u;
 const uint AT_FOG_RANGE = 309u;
 
-layout(set = 0, binding = 0, std430) readonly buffer States { uvec4 at[]; } states;  // one after another
+layout(set = 0, binding = 0, std430) readonly buffer States { uvec4 at[]; } states;
 #ifdef MOTION
-// The motion pass alone: the same states with last frame's matrices, and of the push constants only
-// the state's number, elsewhere than in a draw's.
+// The motion pass alone: the same states with last frame's matrices, whole and one after another; and of
+// the push constants only the state's blocks and its number, elsewhere than in a draw's.
 layout(set = 1, binding = 0, std430) readonly buffer EarlierStates { uvec4 at[]; } earlier_states;
-layout(push_constant) uniform Draw { layout(offset = 16) uint state; } draw;
+layout(push_constant) uniform Draw {
+    layout(offset = 16) uvec4 blocks[5];
+    uint state;
+} draw;
 #else
 layout(push_constant) uniform Draw {
-    uint state;        // its number
+    uvec4 blocks[5];   // where each block of its state starts, in vectors
     uint has;          // the vertex's attributes (HAS_)
     uint flags;        // (FLAG_)
     float scale;       // target pixels a console pixel, across and down
@@ -46,17 +51,23 @@ const uint FLAG_LOD_BIAS = 0x400u, LOD_BIAS_AT = 11u;  // the samplers have no L
 
 // Vector v of the draw's state. `earlier` asks for last frame's; every caller passes a constant, and
 // only the motion pass has them.
-uvec4 state(const bool earlier, uint v) {
+// (A push constant vector is read whole and then picked from: v may differ between vertices, and push
+// constants may only be indexed by what a draw has in common. For that reason too, `quarter`, the part of
+// `blocks` v is in, is the caller's.)
+uvec4 state_in(const bool earlier, uint quarter, uint v) {
 #ifdef MOTION
     if (earlier) return earlier_states.at[STATE_SIZE * draw.state + v];
 #endif
-    return states.at[STATE_SIZE * draw.state + v];
+    uvec4 starts = draw.blocks[quarter];
+    return states.at[starts[(v >> 4u) & 3u] + (v & 15u)];
 }
+// The same where v is one value for the whole draw.
+uvec4 state(const bool earlier, uint v) { return state_in(earlier, v >> 6u, v); }
 
 // BP register `reg` of the draw.
 uint bp(uint reg) { return state(false, AT_BP + (reg >> 2u))[reg & 3u]; }
 
-vec4 matrix_row(const bool earlier, uint row) { return uintBitsToFloat(state(earlier, AT_MATRICES + (row & 63u))); }
+vec4 matrix_row(const bool earlier, uint row) { return uintBitsToFloat(state_in(earlier, 0u, AT_MATRICES + (row & 63u))); }
 
 // ---- the position
 //
