@@ -10,8 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carries the downloads of all three games. The version is set once, in `project(... VERSION ...)` in `CMakeLists.txt`, and `qilin --version` prints it.
 
 ## [Unreleased]
-- Choosing the folder of an extracted disc: when another program (a virus scanner, a cloud folder) holds its sys/boot.bin, the message says so. It called the file missing or damaged.
 
+- Choosing the folder of an extracted disc: when another program (a virus scanner, a cloud folder) holds its sys/boot.bin, the message says so. It called the file missing or damaged.
 - The launcher's download line and building time are wholly in German, French, Spanish and Italian: the time left and the seconds were in English.
 - "The image is damaged" is said only when the image is. A full drive or a folder that can't be written to is named for what it is.
 - Windows: with a very long folder path, the launcher finds the files of a disc's folder, on a network drive too.
