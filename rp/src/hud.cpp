@@ -47,6 +47,7 @@
 // it is still blended between frames), its scissor going with it where it
 // clips it.
 #include "hud.hpp"
+#include "kept_geometry.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -137,7 +138,7 @@ struct Flat {
 
 // The extent of a draw's vertices as the vertex shader places them.
 template <class V>
-void extent(const gx::Frame& f, const gx::Draw& d, const gx::State& s, const V* v, float lo[2], float hi[2], float* depth = nullptr) {
+void extent(const gx::Draw& d, const gx::State& s, const V* v, const uint32_t* indices, float lo[2], float hi[2], float* depth = nullptr) {
     const auto one = [&](const V& p) {
         const uint32_t row = p.matrices[0] & 63u;
         float view[4] = {0, 0, 0, 1};
@@ -158,7 +159,7 @@ void extent(const gx::Frame& f, const gx::Draw& d, const gx::State& s, const V* 
     if (d.direct)
         for (uint32_t i = 0; i < d.index_count; ++i) one(v[d.first_index + i]);
     else {
-        const auto* indices = f.indices.data() + d.first_index;
+        indices += d.first_index;
         uint32_t i = 0;
         // Quads are emitted as a pair of indexed triangles sharing their diagonal.
         while (d.index_count - i >= 6 && indices[i] == indices[i + 3] && indices[i + 2] == indices[i + 4]) {
@@ -278,6 +279,11 @@ const gx::SmallVertex* small_of(gx::Frame& f, const gx::Draw& d) {
     if (gx::settle_gpu_vertices) gx::settle_gpu_vertices(f, lo, hi);
     return f.small.data();
 }
+void extent(gx::Frame& f, const gx::Draw& d, const gx::State& s, float lo[2], float hi[2], float* depth = nullptr) {
+    if (d.kept) extent(d, s, gx::kept_geometry().small(), gx::kept_geometry().indices(), lo, hi, depth);
+    else if (d.pipeline.small_vertices) extent(d, s, small_of(f, d), f.indices.data(), lo, hi, depth);
+    else extent(d, s, f.vertices.data(), f.indices.data(), lo, hi, depth);
+}
 
 // A perspective draw through a camera's view of the scene: its viewport two fifths of the frame
 // both ways or more.
@@ -292,8 +298,7 @@ bool screen_effect(gx::Frame& f, const gx::Draw& d) {
     if (d.depth_write || d.index_count < 3 || d.index_count > 6) return false;
     const gx::State s = f.states[d.state];  // (a copy: the frame keeps its states as blocks)
     float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f}, depth[2] = {1e30f, -1e30f};
-    if (d.pipeline.small_vertices) extent(f, d, s, small_of(f, d), lo, hi, depth);
-    else extent(f, d, s, f.vertices.data(), lo, hi, depth);
+    extent(f, d, s, lo, hi, depth);
     return lo[0] <= -0.99f && hi[0] >= 0.99f && lo[1] <= -0.99f && hi[1] >= 0.99f &&
            depth[1] - depth[0] <= 1e-5f * std::max(1.0f, std::fabs(depth[0]));
 }
@@ -441,8 +446,7 @@ void squeeze(gx::Frame& f, float w, Place p, float ix, float iy) {
         if (small_3d && !later_copies.empty() && for_a_texture(later_copies, pi, d)) continue;
         if (d.state != s_at) f.states.resolve(d.state, s), s_at = d.state;
         float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
-        if (d.pipeline.small_vertices) extent(f, d, s, small_of(f, d), lo, hi);
-        else extent(f, d, s, f.vertices.data(), lo, hi);
+        extent(f, d, s, lo, hi);
         if (!std::isfinite(lo[0]) || !std::isfinite(hi[0])) continue;
         Flat fl{};
         fl.small_3d = small_3d;

@@ -21,6 +21,8 @@
 #include <utility>
 #include <vector>
 
+#include "same_bytes.hpp"
+
 namespace rp::gx {
 
 // One vertex, every attribute GX can send, decoded to floats (the formats
@@ -185,6 +187,7 @@ struct Draw {
     uint32_t has;          // Has bits
     uint32_t first_index, index_count;  // indexed draws; direct ones: the first vertex, and how many
     uint8_t direct = 0;    // 0 indexed; 1 the vertices in order, as a list; 2 as a strip (no indices to write or upload)
+    uint8_t kept = 0;      // its indices and vertices are the kept geometry's (kept_geometry.hpp), not the frame's (indexed, small_vertices)
     PipelineKey pipeline;
     uint32_t shape;        // shape id (shape_words)
     uint8_t cull;          // Vulkan cull mode
@@ -486,6 +489,7 @@ struct Frame {
     PodBuffer<Vertex> vertices;
     PodBuffer<SmallVertex> small;  // draws with PipelineKey::small_vertices index these
     PodBuffer<uint32_t> indices;
+    uint32_t kept_small = 0, kept_indices = 0;  // how much of the kept geometry its draws may name
     // Vertices of `small` the GPU decodes (above): the runs in vertex order, their raw vertices, and
     // the guest pages they read (each page's number, guest_page, and its bytes as they were).
     PodBuffer<GpuRun> gpu_runs;
@@ -514,7 +518,7 @@ struct Frame {
     // Empty again, keeping the vectors' capacity (recycle_frame). A new
     // member must be reset here too.
     void clear() {
-        vertices.clear(), small.clear(), indices.clear(), states.clear(), draws.clear(), copies.clear(), packets.clear();
+        vertices.clear(), small.clear(), indices.clear(), kept_small = kept_indices = 0, states.clear(), draws.clear(), copies.clear(), packets.clear();
         gpu_runs.clear(), gpu_stream.clear(), gpu_page_ids.clear(), gpu_pages.clear();
         state_info.clear(), loads.clear(), views.clear();
         textures.clear(), released.clear(), composites.clear(), patches.clear(), peeks.clear();

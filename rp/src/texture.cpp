@@ -735,6 +735,7 @@ bool PageWatch::fault(const void* address) {
         for (size_t k = run.first; k <= run.last; ++k)
             if (protected_[k].load(std::memory_order_relaxed)) written_[k].store(tick, std::memory_order_release);
         faults_.fetch_add(1, std::memory_order_relaxed);
+        seen_.fetch_add(1, std::memory_order_release);  // (after the marks, before the write can land)
         if (g_trace_faults.load(std::memory_order_relaxed)) [[unlikely]] {
             FaultSeen& f = g_faults_seen[g_faults_seen_next.fetch_add(1, std::memory_order_relaxed) % kFaultsSeen];
             f.address.store(reinterpret_cast<uintptr_t>(a), std::memory_order_relaxed);
@@ -778,6 +779,7 @@ PageWatch& watch_of(const uint8_t* p) { return g_watch_mem1.covers(p, 1) ? g_wat
 bool texture_watch_on() { return watching(); }
 uint64_t texture_watch_faults() { return g_watch_mem1.faults() + g_watch_mem2.faults(); }
 bool guest_watch_start() { return watching(); }
+uint64_t guest_writes_seen() { return g_watch_mem1.writes_seen() + g_watch_mem2.writes_seen(); }
 uint64_t guest_protect(const uint8_t* p, size_t bytes) { return watch_of(p).protect(p, bytes); }
 bool guest_written_since(const uint8_t* p, size_t bytes, uint64_t mark) { return watch_of(p).written_since(p, bytes, mark); }
 
