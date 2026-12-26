@@ -2956,6 +2956,7 @@ static void record_copy_timed(const Registers& r, uint32_t command) {
         const uint64_t serial = f.serial;
         submit(std::move(g_frame));
         g_frame = spare_frame();
+        textures_begin_frame(*g_frame);
         g_held_format = 0xFFu;
         ++g_gpu_frame;
         if (g_gpu_vertices_from && serial >= g_gpu_vertices_from) [[unlikely]] {  // (between frames: the next one on)

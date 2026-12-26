@@ -444,6 +444,8 @@ if(QILIN_HOST)
     add_test(NAME rp_render_test COMMAND rp_render_test)
     add_test(NAME rp_render_test_scaled_copy COMMAND rp_render_test --scaled-copy-test)
     set_tests_properties(rp_render_test_scaled_copy PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500)
+    add_test(NAME rp_render_test_lost_device COMMAND rp_render_test --lost-device)
+    set_tests_properties(rp_render_test_lost_device PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500)
     add_test(NAME rp_render_test_fsr3 COMMAND rp_render_test --fsr3-test)
     set_tests_properties(rp_render_test_fsr3 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
     # (25 minutes each: under ASan with lavapipe, CI's sanitizer job, they take many times a plain run.)
@@ -469,7 +471,7 @@ if(QILIN_HOST)
     set(QILIN_GRAPHICS_TEST_ENV "" CACHE STRING "Extra environment for the tests that draw (VAR=value;...)")
     if(QILIN_GRAPHICS_TEST_ENV)
         set_property(TEST qilin_vktest qilin_padtest rp_render_test rp_render_test_ubershader
-                     rp_render_test_specialized rp_render_test_full_vertices rp_render_test_msaa rp_render_test_scaled_copy rp_render_test_fsr3 APPEND PROPERTY ENVIRONMENT ${QILIN_GRAPHICS_TEST_ENV})
+                     rp_render_test_specialized rp_render_test_full_vertices rp_render_test_msaa rp_render_test_scaled_copy rp_render_test_lost_device rp_render_test_fsr3 APPEND PROPERTY ENVIRONMENT ${QILIN_GRAPHICS_TEST_ENV})
     endif()
 
     # The downloads' launcher, `Play <game>` (Windows: .exe; macOS: the
