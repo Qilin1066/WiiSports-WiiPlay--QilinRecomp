@@ -208,6 +208,91 @@ void test_made_up_program() {
     CHECK(r.missing.size() == 7);
 }
 
+// A function that loads another number (its line in a longer source file, for OSPanic): found where the
+// functions on both sides of it say, and only with that one difference.
+void test_one_number() {
+    const std::vector<uint32_t> w = {
+        0x4E800020,                                                              // 0
+        0x9421FFF0, 0x7C0802A6, 0x90010014, 0x38600005, 0x4E800020,              // 1: X
+        0x9421FFF0, 0x38600000, 0x38800334, 0x7C632214, 0x38210010, 0x4E800020,  // 6: Y (li r4,820)
+        0x3860FFFF, 0x7C6300D0, 0x7C631B78, 0x4E800020,                          // 12: Z
+    };
+    const auto at = [](size_t i) { return 0x80004000u + static_cast<uint32_t>(4 * i); };
+    const sdk::Build builds[] = {{0, "TSTE01", 1, "none", "", true, "the test's table"}};
+    const sdk::Row rows[] = {{"X", false}, {"Y", false}, {"Z", false}};
+    const sdk::Pin pins[] = {{0, "X", at(1)}, {0, "Y", at(6)}, {0, "Z", at(12)}};
+    const sdk::Shape shapes[] = {{0, "X", 5, shape_hash(w, 1, 5), "", 0, "", 0},
+                                 {0, "Y", 6, shape_hash(w, 6, 6), "", 0, "", 0},
+                                 {0, "Z", 4, shape_hash(w, 12, 4), "", 0, "", 0}};
+    const sdk::Fingerprints f{builds, rows, pins, shapes, {}};
+    const auto y = [&](const std::vector<uint32_t>& words) {
+        const std::vector<uint8_t> file = make_dol(words);
+        const sdk::Result r = sdk::match(*Dol::parse(file), "", "TSTK01", f);
+        CHECK(r["X"] && r["Z"] && r.ok() == (r["Y"] != 0));
+        return r["Y"];
+    };
+    std::vector<uint32_t> moved = w;  // everything 8 bytes on
+    moved.insert(moved.begin() + 1, {0x60000000, 0x60000000});
+    CHECK(y(moved) == at(8));
+    std::vector<uint32_t> line = moved;
+    line[10] = 0x38800348;  // li r4,840
+    CHECK(y(line) == at(8));
+    line[10] = 0x38800001;  // a smaller number
+    CHECK(y(line) == at(8));
+    line[9] = 0x38600001;  // and another number: a different function of the same form
+    CHECK(y(line) == 0);
+    line = moved, line[10] = 0x38A00348;  // another register
+    CHECK(y(line) == 0);
+    line = moved, line[11] = 0x7C632215;  // other code
+    CHECK(y(line) == 0);
+    line = moved, line[10] = 0x38800348;
+    line.insert(line.begin() + 14, 0x60000000);  // Z moved further than X
+    CHECK(y(line) == 0);
+}
+
+// What one region's disc has and another's doesn't: a supported build needs its own functions, one that
+// isn't supported those every supported build of the game has, and what only another game has is found too.
+void test_regions_functions() {
+    const std::vector<uint32_t> w = {
+        0x4E800020,                                                  // 0
+        0x9421FFF0, 0x7C0802A6, 0x90010014, 0x38600005, 0x4E800020,  // 1: X, in every build
+        0x9421FFF0, 0x38600000, 0x38800334, 0x7C632214, 0x4E800020,  // 6: Y, in the Korean disc only
+        0x3860FFFF, 0x7C6300D0, 0x7C631B78, 0x4E800020,              // 11: Z, another game's
+    };
+    const auto at = [](size_t i) { return 0x80004000u + static_cast<uint32_t>(4 * i); };
+    std::vector<uint32_t> plain(w.begin(), w.begin() + 6);
+    const std::vector<uint8_t> all_file = make_dol(w), plain_file = make_dol(plain);
+    const auto all = Dol::parse(all_file), usa = Dol::parse(plain_file);
+    const std::string all_sha = all->sha256, usa_sha = usa->sha256;
+    const sdk::Row rows[] = {{"X", false}, {"Y", false}, {"Z", false}};
+    const sdk::Pin pins[] = {{0, "X", at(1)}, {1, "X", at(1)}, {1, "Y", at(6)}, {2, "Y", at(50)}, {2, "Z", at(60)}};
+    const sdk::Shape shapes[] = {{0, "X", 5, shape_hash(w, 1, 5), "", 0, "", 0},
+                                 {2, "Y", 5, shape_hash(w, 6, 5), "", 0, "", 0},
+                                 {2, "Z", 4, shape_hash(w, 11, 4), "", 0, "", 0}};
+    const sdk::Build builds[] = {{0, "TSTE01", 1, usa_sha, "", true, "the test's table"},
+                                 {1, "TSTK01", 0, all_sha, "", true, "the test's table"},
+                                 {2, "OTHE01", 0, "other", "", true, "the test's table"}};
+    const sdk::Fingerprints f{builds, rows, pins, shapes, {}};
+    // The USA disc doesn't need Y; the Korean one has it, and Z (which its table doesn't name) isn't looked for.
+    sdk::Result r = sdk::match(*usa, "", "TSTE01", f);
+    CHECK(r.ok() && r["X"] == at(1) && r["Y"] == 0 && r["Z"] == 0);
+    r = sdk::match(*all, "", "TSTK01", f);
+    CHECK(r.ok() && r["X"] == at(1) && r["Y"] == at(6) && r["Z"] == 0);
+    // Discs of builds that aren't supported: X is needed, Y and Z are found where they are there.
+    const sdk::Build unknown[] = {{0, "TSTE01", 1, "a", "", true, "the test's table"},
+                                  {1, "TSTK01", 0, "b", "", true, "the test's table"}, builds[2]};
+    const sdk::Fingerprints g{unknown, rows, pins, shapes, {}};
+    r = sdk::match(*usa, "", "TSTP01", g);
+    CHECK(r.ok() && r["X"] == at(1) && r["Y"] == 0 && r["Z"] == 0);
+    r = sdk::match(*all, "", "TSTP01", g);
+    CHECK(r.ok() && r["Y"] == at(6) && r["Z"] == at(11));
+    std::vector<uint32_t> without = w;
+    without[3] = 0x7C6300D1;
+    const std::vector<uint8_t> without_file = make_dol(without);
+    r = sdk::match(*Dol::parse(without_file), "", "TSTP01", g);
+    CHECK(!r.ok() && r.missing == (std::vector<std::string_view>{"X"}));
+}
+
 void test_boot() {
     // __start: bl __init_registers; bl __init_hardware; bl __init_data; bl (a helper); b .+4; bl DBInit;
     // bl OSInit; bl __init_user; bl main; b exit.
@@ -257,6 +342,8 @@ void test_sha1() {
 int main() {
     test_against_table();
     test_made_up_program();
+    test_one_number();
+    test_regions_functions();
     test_boot();
     test_sha1();
     if (failures) {

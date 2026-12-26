@@ -9,8 +9,10 @@
 // hash of its code with the relocated fields masked out, and for one whose
 // shape isn't unique, its distance from the nearest unique functions. A shape
 // found exactly once in the main.dol is that function; one next to a found
-// function is checked where the distance says. The game's own builds' shapes
-// are tried first. Variables come from the code of the functions that use
+// function is checked where the distance says. One that differs by a single
+// loaded number (its line in the source file, for OSPanic) is taken where the
+// nearest found functions on both sides of it agree it is. The game's own
+// builds' shapes are tried first. Variables come from the code of the functions that use
 // them (the recipes of tools/analysis/sdk_symbols.py).
 //
 // A supported build (by its main.dol's SHA-256) must come out exactly as the

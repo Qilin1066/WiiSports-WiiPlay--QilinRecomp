@@ -82,6 +82,23 @@ public:
         }
         return false;
     }
+    // Whether the n words at `address` are the ones hashed but for the number one of them loads (li): a
+    // function that passes its place in the source file on (OSPanic's line), from a file a few lines longer.
+    bool one_number_apart(uint32_t address, uint32_t n, uint64_t hash) const {
+        uint64_t mine = 0;
+        if (!at(address, n, mine)) return false;
+        uint64_t inverse = kBase;  // of kBase, modulo 2^64 (Newton's steps: each doubles the right bits, from 3)
+        for (int i = 0; i < 5; ++i) inverse *= 2 - kBase * inverse;
+        // The hashes' difference is the changed word's, times kBase once for every word after it.
+        uint64_t apart = hash - mine;
+        for (uint32_t i = n; i-- > 0; apart *= inverse) {
+            uint64_t word = 0;
+            at(address + 4 * i, 1, word);
+            const uint64_t other = word + apart;
+            if (word >> 26 == 14 && (word >> 16 & 31) == 0 && other >> 16 == word >> 16 && other != word) return true;
+        }
+        return false;
+    }
     // For each wanted hash of runs of n words: how many runs have it (up to 2) and the first one's address.
     void find(uint32_t n, std::unordered_map<uint64_t, std::pair<unsigned, uint32_t>>& wanted) const {
         // A filter on the hash's low 16 bits first: most runs are no shape's.
@@ -217,10 +234,19 @@ Result match(const Dol& dol, std::string_view sha1, std::string_view game_id, co
         return r;
     }
     const auto is_mine = [&](unsigned build) { return std::ranges::find(mine, build) != mine.end(); };
-    // What the game has: every row a build of it has.
-    std::map<std::string_view, bool> expected;
+    // What the game has: a supported build, its own rows; another, every row a build of the game has, and it
+    // needs those all the supported ones have (one region's disc can use a function another's doesn't).
+    const bool supported = r.build && r.build->checked;
+    std::map<std::string_view, bool> expected;  // (whether it is needed)
     for (const Pin& p : data.pins)
-        if (is_mine(p.build) && p.address) expected[p.name] = true;
+        if (p.address && (supported ? p.build == r.build->index : is_mine(p.build))) expected[p.name] = true;
+    if (!supported)
+        for (auto& [name, needed] : expected)
+            for (const Build& b : data.builds)
+                if (b.checked && is_mine(b.index))
+                    needed = needed && std::ranges::any_of(data.pins, [&](const Pin& p) {
+                                 return p.build == b.index && p.address && p.name == name;
+                             });
     // The shapes to try: the game's own builds' first.
     std::vector<const Shape*> shapes;
     for (const int pass : {0, 1})
@@ -259,6 +285,43 @@ Result match(const Dol& dol, std::string_view sha1, std::string_view game_id, co
             }
         }
     }
+    // Then those with one number changed, only where the found functions on both sides of them say: the
+    // nearest before and after in the shape's build, moved by the same distance here.
+    const std::map<std::string_view, uint32_t> exact = found;
+    for (const Shape* s : shapes) {
+        if (found.contains(s->name) || s->words < kMinSearchWords) continue;
+        uint32_t own = 0;
+        for (const Pin& p : data.pins)
+            if (p.build == s->build && p.name == s->name) own = p.address;
+        if (!own) continue;
+        uint32_t before = 0, after = 0, before_here = 0, after_here = 0;
+        for (const Pin& p : data.pins) {
+            if (p.build != s->build || !p.address) continue;
+            const auto f = exact.find(p.name);
+            if (f == exact.end()) continue;
+            if (p.address < own && p.address > before) before = p.address, before_here = f->second;
+            if (p.address > own && (!after || p.address < after)) after = p.address, after_here = f->second;
+        }
+        if (before && after && before_here - before == after_here - after &&
+            text.one_number_apart(own + (before_here - before), s->words, s->hash))
+            found[s->name] = own + (before_here - before);
+    }
+    // In a build that isn't supported, also what only the other games' builds have, where its shape is unique.
+    if (!supported) {
+        std::map<uint32_t, std::unordered_map<uint64_t, std::pair<unsigned, uint32_t>>> others;
+        const auto is_other = [&](const Shape& s) {
+            return s.words >= kMinSearchWords && !expected.contains(s.name) && (!only || s.build == only->index);
+        };
+        for (const Shape& s : data.shapes)
+            if (is_other(s)) others[s.words][s.hash];
+        for (auto& [n, wanted] : others) text.find(n, wanted);
+        for (const Shape& s : data.shapes) {
+            if (!is_other(s) || found.contains(s.name)) continue;
+            const auto& hit = others[s.words][s.hash];
+            const auto taken = [&](const auto& f) { return f.second == hit.second; };
+            if (hit.first == 1 && std::ranges::none_of(found, taken)) found[s.name] = hit.second;
+        }
+    }
     // Variables, from the functions that use them.
     const uint32_t sda = small_data_base(dol);
     for (const Variable& v : data.variables)
@@ -270,7 +333,7 @@ Result match(const Dol& dol, std::string_view sha1, std::string_view game_id, co
         const auto f = found.find(row.name);
         const uint32_t a = f == found.end() ? 0 : f->second;
         r.found.emplace_back(row.name, a);
-        if (expected.contains(row.name) && !a) r.missing.push_back(row.name);
+        if (const auto e = expected.find(row.name); e != expected.end() && e->second && !a) r.missing.push_back(row.name);
     }
     // A known build: what is found must be what its table says.
     if (r.build) {
