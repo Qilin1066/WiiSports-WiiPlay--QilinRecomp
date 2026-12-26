@@ -503,6 +503,18 @@ final class DeviceBuild {
         }
     }
 
+    // Takes a game's disc copy and its build off this device, to free its storage. Its saves (files/qilin) stay, and the
+    // same disc chosen again finds them.
+    static void removeGame(Context context, String game, File original) throws IOException, InterruptedException {
+        withBuildLock(root(context), () -> {
+            // (The build's receipt first: cut off part way, what is left isn't taken for a game that is ready.)
+            Files.deleteIfExists(work(context, game).resolve("complete"));
+            clearTree(imagePath(original, "0:"));
+            clearTree(imagePath(original, "1:"));
+            clearTree(work(context, game));
+        });
+    }
+
     private static void discardFailedImport(Path file, Exception failure) {
         try {
             clearTree(file);

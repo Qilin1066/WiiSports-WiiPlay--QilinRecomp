@@ -12,6 +12,12 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 ## [Unreleased]
 
 - The three games need less of the processor, with the same pictures and sound: models that don't change are prepared once and kept, and the console's matrix routines run faster. In Wii Sports Resort, from the title through its first scenes, the game's own work for a picture took about a sixth less time (5 to 8.1 ms, where it was 5.6 to 10.6 ms).
+- The first time you start the game, its language is your system's, if your disc has it. It was always English. A language you have chosen stays.
+- Phones and tablets: a new installation pauses the game when a call or another app comes over it. The setting is in the menu, as before.
+- Steam Deck: in game mode the game starts full screen. Its small window was enlarged and blurred.
+- When the game stops with an error, the launcher offers "Save crash report": one file with the logs and your newest F9 capture, to send with a report. Nothing is sent by itself.
+- Android: another game's disc image is refused after its first bytes, with its name. It was copied whole first.
+- Android: "Remove a game from this device" frees the space of the disc's copy and the build. Your saves stay.
 - Sound: on a Bluetooth headset whose microphone is in use, and other devices of a low sample rate, music and voices no longer have a harsh hiss or ringing over them. Every other device sounds exactly as before.
 - "Previous saves" lists each copy under the date it was made on, also after your computer's clock was ahead and then set right.
 - When another program (a virus scanner, a cloud folder, a backup) holds your saves, the message names every one of them, those very deep in folders too.

@@ -29,7 +29,7 @@ import java.util.List;
 // its own build and saves, beside the other games'.
 public final class LauncherActivity extends Activity {
     private static final int IMPORT = 1, EXPORT_LOG = 2, NOTIFY = 3, IMAGE = 4, EXPORT_SAVES = 5, IMPORT_SAVES = 6;
-    private Button choose, image, log, saves, restore, cancel;
+    private Button choose, image, log, saves, restore, remove, cancel;
     // Each game's Build or Play button (DeviceRecipe.games), shown once its disc is copied in.
     private final List<Button> games = new ArrayList<>();
     // The screen's own short work under way (the start-up's, a game starting, the log's export); a build
@@ -181,6 +181,8 @@ public final class LauncherActivity extends Activity {
             .setPositiveButton("Choose zip", (dialog, which) -> pick(new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .setType("*/*").addCategory(Intent.CATEGORY_OPENABLE), IMPORT_SAVES))
             .show());
+        remove = new Button(this); remove.setText("Remove a game from this device…"); remove.setAllCaps(false); view.addView(remove);
+        remove.setOnClickListener(v -> chooseGameToRemove());
         // A build or a copy under way (BuildService) can be stopped; a build carries on where it stopped.
         cancel = new Button(this); cancel.setText("Cancel"); cancel.setAllCaps(false); view.addView(cancel, 3);
         cancel.setOnClickListener(v -> BuildService.cancel(this));
@@ -324,7 +326,7 @@ public final class LauncherActivity extends Activity {
     private void update() {
         boolean busy = busy();
         choose.setEnabled(!busy); image.setEnabled(!busy); log.setEnabled(!copying);
-        saves.setEnabled(!copying); restore.setEnabled(!busy);
+        saves.setEnabled(!copying); restore.setEnabled(!busy); remove.setEnabled(!busy);
         cancel.setVisibility(BuildService.running() ? android.view.View.VISIBLE : android.view.View.GONE);
         if (busy) { for (Button play : games) play.setEnabled(false); return; }
         int vulkan = vulkanVersion();
@@ -341,6 +343,7 @@ public final class LauncherActivity extends Activity {
             play.setText((DeviceBuild.installed(this) && !built ? "Build " : "Play ") + DeviceRecipe.title(this, game));
             play.setEnabled(supported && has && !leaving);
         }
+        remove.setVisibility(imported > 0 ? android.view.View.VISIBLE : android.view.View.GONE);
         boolean away = imported == 0 && storageAway();
         if (away) { choose.setEnabled(false); image.setEnabled(false); }
         status.setText(!supported ? VulkanSupport.status(vulkan)
@@ -372,6 +375,43 @@ public final class LauncherActivity extends Activity {
     }
     // The game in a new :game process: the last game's, should it still be ending, ends first
     // (DeviceBuild.endGameProcess), so that no process ever holds two games' libraries.
+    private void chooseGameToRemove() {
+        List<String> here = new java.util.ArrayList<>();
+        for (String game : DeviceRecipe.games(this)) if (complete(gameFolder(this, game))) here.add(game);
+        if (here.size() == 1) { askToRemove(here.get(0)); return; }
+        String[] names = here.stream().map(game -> DeviceRecipe.title(this, game)).toArray(String[]::new);
+        new AlertDialog.Builder(this).setTitle("Remove which game?").setItems(names, (d, which) -> askToRemove(here.get(which)))
+            .setNegativeButton("Cancel", null).show();
+    }
+    private void askToRemove(String game) {
+        new AlertDialog.Builder(this).setTitle("Remove " + DeviceRecipe.title(this, game) + "?")
+            .setMessage("The disc's copy and the build are taken off this device. A game still open is closed. The saves are kept: "
+                + "choose the disc again to play on where you were.")
+            .setPositiveButton("Remove", (d, which) -> removeGame(game))
+            .setNegativeButton("Cancel", null).show();
+    }
+    private void removeGame(String game) {
+        if (busy()) return;
+        copying = true;
+        update();
+        status.setText("Removing " + DeviceRecipe.title(this, game) + "…");
+        new Thread(() -> {
+            String failed = null;
+            try {
+                if (!DeviceBuild.endGameProcess(this)) throw new IOException("The game is still closing. Try again in a moment.");
+                DeviceBuild.removeGame(this, game, importDestination(this, game));
+            } catch (Exception e) {
+                failed = reason(e);
+            }
+            String said = failed;
+            runOnUiThread(() -> {
+                copying = false;
+                if (gone()) return;
+                refresh();
+                if (said != null) message("Could not remove the game", said);
+            });
+        }, "game-remove").start();
+    }
     private void startGame(String game) {
         copying = true;
         update();

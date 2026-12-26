@@ -64,6 +64,7 @@
 #include "qilin/rt/lifted_build.hpp"
 #include "qilin/command_line.hpp"
 #include "qilin/host/paths.hpp"
+#include "qilin/host/player_language.hpp"
 #include "qilin/host/session_end.hpp"
 #include "qilin/disc_assets.hpp"
 #include "qilin/path.hpp"
@@ -896,6 +897,18 @@ int main(int argc, char** argv) {
     const std::filesystem::path data = qilin::host::user_folder();
     std::vector<std::string> settings_problems;
     rp::Settings settings = rp::load_settings(data, &settings_problems);
+    // No settings yet: the game in the computer's own language, if this disc has it.
+    if (settings.first_start && !headless && !offscreen) {
+        const int own = qilin::host::players_language({"ja", "en", "de", "fr", "es", "it", "nl"}, [](unsigned code) {
+            const auto has = rp::game().languages;
+            return std::find(has.begin(), has.end(), code) != has.end();
+        });
+        if (own >= 0 && unsigned(own) != settings.language) {
+            settings.language = unsigned(own);
+            rp::save_settings(data, settings);
+            rt::log("settings: the first start, in this computer's language (%d)", own);
+        }
+    }
     rp::set_console(settings.language, settings.widescreen, settings.sound, settings.eurgb60);
     rp::set_retrace_rate(rp::retrace_hz(), 1);  // 50 Hz on a European console set to it, until the display is matched
     rp::set_guest_rate(rp::retrace_hz());       // (full screen's even mode: multiples of 50 Hz then)

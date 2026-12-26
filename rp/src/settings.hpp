@@ -140,7 +140,11 @@ struct Settings {
     unsigned window_width = 0, window_height = 0;
     int window_x = kWindowCentered, window_y = kWindowCentered;
     bool window_maximized = false;
+#if defined(__ANDROID__) || defined(QILIN_IOS)
+    bool pause_unfocused = true;      // the game paused while another app has the focus (split screen, a call)
+#else
     bool pause_unfocused = false;     // the game paused while another window has the focus
+#endif
     // [controls]
     std::string controller1, controller2, controller3, controller4;  // device identity; empty: automatic assignment
     unsigned stick_threshold = 50, trigger_threshold = 50, pointer_deadzone = 25, rumble_strength = 100;

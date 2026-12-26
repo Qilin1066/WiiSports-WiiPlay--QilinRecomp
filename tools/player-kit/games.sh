@@ -83,6 +83,8 @@ write_game_txt() {
         printf 'input_inside=sys/main.dol\n'
         printf 'identify={qilin} identify {input} --json --build {game:build}\n'
         printf 'compile_memory_mb=1200\nbuild_space_mb=2048\ncache_mb=2048\nrun_args={input}\n'
+        # "Save crash report" once the game stopped with an error, with its newest F9 capture (its data folder's).
+        printf 'crash_report=1\ncrash_captures=captures\n'
         printf 'compiler=%s\n' "$3"
         if [ -n "${4:-}" ]; then printf 'compiler_args=%s\n' "$4"; fi
     } | game_txt_ends > "$kit_folder/game.txt"

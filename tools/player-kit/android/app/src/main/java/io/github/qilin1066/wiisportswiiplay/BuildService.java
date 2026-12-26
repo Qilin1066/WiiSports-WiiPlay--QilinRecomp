@@ -448,7 +448,7 @@ public final class BuildService extends Service {
                 File parent = image.getParentFile();
                 if (parent != null && !parent.isDirectory() && !parent.mkdirs()) throw new IOException("Cannot prepare the game's copy.");
                 try {
-                    try (InputStream input = resolver.openInputStream(uri)) {
+                    try (InputStream input = DiscStart.checked(resolver.openInputStream(uri), DeviceRecipe.names(), "RSP", "RHA", "RZT")) {
                         if (input == null) throw new IOException("Cannot open " + shown + ".");
                         byte[] buffer = new byte[1 << 20];
                         int got = 0;
