@@ -516,6 +516,7 @@ struct Frame {
     float widening = 1.0f;
     uint64_t serial = 0;  // the recorder's count of frames ended, this one's (1 for the first)
     uint32_t retrace = 0;  // the retraces counted when it ended (g_retraces_seen)
+    uint32_t textures_age = 0;  // texture.hpp's textures_age as it was recorded: the textures it draws with
     // Empty again, keeping the vectors' capacity (recycle_frame). A new
     // member must be reset here too.
     void clear() {
@@ -528,6 +529,7 @@ struct Frame {
         widening = 1.0f;
         serial = 0;
         retrace = 0;
+        textures_age = 0;
     }
 };
 // The frame's GPU runs decoded on the CPU instead (recorder.cpp; the same work as decode.comp, which
