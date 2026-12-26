@@ -324,7 +324,7 @@ SingleInfo analyse_single(const LiftInput& f) {
                 if (const auto ti = index.find(t); ti != index.end()) succ[k].push_back(ti->second);
             next = false;
         }
-        if (next && k + 1 < n && f.insns[k + 1].first == a + 4) succ[k].push_back(k + 1);
+        if (next && f.goes_on(k)) succ[k].push_back(k + 1);
     }
     for (size_t k = 0; k < n; ++k)
         for (size_t t : succ[k]) pred[t].push_back(k);
@@ -507,7 +507,7 @@ std::vector<std::vector<size_t>> successors(const LiftInput& f) {
                 if (const auto ti = index.find(t); ti != index.end()) succ[k].push_back(ti->second);
             next = false;
         }
-        if (next && k + 1 < n && f.insns[k + 1].first == a + 4) succ[k].push_back(k + 1);
+        if (next && f.goes_on(k)) succ[k].push_back(k + 1);
     }
     return succ;
 }
@@ -600,9 +600,7 @@ public:
             pieces_[k].text = std::move(line);
             if (single_ && single_->call[k]) after += after_call();
             if (resume_ && resume_->resume[k]) after += std::format("R_{}:\n", resume_->resume[k]);
-            const bool last = k + 1 == f_.insns.size();
-            const uint32_t next = last ? 0 : f_.insns[k + 1].first;
-            if (!Cfg::is_terminator(in) && !(tables_.contains(a)) && (last || next != a + 4)) {
+            if (!Cfg::is_terminator(in) && !(tables_.contains(a)) && !f_.goes_on(k)) {
                 // Execution continues past this instruction into code that isn't the next one we have.
                 if (f_.falls_into == a + 4) {
                     after += std::format("    {} {}(c); return;\n", sync_out(), fn_name(a + 4));
@@ -614,6 +612,8 @@ public:
                 }
             }
         }
+        if (f_.save_row) one_test_for_row(0, f_.insns.size());
+        for (const auto& [first, count] : f_.rows) one_test_for_row(first, first + count);
         if (f_.pipe_runs) pipe_runs();
         std::string body;
         for (const Piece& p : pieces_) body += p.label + p.text + p.after;
@@ -633,6 +633,53 @@ public:
     }
 
 private:
+    // ---- register save and restore helpers ----
+    // A row's loads or stores (follow_save_row) are off one register that none of them writes: one
+    // test for all of them (cpu.hpp, is_slow_n), then plain memory (the _stack forms make no test
+    // of their own). If any would be slow: each as it was, in the same order.
+    void one_test_for_row(size_t from, const size_t end_of_row) {
+        const auto close = [&](size_t to) {  // the instructions from..to-1
+            int32_t low = 0, high = 0;
+            std::string slow, fast;
+            for (size_t k = from; k < to; ++k) {
+                const Insn& in = f_.insns[k].second;
+                const int32_t at = in.simm(), end = at + (in.op == Op::lwz || in.op == Op::stw ? 4 : 8);
+                low = k == from ? at : std::min(low, at), high = k == from ? end : std::max(high, end);
+                std::string t = pieces_[k].text;
+                slow += t;
+                for (const std::string_view name : {"read32", "read64", "write32", "write64"})
+                    if (const size_t p = t.find(std::string(name) + "(m, "); p != std::string::npos) t.insert(p + name.size(), "_stack");
+                fast += t;
+            }
+            if (to > from && from_stack(from)) {  // (the stack pointer's memory is never slow: stack_accesses)
+                pieces_[from].text = fast;
+                for (size_t k = from + 1; k < to; ++k) pieces_[k].text.clear();
+            } else if (to >= from + 2 && high - low <= 1024) {
+                pieces_[from].text = std::format("    if (is_slow_n({}{}, {}u)) [[unlikely]] {{\n{}    }} else {{\n{}    }}\n",
+                                                 R(f_.insns[from].second.ra()), plus(low), high - low, slow, fast);
+                for (size_t k = from + 1; k < to; ++k) pieces_[k].text.clear();
+            }
+            from = to + 1;
+        };
+        for (size_t k = from; k < end_of_row; ++k) {
+            const Op op = f_.insns[k].second.op;
+            const bool plain = op == Op::lwz || op == Op::stw || op == Op::lfd || op == Op::stfd;
+            if (!plain || !pieces_[k].label.empty()) close(k);
+        }
+        close(end_of_row);
+    }
+    // Is the base of the load or store r1 plus a constant, set in the straight run before it (`addi r11, r1, 32`)?
+    bool from_stack(const size_t at) const {
+        const unsigned r = f_.insns[at].second.ra();
+        for (size_t k = at; k > 0 && at - k < 32 && !labels_.contains(f_.insns[k].first);) {
+            const Insn& in = f_.insns[--k].second;
+            if (!f_.goes_on(k) || kind_[k] != kPlain || pieces_[k].text.contains("@IN")) return false;
+            if (in.op == Op::addi && in.rd() == r) return in.ra() == 1;
+            if (defs_[k].g >> r & 1) return false;
+        }
+        return false;
+    }
+
     // ---- stores to the write-gather pipe ----
     // GX writes its commands to one address, 0xCC008000, a byte, a halfword or a word at a time: a
     // game's drawing is tens of thousands of such stores a picture. The address is in a register
@@ -1039,7 +1086,7 @@ private:
             size_t word[2] = {k, k};  // the stw of the high word (slot) and of the low one (slot + 4); k: none yet
             for (size_t j = k; j-- > 0 && k - j <= kForwardWindow;) {
                 const auto& [a, in] = f_.insns[j];
-                if (f_.insns[j + 1].first != a + 4 || labels_.contains(a + 4) || (resume_ && resume_->resume[j])) break;
+                if (!f_.goes_on(j) || labels_.contains(f_.insns[j + 1].first) || (resume_ && resume_->resume[j])) break;
                 if (!(ppc::spec(in.op).flags & ppc::kStore)) {
                     if (!keeps_stack(in)) break;
                     continue;
@@ -2189,7 +2236,89 @@ Lifted lift(const LiftInput& f) {
     return single;
 }
 
-LiftInput lift_input(const Cfg& cfg, const Function& f) {
+namespace {
+// (lift_input, lifted.)
+void follow_save_row(LiftInput& in, const Cfg& cfg, const std::function<bool(uint32_t)>& lifted) {
+    if (!in.falls_into || in.insns.empty()) return;
+    // A row's instructions: loads or stores of whole registers off r11 or r12 (one of them all
+    // along), and `li r0, x` for a pair's index. No load writes the base.
+    unsigned base = 0;
+    const auto of_row = [&](const Insn& i) {
+        switch (i.op) {
+        case Op::addi: return i.ra() == 0 && i.rd() == 0;
+        case Op::lwz:
+            if (i.rd() == 11 || i.rd() == 12) return false;
+            break;
+        case Op::stw: case Op::lfd: case Op::stfd: case Op::psq_l: case Op::psq_st: case Op::psq_lx: case Op::psq_stx: break;
+        default: return false;
+        }
+        if (i.ra() != 11 && i.ra() != 12) return false;
+        if (base == 0) base = i.ra();
+        return i.ra() == base;
+    };
+    constexpr size_t kLongest = 64;  // (a row of pairs is 36 instructions)
+    for (const auto& [a, i] : in.insns)
+        if (!of_row(i)) return;
+    std::vector<std::pair<uint32_t, Insn>> rest;
+    for (uint32_t next = in.falls_into, at = in.insns.back().first + 4;;) {
+        const auto f = cfg.functions().find(next);
+        if (next != at || f == cfg.functions().end() || !lifted(next) || f->second.insns.empty()) return;
+        for (uint32_t a : f->second.insns) {
+            const Insn i = cfg.insn(a);
+            if (a != at || in.insns.size() + rest.size() >= kLongest) return;
+            rest.emplace_back(a, i), at += 4;
+            if (of_row(i)) continue;
+            if (i.word != 0x4E800020u || a != f->second.insns.back()) return;  // (blr, the row's end)
+            in.insns.insert(in.insns.end(), rest.begin(), rest.end());
+            in.falls_into = 0, in.save_row = true;
+            return;
+        }
+        next = f->second.falls_into;
+    }
+}
+// The row at `target`, without its blr, where it's all loads or all stores of callee-saved registers;
+// else nothing. (A row of pairs stays a call: its caller's paired singles would be another mode's.)
+std::vector<Insn> save_row_at(const Cfg& cfg, uint32_t target, const std::function<bool(uint32_t)>& lifted) {
+    const auto at = cfg.functions().find(target);
+    if (at == cfg.functions().end() || at->second.insns.empty() || !lifted(target)) return {};
+    const Insn first = cfg.insn(at->second.insns.front());
+    if (first.op != Op::lwz && first.op != Op::stw && first.op != Op::lfd && first.op != Op::stfd) return {};
+    if (first.ra() != 11 && first.ra() != 12) return {};  // (most functions)
+    LiftInput row = lift_input(cfg, at->second);
+    follow_save_row(row, cfg, lifted);
+    if (row.falls_into || row.insns.size() < 2 || row.insns.back().second.word != 0x4E800020u) return {};
+    row.insns.pop_back();
+    std::vector<Insn> body;
+    for (const auto& [a, i] : row.insns) {
+        if (i.op != first.op || i.ra() != first.ra() || i.rd() < 14 || a != target + 4 * static_cast<uint32_t>(body.size())) return {};
+        body.push_back(i);
+    }
+    return body;
+}
+}  // namespace
+
+// Calls done in place: the `bl` stays, as one that only sets LR, and the callee's body goes behind it,
+// at addresses no code has (from 0x00100000 on, 64 instructions a call), so that its branches stay within it.
+void calls_in_place(LiftInput& in, const std::function<std::vector<Insn>(uint32_t target, bool& row)>& body_of) {
+    std::vector<std::pair<uint32_t, Insn>> out;
+    uint32_t block = 0x00100000u;
+    for (size_t k = 0; k < in.insns.size(); ++k) {
+        const auto& [a, i] = in.insns[k];
+        out.push_back(in.insns[k]);
+        if (i.op != Op::b || !i.lk() || in.not_calls.contains(a) || !in.goes_on(k)) continue;
+        bool row = false;
+        const std::vector<Insn> body = body_of(i.branch_target(a), row);
+        if (body.empty() || body.size() > 64) continue;
+        in.not_calls.insert(a), in.joins.insert(a);
+        if (row) in.rows.emplace_back(out.size(), body.size());
+        for (size_t n = 0; n < body.size(); ++n) out.emplace_back(block + 4 * static_cast<uint32_t>(n), body[n]);
+        in.joins.insert(out.back().first);
+        block += 4 * 65;  // (one apart, so that no two run on into each other)
+    }
+    in.insns = std::move(out);
+}
+
+LiftInput lift_input(const Cfg& cfg, const Function& f, const std::function<bool(uint32_t)>& lifted) {
     LiftInput in;
     in.start = f.start;
     for (uint32_t a : f.insns) {
@@ -2211,6 +2340,13 @@ LiftInput lift_input(const Cfg& cfg, const Function& f) {
         };
         return pure_function(target, code, e);
     };
+    if (lifted) {
+        follow_save_row(in, cfg, lifted);
+        calls_in_place(in, [&](uint32_t target, bool& row) {
+            row = true;
+            return save_row_at(cfg, target, lifted);
+        });
+    }
     return in;
 }
 

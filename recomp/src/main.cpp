@@ -673,13 +673,17 @@ int cmd_lift(const Args& given) {
     bool chunk_has_native = false;
     std::map<std::string, size_t> reasons;
     size_t lifted = 0, stubs = 0, lifted_insns = 0, n = 0, files = 0, thunks = 0, dropped = 0, thunk_insns = 0;
+    const std::function<bool(uint32_t)> lifted_code = [&](uint32_t start) {
+        const PlanRange* r = plan_of(start);
+        return !r || r->plan == "lift";
+    };
     // What each lifted function, with everything it calls, may touch of the Cpu: a call's
     // write-backs and reads are cut down to that (lift.hpp, RegSet). Code the plan doesn't lift
     // has no summary, which makes it, and whatever can reach it, "everything".
     std::map<uint32_t, CallSummary> summaries;
     if (!a.full_sync)
         for (const auto& [start, f] : cfg.functions())
-            if (const PlanRange* r = plan_of(start); !r || r->plan == "lift") summaries[start] = summarize(lift_input(cfg, f));
+            if (lifted_code(start)) summaries[start] = summarize(lift_input(cfg, f, lifted_code));
     const std::map<uint32_t, RegSet> effects = close_over_calls(summaries);
     const auto callee_regs = [&effects](uint32_t callee) {
         const auto it = effects.find(callee);
@@ -726,7 +730,7 @@ int cmd_lift(const Args& given) {
             if (++n % kChunk == 0) flush();
             continue;
         }
-        LiftInput input = lift_input(cfg, f);
+        LiftInput input = a.full_sync ? lift_input(cfg, f) : lift_input(cfg, f, lifted_code);
         input.single_leaf_only = a.leaf_single;  // (single mode as it was, to measure against)
         input.paired_vectors = !a.no_ps_vectors;  // (paired singles as two floats each, to measure against)
         input.pipe_runs = !a.no_pipe_runs;       // (each store to the pipe by itself, to measure against)

@@ -1784,6 +1784,27 @@ void test_lift() {
     CHECK(itail.ok && itail.code.contains("c.hooks->call(c, ctr & ~3u); return;"));
     const Lifted chain = lifted(0x80003180);  // falls into the next entry point
     CHECK(chain.ok && chain.code.contains("fn_80003184(c); return;"));
+    // The same with the row followed (lift_input, lifted): both stores, one test, no call. Not into code that isn't lifted.
+    const Lifted row = lift(lift_input(cfg, fs.at(0x80003180), [](uint32_t) { return true; }));
+    CHECK(row.ok && row.code.contains("if (is_slow_n(r11 - 8u, 8u)) [[unlikely]] {") && !row.code.contains("fn_80003184"));
+    CHECK(row.code.contains("write32_stack(m, r11 - 8u, r14);") && row.code.contains("write32_stack(m, r11 - 4u, r15);"));
+    CHECK(lift(lift_input(cfg, fs.at(0x80003180), [](uint32_t a) { return a != 0x80003184u; })).code == chain.code);
+    // Calls of a row done in place: of either entry, but not where the row isn't lifted code. LR is set as by the call.
+    const Lifted saves = lift(lift_input(cfg, fs.at(0x80003100), [](uint32_t) { return true; }));
+    CHECK(saves.ok && !saves.code.contains("fn_80003180(c)") && !saves.code.contains("fn_80003184(c)") && saves.code.contains("fn_80003140(c)"));
+    CHECK(saves.code.contains("write32(m, r11 - 8u, r14);\n    write32(m, r11 - 4u, r15);\n    } else {"));
+    CHECK(lift(lift_input(cfg, fs.at(0x80003100), [](uint32_t a) { return a != 0x80003184u; })).code.contains("fn_80003180(c)"));
+    LiftInput frame;  // addi r11,r1,32; bl _savegpr_30; blr: through the stack pointer, so no test; with a nop for the addi, one
+    frame.start = 0x80003000;
+    frame.insns = {{0x80003000, ppc::decode(0x39610020u)}, {0x80003004, ppc::decode(0x48000FFDu)}, {0x80003008, ppc::decode(0x4E800020u)}};
+    frame.is_function = [](uint32_t a) { return a == 0x80004000u; };
+    LiftInput no_frame = frame;
+    no_frame.insns[0].second = ppc::decode(0x60000000u);
+    for (LiftInput* in : {&frame, &no_frame})
+        calls_in_place(*in, [](uint32_t, bool& is_row) { return is_row = true, std::vector<ppc::Insn>{ppc::decode(0x93CBFFF8u), ppc::decode(0x93EBFFFCu)}; });
+    const std::string framed = lift(frame).code;
+    CHECK(framed.contains("lr = 0x80003008u;\n    write32_stack(m, r11 - 8u, r30);\n    write32_stack(m, r11 - 4u, r31);") && !framed.contains("is_slow_n("));
+    CHECK(lift(no_frame).code.contains("if (is_slow_n(r11 - 8u, 8u)) [[unlikely]] {"));
     // Floating point: ps0 locals, single-precision results in both halves.
     LiftInput fp;
     fp.start = 0x80003000;
