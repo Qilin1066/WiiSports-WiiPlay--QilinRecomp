@@ -1695,8 +1695,8 @@ int main(int argc, char** argv) {
                 const uint64_t period = static_cast<uint64_t>(1e9 / rate);
                 if (next_present_ns == 0 || now > next_present_ns + 4 * period) next_present_ns = now;  // the start, or after a stall
                 // Until the present: a frame that comes meanwhile is drawn at once (the pass
-                // again, the present still at its time).
-                if (now + 1'000'000 < next_present_ns && (waiting_frame = rp::gx::next_frame(unsigned((next_present_ns - now) / 1'000'000)))) continue;
+                // again, the present still at its time). That wait may end half a millisecond late.
+                if (now + 1'500'000 < next_present_ns && (waiting_frame = rp::gx::next_frame(unsigned((next_present_ns - now - 500'000) / 1'000'000)))) continue;
                 now = clock_ns();
                 // Slept to shortly before it, then yielded to it: at 144 Hz and up a plain sleep made the
                 // pictures uneven. By a high-resolution timer on Windows, to within half a millisecond
