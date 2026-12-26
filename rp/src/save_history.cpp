@@ -1,4 +1,5 @@
 #include "save_history.hpp"
+#include "file_time.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 #include <utility>
@@ -259,6 +260,7 @@ bool prune(const fs::path& folder, const fs::path& dir, std::string& error, bool
             const size_t i = backups.size() - 1 - k;  // newest first
             int64_t ticks = 0;
             backup_name(backups[i], &ticks);
+            ticks = qilin::kept_at(backups[i], ticks);
             // The local calendar day, as the Saves page labels it (a UTC day split an evening's saves in two
             // west of Greenwich, and kept the wrong one of a local day's copies).
             int64_t day = ticks / (int64_t{86400} * 1000000);
@@ -489,6 +491,7 @@ std::vector<SaveBackup> save_backups(const fs::path& folder) {
         }
         int64_t ticks = 0;
         if (!is_backup_entry(*it, &ticks)) continue;
+        ticks = qilin::kept_at(it->path(), ticks);
         fs::path relative, target;
         std::string error;
         if (backup_paths(folder, it->path(), relative, target, error))
