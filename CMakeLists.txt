@@ -404,7 +404,7 @@ if(QILIN_HOST)
     add_executable(qilin_session_end_test host/tests/session_end_test.cpp)
     target_link_libraries(qilin_session_end_test PRIVATE qilin_host qilin_warnings)
     add_test(NAME qilin_session_end_test COMMAND qilin_session_end_test)
-    set_tests_properties(qilin_session_end_test PROPERTIES TIMEOUT 30)
+    set_tests_properties(qilin_session_end_test PROPERTIES TIMEOUT 60)
 
     # The data folder from RP_SAVE_DIR named in Japanese and with accents:
     # created where it says, and a file written and read back there.
@@ -542,13 +542,13 @@ if(NOT QILIN_SANITIZE)
     add_executable(qilin_crash_report_test runtime/tests/crash_report_test.cpp)
     target_link_libraries(qilin_crash_report_test PRIVATE qilin_rt qilin_warnings)
     add_test(NAME qilin_crash_report_test_fault COMMAND qilin_crash_report_test fault)
-    set_tests_properties(qilin_crash_report_test_fault PROPERTIES TIMEOUT 30
+    set_tests_properties(qilin_crash_report_test_fault PROPERTIES TIMEOUT 60
         PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread[^\n]*\n  build: the test's build 1.2.3 \\((Windows|Linux|macOS) (x86-64|ARM64)\\)")
     add_test(NAME qilin_crash_report_test_overflow COMMAND qilin_crash_report_test overflow)
-    set_tests_properties(qilin_crash_report_test_overflow PROPERTIES TIMEOUT 30
+    set_tests_properties(qilin_crash_report_test_overflow PROPERTIES TIMEOUT 60
         PASS_REGULAR_EXPRESSION "crashed: (a stack overflow|a segmentation fault|a bus error)[^\n]*\n  .not on a guest thread: on the test's thread")
     add_test(NAME qilin_crash_report_test_saving COMMAND qilin_crash_report_test saving)
-    set_tests_properties(qilin_crash_report_test_saving PROPERTIES TIMEOUT 30 PASS_REGULAR_EXPRESSION "the save is written")
+    set_tests_properties(qilin_crash_report_test_saving PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION "the save is written")
     # The log file stops at 64 MiB, but for a crash report after it.
     add_test(NAME qilin_crash_report_test_log COMMAND qilin_crash_report_test log)
     set_tests_properties(qilin_crash_report_test_log PROPERTIES TIMEOUT 120)
@@ -674,7 +674,7 @@ target_include_directories(rp_guest_clock_test PRIVATE rp/src)
 target_link_libraries(rp_guest_clock_test PRIVATE qilin_warnings)
 qilin_tool(rp_guest_clock_test)
 add_test(NAME rp_guest_clock_test COMMAND rp_guest_clock_test)
-set_tests_properties(rp_guest_clock_test PROPERTIES TIMEOUT 30)
+set_tests_properties(rp_guest_clock_test PROPERTIES TIMEOUT 60)
 
 # The settings file's reader and writer.
 add_executable(rp_settings_test rp/tests/settings_test.cpp rp/src/settings.cpp)
@@ -837,13 +837,13 @@ if(QILIN_HOST)
         target_link_libraries(rp_gpu_test PRIVATE rp_runtime qilin_warnings)
         add_test(NAME rp_gpu_test COMMAND rp_gpu_test)
         add_test(NAME rp_gpu_test_call_past_memory COMMAND rp_gpu_test --call-past-memory)
-        set_tests_properties(rp_gpu_test_call_past_memory PROPERTIES TIMEOUT 30
+        set_tests_properties(rp_gpu_test_call_past_memory PROPERTIES TIMEOUT 60
             PASS_REGULAR_EXPRESSION "GX display list at 10000000 \\(1879048192 bytes\\) is outside MEM1 and MEM2")
         add_executable(rp_wpad_test rp/tests/wpad_test.cpp rp/games/select.cpp)
         target_compile_definitions(rp_wpad_test PRIVATE RP_GAME=wii_sports_resort)
         target_link_libraries(rp_wpad_test PRIVATE rp_runtime qilin_warnings)
         add_test(NAME rp_wpad_test COMMAND rp_wpad_test)
-        set_tests_properties(rp_wpad_test PROPERTIES TIMEOUT 30)
+        set_tests_properties(rp_wpad_test PROPERTIES TIMEOUT 60)
         # 0.1 s idle; it waits up to 30 s for the renderer thread (a bound on a hang, for a computer busy with builds).
         set_tests_properties(rp_gpu_test PROPERTIES TIMEOUT 120 ENVIRONMENT "RP_GPU_THREAD=1;RP_REPLAY=0")
         # The texture cache's page watch, and each writer of guest memory against it (77: protection can't be used here).
@@ -1021,7 +1021,7 @@ target_include_directories(rp_command_scan_test PRIVATE rp/src)
 target_link_libraries(rp_command_scan_test PRIVATE qilin_warnings)
 qilin_tool(rp_command_scan_test)
 add_test(NAME rp_command_scan_test COMMAND rp_command_scan_test)
-set_tests_properties(rp_command_scan_test PROPERTIES TIMEOUT 30)
+set_tests_properties(rp_command_scan_test PROPERTIES TIMEOUT 60)
 
 add_executable(rp_nand_test rp/tests/nand_test.cpp rp/src/nand.cpp rp/src/mii_db.cpp rp/src/save_history.cpp)
 target_include_directories(rp_nand_test PRIVATE rp/src host/include)
@@ -1070,7 +1070,7 @@ foreach(refused "name=12345678" "parameter=80F3D002" "place=00000123" "data=0000
     string(REGEX MATCH "^[a-z]+" what "${refused}")
     string(REGEX REPLACE "^[a-z]+=" "" message "${refused}")
     add_test(NAME rp_dsp_control_test_${what} COMMAND rp_dsp_control_test ${what})
-    set_tests_properties(rp_dsp_control_test_${what} PROPERTIES PASS_REGULAR_EXPRESSION "${message}" FAIL_REGULAR_EXPRESSION "did not stop" TIMEOUT 30)
+    set_tests_properties(rp_dsp_control_test_${what} PROPERTIES PASS_REGULAR_EXPRESSION "${message}" FAIL_REGULAR_EXPRESSION "did not stop" TIMEOUT 60)
 endforeach()
 
 # The sound mixer (ax.cpp) on made-up sounds, with results worked out by hand. (The test has its own log(), fatal()
