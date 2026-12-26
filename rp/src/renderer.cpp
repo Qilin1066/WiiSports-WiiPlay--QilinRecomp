@@ -33,6 +33,7 @@
 // Runtime code: no std::format (macOS 10.15).
 #include "renderer.hpp"
 #include "qilin/host/cache_file.hpp"
+#include "qilin/host/phone_cores.hpp"
 #include "recorder.hpp"
 #include "texture.hpp"
 #include "priority.hpp"
@@ -1837,7 +1838,8 @@ struct Renderer::Impl {
         if (specialize == Specialize::kAsync) {
             // Leave a core each for the game and the drawing thread; at most 8.
             const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
-            const unsigned n = std::clamp(cores > 2 ? cores - 2 : 1u, 1u, 8u);
+            unsigned n = std::clamp(cores > 2 ? cores - 2 : 1u, 1u, 8u);
+            if (const unsigned slower = qilin::host::background_cpu_count()) n = std::min(n, slower);  // (they share these: more would only take turns)
             try {
                 for (unsigned i = 0; i < n; ++i) spec_workers.emplace_back([this] { compile_specialized(); });
             } catch (const std::system_error&) {  // (those there are do; without any, each is made where it's drawn)
