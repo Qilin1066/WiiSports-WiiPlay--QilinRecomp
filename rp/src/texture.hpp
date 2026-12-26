@@ -73,6 +73,9 @@ public:
     // Whether [p, p + bytes) is inside the region.
     bool covers(const uint8_t* p, size_t bytes) const { return base_ && p >= base_ && size_t(p - base_) + bytes <= pages_ * page_; }
     uint64_t faults() const { return faults_.load(std::memory_order_relaxed); }
+    // One more for each write seen, before the write lands: while it stands still, whatever wasn't
+    // written since some mark still isn't. (Read it before asking written_since.)
+    uint64_t writes_seen() const { return seen_.load(std::memory_order_acquire); }
     static size_t page_size();
     // The fault handler's part: the write at `address` is to a page this watch protected (now
     // marked written and writable again: the write can be retried), or not.
@@ -88,7 +91,7 @@ private:
     };
     std::unique_ptr<Run[]> run_;
     void take_lock();
-    std::atomic<uint64_t> ticks_{1}, faults_{0};
+    std::atomic<uint64_t> ticks_{1}, faults_{0}, seen_{0};
     mutable std::atomic_flag lock_ = ATOMIC_FLAG_INIT;  // (a spin lock: the handler may take it, as signal handlers may)
 };
 // Whether the texture cache watches guest memory (started at its first use; tests).
@@ -101,6 +104,7 @@ uint64_t texture_watch_faults();
 bool guest_watch_start();
 uint64_t guest_protect(const uint8_t* p, size_t bytes);
 bool guest_written_since(const uint8_t* p, size_t bytes, uint64_t mark);
+uint64_t guest_writes_seen();  // PageWatch::writes_seen, of both
 
 // GX's texture formats and their sizes in memory.
 uint32_t texture_bytes(unsigned format, uint32_t width, uint32_t height);

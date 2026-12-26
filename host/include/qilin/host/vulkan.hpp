@@ -183,8 +183,12 @@ struct Buffer {
     // One the GPU copies into and the processor reads: in cached memory where there is some (the first
     // host-visible kind is usually write-combined, which the processor reads many times slower).
     static Buffer readback(const Gpu& gpu, VkDeviceSize size);
+    // One in the GPU's own memory, not mapped; empty where there is no room for it (tests: refused as Image::try_create's are).
+    static Buffer try_local(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage);
     void destroy(const Gpu& gpu);
 };
+// Tests: the first `first` try_create and try_local calls from now on find no room (as QILIN_REFUSE_IMAGES).
+void refuse_images_for_test(unsigned first);
 struct Image {
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;

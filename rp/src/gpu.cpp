@@ -863,6 +863,7 @@ void dff_after(const uint8_t* p, size_t n) {
 template <bool kList>
 void decode_commands(Cpu& c, const uint8_t* data, size_t size, size_t& used) {
     constexpr bool in_display_list = kList;
+    unsigned run_of = 8;  // the format of the primitives being passed one by one, 8 after any other command
     // The last command other than padding, where it began and ended (said with an unknown command in a list).
     // (Only the list's loop reads or writes them: maybe_unused for the FIFO's, where every use is in a discarded branch.)
     [[maybe_unused]] size_t last_at = SIZE_MAX, last_end = 0;
@@ -883,6 +884,22 @@ void decode_commands(Cpu& c, const uint8_t* data, size_t size, size_t& used) {
                             stride, g_cpmem[0x50], g_cpmem[0x60], g_cpmem[0x70 + (op & 7)], g_cpmem[0x80 + (op & 7)],
                             g_cpmem[0x90 + (op & 7)]);
             if (left < 3 + bytes) return;
+            if constexpr (kList) {  // where a run of primitives begins: whole, if the recorder kept it (record_kept_run)
+                gx::RunDrawn run;
+                if (run_of != (op & 7u) && !g_dff_recording &&
+                    gx::record_kept_run(regs(), p, left, uint32_t(g_dl_address + used), g_primitive_serial + 1, g_cp_unchanged, run)) {
+                    g_last_primitive = {run.last_op, run.last_count, stride, g_cpmem[0x50], g_cpmem[0x60],
+                                        {g_cpmem[0x70 + (op & 7)], g_cpmem[0x80 + (op & 7)], g_cpmem[0x90 + (op & 7)]}};
+                    g_cp_unchanged = true;
+                    g_primitive_serial += run.primitives;
+                    g_stats.draws += run.primitives;
+                    g_stats.vertices += run.vertices;
+                    used += run.bytes;
+                    run_of = 8;
+                    continue;
+                }
+                run_of = op & 7u;
+            }
             g_last_primitive = {op, count, stride, g_cpmem[0x50], g_cpmem[0x60],
                                 {g_cpmem[0x70 + (op & 7)], g_cpmem[0x80 + (op & 7)], g_cpmem[0x90 + (op & 7)]}};
             ++g_primitive_serial;
@@ -1080,6 +1097,8 @@ void decode_commands(Cpu& c, const uint8_t* data, size_t size, size_t& used) {
             }
         }
         used += n;
+        if constexpr (kList)
+            if (op < 0x80) run_of = 8;
         if constexpr (!kList)
             if (g_dff && g_dff->state < 2) dff_after(p, n);
     }

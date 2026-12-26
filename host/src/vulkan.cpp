@@ -761,6 +761,48 @@ ImageCreateTimes image_create_times() {
             g_destroyed.load(std::memory_order_relaxed), g_destroy_ns.load(std::memory_order_relaxed)};
 }
 
+namespace {
+std::atomic<unsigned>& images_to_refuse() {
+    static std::atomic<unsigned> left{env_count("QILIN_REFUSE_IMAGES")};
+    return left;
+}
+bool refused_for_test() {
+    unsigned left = images_to_refuse().load();
+    return left && images_to_refuse().compare_exchange_strong(left, left - 1);
+}
+}  // namespace
+void refuse_images_for_test(unsigned first) { images_to_refuse().store(first); }
+
+Buffer Buffer::try_local(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage) {
+    if (refused_for_test()) return {};
+    Buffer b;
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = size;
+    bci.usage = usage;
+    const char* call = "vkCreateBuffer";
+    VkResult r = vkCreateBuffer(gpu.device, &bci, nullptr, &b.buffer);
+    if (r == VK_SUCCESS) {
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(gpu.device, b.buffer, &req);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        call = "vkAllocateMemory";
+        r = vkAllocateMemory(gpu.device, &mai, nullptr, &b.memory);
+    } else {
+        b.buffer = VK_NULL_HANDLE;
+    }
+    if (r != VK_SUCCESS) {
+        b.memory = VK_NULL_HANDLE;
+        b.destroy(gpu);
+        if (!(r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY || r == VK_ERROR_TOO_MANY_OBJECTS)) check(r, call);
+        return {};
+    }
+    check(vkBindBufferMemory(gpu.device, b.buffer, b.memory, 0), "vkBindBufferMemory");
+    b.size = size;
+    return b;
+}
+
 Image Image::create(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage, uint32_t levels,
                     VkSampleCountFlagBits samples, bool shared) {
     VkResult failed = VK_SUCCESS;
@@ -772,9 +814,8 @@ Image Image::create(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat fo
 
 Image Image::try_create(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage, VkResult& failed,
                         uint32_t levels, VkSampleCountFlagBits samples, bool shared) {
-    static std::atomic<unsigned> refuse{env_count("QILIN_REFUSE_IMAGES")};
     failed = VK_SUCCESS;
-    if (unsigned left = refuse.load(); left && refuse.compare_exchange_strong(left, left - 1)) {
+    if (refused_for_test()) {
         failed = VK_ERROR_OUT_OF_DEVICE_MEMORY;
         return {};
     }

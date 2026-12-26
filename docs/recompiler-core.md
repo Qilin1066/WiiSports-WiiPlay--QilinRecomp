@@ -140,6 +140,8 @@ The lifter matches the RVL SDK's `memcpy` and `__fill_mem` by address, size, and
 
 The same checks select native `strlen`, `memcmp`, and `strncmp`. The scans stay within cached memory banks and keep the original terminator and comparison semantics. A string search that reaches the end of its bounded scan without finding a terminator resumes through the lifted body from its original address.
 
+The SDK's `PSMTXConcat`, `PSMTXCopy`, `PSMTXTransApply`, `PSMTXScaleApply` and `PSMTXMultVec` are native in the same way (`native_math.hpp`): four lanes at a time, with one test for the whole routine that every result is an ordinary number. Otherwise nothing has been written and the lifted original runs. Memory and every register come out bit for bit the same.
+
 ### `qilin` CLI (`recomp/src/main.cpp`)
 `info` (JSON), `insns` (every word of the text sections: address, word, text), `disasm` (a raw file of big-endian words, for the sweep), `profile` (instruction mix of the text sections, with paired-single, floating-point and privileged counts), `cfg` (summary, `--json` for every function), `coverage` (exit status 3 while any word is unknown), `suspects` (with the rejected starts' addresses) and `lift`. Exit status is non-zero on any error.
 

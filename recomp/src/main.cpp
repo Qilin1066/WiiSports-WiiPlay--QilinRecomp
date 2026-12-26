@@ -505,7 +505,7 @@ std::string cpp_string(std::string_view s) {
     return q + "\"";
 }
 
-const char* native_memory_helper(const Dol& dol, const Function& f) {
+const char* native_helper(const Dol& dol, const Function& f) {
     // Match the instructions as well as the address because the fast paths
     // reproduce each routine's exact register effects.
     static constexpr struct {
@@ -519,6 +519,15 @@ const char* native_memory_helper(const Dol& dol, const Function& f) {
         {{0x800B1750u, 0x800B1BD4u, 0x800071C0u}, 0x1C, "f58f7c8d679971405aab2dad8962c759a9df2175d01e58db592f9ae361e706db", "try_native_strlen"},
         {{0x800B4F1Cu, 0x800B5420u, 0x8000AB14u}, 0x4C, "ab681fe16038d8d49dd2cb6d793333d30bdf07835454dd43af45f03296fe3bcd", "try_native_memcmp"},
         {{0x800B8ECCu, 0x800B9414u, 0x8000E9CCu}, 0x40, "24e8c9534c8f394b64dc4a77d2b554b37dffe12239c2edb866851283eac57039", "try_native_strncmp"},
+        // PSMTXCopy, PSMTXTransApply, PSMTXScaleApply, PSMTXMultVec (native_math.hpp)
+        {{0x800E7624u, 0x800E73ACu, 0x8003E760u}, 0x34, "16a1071dcfbc5fc2775a7b929ee6903ac5ab4d946af9119d57f5c8b823f41df1", "try_native_mtx_copy"},
+        {{0x800E7D58u, 0x800E7A90u, 0x8003EEC0u}, 0x4C, "282352ff267e0d5e83043d89188bc46363fe127380a6eb5414487ff0da6072f7", "try_native_mtx_trans_apply"},
+        {{0x800E7DCCu, 0x800E7B04u, 0x8003EF40u}, 0x58, "a80e661ad837f24fd73ee2aed9890c8bd1d5b8c8236c53c33d4a636a0065c453", "try_native_mtx_scale_apply"},
+        {{0x800E8260u, 0x800E7F98u, 0x8003F410u}, 0x54, "0e86b49668bd9172bfd1256aa2842a4326032efab48cb6b8df58523a63992e78", "try_native_mtx_mult_vec"},
+        // PSMTXConcat, with the address of each build's (0, 1)
+        {{0x800E7658u}, 0xCC, "210d01523838935dc10e9e7eea905ac3f353571838d82e49ed7d075bc91e957e", "try_native_mtx_concat<0x804BD660u>"},
+        {{0x800E73E0u}, 0xCC, "ee2afde86184ca522f159af6ef5c08e6f5636745353d19dc2d1e856eddd17984", "try_native_mtx_concat<0x8043ADA0u>"},
+        {{0x8003E7A0u}, 0xCC, "0120c30ea9fcf000bb3b4e6705a271672bbbc7f566d54d6d4199b7b22bac20bc", "try_native_mtx_concat<0x806F01E8u>"},
     };
     for (const auto& routine : routines) {
         if (f.end - f.start == routine.size && std::ranges::find(routine.addresses, f.start) != std::end(routine.addresses) &&
@@ -699,7 +708,7 @@ int cmd_lift(const Args& given) {
         if (chunk.empty() && !a.files) return;
         write(std::format("lifted_{:03}.cpp", files++),
               std::string(kLiftedBanner) + "#include \"functions.hpp\"\n" +
-                  (chunk_has_native ? "#include \"qilin/rt/native_memory.hpp\"\n" : "") +
+                  (chunk_has_native ? "#include \"qilin/rt/native_math.hpp\"\n#include \"qilin/rt/native_memory.hpp\"\n" : "") +
                   "\nnamespace qilin::gen {\nusing namespace ::qilin::rt;\n\n" + chunk + "}  // namespace qilin::gen\n");
         chunk.clear();
         chunk_has_native = false;
@@ -720,7 +729,7 @@ int cmd_lift(const Args& given) {
         input.single_leaf_only = a.leaf_single;  // (single mode as it was, to measure against)
         input.paired_vectors = !a.no_ps_vectors;  // (paired singles as two floats each, to measure against)
         input.callee_regs = callee_regs;         // (--full-sync: nothing known, everything goes back and forth)
-        const char* native = a.full_sync ? nullptr : native_memory_helper(dol, f);
+        const char* native = a.full_sync ? nullptr : native_helper(dol, f);
         if (native) input.native_entry = std::format("    if ({}(c)) return;\n", native);
         input.xer_sticky_zero = xer_sticky_zero;
         input.small_data_fixed = small_data_fixed, input.r2_value = boot.sda2_base, input.r13_value = boot.sda_base;
