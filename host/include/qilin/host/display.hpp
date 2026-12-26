@@ -74,6 +74,9 @@ public:
     void set_player_controllers(const std::string& first, const std::string& second);
     // Up to four players' controllers (empty: automatic, by the order each joined).
     void set_player_controllers(const std::array<std::string, 4>& keys);
+    // Just before this display goes and another is made in its place (after a lost graphics device): the
+    // controllers stay open, each with its id and its player's place, and the next display takes them over.
+    void leave_pads();
     void reset_player_order();
     bool pad_connected(int place) const;
     uint32_t player_controller_instance(int place) const;

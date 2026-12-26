@@ -30,6 +30,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <mutex>
@@ -729,6 +730,7 @@ int main(int argc, char** argv) {
     // a crash the file is what's left to read (or send).
     rt::install_crash_handler();
     rt::set_thread_role("the main thread (the window, drawing, presenting)");
+    [[maybe_unused]] void (*shown_fatal)(const char*) = nullptr;  // how a fatal error is shown, where that is set here (below)
     // The host layer's fatal errors (Vulkan, SDL, the sound device) go through rt::fatal: into the log too.
     qilin::host::set_fatal_handler([](const char* message) { rt::fatal(nullptr, "%s", message); });
 #if defined(QILIN_IOS)
@@ -768,9 +770,10 @@ int main(int argc, char** argv) {
             rt::tell_stops(rp::game().title, ("The game has stopped because of a fault. Its log says more: " +
                                               qilin::utf8_path(qilin::host::user_folder() / (std::string(exe) + ".log"))).c_str());
             static const std::string where = "\n\nThe log has more: " + qilin::utf8_path(qilin::host::user_folder() / (std::string(exe) + ".log"));
-            rt::on_fatal([](const char* message) {
+            shown_fatal = [](const char* message) {
                 SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, rp::game().title, (message + where).c_str(), nullptr);
-            });
+            };
+            rt::on_fatal(shown_fatal);
         }
     }
 #endif
@@ -968,11 +971,11 @@ int main(int argc, char** argv) {
                 power == SDL_POWERSTATE_ON_BATTERY ? ", on battery" : "");
         rt::log("settings changed from the defaults: %s", rp::changed_settings(settings).c_str());
     }
+    std::string layers_note;
     if (!headless) {
         // An implicit Vulkan layer that misbehaves (an overlay, a recorder) can keep a window black with
         // nothing said: QILIN_VULKAN_LAYERS=off leaves those out, =on never does, and a start after one
         // that didn't come to a picture leaves them out by itself.
-        std::string layers_note;
         const char* const layers_asked = std::getenv("QILIN_VULKAN_LAYERS");
         if (layers_asked && *layers_asked && std::strcmp(layers_asked, "on") != 0 && std::strcmp(layers_asked, "off") != 0)
             rt::fatal(nullptr, "QILIN_VULKAN_LAYERS is on or off, not \"%s\"", layers_asked);
@@ -998,6 +1001,12 @@ int main(int argc, char** argv) {
             }
         }
 #endif
+    }
+    // What was compiled since the last save, kept for next time (g_before_exit, from any thread).
+    static std::atomic<rp::Renderer*> pipelines_of{nullptr};
+    // The window, the device and what draws with it: at the start, and again after the device was lost
+    // (draw_again, below), when `again`.
+    const auto start_drawing = [&](bool again) {
         qilin::host::Gpu::prefer(settings.gpu);
         qilin::host::Display::Options o;
         o.title = rp::game().title;
@@ -1046,8 +1055,7 @@ int main(int argc, char** argv) {
         renderer = std::make_unique<rp::Renderer>(display->gpu(), scale, settings.anisotropy, settings.msaa);
         scale = renderer->scale();  // (less where the graphics memory hadn't room for it)
         renderer->set_fsr3(settings.fsr3, settings.fsr3_frame_generation, float(settings.sharpness) / 100.0f);
-        static rp::Renderer* saving = nullptr;  // what was compiled since the last save, kept for next time
-        saving = renderer.get();
+        pipelines_of = renderer.get();
         // The game leaving (its menu, a reset) ends the program without SDL running again: a pad
         // rumbling then was never told to stop, and some (XInput, HIDAPI) kept buzzing. Stopped
         // first, through SDL's own lock (this runs on a game thread).
@@ -1058,7 +1066,7 @@ int main(int argc, char** argv) {
                     if (SDL_Gamepad* pad = SDL_GetGamepadFromID(ids[i])) SDL_RumbleGamepad(pad, 0, 0, 0);
                 SDL_free(ids);
             }
-            saving->save_now();
+            if (rp::Renderer* r = pipelines_of) r->save_now();
             // Texture dumps still queued (up to 64 MB of them) written before the program ends or the
             // game restarts itself; they were dropped.
             rp::gx::wait_texture_packs();
@@ -1073,15 +1081,16 @@ int main(int argc, char** argv) {
             menu = std::make_unique<rp::Menu>(*display, settings, data);
             display->set_pad_filter([m = menu.get()](uint32_t id, uint32_t buttons) { return m->game_pad_buttons(id, buttons); });
             menu->set_running_scale(scale);
-            if (!restore_error.empty()) settings_problems.insert(settings_problems.begin(), restore_error);
-            if (!settings_problems.empty()) {  // (said on screen: the log is where few players look)
+            if (!again && !restore_error.empty()) settings_problems.insert(settings_problems.begin(), restore_error);
+            if (!again && !settings_problems.empty()) {  // (said on screen: the log is where few players look)
                 std::string text;
                 for (const std::string& line : settings_problems) text += (text.empty() ? "" : "\n") + line;
                 menu->notify(text);
             }
         }
-        apply_texture_packs();
-    }
+        if (!again) apply_texture_packs();
+    };
+    if (!headless) start_drawing(false);
     std::unique_ptr<qilin::host::AudioOut> audio;
     // (RP_AUDIO=1: sound without a window too, to test its queue; SDL_AUDIO_DRIVER=dummy plays to nowhere.)
     if ((!headless && !offscreen) || std::getenv("RP_AUDIO")) {
@@ -1191,7 +1200,8 @@ int main(int argc, char** argv) {
         rp::hud::set_shown(console_shape > 0 ? aspect / console_shape : 1.0f);
         starting_done();
     };
-    if (menu)
+    const auto give_pictures = [&] {
+        if (!menu) return;
         menu->set_frame_source([&](std::vector<uint8_t>& out, uint32_t& width, uint32_t& height) {
             if (shown_image) {
                 out = qilin::host::read_image(display->gpu(), *shown_image, rp::kXfbLayout);
@@ -1203,6 +1213,8 @@ int main(int argc, char** argv) {
             stretch_across(out, width, height, shown_aspect);
             return true;
         });
+    };
+    give_pictures();
     if (display) start_watchdog();
     int joined_pads = 0;  // the controllers playing at the last pass (pause_on_disconnect)
     [[maybe_unused]] qilin::host::SleepWatch sleep_watch;
@@ -1223,15 +1235,15 @@ int main(int argc, char** argv) {
     };
     // Put away, the app may be ended without another word (iPadOS, Android): the menu's changes and the log's last lines
     // are written before the system hears that it is ready for it, and iPadOS is asked for the time a save under way needs.
-    if (display)
-        display->set_background_step([&] {
+    const auto put_away_step = [&] {
 #if defined(QILIN_IOS)
-            qilin::host::ios::background_time(true);
+        qilin::host::ios::background_time(true);
 #endif
-            if (menu) menu->save_if_open();
-            (void)rt::wait_for_files(std::chrono::seconds(1));
-            rt::flush_log();
-        });
+        if (menu) menu->save_if_open();
+        (void)rt::wait_for_files(std::chrono::seconds(1));
+        rt::flush_log();
+    };
+    if (display) display->set_background_step(put_away_step);
     struct RendererSettings {
         unsigned anisotropy;
         int lod_bias;
@@ -1242,7 +1254,7 @@ int main(int argc, char** argv) {
         unsigned sharpness;
         bool operator==(const RendererSettings&) const = default;
     };
-    // The renderer lives for the run, including across swapchain rebuilds.
+    // The renderer lives for the run, including across swapchain rebuilds (a lost device's successor is told anew).
     std::optional<RendererSettings> applied_renderer_settings;
     struct HudSettings {
         float shape;
@@ -1330,12 +1342,21 @@ int main(int argc, char** argv) {
     const double exit_after = rt::env_finite_real("RP_EXIT_AFTER").value_or(0.0);
     const steady::time_point loop_start = steady::now();
     uint64_t main_passes = 0;
+    // A frame recorded before the device was lost, with the textures of then: it goes back undrawn.
+    const auto of_lost_device = [](std::unique_ptr<rp::gx::Frame>& f) {
+        if (f->textures_age == rp::gx::textures_age()) return false;
+        rp::gx::recycle_frame(std::move(f));
+        return true;
+    };
     // While the window is moved or resized (Display::set_live_resize: Windows holds poll meanwhile),
     // the frames the game sends are drawn in order and what VI shows is presented, as a pass would:
     // the game, its pictures and its sound stood still for as long as the window was held.
-    if (display && renderer)
-        display->set_live_resize([&] {
-            g_main_passes.store(++main_passes, std::memory_order_relaxed);
+    // Run from inside SDL's event pump, which no exception may cross: a lost device waits for the poll's end.
+    const char* lost_while_held = nullptr;  // the device lost during it
+    const std::function<void()> live_step = [&] {
+        if (!display || !renderer || lost_while_held) return;
+        g_main_passes.store(++main_passes, std::memory_order_relaxed);
+        try {
             if (menu && menu->is_open()) {
                 display->present_again();
                 return;
@@ -1343,6 +1364,7 @@ int main(int argc, char** argv) {
             for (int k = 0; k < 2; ++k) {
                 std::unique_ptr<rp::gx::Frame> f = waiting_frame ? std::move(waiting_frame) : rp::gx::next_frame(0);
                 if (!f) break;
+                if (of_lost_device(f)) continue;
                 for (const auto& c : f->copies)
                     if (c.to_xfb) remember_widening(c.dest, f->widening);
                 if (was_between) {
@@ -1366,13 +1388,119 @@ int main(int argc, char** argv) {
                     now_shown(aspect);
                 }
             }
-        });
-    for (;;) {
+        } catch (const qilin::host::DeviceLost& lost) {
+            lost_while_held = lost.call;
+        }
+    };
+    if (display && renderer) display->set_live_resize(live_step);
+    // The device lost while the game runs (the driver stopped or reset the GPU: a driver's fault or
+    // update, a graphics card overheating, the PC woken from sleep). Any call that draws throws
+    // host::DeviceLost on this thread, which ends the loop's pass; here a save under way is let finish,
+    // the game is parked at its next retrace, everything that drew is made again on a new device, and
+    // the game goes on. Its textures are decoded again and the kept vertices sent again, both from
+    // memory, and so are the pictures the game copied from the EFB once, to show for long (the Miis' faces):
+    // the renderer keeps those in the computer's memory (gx::keep_copy). What was only on the graphics card is
+    // gone: such a picture made in the last second or so, or a very large one, is missing until the game copies
+    // it again. Lost again and again (kLosses in two minutes), or no device to be had: the player is told, and
+    // the program ends. (Billy Hatcher QilinRecomp's.)
+    constexpr size_t kLosses = 3;
+    std::vector<std::chrono::steady_clock::time_point> losses;
+    uint32_t drawing_again_at = 0;  // the retrace it went on at
+    const auto drop_frames = [] {
+        while (auto f = rp::gx::next_frame(0)) rp::gx::recycle_frame(std::move(f));
+    };
+    const auto draw_again = [&](const char* call) {
+        const auto now = std::chrono::steady_clock::now();
+        std::erase_if(losses, [now](auto t) { return now - t > std::chrono::minutes(2); });
+        losses.push_back(now);
+        rt::log("%s: VK_ERROR_DEVICE_LOST: the graphics driver stopped or reset the GPU (%zu in the last two minutes)", call, losses.size());
+        main_doing("starting to draw again after the graphics device was lost");
+        qilin::host::throw_lost(false);  // (no second one is caught while what is left of the first is cleared)
+        rp::gx::set_rendering(false);   // the game's frames are dropped, so nothing of it waits here
+        rp::gx::recycle_frame(std::move(waiting_frame));
+        while (!away_frames.empty()) rp::gx::recycle_frame(take_away());
+        controls.release_all(display.get());
+        // (A player who had paused finds the menu open over the game, not the game gone on without them.)
+        const bool was_paused = menu && (menu->is_active());
+        if (menu && menu->is_active()) menu->close_now();
+        const auto pass_until = [&](std::chrono::seconds most, const auto& done) {
+            const auto end = std::chrono::steady_clock::now() + most;
+            while (!done() && std::chrono::steady_clock::now() < end) {
+                drop_frames();
+                g_main_passes.store(++main_passes, std::memory_order_relaxed);
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        };
+        pass_until(std::chrono::seconds(5), [] { return !rp::save_under_way(std::chrono::milliseconds(500)); });
+        rp::request_background_pause(true);
+        if (audio) audio->set_paused(true);
+        pass_until(std::chrono::seconds(2), [] { return rp::game_parked(); });
+        if (!rp::wait_for_saves(std::chrono::seconds(1))) rt::log("the game's save is still being written");
+        drop_frames();
+        follow_window(true);  // (the window is made again as large, where it was)
+        [[maybe_unused]] const bool windowed = display && display->sdl_window();
+        pipelines_of = nullptr;
+        shown_image = nullptr;
+        menu.reset();
+        renderer.reset();
+        if (display) display->leave_pads();  // (the players keep their controllers and places)
+        display.reset();
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // (these show every fatal error already)
+        // No device, or one lost as it is made: the end, by rt::fatal; the player sees why.
+        if (windowed)
+            rt::on_fatal([](const char* message) {
+                SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, rp::game().title,
+                                         (std::string("The graphics driver stopped, and the game can't go on drawing. Your saves are safe: start the "
+                                                      "game again. If it keeps happening, update the graphics driver, or lower the internal "
+                                                      "resolution in the settings.\n\n") + message).c_str(), nullptr);
+            });
+#endif
+        if (losses.size() >= kLosses) {
+            rp::before_exit();
+            rt::fatal(nullptr, "the graphics device was lost %zu times in two minutes: the game ends here (saves are kept)", losses.size());
+        }
+        std::this_thread::sleep_for(std::chrono::seconds(1));  // (a driver starting again needs a moment)
+        start_drawing(true);
+        rp::gx::textures_lost();  // (after it, so that no frame bringing the textures anew is dropped before frames are taken again)
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+        rt::on_fatal(shown_fatal);
+#endif
+        give_pictures();
+        display->set_live_resize(live_step);
+        display->set_background_step(put_away_step);
+        lost_while_held = nullptr;
+        controls.look_up(settings, display.get());
+        applied_renderer_settings.reset();  // (the new renderer is told them all)
+        held_last_xfb.reset();
+        vi_xfb = 0;
+        was_between = was_unlimited = false;
+        arrived_ns = next_present_ns = 0;
+        drawing_again_at = rp::frame_count();
+        if (audio && !focus_paused) audio->set_paused(false);
+        rp::request_background_pause(false);
+        if (menu && was_paused) menu->request_toggle();
+        if (menu) menu->notify("The graphics driver stopped and was started again. The game goes on where it was.", 10000);
+        rt::log("drawing again after the lost device, %.1f s later", std::chrono::duration<double>(std::chrono::steady_clock::now() - now).count());
+        qilin::host::throw_lost(true);
+    };
+    // RP_TEST_DEVICE_LOST=<seconds of game time>[,<seconds>...] (tests): there, the driver's answer to a frame is
+    // taken for a lost device.
+    std::deque<double> lose_at;
+    if (const char* at = std::getenv("RP_TEST_DEVICE_LOST"))
+        for (char* end = nullptr; *at; at = *end == ',' ? end + 1 : end) {
+            const double seconds = std::strtod(at, &end);
+            if (end == at) break;
+            lose_at.push_back(seconds);
+        }
+    if (display) qilin::host::throw_lost(true);
+    for (;;) try {
+        if (!lose_at.empty() && renderer && rp::frame_count() / double(rp::retrace_hz()) >= lose_at.front()) lose_at.pop_front(), renderer->lose_device();
         g_main_passes.store(++main_passes, std::memory_order_relaxed);  // this thread is the only writer
         if (exit_after > 0 && steady::now() - loop_start >= std::chrono::duration<double>(exit_after)) close_now("RP_EXIT_AFTER: the time is up, closing");
         if (audio) audio->set_volume(settings.volume, settings.mute_unfocused && display && display->sdl_window() && !display->focused());
         main_doing("the window's events");
         if (display && !display->poll()) leave("window closed");
+        if (lost_while_held) throw qilin::host::DeviceLost{lost_while_held};
         main_doing("input and settings");
         if (const int asked = g_host_quit.load(); asked != host_quits_taken) {
             host_quits_taken = asked;
@@ -1625,6 +1753,7 @@ int main(int argc, char** argv) {
         main_doing("waiting for the game's frame, or drawing it");
         for (int i = 0; i < 2; ++i)  // what's queued (two at most), then on to showing
             if (auto f = waiting_frame ? std::move(waiting_frame) : !away_frames.empty() ? take_away() : rp::gx::next_frame(between ? 0 : i == 0 ? 4 : 0, vi_ahead)) {
+                if (of_lost_device(f)) continue;
                 for (const auto& c : f->copies)
                     if (c.to_xfb) remember_widening(c.dest, f->widening);
                 if (between) {  // drawn as ever, and kept: the pictures until the next one are blended towards it
@@ -1768,6 +1897,8 @@ int main(int argc, char** argv) {
                 if (menu && presented) menu->frame_shown();  // (F9: a capture takes it)
                 if (presented) steer_to_vblank();
             } else {
+                // (Just after a lost device: this frame buffer's picture isn't drawn again yet, and memory has none of it.)
+                if (!losses.empty() && rp::frame_count() - drawing_again_at < 60) continue;
                 uint64_t s2 = sequence - 1;
                 if (rp::take_frame(&s2, 0, rgba, w, h)) {
                     if (renderer) renderer->set_shown(nullptr);
@@ -1809,6 +1940,8 @@ int main(int argc, char** argv) {
                 }
             }
         }
+    } catch (const qilin::host::DeviceLost& lost) {
+        draw_again(lost.call);
     }
 }
 

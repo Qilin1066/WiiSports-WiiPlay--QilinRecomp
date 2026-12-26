@@ -215,6 +215,10 @@ struct Slot {
     VkDeviceSize small_offset = 0;
     Buffer motion_states;  // FSR 3's motion: the frame's states with the frame before's matrices (draw_motion)
     VkDescriptorPool descriptors = VK_NULL_HANDLE;
+    // A copy that lasts (keep_lasting), read back by this slot's frame.
+    Buffer lasting;
+    int32_t lasting_id = -1;
+    uint32_t lasting_w = 0, lasting_h = 0;
     // More descriptor sets for a frame that needs more than `descriptors` holds (made as they're
     // first needed, kept for the frames after); `more_used`: those this frame has drawn from.
     std::vector<VkDescriptorPool> more_descriptors;
@@ -843,7 +847,14 @@ struct Renderer::Impl {
     void drop_ahead(gx::Texture& t) {
         if (Image im = take_ahead(t); im.image) im.destroy(gpu);
     }
-    static void make_ahead_hook(void* self, gx::Texture& t) { static_cast<Impl*>(self)->make_ahead(t); }
+    static void make_ahead_hook(void* self, gx::Texture& t) {
+        const bool before = host::throw_lost(true);
+        try {
+            static_cast<Impl*>(self)->make_ahead(t);
+        } catch (const host::DeviceLost&) {  // (the main thread says it, at its next call; this frame isn't drawn)
+        }
+        host::throw_lost(before);
+    }
     static void drop_ahead_hook(void* self, gx::Texture& t) { static_cast<Impl*>(self)->drop_ahead(t); }
     // Copies made and given up within one frame (plan_copy_reuse): the packet after which each is
     // done with, in order, and the images free again before the frame ends.
@@ -1260,8 +1271,10 @@ struct Renderer::Impl {
         submit(s);
     }
 
+    std::atomic<LoseAt> lose_at{LoseAt::never};  // (Renderer::lose_device)
     void submit(const Slot& s) {
         host::queue_submit(gpu, s.submission, s.fence, [this] { give_back_spares(); });
+        if (lose_at.load(std::memory_order_relaxed) == LoseAt::submit) [[unlikely]] lose_at = LoseAt::never, check(VK_ERROR_DEVICE_LOST, "vkQueueSubmit2");
     }
 
     VkPipeline make_pipeline(VkShaderModule vs, VkShaderModule fs, VkPipelineLayout layout, bool vertices, VkPrimitiveTopology topology,
@@ -1459,6 +1472,7 @@ struct Renderer::Impl {
 
     // A GX pipeline: the ubershader's, or specialised to `shape`, drawing `n` samples a pixel (thread-safe).
     VkPipeline build_gx(const gx::PipelineKey& k, const gx::ShapeWords* shape, uint32_t n) {
+        if (lose_at.load(std::memory_order_relaxed) == LoseAt::pipeline) [[unlikely]] check(VK_ERROR_DEVICE_LOST, "vkCreateGraphicsPipelines");
         int logic;
         VkPipelineColorBlendAttachmentState b = blend_for(k, logic);
         if (gpu.dynamic_blend && gpu.dynamic_logic) logic = 0;  // logic op enable and op are dynamic: any value
@@ -1705,6 +1719,13 @@ struct Renderer::Impl {
     // A worker: compiles queued pipelines, in order.
     void compile_specialized() {
         set_this_thread_priority(Priority::background);  // the ubershaders cover it meanwhile
+        host::throw_lost(true);
+        try {
+            compile_queued();
+        } catch (const host::DeviceLost&) {  // (the drawing thread says it, at its next call)
+        }
+    }
+    void compile_queued() {
         for (;;) {
             Job job;
             {
@@ -2357,6 +2378,53 @@ struct Renderer::Impl {
         vkCmdPipelineBarrier2(cmd, &batch);
     }
 
+    // The game's copies of the EFB to textures, in the order made. One still there after kLasting frames
+    // was made once, to be shown for long (a Mii's face: Wii Sports makes it as the game starts and shows it
+    // a minute later): it is read back once, one copy a frame at the most, for the renderer made after a
+    // lost device (gx::keep_copy). One made anew every frame is gone by then, and costs nothing here.
+    static constexpr uint64_t kLasting = 60;
+    // How much of them is kept: a quarter on phones and on graphics cards with under 2 GB of their own.
+    size_t kept_most() const {
+#if !defined(QILIN_ANDROID) && !defined(QILIN_IOS)
+        for (uint32_t i = 0; i < gpu.memory.memoryHeapCount; ++i)
+            if ((gpu.memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && gpu.memory.memoryHeaps[i].size >= VkDeviceSize(1920) << 20)
+                return gx::kKeptBytes;  // (a 2 GB card's heap is a little under 2 GB)
+#endif
+        return gx::kKeptBytes / 4;
+    }
+    std::deque<std::pair<int32_t, uint64_t>> lasting_from;
+    void keep_lasting(VkCommandBuffer cmd, Slot& s) {
+        for (; !lasting_from.empty() && frames - lasting_from.front().second >= kLasting && s.lasting_id < 0; lasting_from.pop_front()) {
+            const auto it = textures.find(lasting_from.front().first);
+            if (it == textures.end() || it->second.usage != kCopied || it->second.image.levels != 1) continue;
+            const Image& im = it->second.image;
+            const VkDeviceSize bytes = VkDeviceSize{im.width} * im.height * 4;
+            if (bytes > kept_most() / 4) continue;
+            s.lasting = Buffer::readback(gpu, bytes);
+            s.lasting_id = it->first, s.lasting_w = im.width, s.lasting_h = im.height;
+            host::transition(cmd, im.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            VkBufferImageCopy r{};
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r.imageExtent = {im.width, im.height, 1};
+            vkCmdCopyImageToBuffer(cmd, im.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.lasting.buffer, 1, &r);
+            host::transition(cmd, im.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            VkMemoryBarrier2 read{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};  // (for the host, once the fence has passed)
+            read.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, read.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            read.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT, read.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+            VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            di.memoryBarrierCount = 1, di.pMemoryBarriers = &read;
+            vkCmdPipelineBarrier2(cmd, &di);
+        }
+    }
+    void hand_lasting(Slot& s) {  // (its fence has passed)
+        if (s.lasting_id < 0) return;
+        const uint8_t* const at = static_cast<const uint8_t*>(s.lasting.mapped);
+        if (textures.contains(s.lasting_id))  // (released meanwhile: of no more use)
+            gx::keep_copy(s.lasting_id, s.lasting_w, s.lasting_h, {at, at + size_t{s.lasting_w} * s.lasting_h * 4}, kept_most());
+        s.lasting.destroy(gpu);
+        s.lasting_id = -1;
+    }
+
     VkDescriptorPool descriptor_pool() const {
         const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4 + 5},  // (+ decode_vertices' set)
                                               {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8 * 4096 + 2 * 260}};  // (a copy's set has two)
@@ -2524,6 +2592,7 @@ struct Renderer::Impl {
                     break;
                 }
             entry->second = {im.image ? im : obtain(w, h, 1, kCopied, true), kCopied, 0};
+            if (!picture) lasting_from.push_back({c.texture, frames});
             target = &entry->second.image;
         }
         host::transition(cmd, target->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -3236,6 +3305,7 @@ struct Renderer::Impl {
         hand_peeks(s);
         for (unsigned i = 0; i < slot_count(); ++i)  // (others done already: their reads sooner)
             if (!slots[i].peek_points.empty() && vkGetFenceStatus(gpu.device, slots[i].fence) == VK_SUCCESS) hand_peeks(slots[i]);
+        hand_lasting(s);
         recycle(s);
         reset_descriptors(s);
         // One buffer: the full vertices, the compact ones, then zeros for the
@@ -3284,6 +3354,7 @@ struct Renderer::Impl {
             keep_start(cmd);  // (before anything of this frame is drawn)
         }
         upload(cmd, s, f.textures);
+        keep_lasting(cmd, s);
         const uint64_t u1 = gx::now_ns();
         upload_kept(cmd, s, f);
         decode_vertices(cmd, s, f, static_cast<uint8_t*>(s.vertices.mapped) + small_at);
@@ -3444,6 +3515,8 @@ struct Renderer::Impl {
         if (keep_replay) copy_into.assign(f.copies.size(), Image{}), copy_remade.assign(f.copies.size(), 0);
         for (size_t pi = 0; pi < f.packets.size(); ++pi) {
             const gx::Packet& pk = f.packets[pi];
+            if (pi == f.packets.size() / 2 && lose_at.load(std::memory_order_relaxed) == LoseAt::middle) [[unlikely]]
+                lose_at = LoseAt::never, check(VK_ERROR_DEVICE_LOST, "a frame's draws");
             if (done_next < done_after.size()) release_done(s, pi);
             if (probing && probe_i > 0) probe(probe_i);
             if (probing) ++probe_i;
@@ -3661,6 +3734,7 @@ struct Renderer::Impl {
         free_in_frame.clear();
         if (keep_replay) plan_remakes(f);
         for (int32_t id : f.released) {
+            gx::copy_gone(id);
             if (!released_early.empty() && std::binary_search(released_early.begin(), released_early.end(), id)) continue;
             auto it = textures.find(id);
             if (it == textures.end()) rt::fatal(nullptr, "render: texture %d released but never made", id);
@@ -4559,6 +4633,7 @@ struct Renderer::Impl {
             s.indices.destroy(gpu);
             s.states.destroy(gpu);
             s.staging.destroy(gpu);
+            s.lasting.destroy(gpu);
             s.peeks.destroy(gpu);
             s.motion_states.destroy(gpu);
             vkDestroyDescriptorPool(gpu.device, s.descriptors, nullptr);
@@ -4664,6 +4739,7 @@ void Renderer::save_now() {
 }
 bool Renderer::kept_copied() const { return impl_->kept_local_vertices.size && impl_->kept_local_indices.size; }
 Renderer::~Renderer() { impl_->destroy(); }
+void Renderer::lose_device(LoseAt at) { impl_->lose_at = at; }
 void Renderer::render(gx::Frame& frame) {
     const uint64_t t0 = gx::now_ns();
     impl_->render(frame);
