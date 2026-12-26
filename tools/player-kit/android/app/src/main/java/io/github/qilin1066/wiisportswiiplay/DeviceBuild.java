@@ -21,6 +21,7 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -553,19 +554,14 @@ final class DeviceBuild {
         }
     }
 
-    // How many compilers run at once: one per 1.5 GB of the memory Android says is free (past its
-    // low-memory line, where it starts ending apps: this one's compilers count as this app), at most
-    // half the cores (a phone's other half are its slow ones) and four. One file at a time left a
-    // phone's other cores idle for the half hour a build takes.
-    private static int compileJobs(Context context, int files) {
+    // The memory the compilers may take: what Android says is free, past its low-memory line, where it starts
+    // ending apps (this one's compilers count as this app). Memory short already, one at a time.
+    private static CompileRoom compileRoom(Context context) {
         ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
         ActivityManager manager = context.getSystemService(ActivityManager.class);
-        if (manager == null) return 1;
+        if (manager == null) return new CompileRoom(0);
         manager.getMemoryInfo(memory);
-        if (memory.lowMemory) return 1;
-        long byMemory = (memory.availMem - memory.threshold) / (3L << 29);
-        int cores = Math.max(1, Runtime.getRuntime().availableProcessors() / 2);
-        return (int) Math.max(1, Math.min(Math.min(byMemory, cores), Math.min(files, 4)));
+        return new CompileRoom(memory.lowMemory ? 0 : memory.availMem - memory.threshold);
     }
 
     // What the compiled files depend on besides themselves: the compiler, and every header it may read,
@@ -585,7 +581,9 @@ final class DeviceBuild {
         return ObjectCache.key(parts);
     }
 
-    private static void compileAll(Context context, Path stage, List<List<String>> compiles, List<Path[]> outputs, int jobs,
+    // The files compiled, `jobs` at a time, each when the memory it needs is free. With others beside it, one whose
+    // compiler Android ended for want of memory is left out: its object isn't there.
+    private static void compileAll(Context context, Path stage, List<List<String>> compiles, List<Path[]> outputs, CompileRoom room, int jobs,
                                    AtomicInteger finished, int total, Progress progress) throws IOException, InterruptedException {
         ExecutorService pool = Executors.newFixedThreadPool(jobs);
         List<Future<Void>> running = new ArrayList<>();
@@ -595,8 +593,18 @@ final class DeviceBuild {
                 Path[] output = outputs.get(i);
                 if (presentFile(output[1])) continue;  // (done before a file beside it was ended)
                 running.add(pool.submit(() -> {
-                    Files.deleteIfExists(output[0]);
-                    run(context, stage, "Native compilation", compile);
+                    int taken = room.enter(output[2].toFile().length());
+                    boolean ended = false;
+                    try {
+                        Files.deleteIfExists(output[0]);
+                        run(context, stage, "Native compilation", compile);
+                    } catch (KilledException e) {
+                        if (jobs == 1) throw e;
+                        ended = true;
+                        return null;
+                    } finally {
+                        room.leave(taken, ended);
+                    }
                     Files.move(output[0], output[1], StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
                     int done = finished.incrementAndGet();
                     progress.step("Compiling " + done + " of " + total + " files…", done, total);
@@ -665,11 +673,10 @@ final class DeviceBuild {
         String[] keys = new String[sources.size()];
         int fromCache = 0;
         List<String> objects = new ArrayList<>();
-        List<List<String>> compiles = new ArrayList<>();
-        List<Path[]> outputs = new ArrayList<>();
+        List<Integer> missing = new ArrayList<>();
         for (int i = 0; i < sources.size(); ++i) {
             Path source = sources.get(i);
-            Path object = stage.resolve("chunk-" + i + ".o"), partial = stage.resolve("chunk-" + i + ".o.part");
+            Path object = stage.resolve("chunk-" + i + ".o");
             objects.add(object.toString());
             if (cache != null) {
                 List<String> parts = new ArrayList<>(common);
@@ -684,6 +691,14 @@ final class DeviceBuild {
                 ++fromCache;
                 continue;
             }
+            missing.add(i);
+        }
+        // The largest first, so that none is left running alone at the end.
+        missing.sort(Comparator.comparingLong((Integer i) -> -sources.get(i).toFile().length()));
+        List<List<String>> compiles = new ArrayList<>();
+        List<Path[]> outputs = new ArrayList<>();
+        for (int i : missing) {
+            Path partial = stage.resolve("chunk-" + i + ".o.part");
             List<String> compile = new ArrayList<>(Arrays.asList(clang, "clang"));
             compile.addAll(flags);
             compile.addAll(Arrays.asList("-isystem", include.resolve("c++/v1").toString(),
@@ -691,25 +706,26 @@ final class DeviceBuild {
                 "-isystem", include.resolve(TRIPLE).toString(), "-isystem", include.toString(),
                 "-I", kit.resolve("include").toString(), "-I", generated.toString()));
             compile.addAll(DeviceRecipe.compilerFlags());
-            compile.addAll(Arrays.asList("-c", source.toString(), "-o", partial.toString()));
+            compile.addAll(Arrays.asList("-c", sources.get(i).toString(), "-o", partial.toString()));
             compiles.add(compile);
-            outputs.add(new Path[] { partial, object });
+            outputs.add(new Path[] { partial, stage.resolve("chunk-" + i + ".o"), sources.get(i) });
         }
         int total = sources.size();
         AtomicInteger finished = new AtomicInteger(total - compiles.size());
         if (finished.get() > 0) appendLog(context, "\n" + finished.get() + " of " + total + " files kept from " + (fromCache > 0 ? "an earlier build" : "the stopped build") + "\n");
         progress.step("Compiling " + finished.get() + " of " + total + " files…", finished.get(), total);
         if (!compiles.isEmpty()) {
-            int jobs = compileJobs(context, compiles.size());
+            // At most half the cores (a phone's other half are its slow ones) and four.
+            CompileRoom room = compileRoom(context);
+            int jobs = room.atOnce(sources.get(missing.get(missing.size() / 2)).toFile().length(),
+                Math.min(Math.min(4, missing.size()), Runtime.getRuntime().availableProcessors() / 2));
             appendLog(context, "\nCompiling " + compiles.size() + " files, " + jobs + " at a time\n");
-            try {
-                compileAll(context, stage, compiles, outputs, jobs, finished, total, progress);
-            } catch (KilledException e) {
-                if (jobs == 1) throw e;
-                // Too many at once for the memory there is: what is left is compiled with nothing beside it.
+            compileAll(context, stage, compiles, outputs, room, jobs, finished, total, progress);
+            if (finished.get() < total) {
+                // Too many at once for the memory there was: those Android ended, each with nothing beside it.
                 stopIfCancelled();
-                appendLog(context, "\nThe compiler was ended for want of memory: the rest one at a time\n");
-                compileAll(context, stage, compiles, outputs, 1, finished, total, progress);
+                appendLog(context, "\nThe compiler was ended for want of memory: " + (total - finished.get()) + " files again, one at a time\n");
+                compileAll(context, stage, compiles, outputs, room, 1, finished, total, progress);
             }
         }
         // Every file is there: kept for the next build (an app update, the disc copied in again).

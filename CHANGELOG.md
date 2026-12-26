@@ -33,6 +33,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 - Android: when an SD card or a USB drive is taken out during a copy, the app says in plain words what to do.
 - Android: a saves file that was cut off while it was copied is refused, also when the cut lies exactly between two files, and nothing is changed. It was taken for a whole one, and only the saves before the cut came back. A file with a damaged name in it gets the same message.
 - Windows: a file whose name holds half a character (Windows allows it, other programs rarely make one) no longer ends the program when it lies beside a disc, or in the data folder's old place, where it kept the saves from being taken over at every start.
+- Android: building the game uses more of the phone's processor. The app counted 1.5 GB of memory for each compiler, where most of this game's files need a few hundred MB, so many phones compiled only one or two files at a time. Each file now counts by its own size, at most four are compiled at once, and the largest go first.
 
 ## [0.4.1] - 2026-12-25
 
