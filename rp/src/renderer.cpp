@@ -1489,7 +1489,7 @@ struct Renderer::Impl {
                 default: return (a == 7 && c == 7) || (a == 0 && c == 0);
             }
         };
-        const bool cover = n > 1 && k.depth_out != 1 && (!shape || !test_passes((*shape)[gx::kShapeWords - 1]));
+        const bool cover = n > 1 && k.depth_out != 1 && (k.depth_out == 0 || Renderer::early_cover()) && (!shape || !test_passes((*shape)[gx::kShapeWords - 1]));
         if (cover) {
             values[kCount] = n;
             entries[kCount] = {73, uint32_t(kCount * sizeof(uint32_t)), sizeof(uint32_t)};
@@ -4633,6 +4633,14 @@ void Renderer::set_fsr3(Fsr3 mode, bool frame_generation, float sharpness) {
 }
 void Renderer::finished(std::unique_ptr<gx::Frame> frame) { impl_->finished(std::move(frame)); }
 EfbTraffic Renderer::efb_traffic() const { return impl_->traffic; }
+bool Renderer::early_cover() {
+#if defined(__APPLE__)
+    return false;
+#else
+    static const bool on = [] { const char* e = std::getenv("RP_EARLY_COVER"); return !e || std::strcmp(e, "0") != 0; }();
+    return on;
+#endif
+}
 unsigned Renderer::msaa() const { return impl_->wanted_samples; }
 unsigned Renderer::scale() const { return impl_->scale; }
 unsigned Renderer::max_msaa() const { return impl_->max_samples; }
