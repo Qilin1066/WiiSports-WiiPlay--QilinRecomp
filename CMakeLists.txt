@@ -642,7 +642,7 @@ add_test(NAME rp_pipeline_seed_test COMMAND rp_pipeline_seed_test)
 # functions written in C++: no game files needed.
 add_executable(rp_threads_test rp/tests/threads_test.cpp rp/src/threads.cpp rp/src/os.cpp rp/src/restart.cpp rp/src/priority.cpp
                rp/src/rom_font.cpp)
-target_include_directories(rp_threads_test PRIVATE rp/src)
+target_include_directories(rp_threads_test PRIVATE rp/src host/include)  # (priority.cpp: phone_cores.hpp)
 target_link_libraries(rp_threads_test PRIVATE rp_test_game qilin_rt qilin_warnings)
 qilin_tool(rp_threads_test)
 add_test(NAME rp_threads_test COMMAND rp_threads_test)
