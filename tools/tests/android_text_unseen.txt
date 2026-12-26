@@ -1,0 +1,51 @@
+# android_text_test.py: texts of the Android app that no player reads in the app: the logs' and reports', the self-test's,
+# names, and faults of the app's own kit.
+Cannot send Cancel
+Cannot run in the foreground
+Cannot note the job
+The job failed
+Cannot remove the job's note
+The disc image's name and size aren't known
+Cannot remove the disc image's copy
+Invalid path in the compiler kit
+Cannot ask what storage can be freed
+Invalid imported game selection.
+Cannot read the imported game selection
+Cannot remove the incoming game copy
+An interrupted import's copy wasn't cleared now
+The earlier copy's game couldn't be told: taken as 
+Cannot take over the earlier app's game copy
+Cannot remove the previous game copy
+ files kept from 
+an earlier build
+the stopped build
+\nThe compiler was ended for want of memory: 
+ files again, one at a time\n
+Self-test compiler version
+The self-test linked an empty library.
+Cannot clear 
+'s stopped build
+Cannot clear the stopped self-test
+\nCarrying on with the stopped build's recompiled code\n
+Could not make the game runtime read-only.
+Cannot remove the finished build's working files
+Wii Sports
+Wii Sports (USA)
+Wii Play
+Wii Play (USA)
+Wii Sports Resort
+Wii Sports Resort (USA)
+No on-device recipe for 
+Disc check: 
+Self-test recompiler
+ was ended by Android for want of memory: started again\n
+Opacity
+Android doesn't say how the game ended
+Android 13+ · ARM64 · Vulkan 1.3
+SELFTEST OK\n
+SELFTEST FAILED: 
+The chosen place refuses mode wt: writing with w
+EIO (
+ENODEV (
+ENXIO (
+ENOTCONN (

@@ -292,8 +292,8 @@ public final class BuildService extends Service {
             NotificationManager manager = getSystemService(NotificationManager.class);
             if (manager != null) {
                 manager.notify(FINISHED, new Notification.Builder(this, CHANNEL)
-                    .setSmallIcon(R.drawable.ic_notification).setContentTitle(outcome.title).setContentText(outcome.text)
-                    .setStyle(new Notification.BigTextStyle().bigText(outcome.text))
+                    .setSmallIcon(R.drawable.ic_notification).setContentTitle(Say.it(this, outcome.title)).setContentText(Say.it(this, outcome.text))
+                    .setStyle(new Notification.BigTextStyle().bigText(Say.it(this, outcome.text)))
                     .setContentIntent(openApp()).setAutoCancel(true).build());
             }
         }
@@ -304,7 +304,7 @@ public final class BuildService extends Service {
     private void channel() {
         NotificationManager manager = getSystemService(NotificationManager.class);
         if (manager == null) return;
-        NotificationChannel builds = new NotificationChannel(CHANNEL, "Game builds and disc copies", NotificationManager.IMPORTANCE_LOW);
+        NotificationChannel builds = new NotificationChannel(CHANNEL, Say.it(this, "Game builds and disc copies"), NotificationManager.IMPORTANCE_LOW);
         builds.setDescription("How far a build or a disc copy is, and when it is done");
         manager.createNotificationChannel(builds);
     }
@@ -319,7 +319,7 @@ public final class BuildService extends Service {
         PendingIntent cancel = PendingIntent.getService(this, 1, new Intent(this, BuildService.class).setAction(CANCEL),
             PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification.Builder builder = new Notification.Builder(this, CHANNEL)
-            .setSmallIcon(R.drawable.ic_notification).setContentTitle(title).setContentText(text)
+            .setSmallIcon(R.drawable.ic_notification).setContentTitle(Say.it(this, title)).setContentText(Say.it(this, text))
             .setOngoing(true).setOnlyAlertOnce(true).setCategory(Notification.CATEGORY_PROGRESS)
             .setContentIntent(openApp()).setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
             .addAction(new Notification.Action.Builder(Icon.createWithResource(this, R.drawable.ic_notification), "Cancel", cancel).build());
