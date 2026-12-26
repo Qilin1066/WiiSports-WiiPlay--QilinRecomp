@@ -382,8 +382,8 @@ private:
 // A frame's states, kept as blocks of 256 bytes (Mario Kart: Double Dash QilinRecomp's): a state
 // shares each block whose bytes are the same as the state before's (a draw mostly changes a matrix
 // or a colour of the 5 KB). Read a state whole with resolve (or operator[], a copy), a part of one
-// with read, or all of them in order into the renderer's buffer with resolve_all: the State layout
-// the shaders read is unchanged.
+// with read, or all of them in order with resolve_all. The renderer gives the GPU the blocks as they are,
+// each once, and every draw where its state's are (state.glsl).
 class States {
 public:
     static constexpr size_t kBlock = 256, kBlocks = (sizeof(State) + kBlock - 1) / kBlock;
@@ -411,6 +411,17 @@ public:
             std::memcpy(to, blocks_[at[b]].bytes + in, n);
             to += n, offset += n, bytes -= n;
         }
+    }
+    // The blocks for the GPU, and where each of state i's starts there, in vectors of 16 bytes.
+    const void* gpu_data() const { return blocks_.data(); }
+    size_t gpu_bytes() const { return blocks_.size() * kBlock; }
+    void starts(size_t i, uint32_t (&to)[kBlocks]) const {
+        const uint32_t* at = index_.data() + i * kBlocks;
+        for (size_t b = 0; b < kBlocks; ++b) to[b] = at[b] * uint32_t(kBlock / 16);
+    }
+    // The same of a buffer of whole states, one after another.
+    static void whole_starts(size_t i, uint32_t (&to)[kBlocks]) {
+        for (size_t b = 0; b < kBlocks; ++b) to[b] = uint32_t((i * sizeof(State) + b * kBlock) / 16);
     }
     void resolve_all(State* out) const {
         for (size_t i = 0, n = size(); i < n; ++i) resolve(i, out[i]);

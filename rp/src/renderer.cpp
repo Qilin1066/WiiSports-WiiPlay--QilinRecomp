@@ -107,10 +107,22 @@ constexpr uint32_t kEfbWidth = 640, kEfbHeight = 528;
 constexpr VkFormat kColor = VK_FORMAT_R8G8B8A8_UNORM;
 
 struct Push {
-    uint32_t state, has, flags;
+    uint32_t blocks[gx::States::kBlocks];  // where the draw's state's blocks are in the states' buffer (state.glsl)
+    uint32_t has, flags;
     float scale;
     float point_size;
 };
+static_assert(gx::States::kBlocks == 20 && offsetof(Push, has) == 80 && sizeof(Push) == 96, "state.glsl's push block: the blocks as five vectors");
+// FSR 3's motion pass (fsr3/motion.vert), after the fragment shader's 8 bytes.
+struct MotionPush {
+    uint32_t blocks[gx::States::kBlocks];
+    uint32_t state;
+};
+constexpr uint32_t kMotionPushAt = 16;
+// A frame's states up to this lie in the GPU's own memory (most frames': well under 1 MB): every vertex and
+// pixel reads them, from an ordinary buffer over the bus.
+constexpr size_t kLocalStates = size_t(8) << 20;
+static_assert(sizeof(Push) <= 128 && kMotionPushAt + sizeof(MotionPush) <= 128, "push constants: Vulkan promises 128 bytes");
 
 // GX's logic ops as blending, for GPUs without logic ops. On single bits each op is a polynomial in
 // the source s and the destination d (and is s d; xor is s (1 - d) + d (1 - s)), and blending makes
@@ -2011,10 +2023,10 @@ struct Renderer::Impl {
         return v;
     }
 
-    void ensure(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage) {
+    void ensure(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage, bool local = false) {
         if (b.size >= size) return;
         b.destroy(gpu);
-        b = Buffer::host_visible(gpu, std::max<VkDeviceSize>(size + size / 2, 65536), usage);
+        b = (local ? Buffer::host_visible_local : Buffer::host_visible)(gpu, std::max<VkDeviceSize>(size + size / 2, 65536), usage);
     }
     // The same in the GPU's own memory, not mapped (copied into).
     void ensure_local(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage) {
@@ -3316,7 +3328,8 @@ struct Renderer::Impl {
         ensure(s.vertices, zeros_at + 64, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                               VK_BUFFER_USAGE_TRANSFER_SRC_BIT);  // (decode_vertices writes, or copies from)
         ensure(s.indices, std::max<size_t>(1, f.indices.size()) * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
-        ensure(s.states, std::max<size_t>(1, f.states.size()) * sizeof(gx::State), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        ensure(s.states, std::max(sizeof(gx::State), f.states.gpu_bytes()), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+               f.states.gpu_bytes() <= kLocalStates);
         // (An empty vector's data() may be null, which memcpy mustn't be given even for no bytes.)
         const auto put = [](void* to, const void* from, size_t bytes) { if (bytes) std::memcpy(to, from, bytes); };
         const uint64_t u0 = gx::now_ns();  // (the vertices, indices and states copied, and decode_vertices': upload_ns)
@@ -3332,11 +3345,12 @@ struct Renderer::Impl {
             put(to + done * sizeof(gx::SmallVertex), f.small.data() + done, (f.small.size() - done) * sizeof(gx::SmallVertex));
             copied += f.small.size() - done;
             gx::recorder_stats().upload_bytes.fetch_add(full_bytes + copied * sizeof(gx::SmallVertex) + f.indices.size() * 4 +
-                                                            f.states.size() * sizeof(gx::State), std::memory_order_relaxed);
+                                                            f.states.gpu_bytes(), std::memory_order_relaxed);
         }
         std::memset(static_cast<uint8_t*>(s.vertices.mapped) + zeros_at, 0, 64);
         put(s.indices.mapped, f.indices.data(), f.indices.size() * 4);
-        f.states.resolve_all(static_cast<gx::State*>(s.states.mapped));  // (in order, from the frame's shared blocks)
+        // The states as the frame keeps them, each block once (each draw pushes where its state's are: state.glsl).
+        put(s.states.mapped, f.states.gpu_data(), f.states.gpu_bytes());
         const uint64_t u_put = gx::now_ns();
 
         check(vkResetFences(gpu.device, 1, &s.fence), "vkResetFences");
@@ -3661,7 +3675,8 @@ struct Renderer::Impl {
             }
             // (Pushed only when they change: a state's draws one after another push the same
             // twenty bytes, and every GX pipeline has the one layout, so what was pushed stays.)
-            const Push push{d.state, d.has, draw_flags(d), sc, point};
+            Push push{{}, d.has, draw_flags(d), sc, point};
+            f.states.starts(d.state, push.blocks);
             if (!same_valid || std::memcmp(&push, &last_push, sizeof push) != 0) {
                 vkCmdPushConstants(cmd, gx_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
                 last_push = push;
@@ -3834,7 +3849,7 @@ struct Renderer::Impl {
         const uint32_t* fs = host::fsr3::object_motion_shader(&bytes);
         motion_fs = module(gpu.device, fs, bytes);
         const VkDescriptorSetLayout sets[2] = {states_layout, states_layout};
-        const VkPushConstantRange push[2] = {{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 8}, {VK_SHADER_STAGE_VERTEX_BIT, 16, 4}};
+        const VkPushConstantRange push[2] = {{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 8}, {VK_SHADER_STAGE_VERTEX_BIT, kMotionPushAt, sizeof(MotionPush)}};
         VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         pli.setLayoutCount = 2;
         pli.pSetLayouts = sets;
@@ -4102,7 +4117,10 @@ struct Renderer::Impl {
             }
             const float half[2] = {vp.width * 0.5f, vp.height * 0.5f};
             vkCmdPushConstants(cmd, motion_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof half, half);
-            vkCmdPushConstants(cmd, motion_layout, VK_SHADER_STAGE_VERTEX_BIT, 16, 4, &d.state);
+            MotionPush push;
+            f.states.starts(d.state, push.blocks);
+            push.state = d.state;
+            vkCmdPushConstants(cmd, motion_layout, VK_SHADER_STAGE_VERTEX_BIT, kMotionPushAt, sizeof push, &push);
             vkCmdSetViewport(cmd, 0, 1, &vp);
             vkCmdSetScissor(cmd, 0, 1, &r);
             vkCmdSetCullMode(cmd, VkCullModeFlags(d.cull));
@@ -4561,7 +4579,8 @@ struct Renderer::Impl {
             // (Always: only line pipelines have it dynamic, so another pipeline between forgets it.)
             if (d.pipeline.topology == 1 && gpu.wide_lines) vkCmdSetLineWidth(cmd, std::clamp(float(d.line_width) / 6.0f * sc, 1.0f, gpu.max_line_width));
             else if (d.pipeline.topology == 2) point = std::clamp(float(d.point_size) / 6.0f * sc, 1.0f, gpu.max_point_size);
-            const Push push{d.state, d.has, draw_flags(d), sc, point};
+            Push push{{}, d.has, draw_flags(d), sc, point};
+            gx::States::whole_starts(d.state, push.blocks);  // (blended ones, each whole)
             if (fresh || std::memcmp(&push, &last_push, sizeof push) != 0) {
                 vkCmdPushConstants(cmd, gx_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
                 last_push = push;

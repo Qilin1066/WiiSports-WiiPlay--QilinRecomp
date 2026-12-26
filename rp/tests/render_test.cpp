@@ -3337,24 +3337,32 @@ void early_edge(Target& t, Gx& g) {
 void motion_pass(host::Gpu& gpu) {
     constexpr uint32_t kSize = 512;
     const VkDevice dev = gpu.device;
-    // The second of two states in each buffer; the first is left zero.
+    // Last frame's: the second of two whole states, the first left zero. This frame's: its blocks, the last one
+    // first (they may lie anywhere).
     constexpr uint32_t kState = 1, kVectors = 312;
     static_assert(sizeof(gx::State) == kVectors * 16);
     struct Push {
-        uint32_t state = kState, has = 0, flags = 0;
-        float scale = 1, point_size = 1, unused[7] = {};
+        uint32_t blocks[gx::States::kBlocks] = {}, has = 0, flags = 0;
+        float scale = 1, point_size = 1, unused[4] = {};
     } push;
-    static_assert(sizeof(Push) == 48);
-    host::Buffer states = host::Buffer::host_visible(gpu, 2 * kVectors * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    static_assert(sizeof(Push) == 112);
+    struct MotionPush {
+        uint32_t blocks[gx::States::kBlocks] = {}, state = kState;
+    } motion_push;
+    host::Buffer states = host::Buffer::host_visible(gpu, gx::States::kBlocks * gx::States::kBlock, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     host::Buffer before = host::Buffer::host_visible(gpu, 2 * kVectors * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-    std::memset(states.mapped, 0, 2 * kVectors * 16);
+    std::vector<uint8_t> whole((kState * kVectors + gx::States::kBlocks * 16) * 16);  // (with the last block's unused half)
     const auto put = [&](uint32_t vector, std::initializer_list<float> v) {
-        std::memcpy(static_cast<uint8_t*>(states.mapped) + (kState * kVectors + vector) * 16, v.begin(), v.size() * 4);
+        std::memcpy(whole.data() + (kState * kVectors + vector) * 16, v.begin(), v.size() * 4);
     };
     put(14, {0.8137f, -0.5711f, 0.1093f, 0.3171f}), put(15, {0.5533f, 0.8019f, 0.2251f, -0.2113f});  // the position matrix
     put(16, {-0.2163f, -0.1229f, 0.9687f, -7.3177f});
     put(200, {1.7321f, 0, 0.0131f, 0}), put(201, {0, 1.7321f, -0.0177f, 0}), put(202, {0, 0, -0.0010011f, -0.100091f}), put(203, {0, 0, -1, 0});
     put(204, {0.000325f, -0.000325f, 1, 0});
+    for (uint32_t b = 0; b < gx::States::kBlocks; ++b) {
+        push.blocks[b] = motion_push.blocks[b] = (gx::States::kBlocks - 1 - b) * 16;
+        std::memcpy(static_cast<uint8_t*>(states.mapped) + push.blocks[b] * 16, whole.data() + (kState * kVectors + b * 16) * 16, gx::States::kBlock);
+    }
     std::vector<gx::Vertex> vertices(3 * 300);
     uint32_t seed = 12345;
     const auto random = [&] { return seed = seed * 1664525u + 1013904223u, float(seed >> 8) / float(1 << 24); };
@@ -3376,8 +3384,8 @@ void motion_pass(host::Gpu& gpu) {
     VkDescriptorSetLayout set_layout;
     vkCreateDescriptorSetLayout(dev, &dl, nullptr, &set_layout);
     // The scene's layout, and the motion pass's as renderer.cpp's make_motion has it: the fragment shader's half
-    // size, and of the vertex shader's only the state's number.
-    const VkPushConstantRange range{stages, 0, sizeof(Push)}, ranges[2] = {{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 8}, {VK_SHADER_STAGE_VERTEX_BIT, 16, 4}};
+    // size, and of the vertex shader's only the state's blocks and its number.
+    const VkPushConstantRange range{stages, 0, sizeof(Push)}, ranges[2] = {{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 8}, {VK_SHADER_STAGE_VERTEX_BIT, 16, sizeof(MotionPush)}};
     const VkDescriptorSetLayout set_layouts[2] = {set_layout, set_layout};
     VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pl.setLayoutCount = 1, pl.pSetLayouts = set_layouts, pl.pushConstantRangeCount = 1, pl.pPushConstantRanges = &range;
@@ -3459,7 +3467,7 @@ void motion_pass(host::Gpu& gpu) {
     VkCommandPool pool;
     vkCreateCommandPool(dev, &pci, nullptr, &pool);
     for (const bool shifted : {false, true}) {
-        std::memcpy(before.mapped, states.mapped, 2 * kVectors * 16);
+        std::memcpy(before.mapped, whole.data(), 2 * kVectors * 16);
         reinterpret_cast<float*>(static_cast<uint8_t*>(before.mapped) + (kState * kVectors + 200) * 16)[2] -= shifted ? 0.1f : 0.0f;  // w is -z
         VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         cai.commandPool = pool, cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, cai.commandBufferCount = 1;
@@ -3490,7 +3498,7 @@ void motion_pass(host::Gpu& gpu) {
                 const float half[2] = {kSize / 2.0f, kSize / 2.0f};
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, motion_layout, 0, 2, set, 0, nullptr);
                 vkCmdPushConstants(cmd, motion_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof half, half);
-                vkCmdPushConstants(cmd, motion_layout, VK_SHADER_STAGE_VERTEX_BIT, 16, 4, &kState);
+                vkCmdPushConstants(cmd, motion_layout, VK_SHADER_STAGE_VERTEX_BIT, 16, sizeof motion_push, &motion_push);
             }
             vkCmdDraw(cmd, uint32_t(vertices.size()), 1, 0, 0);
         }
