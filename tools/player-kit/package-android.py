@@ -13,6 +13,8 @@ import hashlib
 from pathlib import Path
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
 import zipfile
 
@@ -98,7 +100,8 @@ def main():
         shutil.copytree(root / "tools/player-kit/android", kit, ignore=shutil.ignore_patterns(
             "__pycache__", ".gradle", "build", "generated", "local.properties", "*.apk", "*.aab", "*.keystore", "*.jks"))
         shutil.copytree(a.build / "android-kit/lib", kit / "lib")
-        shutil.copytree(root / "runtime/include", kit / "include")
+        # (The headers the lifted code reads, and no others: each is part of the phone's kept files' keys.)
+        subprocess.run([sys.executable, str(root / "tools/player-kit/check-kit-includes.py"), "--copy", str(kit / "include")], check=True)
         (kit / "plans").mkdir()
         for plan in sorted(root.glob("data/*/plan.tsv")):
             shutil.copy2(plan, kit / "plans" / (plan.parent.name + ".tsv"))

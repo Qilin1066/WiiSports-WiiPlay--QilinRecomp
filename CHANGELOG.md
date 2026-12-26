@@ -35,6 +35,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 - Windows: a file whose name holds half a character (Windows allows it, other programs rarely make one) no longer ends the program when it lies beside a disc, or in the data folder's old place, where it kept the saves from being taken over at every start.
 - Android: building the game uses more of the phone's processor. The app counted 1.5 GB of memory for each compiler, where most of this game's files need a few hundred MB, so many phones compiled only one or two files at a time. Each file now counts by its own size, at most four are compiled at once, and the largest go first.
 - Linux: building the game takes less time and much less room. The bundled compiler wrote debug information nobody uses into every compiled file. The game is built again once after this update.
+- After an update the game is compiled again only when the update changed something its code is made of. The downloads also held headers that code never reads, and a change in one of those had all of it compiled anew. After this update it is built once more.
 
 ## [0.4.1] - 2026-12-25
 
