@@ -732,6 +732,7 @@ struct Renderer::Impl {
     Buffer kept_vertices, kept_indices, kept_local_vertices, kept_local_indices;
     gx::KeptGeometry::Held kept_held;
     std::vector<VkBufferCopy> kept_regions[2];
+    bool kept_refused = false;  // (said in the log)
     VkDeviceSize small_at = 0, zeros_at = 0;  // this frame's compact vertices and zeros, in the vertex buffer
     double spec_pending_ms = 0;  // compilation time of spec_done (under spec_lock)
     double spec_ms = 0;          // compilation time of collected pipelines (main thread)
@@ -2000,7 +2001,9 @@ struct Renderer::Impl {
             for (Buffer* old : {&b, &own})
                 if (old->size) s.old_buffers.push_back(*old), *old = {};
             b = Buffer::host_visible(gpu, bytes, usage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-            if (local) ensure_local(own, bytes, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            // (Refused, on a full card: the draws read the mapped buffer, until a longer one is made.)
+            if (local && !(own = Buffer::try_local(gpu, bytes, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT)).size && !std::exchange(kept_refused, true))
+                rt::log("render: no graphics memory for a copy of the kept geometry: the GPU reads it from the host's");
             kept_held.room[row] = 0;
         };
         room(kept_vertices, kept_local_vertices, f.kept_small, gx::KeptGeometry::kSmall, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
@@ -2013,7 +2016,7 @@ struct Renderer::Impl {
         const Buffer* from[] = {&kept_vertices, &kept_indices};
         const Buffer* own[] = {&kept_local_vertices, &kept_local_indices};
         for (unsigned r = 0; r < 2; ++r)
-            if (!kept_regions[r].empty())
+            if (own[r]->size && !kept_regions[r].empty())
                 vkCmdCopyBuffer(cmd, from[r]->buffer, own[r]->buffer, uint32_t(kept_regions[r].size()), kept_regions[r].data());
         barrier(cmd);
     }
@@ -4569,6 +4572,7 @@ void Renderer::save_now() {
     }
     impl_->save_now(keys);
 }
+bool Renderer::kept_copied() const { return impl_->kept_local_vertices.size && impl_->kept_local_indices.size; }
 Renderer::~Renderer() { impl_->destroy(); }
 void Renderer::render(gx::Frame& frame) {
     const uint64_t t0 = gx::now_ns();
