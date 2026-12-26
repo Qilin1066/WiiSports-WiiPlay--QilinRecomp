@@ -13,11 +13,13 @@
 #include <string>
 #include <vector>
 
+#include "menu_widgets.hpp"
 #include "mii_db.hpp"
 #include "qilin/host/paths.hpp"
 #include "qilin/path.hpp"
 
 namespace rp {
+namespace ImGui = qilin::widgets;  // (each text shown is said in the menu's language)
 namespace {
 namespace fs = std::filesystem;
 using mii::FieldId;
@@ -267,20 +269,20 @@ void personal(Editor& e, mii::Raw& m) {
 }
 
 void list(Editor& e) {
-    ImGui::BeginChild("list", ImVec2(ImGui::GetFontSize() * 12, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_NavFlattened);
+    ImGui::BeginChild("list", ImVec2(ImGui::GetFontSize() * 13, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_NavFlattened);
     for (unsigned i = 0; i < mii::kSlots; ++i) {
         if (!mii::slot_used(e.db, i)) continue;
         const mii::Raw m = mii::slot(e.db, i);
         std::string label = mii::to_utf8(mii::name(m));
-        if (label.empty()) label = "(no name)";
-        if (!mii::rfl_accepts(m)) label += "  (not taken)";
+        if (label.empty()) label = qilin::text::say("(no name)");
+        if (!mii::rfl_accepts(m)) label += "\n" + qilin::text::say("(not taken)");
         label += "##" + std::to_string(i);
         const unsigned fav = std::min(mii::get(m, mii::kFavoriteColor), 11u);
         ImGui::PushID(int(i));
         ImGui::ColorButton("##c", colour(kFavourite[fav]), ImGuiColorEditFlags_NoTooltip, ImVec2(ImGui::GetTextLineHeight(), ImGui::GetTextLineHeight()));
         ImGui::PopID();
         ImGui::SameLine();
-        if (ImGui::Selectable(label.c_str(), e.selected == int(i))) e.select(int(i));
+        if (::ImGui::Selectable(label.c_str(), e.selected == int(i))) e.select(int(i));
     }
     ImGui::EndChild();
 }
@@ -345,7 +347,7 @@ void mii_page() {
         e.add(m);
     }
     ImGui::SameLine();
-    if (ImGui::Button("Delete")) ImGui::OpenPopup("delete");
+    if (ImGui::Button("Delete")) ImGui::OpenPopup("##delete");
     ImGui::SameLine();
     if (ImGui::Button("New face") && e.selected >= 0) {
         mii::Raw m = mii::slot(e.db, unsigned(e.selected));
@@ -353,7 +355,7 @@ void mii_page() {
         e.put(m);
     }
     ImGui::EndDisabled();
-    if (ImGui::BeginPopup("delete")) {
+    if (ImGui::BeginPopup("##delete")) {
         if (e.selected >= 0) {
             ImGui::Text("Delete %s? The games forget its records.", mii::to_utf8(mii::name(mii::slot(e.db, unsigned(e.selected)))).c_str());
             if (ImGui::Button("Delete")) {

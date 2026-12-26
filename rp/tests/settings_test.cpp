@@ -32,7 +32,7 @@ bool same(const rp::Settings& a, const rp::Settings& b) {
         a.anisotropy != b.anisotropy || a.msaa != b.msaa || a.fsr3 != b.fsr3 || a.fsr3_frame_generation != b.fsr3_frame_generation || a.draw_distance != b.draw_distance || a.lod_bias != b.lod_bias || a.true_color != b.true_color || a.vsync != b.vsync || a.low_latency != b.low_latency || a.gpu != b.gpu || a.rumble != b.rumble || a.second_player != b.second_player || a.speaker != b.speaker || a.speaker_spread != b.speaker_spread ||
         a.controller1 != b.controller1 || a.controller2 != b.controller2 || a.stick_threshold != b.stick_threshold ||
         a.trigger_threshold != b.trigger_threshold || a.pointer_deadzone != b.pointer_deadzone || a.rumble_strength != b.rumble_strength ||
-        a.volume != b.volume || a.mute_unfocused != b.mute_unfocused || a.pause_unfocused != b.pause_unfocused || a.pause_on_disconnect != b.pause_on_disconnect || a.pause_asleep != b.pause_asleep || a.language != b.language || a.widescreen != b.widescreen || a.sound != b.sound || a.eurgb60 != b.eurgb60 ||
+        a.volume != b.volume || a.mute_unfocused != b.mute_unfocused || a.pause_unfocused != b.pause_unfocused || a.pause_on_disconnect != b.pause_on_disconnect || a.pause_asleep != b.pause_asleep || a.menu_language != b.menu_language || a.language != b.language || a.widescreen != b.widescreen || a.sound != b.sound || a.eurgb60 != b.eurgb60 ||
         a.aspect_w != b.aspect_w || a.aspect_h != b.aspect_h || a.aspect_auto != b.aspect_auto || a.hud != b.hud || a.sound_device != b.sound_device || a.sound_latency_ms != b.sound_latency_ms || a.hud_placement != b.hud_placement || a.hud_inset_x != b.hud_inset_x || a.hud_inset_y != b.hud_inset_y || a.frame_rate != b.frame_rate ||
         a.texture_dump != b.texture_dump || a.texture_load != b.texture_load || a.variable_refresh != b.variable_refresh ||
         a.window_width != b.window_width || a.window_height != b.window_height || a.window_x != b.window_x || a.window_y != b.window_y ||
@@ -237,6 +237,7 @@ int main() {
         check(!rp::parse_settings("[display]\npreset = huge\n", s, e) && e.find("presets are") != std::string::npos,
               "an unknown preset");
         check(error_of("[display]\nanisotropy = 3\n").find("1, 2, 4, 8 or 16") != std::string::npos, "anisotropy is a power of two");
+        check(!error_of("[display]\nmenu_language = klingon\n").empty(), "a language the menu doesn't have");
         check(s.msaa == 4 && rp::Settings{}.msaa == 1, "multisampling: off by default, 4x in the desktop preset");
         {
             rp::Settings o, l;
@@ -285,7 +286,7 @@ int main() {
         s.smaa = true, s.fsr = true, s.sharpness = 35;
         s.sound_device = "Speakers (High Definition Audio Device)", s.sound_latency_ms = 15;
         s.hud_placement = rp::HudPlacement::custom, s.hud_inset_x = 5, s.hud_inset_y = 25;
-        s.aspect_w = 64, s.aspect_h = 27, s.hud = rp::Hud::middle, s.frame_rate = rp::FrameRate::unlimited, s.frame_rate_hz = 144, s.menu_scale = 125;
+        s.aspect_w = 64, s.aspect_h = 27, s.hud = rp::Hud::middle, s.frame_rate = rp::FrameRate::unlimited, s.frame_rate_hz = 144, s.menu_scale = 125, s.menu_language = 3;
         s.low_latency = false, s.variable_refresh = true, s.performance_overlay = true;
         s.texture_dump = true, s.texture_load = false, s.draw_distance = 16, s.lod_bias = -3, s.true_color = false;
         s.controller3 = "guid:n:70616433:0", s.controller4 = "guid:n:70616434:0", s.nunchuk = 2, s.motion_controls = false;
