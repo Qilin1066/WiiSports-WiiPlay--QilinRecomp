@@ -24,6 +24,11 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.wiisportswiiplay.SaveArchiveTest'],check=True)
     # The compiled files kept between builds (ObjectCache.java).
     subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.wiisportswiiplay.ObjectCacheTest'],check=True)
+    # What a kept file is known by: never taken for other flags, another compiler, header or source (ObjectKeys).
+    subprocess.run([a.javac,'-encoding','UTF-8','-cp',tmp,'-d',tmp,
+                    str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/wiisportswiiplay/ObjectKeys.java'),
+                    str(root/'tools/tests/android/ObjectKeysTest.java')],check=True)
+    subprocess.run([a.java,'-cp',tmp,'io.github.qilin1066.wiisportswiiplay.ObjectKeysTest'],check=True)
     # A card or drive taken out, told as that (LostSource).
     subprocess.run([a.javac,'-encoding','UTF-8','-d',tmp,
                     str(root/'tools/player-kit/android/app/src/main/java/io/github/qilin1066/wiisportswiiplay/LostSource.java'),

@@ -175,7 +175,7 @@ final class DeviceBuild {
             }
         }
         if (!kitComplete(kit)) throw new IOException("The compiler kit is incomplete. Reinstall the app.");
-        writeText(kit.resolve("compiler-id"), compilerId(context, kit));
+        ObjectKeys.writeId(tool(context, "qilin_clang").toPath(), kit);
         writeText(marker, version);
     }
 
@@ -564,23 +564,6 @@ final class DeviceBuild {
         return new CompileRoom(memory.lowMemory ? 0 : memory.availMem - memory.threshold);
     }
 
-    // What the compiled files depend on besides themselves: the compiler, and every header it may read,
-    // by their contents (an app update that brings the same ones keeps the files).
-    private static String compilerId(Context context, Path kit) throws IOException {
-        List<String> parts = new ArrayList<>(Arrays.asList(ObjectCache.digest(tool(context, "qilin_clang").toPath())));
-        for (String folder : Arrays.asList("include", "clang/include", "sysroot/usr/include")) {
-            List<Path> headers;
-            try (Stream<Path> found = Files.walk(kit.resolve(folder))) {
-                headers = found.filter(Files::isRegularFile).sorted().collect(Collectors.toList());
-            }
-            for (Path header : headers) {
-                parts.add(kit.relativize(header).toString());
-                parts.add(ObjectCache.digest(header));
-            }
-        }
-        return ObjectCache.key(parts);
-    }
-
     // The files compiled, `jobs` at a time, each when the memory it needs is free. With others beside it, one whose
     // compiler Android ended for want of memory is left out: its object isn't there.
     private static void compileAll(Context context, Path stage, List<List<String>> compiles, List<Path[]> outputs, CompileRoom room, int jobs,
@@ -656,20 +639,9 @@ final class DeviceBuild {
         Path include = kit.resolve("sysroot/usr/include");
         List<String> flags = new ArrayList<>(Arrays.asList("--target=" + PLATFORM,
             "-std=c++23", "-O2", "-DNDEBUG", "-fPIC", "-ffp-contract=off", "-w", "-nostdinc"));
-        List<String> common = new ArrayList<>(flags);
-        common.addAll(DeviceRecipe.compilerFlags());
-        if (cache != null) {
-            common.add(readText(kit.resolve("compiler-id")));
-            List<Path> headers;
-            try (Stream<Path> entries = Files.walk(generated)) {
-                headers = entries.filter(file -> Files.isRegularFile(file) && !file.toString().endsWith(".cpp")).sorted()
-                    .collect(Collectors.toList());
-            }
-            for (Path header : headers) {
-                common.add(generated.relativize(header).toString());
-                common.add(ObjectCache.digest(header));
-            }
-        }
+        List<String> decides = new ArrayList<>(flags);
+        decides.addAll(DeviceRecipe.compilerFlags());
+        final ObjectKeys known = cache == null ? null : new ObjectKeys(decides, kit, generated);
         String[] keys = new String[sources.size()];
         int fromCache = 0;
         List<String> objects = new ArrayList<>();
@@ -678,12 +650,7 @@ final class DeviceBuild {
             Path source = sources.get(i);
             Path object = stage.resolve("chunk-" + i + ".o");
             objects.add(object.toString());
-            if (cache != null) {
-                List<String> parts = new ArrayList<>(common);
-                parts.add(generated.relativize(source).toString());
-                parts.add(ObjectCache.digest(source));
-                keys[i] = ObjectCache.key(parts);
-            }
+            if (known != null) keys[i] = known.key(source);
             if (presentFile(object)) continue;
             Path kept = cache == null ? null : cache.find(keys[i]);
             if (kept != null) {
