@@ -2921,15 +2921,18 @@ static void record_copy_timed(const Registers& r, uint32_t command) {
     if (!alpha_target) c.clear_rgba[3] = rgb8 ? uint8_t((gb & 63) << 2 | (gb >> 4 & 3)) : 255;
     c.clear_z = r.bp[0x51] & 0xFFFFFF;
     if (c.to_xfb) {
-        // The frame buffer's height after vertical scaling (BP 0x4E: 256 / scale, in 1/256ths):
-        // the scaler steps that far through the EFB for each line it writes, from the first
-        // line to the last, so an EFB of h lines makes (h - 1) * 256 / step + 1 of them, at most
-        // 1024 (GXGetNumXfbLines). Rounding h times the scale made one line too many: 456 from
-        // the 228 lines of a half-height EFB, where the console writes 455.
-        const uint32_t step = r.bp[0x4E] & 0x1FF;
+        // The frame buffer's height after vertical scaling (BP 0x4E, the step: 256 / scale), as the games' own
+        // library counts it (GXGetNumXfbLines): the first line, then one each step / 256 of the rest, whole, and
+        // one more where a step between 128 and 256, halved until it is odd, divides the height. At most 1024.
+        // (Rounded, 448 lines at a step of 217 became 529 for 528.)
+        const uint32_t step = r.bp[0x4E] & 0x1FF, height = uint32_t(c.src[3]);
         c.dest_width = uint32_t(c.src[2]);
-        c.dest_height = uint32_t(c.src[3]);
-        if (((command >> 10) & 1) && step) c.dest_height = std::min((c.dest_height - 1) * 256 / step + 1, 1024u);
+        c.dest_height = height;
+        if (((command >> 10) & 1) && step) {
+            uint32_t lines = (height - 1) * 256u / step + 1;
+            if (step > 128 && step < 256 && height % (step >> std::countr_zero(step)) == 0) ++lines;
+            c.dest_height = std::min(lines, 1024u);
+        }
         c.texture = -1;
     } else {
         c.format = ((command >> 3) & 15) / 2 + (((command >> 3) & 1) * 8) + (((command >> 15) & 1) ? 0x100 : 0);  // + intensity flag
