@@ -490,6 +490,7 @@ struct Frame {
     PodBuffer<SmallVertex> small;  // draws with PipelineKey::small_vertices index these
     PodBuffer<uint32_t> indices;
     uint32_t kept_small = 0, kept_indices = 0;  // how much of the kept geometry its draws may name
+    uint64_t kept_number = 0;  // which frame it is to the kept geometry (KeptGeometry::begin_frame)
     // Vertices of `small` the GPU decodes (above): the runs in vertex order, their raw vertices, and
     // the guest pages they read (each page's number, guest_page, and its bytes as they were).
     PodBuffer<GpuRun> gpu_runs;
@@ -518,7 +519,7 @@ struct Frame {
     // Empty again, keeping the vectors' capacity (recycle_frame). A new
     // member must be reset here too.
     void clear() {
-        vertices.clear(), small.clear(), indices.clear(), kept_small = kept_indices = 0, states.clear(), draws.clear(), copies.clear(), packets.clear();
+        vertices.clear(), small.clear(), indices.clear(), kept_small = kept_indices = 0, kept_number = 0, states.clear(), draws.clear(), copies.clear(), packets.clear();
         gpu_runs.clear(), gpu_stream.clear(), gpu_page_ids.clear(), gpu_pages.clear();
         state_info.clear(), loads.clear(), views.clear();
         textures.clear(), released.clear(), composites.clear(), patches.clear(), peeks.clear();
