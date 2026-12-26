@@ -12,6 +12,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 ## [Unreleased]
 
 - Scenes with many objects ask less of the processor and the graphics card, with the same pictures: what the objects of a picture have in common (lights, matrices, colours) is sent to the graphics card once instead of once for each.
+- Android: the app speaks German, French, Spanish and Italian as well as English: your phone's language, or the one chosen for the app in Android's settings.
 - The settings menu, its notices and its questions speak German, French, Spanish and Italian as well as English: your system's language, or the one you choose under "The menu's language" on the Game page. If a wording reads wrong in your language, tell us and it is corrected.
 - Long texts and buttons in the settings menu stay inside the window, on small screens too.
 - Phones and tablets: the settings menu leaves out what only a computer has (full screen, the choice of display, refresh rates of monitors, other windows).

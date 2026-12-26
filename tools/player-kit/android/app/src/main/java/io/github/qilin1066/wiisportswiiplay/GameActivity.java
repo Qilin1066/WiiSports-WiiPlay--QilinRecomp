@@ -114,7 +114,7 @@ public final class GameActivity extends SDLActivity {
         });
         mLayout.addView(controls, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         float density=getResources().getDisplayMetrics().density;
-        settings=new Button(this); settings.setText("Settings"); settings.setAllCaps(false); settings.setTextSize(12);
+        settings=new Button(this); settings.setText(Say.it(this, "Settings")); settings.setAllCaps(false); settings.setTextSize(12);
         settings.setFocusable(false); settings.setTextColor(Color.WHITE);
         settings.setBackgroundTintList(ColorStateList.valueOf(Color.argb(185,24,28,35)));
         RelativeLayout.LayoutParams position=new RelativeLayout.LayoutParams(Math.round(96*density),Math.round(48*density));

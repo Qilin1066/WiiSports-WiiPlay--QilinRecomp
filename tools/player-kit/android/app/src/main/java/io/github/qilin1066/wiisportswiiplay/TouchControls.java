@@ -140,7 +140,11 @@ final class TouchControls extends View {
     }
     @Override public boolean performClick() { super.performClick(); return true; }
     private int shade(int alpha, int red, int green, int blue) { return Color.argb(Math.round(alpha*opacity),red,green,blue); }
-    private void button(Canvas canvas, TouchLayout.Button b, String label, boolean pressed) {
+    // The buttons' labels in the player's language, looked up once each.
+    private final java.util.Map<String, String> words = new java.util.HashMap<>();
+    private String word(String label) { return words.computeIfAbsent(label, text -> Say.it(getContext(), text)); }
+    private void button(Canvas canvas, TouchLayout.Button b, String english, boolean pressed) {
+        String label = word(english);
         paint.setStyle(Paint.Style.FILL);
         paint.setColor(pressed ? shade(215,70,145,110)
             : b.code == TouchLayout.A ? shade(185,35,48,65) : shade(145,24,28,35));
