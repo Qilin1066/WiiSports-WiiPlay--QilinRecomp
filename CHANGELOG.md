@@ -20,7 +20,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 - Windows: when the connection breaks off during an update or another download, the launcher goes on from there. It took what had come for the whole file, refused it and began again from the start.
 - An update that was cut off is finished at a later start, once the new version's own files are seen to be whole, and its folder (over 1 GB, beside the game's) goes. The old launcher stayed with the new version, and the folder stayed for good.
 - An update that is cut off (the power, Task Manager) always leaves a "Play ..." file to start. In one short moment there was none.
-- Mac: the game draws again. A name in the shader is a reserved word to Apple's Metal, which refused the whole shader. Tested with the drawing tests on an Apple M1, not yet in the game.
+- Mac: the game draws again. A name in the shader is a reserved word to Apple's Metal, which refused the whole shader. Tested with the drawing tests on an Apple M1.
 - Mac: textures seen from far away use the level of detail the game asks for, and the texture LOD bias setting works. Metal ignored both. Tested with the drawing tests on an Apple M1.
 - When another program (a virus scanner, a cloud folder, a backup) holds two of your saves at once, the message names both, where it named only the last. A held save very deep in folders is recognised as well, and not taken for one that isn't there.
 - Sound: on a device of a low rate (a Bluetooth headset while its microphone is in use, some old or simple devices), music and voices no longer have a harsh ringing over them. Tones such a device can't play came back as false ones; they are now taken out first. Every other device gets exactly the sound it did.
