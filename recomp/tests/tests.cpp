@@ -731,10 +731,12 @@ void test_dol() {
         const KnownBuild* b = known_build(sha);
         CHECK(b && b->disc_id == id && b->revision == 1 && b->title == title);
     }
-    CHECK(known_builds().size() == 4);
+    CHECK(known_builds().size() == 5);
     {
         const KnownBuild* eur = known_build("8c07719eda7765dafbd04c0a289b46e01eb89ca1abf0b7b88ee611ebfc9fc15b");
         CHECK(eur && eur->disc_id == "RSPP01" && eur->revision == 1 && eur->title == "Wii Sports (Europe, Australia)");
+        const KnownBuild* resort = known_build("855e4ffe4f8d69d172c44b05ec3a4ddb89645bebfadca41c98effab69111d448");
+        CHECK(resort && resort->disc_id == "RZTP01" && resort->revision == 1 && resort->title == "Wii Sports Resort (Europe)");
     }
     CHECK(known_build("6ae3388ff644758f030bb28de28f898885dc7c2da76bff082faae9eb60e66137") == nullptr);
     bool threw = false;

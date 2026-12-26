@@ -243,6 +243,7 @@ extern const Game wii_sports_rev0;     // RSPE01 revision 0 (described from the 
 extern const Game wii_sports_eur;      // RSPP01 revision 1 (Europe, Australia)
 extern const Game wii_play;            // RHAE01 revision 1
 extern const Game wii_sports_resort;   // RZTE01 revision 1
+extern const Game wii_sports_resort_eur;  // RZTP01 revision 1 (Europe)
 }  // namespace games
 std::span<const Game* const> all_games();
 

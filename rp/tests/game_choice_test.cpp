@@ -108,8 +108,8 @@ void test_regions() {
     CHECK(area_of("RSPK01") == Area::korea && area_of("RSPD01") == Area::europe && area_of("RSPU01") == Area::europe);
     CHECK(area_languages(Area::usa).size() == 3 && area_languages(Area::europe).size() == 6);
     // Every description: its family's, the supported builds first and distinct.
-    CHECK(all_games().size() == 5 && all_games()[0] == &games::wii_sports && all_games()[3] == &games::wii_sports_eur &&
-          all_games()[4] == &games::wii_sports_rev0);
+    CHECK(all_games().size() == 6 && all_games()[0] == &games::wii_sports && all_games()[3] == &games::wii_sports_eur &&
+          all_games()[4] == &games::wii_sports_resort_eur && all_games()[5] == &games::wii_sports_rev0);
     for (const Game* g : all_games()) CHECK(!g->languages.empty() && g->programs.size() >= 1);
     // A program without lifted code (these tests): the supported build's description.
     CHECK(&game() == &games::wii_play && game_problem().empty());
@@ -129,6 +129,7 @@ void test_matrix_sites() {
         {&games::wii_play, 0x80007800u, 0x80007800u + 3024064u, 0x8035F980u, 0x8035F980u + 925868u},
         {&games::wii_sports_resort, 0x800071C0u, 0x800071C0u + 6606304u, 0x806F3E00u, 0x806F3E00u + 928632u},
         {&games::wii_sports_eur, 0x800076E0u, 0x800076E0u + 3464064u, 0x803E5480u, 0x803E5480u + 1030940u},
+        {&games::wii_sports_resort_eur, 0x800071C0u, 0x800071C0u + 6607104u, 0x806F44A0u, 0x806F44A0u + 928728u},
     };
     for (const Text& t : builds) {
         const Program& p = t.game->main_program();

@@ -17,6 +17,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 - When the graphics driver stops or restarts (a driver update, a graphics card overheating, the PC woken from sleep), the game goes on where it was, each player with the same controller. It ended, and what wasn't saved was lost. While the driver is away (an update can take a minute), the window waits for it and can be closed. If it happens three times within two minutes, the game ends and says why.
 - Windows: a texture pack's picture in a folder with half a character in its name (rare) is passed over; it ended the game.
 - The three games need less of the processor, with the same pictures and sound: models that don't change are prepared once and kept, and the console's matrix routines run faster. In Wii Sports Resort, from the title through its first scenes, the game's own work for a picture took about a sixth less time (5 to 8.1 ms, where it was 5.6 to 10.6 ms). The games' drawing commands also take a shorter way to the graphics processor. That code is shared with our other Wii games, which send more of them; here it saves only a little.
+- The European Wii Sports Resort (disc RZTP01, revision 1) can be set up and played like the USA one.
 - The first time you start the game, its language is your system's, if your disc has it. It was always English. A language you have chosen stays.
 - Android: a new installation pauses the game while another app is in front: in split screen, under the notifications, on a call's screen. It goes on when you are back. "Pause when another app is in front" in the menu turns this on or off.
 - Steam Deck: in game mode the game starts full screen. Its small window was enlarged and blurred.
@@ -56,6 +57,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 - Android: graphics work that can wait stays off the phone's fastest cores, which are left to the game.
 - The download has the full licence texts of the Vulkan headers.
 - The screen may turn off, as in other programs, once the game has been paused and untouched for a minute: its menu is open or it waits behind another window. The game kept it lit, on a phone until the battery was empty. The game and its sound wait where they were.
+- Mac: for a `.wbfs`, `.iso`, `.gcz` or `.ciso` image the launcher says what works: convert it to `.rvz` in Dolphin, or extract the disc there. It downloaded Dolphin for its disc tool, which the Mac version doesn't have, and then blamed the internet connection.
 
 ## [0.4.1] - 2026-12-25
 
