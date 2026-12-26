@@ -11,37 +11,32 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
-- Windows: the start is a little shorter. The graphics driver is loaded while the window is made, not after it (0.13 s on the computer this was measured on).
-- "Previous saves": after the clock of your computer was ahead and then set right, the copies made since are listed under the date they were made on. They stood under a date still to come.
-- Choosing the folder of an extracted disc: when another program (a virus scanner, a cloud folder) holds its sys/boot.bin, the message says so. It called the file missing or damaged.
-- The launcher's download line and building time are wholly in German, French, Spanish and Italian: the time left and the seconds were in English.
-- "The image is damaged" is said only when the image is. A full drive or a folder that can't be written to is named for what it is.
-- Windows: with a very long folder path, the launcher finds the files of a disc's folder, on a network drive too.
-- Windows: when the connection breaks off during an update or another download, the launcher goes on from there. It took what had come for the whole file, refused it and began again from the start.
-- An update that was cut off is finished at a later start, once the new version's own files are seen to be whole, and its folder (over 1 GB, beside the game's) goes. The old launcher stayed with the new version, and the folder stayed for good.
-- An update that is cut off (the power, Task Manager) always leaves a "Play ..." file to start. In one short moment there was none.
-- Mac: the game draws again. A name in the shader is a reserved word to Apple's Metal, which refused the whole shader. Tested with the drawing tests on an Apple M1.
-- Mac: textures seen from far away use the level of detail the game asks for, and the texture LOD bias setting works. Metal ignored both. Tested with the drawing tests on an Apple M1.
-- When another program (a virus scanner, a cloud folder, a backup) holds two of your saves at once, the message names both, where it named only the last. A held save very deep in folders is recognised as well, and not taken for one that isn't there.
-- Sound: on a device of a low rate (a Bluetooth headset while its microphone is in use, some old or simple devices), music and voices no longer have a harsh ringing over them. Tones such a device can't play came back as false ones; they are now taken out first. Every other device gets exactly the sound it did.
-- The download has the full licence texts of the Vulkan headers beside the page that names them.
-- Windows: a disc in a folder very deep in others (a company's or a school's cloud folder, a download unpacked several folders down) works now: an .rvz or .wia image is unpacked, your own extracted folder is built, and the game finds its files. It stopped with "Invalid argument" or "not a regular DOL file", and a sound image was called damaged.
-- A disc image that another program has open (a virus scanner, a download still running), or that is empty, is named as that; it was said not to be a Wii disc image. A main.dol that can't be read has its reason beside it too.
-- Android: a phone that went off just after a build could be left with "Ready to play" and a game that never started. The game is now on the storage before the app calls it ready, and one that isn't whole is built again.
-- Android: when the phone runs short of memory and ends the recompiler or the linker, the build starts that step again, up to twice, instead of stopping.
-- Android: a new copy of the game is on the storage before the old one is removed, so a phone that goes off right after copying keeps a whole game.
-- Android: in split screen or an upright window the touch buttons are as wide as a thumb, where they had shrunk to half of that. Tilt, Tap, Thrust, Flick, Shake, Sideways and Recentre wait behind a More button there; the size you chose counts there too.
-- Android: a second tap on Play while the game's screen opens no longer ends the game that is starting.
-- Android: when the game is opened from the recent apps after it was removed, or after an update that needs a new build, the app's own screen comes up and says what to do. An error in Android's own words came up instead.
-- Android: when the device doesn't give the app its shared storage, the app says that your game is on it. It asked for the game again, as if you had never added it.
-- Android: when an SD card or a USB drive is taken out during a copy, the app says in plain words what to do.
-- Android: a saves file that was cut off while it was copied is refused, also when the cut lies exactly between two files, and nothing is changed. It was taken for a whole one, and only the saves before the cut came back. A file with a damaged name in it gets the same message.
-- Windows: a file whose name holds half a character (Windows allows it, other programs rarely make one) no longer ends the program when it lies beside a disc, or in the data folder's old place, where it kept the saves from being taken over at every start.
-- Android: building the game uses more of the phone's processor. The app counted 1.5 GB of memory for each compiler, where most of this game's files need a few hundred MB, so many phones compiled only one or two files at a time. Each file now counts by its own size, at most four are compiled at once, and the largest go first.
-- Linux: building the game takes less time and much less room. The bundled compiler wrote debug information nobody uses into every compiled file. The game is built again once after this update.
-- After an update the game is compiled again only when the update changed something its code is made of. The downloads also held headers that code never reads, and a change in one of those had all of it compiled anew. After this update it is built once more.
-- Android: the phone's screen is asked for the rate of the game's pictures. A 90 Hz screen can then show each for the same time, and one at 120 Hz needn't refresh twice for each.
-- Android: the graphics work that can wait (compiling pipelines, saving them) stays off the phone's fastest cores, which are left to the game.
+- Sound: on a Bluetooth headset whose microphone is in use, and other devices of a low sample rate, music and voices no longer have a harsh hiss or ringing over them. Every other device sounds exactly as before.
+- "Previous saves" lists each copy under the date it was made on, also after your computer's clock was ahead and then set right.
+- When another program (a virus scanner, a cloud folder, a backup) holds your saves, the message names every one of them, those very deep in folders too.
+- An extracted disc whose sys/boot.bin another program (a virus scanner, a cloud folder) holds is named as that. The file was called missing or damaged.
+- A disc image that is empty, or that another program (a virus scanner, a download still running) has open, is named as that. It was called no Wii disc image. If main.dol can't be read, the message says why.
+- After later updates the game is built again only when its code has changed. This update builds it once more.
+- The launcher's download line and building time are wholly in German, French, Spanish and Italian. The time left was in English.
+- The launcher calls a disc image damaged only when it is. A full drive or a folder that can't be written to is named for what it is.
+- Windows: a download or update in the launcher that breaks off goes on where it stopped. It began again from the start.
+- The launcher finishes an update that was cut off (a power cut, say) the next time you start it, and its leftover folder of over 1 GB is removed. A "Play ..." file to start is always there.
+- Windows: the game starts a little sooner.
+- Windows: a disc in a very deep folder (paths of more than 260 characters) can be built and played, an .rvz or .wia image too. The launcher finds its files there, on a network drive too.
+- Windows: a file with half a character in its name (rare) no longer ends the program when it lies beside a disc, and one in the data folder's old place no longer keeps the saves from being taken over.
+- Linux: building the game takes less time and much less room.
+- Mac: Apple's Metal accepts the game's shader again. It had refused it, and nothing was drawn.
+- Mac: textures seen from far away have the detail the game asks for, and the texture LOD bias setting works. Metal ignored both.
+- Android: a phone that goes off just after copying or building no longer leaves half a game that counts as ready. A game that isn't whole is built again, and the old copy goes only once the new one is safely stored.
+- Android: when memory is short and Android ends a part of the build, that part is started again, up to twice, instead of the whole build stopping.
+- Android: in split screen or an upright window the touch buttons are as wide as a thumb, at the size you chose. They had shrunk to half of that. Tilt, Tap, Thrust, Flick, Shake, Sideways and Recentre are behind a More button there.
+- Android: a second tap on Play while the game opens no longer closes it.
+- Android: plain messages, with what to do, when the game has to be built first, when an SD card or USB drive is taken out during a copy, and when the phone doesn't give the app its storage. In that case the app asked for the game again; it now says that your game is still there.
+- Android: a saves file that was cut off while it was copied is always refused, and your saves stay as they are. One cut exactly between two files was taken for whole, and only the saves before the cut came back.
+- Android: up to four of the game's files are compiled at once, as far as the phone's memory allows. Many phones compiled only one or two at a time.
+- Android: the screen is asked for the rate of the game's pictures. A 90 Hz screen can then show each for the same time.
+- Android: graphics work that can wait stays off the phone's fastest cores, which are left to the game.
+- The download has the full licence texts of the Vulkan headers.
 
 ## [0.4.1] - 2026-12-25
 
