@@ -662,7 +662,7 @@ set_tests_properties(rp_threads_test_restart PROPERTIES TIMEOUT 300 ENVIRONMENT 
 # The same with Wii Sports Resort's 2009 OS, which replaces OSDisableScheduler too.
 add_executable(rp_threads_test_resort rp/tests/threads_test.cpp rp/src/threads.cpp rp/src/os.cpp rp/src/restart.cpp
                rp/src/priority.cpp rp/src/rom_font.cpp)
-target_include_directories(rp_threads_test_resort PRIVATE rp/src)
+target_include_directories(rp_threads_test_resort PRIVATE rp/src host/include)  # (priority.cpp: phone_cores.hpp)
 target_link_libraries(rp_threads_test_resort PRIVATE rp_test_game_resort qilin_rt qilin_warnings)
 qilin_tool(rp_threads_test_resort)
 add_test(NAME rp_threads_test_resort COMMAND rp_threads_test_resort)
