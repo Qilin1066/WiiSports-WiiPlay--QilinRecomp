@@ -1994,7 +1994,7 @@ struct Renderer::Impl {
         // past 0, and nearest mipmapping still reads level 0 only (the spec's own way of it).
         if (!s.mip) {
             sci.maxLod = 0.25f;
-            sci.mipLodBias = std::clamp(float(s.lod_bias) / 32.0f, -most, most);
+            sci.mipLodBias = gpu.sampler_lod_bias ? std::clamp(float(s.lod_bias) / 32.0f, -most, most) : 0.0f;
         }
         // Anisotropic filtering: the game's own (GX filters up to 4x, a floor
         // at a grazing angle relies on it), or more as an enhancement. Linear
