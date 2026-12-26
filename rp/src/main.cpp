@@ -124,6 +124,7 @@
 #include <unistd.h>
 #endif
 #include "qilin/rt/needed_thread.hpp"
+#include "qilin/host/thread_priority.hpp"
 #include "qilin/host/sleep_watch.hpp"  // (after windows.h as it is asked for above)
 
 #ifndef RP_VERSION  // (CMake's project version)
@@ -654,6 +655,7 @@ int main(int argc, char** argv) {
     timeBeginPeriod(1);
 #endif
     rp::tune_process();  // Windows: above-normal priority; no throttling when the window is hidden or covered
+    qilin::host::raise_through_desktop();  // (Linux: where the player has no right to one)
     // The main loop presents frames: ahead of shader compiles and cache saves.
     rp::set_this_thread_priority(rp::Priority::high);
     bool headless = false, offscreen = false;

@@ -375,7 +375,7 @@ if(QILIN_HOST)
         qilin_fetch_file(${pin_url} "${QILIN_POST_SOURCES}/${pin_path}" ${pin_hash})
     endforeach()
     add_library(qilin_host STATIC host/src/vulkan.cpp host/src/display.cpp host/src/post.cpp host/src/fsr_constants.cpp
-                host/src/audio.cpp host/src/paths.cpp host/src/image.cpp host/src/capture.cpp host/src/cache_file.cpp host/src/session_end.cpp host/src/screen_dark.cpp
+                host/src/audio.cpp host/src/thread_priority_desktop.cpp host/src/paths.cpp host/src/image.cpp host/src/capture.cpp host/src/cache_file.cpp host/src/session_end.cpp host/src/screen_dark.cpp
                 host/src/fsr3/fsr3_upscale.cpp host/src/fsr3/fsr3_fg.cpp host/src/fsr3/fsr3_inputs.cpp)
     # (host/src/fsr3: AMD FSR 3's upscaler, frame generation and inputs, which the renderer runs.)
     target_include_directories(qilin_host PUBLIC host/include host/src/fsr3 PRIVATE runtime/include ${QILIN_POST_SOURCES})  # (qilin/path.hpp)
@@ -434,7 +434,7 @@ if(QILIN_HOST)
     # The game's renderer end to end, without the game: GX register writes through
     # the recorder and renderer, the frame read back (skipped without Vulkan 1.3).
     add_executable(rp_render_test rp/tests/render_test.cpp rp/src/recorder.cpp rp/src/hud.cpp rp/src/texture.cpp
-                   rp/src/renderer.cpp rp/src/interp.cpp rp/src/priority.cpp)
+                   rp/src/renderer.cpp rp/src/interp.cpp rp/src/priority.cpp host/src/thread_priority.cpp)
     target_include_directories(rp_render_test PRIVATE rp/src)
     target_link_libraries(rp_render_test PRIVATE qilin_host qilin_rt qilin_warnings)
     qilin_tool(rp_render_test)
@@ -645,7 +645,7 @@ add_test(NAME rp_pipeline_seed_test COMMAND rp_pipeline_seed_test)
 
 # The thread model (the game's scheduler and interrupt layer) with guest
 # functions written in C++: no game files needed.
-add_executable(rp_threads_test rp/tests/threads_test.cpp rp/src/threads.cpp rp/src/os.cpp rp/src/restart.cpp rp/src/priority.cpp
+add_executable(rp_threads_test rp/tests/threads_test.cpp rp/src/threads.cpp rp/src/os.cpp rp/src/restart.cpp rp/src/priority.cpp host/src/thread_priority.cpp
                rp/src/rom_font.cpp)
 target_include_directories(rp_threads_test PRIVATE rp/src host/include)  # (priority.cpp: phone_cores.hpp)
 target_link_libraries(rp_threads_test PRIVATE rp_test_game qilin_rt qilin_warnings)
@@ -666,7 +666,7 @@ set_tests_properties(rp_threads_test_restart PROPERTIES TIMEOUT 300 ENVIRONMENT 
                      PASS_REGULAR_EXPRESSION "OSRestart started the program again(.|\n)*all passed")
 # The same with Wii Sports Resort's 2009 OS, which replaces OSDisableScheduler too.
 add_executable(rp_threads_test_resort rp/tests/threads_test.cpp rp/src/threads.cpp rp/src/os.cpp rp/src/restart.cpp
-               rp/src/priority.cpp rp/src/rom_font.cpp)
+               rp/src/priority.cpp host/src/thread_priority.cpp rp/src/rom_font.cpp)
 target_include_directories(rp_threads_test_resort PRIVATE rp/src host/include)  # (priority.cpp: phone_cores.hpp)
 target_link_libraries(rp_threads_test_resort PRIVATE rp_test_game_resort qilin_rt qilin_warnings)
 qilin_tool(rp_threads_test_resort)
@@ -719,7 +719,7 @@ add_test(NAME rp_background_test COMMAND rp_background_test)
 # (The recorder's texture packs read and write PNG files through the host layer.)
 if(TARGET qilin_host)
     add_executable(rp_enhance_test rp/tests/enhance_test.cpp rp/src/recorder.cpp rp/src/hud.cpp
-                   rp/src/enhance.cpp rp/src/texture.cpp rp/src/priority.cpp)
+                   rp/src/enhance.cpp rp/src/texture.cpp rp/src/priority.cpp host/src/thread_priority.cpp)
     target_include_directories(rp_enhance_test PRIVATE rp/src host/include)
     target_link_libraries(rp_enhance_test PRIVATE qilin_host qilin_rt qilin_warnings)
     qilin_tool(rp_enhance_test)
@@ -806,7 +806,7 @@ endif()
 set(rp_runtime_sources rp/src/save_history.cpp rp/src/mii_db.cpp rp/src/main.cpp rp/src/boot.cpp rp/src/os.cpp rp/src/nwc24.cpp rp/src/dvd.cpp rp/src/vi.cpp
     rp/src/threads.cpp rp/src/sc.cpp rp/src/gpu.cpp rp/src/video.cpp rp/src/wpad.cpp rp/src/nand.cpp rp/src/hw.cpp rp/src/dsp.cpp
     rp/src/ax.cpp rp/src/recorder.cpp rp/src/hud.cpp rp/src/enhance.cpp rp/src/interp.cpp rp/src/mtxtag.cpp rp/src/texture.cpp
-    rp/src/renderer.cpp rp/src/settings.cpp rp/src/restart.cpp rp/src/profile.cpp rp/src/menu.cpp rp/src/mii_editor.cpp rp/src/priority.cpp
+    rp/src/renderer.cpp rp/src/settings.cpp rp/src/restart.cpp rp/src/profile.cpp rp/src/menu.cpp rp/src/mii_editor.cpp rp/src/priority.cpp host/src/thread_priority.cpp
     rp/src/motion.cpp rp/src/controls.cpp rp/src/rom_font.cpp rp/src/exec.cpp rp/src/pipeline_seeds.cpp)
 if(ANDROID)
     list(APPEND rp_runtime_sources rp/src/android_touch.cpp)  # the app's touch controls and their JNI natives
@@ -1228,3 +1228,11 @@ target_include_directories(qilin_dvd_fst_test PRIVATE rp/src runtime/include hos
 target_link_libraries(qilin_dvd_fst_test PRIVATE qilin_warnings)
 qilin_tool(qilin_dvd_fst_test)
 add_test(NAME qilin_dvd_fst_test COMMAND qilin_dvd_fst_test "${CMAKE_CURRENT_BINARY_DIR}/dvd-fst-check-$<CONFIG>")
+
+# The threads a picture waits for, ahead of the rest (thread_priority.hpp).
+add_executable(qilin_thread_priority_test host/tests/thread_priority_test.cpp host/src/thread_priority.cpp)
+target_include_directories(qilin_thread_priority_test PRIVATE host/include)
+target_link_libraries(qilin_thread_priority_test PRIVATE qilin_warnings Threads::Threads ${CMAKE_DL_LIBS})
+add_test(NAME qilin_thread_priority_test COMMAND qilin_thread_priority_test)
+add_test(NAME qilin_thread_priority_off_test COMMAND qilin_thread_priority_test off)
+set_tests_properties(qilin_thread_priority_off_test PROPERTIES ENVIRONMENT "QILIN_PRIORITY=normal")
