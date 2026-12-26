@@ -24,6 +24,8 @@ constexpr KnownBuild kKnownBuilds[] = {
     // (En,Fr,De,Es,It) (Rev 1)"): its own plan (data/RSPP01) and description (rp/games/RSPP01.cpp).
     // A download for Wii Sports takes it too: identify accepts a supported build of the same game.
     {"8c07719eda7765dafbd04c0a289b46e01eb89ca1abf0b7b88ee611ebfc9fc15b", "RSPP01", 1, "Wii Sports (Europe, Australia)"},
+    // Europe, Wii Sports Resort revision 1 (Redump: "Wii Sports Resort (Europe) (En,Fr,De,Es,It) (Rev 1)"), likewise.
+    {"855e4ffe4f8d69d172c44b05ec3a4ddb89645bebfadca41c98effab69111d448", "RZTP01", 1, "Wii Sports Resort (Europe)"},
 };
 
 constexpr size_t kHeaderSize = 0x100;

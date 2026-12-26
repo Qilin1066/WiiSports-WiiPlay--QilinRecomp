@@ -29,6 +29,12 @@ GAMES = {
                        sha256="8c07719eda7765dafbd04c0a289b46e01eb89ca1abf0b7b88ee611ebfc9fc15b",
                        decomp=None, like="sports", game="Game: Wii Sports (RPSports)",
                        text_data=((0x80006420, 0x800064A4), (0x800064B0, 0x800064C8))),
+    # Wii Sports Resort (Europe), revision 1: the USA revision 1's program with a few functions more (rp/games/RZTP01.cpp);
+    # its plan is the USA build's, carried over.
+    "resort_eur": dict(id="RZTP01", revision=1, title="Wii Sports Resort (Europe)",
+                       sha256="855e4ffe4f8d69d172c44b05ec3a4ddb89645bebfadca41c98effab69111d448",
+                       decomp=None, like="resort", game="Game: Wii Sports Resort",
+                       text_data=((0x80004380, 0x800043B0), (0x80006624, 0x800066A8), (0x800066B4, 0x800066CC))),
 }
 for key, g in GAMES.items():
     g["key"] = key

@@ -12,7 +12,7 @@ namespace rp {
 
 namespace {
 constexpr const Game* kAll[] = {&games::wii_sports, &games::wii_play, &games::wii_sports_resort, &games::wii_sports_eur,
-                                 &games::wii_sports_rev0};
+                                 &games::wii_sports_resort_eur, &games::wii_sports_rev0};
 
 constexpr uint8_t kJapan[] = {0};
 constexpr uint8_t kUsa[] = {1, 3, 4};               // English, French, Spanish

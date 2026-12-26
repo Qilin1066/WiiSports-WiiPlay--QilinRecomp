@@ -68,6 +68,7 @@ DESCRIBED = [
 # no shapes, so what the shapes find in every other build is unchanged.
 PINNED = [
     ("sports_eur", "Wii Sports (Europe) revision 1: its SDK by the shapes, played"),
+    ("resort_eur", "Wii Sports Resort (Europe) revision 1: its SDK by the shapes, played"),
 ]
 HASH_BASE = 0x100000001B3  # the polynomial hash's base (sdk_match.cpp's kBase)
 MASK64 = (1 << 64) - 1
