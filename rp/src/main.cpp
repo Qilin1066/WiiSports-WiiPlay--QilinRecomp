@@ -1443,6 +1443,7 @@ int main(int argc, char** argv) {
         shown_image = nullptr;
         menu.reset();
         renderer.reset();
+        if (display) display->leave_pads();  // (the players keep their controllers and places)
         display.reset();
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // (these show every fatal error already)
         // No device, or one lost as it is made: the end, by rt::fatal; the player sees why.
@@ -1474,7 +1475,6 @@ int main(int argc, char** argv) {
         vi_xfb = 0;
         was_between = was_unlimited = false;
         arrived_ns = next_present_ns = 0;
-        joined_pads = 0;
         drawing_again_at = rp::frame_count();
         if (audio && !focus_paused) audio->set_paused(false);
         rp::request_background_pause(false);
