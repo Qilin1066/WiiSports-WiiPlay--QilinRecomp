@@ -1174,16 +1174,26 @@ std::vector<uint8_t> g_list_bytes_in;
 
 // A list's commands, as the decoder takes them: a command cut off at its end ends it, a call in it
 // is passed over, and an unknown command ends the list (the decoder passes over the rest of it).
+// (Nearly all are primitives, short strips in one format: these first, and a format's vertex size asked
+// for once until a CP register is written.)
 void ListScan::walk_list(const uint8_t* d, size_t size) {
+    unsigned sizes[8] = {};  // (0: not asked for)
     for (size_t used = 0; used < size;) {
         const uint8_t op = d[used];
         const size_t left = size - used, h = head_size(op);
         if (h == 0 || left < h) return;
         size_t n = h;
-        if (op == 0x10) n += 4u * ((d[used + 2] & 0xFu) + 1);
-        else if (op >= 0x80) n += size_t{static_cast<uint32_t>(d[used + 1] << 8 | d[used + 2])} * vertex(op & 7);
+        if (op >= 0x80) {
+            unsigned& each = sizes[op & 7];
+            if (each == 0) each = vertex(op & 7);
+            n += size_t{static_cast<uint32_t>(d[used + 1] << 8 | d[used + 2])} * each;
+        } else if (op == 0x00) {  // (padding: eight at a time)
+            for (uint64_t w; n + 8 <= left && (std::memcpy(&w, d + used + n, 8), w == 0);) n += 8;
+        } else if (op == 0x10) {
+            n += 4u * ((d[used + 2] & 0xFu) + 1);
+        }
         if (left < n) return;
-        if (op == 0x08) set_cp(d[used + 1], be32(d + used + 2));
+        if (op == 0x08) set_cp(d[used + 1], be32(d + used + 2)), std::memset(sizes, 0, sizeof sizes);
         used += n;
     }
 }
