@@ -9,6 +9,9 @@
 #pragma once
 
 #include <volk.h>
+#if defined(__APPLE__)
+#include <vulkan/vulkan_beta.h>  // VK_KHR_portability_subset
+#endif
 
 #include <chrono>
 #include <cstdint>
@@ -95,6 +98,9 @@ struct Gpu {
     bool storage_without_format = false;
     // Anisotropic texture filtering: the most the device allows, or 1 without it.
     float max_anisotropy = 1.0f;
+    // Whether a sampler's LOD bias has an effect. Metal's samplers have none (VK_KHR_portability_subset's
+    // samplerMipLodBias): the shader adds it there.
+    bool sampler_lod_bias = true;
     // Every device here that could draw (the settings menu offers them).
     std::vector<std::string> usable;
     // Why the device asked for (prefer) isn't the one in use; empty: it is, or none was asked for.

@@ -980,6 +980,8 @@ struct Renderer::Impl {
         recent_samplers = {};
         anisotropy = a;
     }
+    // state.glsl's FLAG_LOD_BIAS and the player's bias in quarters, 8 more: for a device whose samplers have none.
+    uint32_t shader_lod_bias() const { return (1u | uint32_t(std::lround(lod_bias * 4.0f) + 8) << 1) << 10; }
     void set_lod_bias(float bias) {
         const float b = std::clamp(bias, -2.0f, 2.0f);
         if (b == lod_bias) return;
@@ -1399,6 +1401,7 @@ struct Renderer::Impl {
         if (d.pipeline.blend && (reads_src_alpha(d.pipeline.src) || reads_src_alpha(d.pipeline.dst))) flags |= 1u;
         if (d.pipeline.logic && !gpu.logic_op) flags |= kLogicBlend[d.pipeline.logic - 1u].help << 4;
         if (true_color) flags |= 0x100u;
+        if (!gpu.sampler_lod_bias) flags |= shader_lod_bias();
         return flags;
     }
 
@@ -1910,7 +1913,7 @@ struct Renderer::Impl {
         // The player's bias (set_lod_bias) on top of the game's, within what the device takes (GX's
         // own reaches -4, past the 2 a device may stop at).
         const float most = gpu.properties.limits.maxSamplerLodBias;
-        sci.mipLodBias = s.mip ? std::clamp(float(s.lod_bias) / 32.0f + lod_bias, -most, most) : 0.0f;
+        sci.mipLodBias = s.mip && gpu.sampler_lod_bias ? std::clamp(float(s.lod_bias) / 32.0f + lod_bias, -most, most) : 0.0f;
         // Without mipmaps GX still picks its minification filter where the texture shrinks (its
         // LOD above 0, the game's bias in it), but Vulkan clamps the LOD to maxLod before it
         // chooses, so a maxLod of 0 drew every shrunk texture with the magnification filter

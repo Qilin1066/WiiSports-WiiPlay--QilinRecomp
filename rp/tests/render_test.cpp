@@ -511,7 +511,7 @@ void constant_dst_alpha(Target& t, Gx& g, bool dual_source, const char* how) {
     check(near(p, 130, dual_source ? 255 : 130, 0, 8), std::string("constant destination alpha (") + how + "): " + rgb(p));
 }
 
-void lines_and_points(Target& t, Gx& g, bool wide, const char* how) {
+void lines_and_points(Target& t, Gx& g, bool wide, bool large, const char* how) {
     g.BP(0x22, 36u | (60u << 8));                        // lines 6 pixels wide, points 10 pixels
     draw(g, 0xA8, {{100.0f, 200.0f, -0.5f, 255, 255, 255, 255}, {540.0f, 200.0f, -0.5f, 255, 255, 255, 255}});
     draw(g, 0xB8, {{320.0f, 400.0f, -0.5f, 255, 255, 255, 255}});
@@ -519,20 +519,16 @@ void lines_and_points(Target& t, Gx& g, bool wide, const char* how) {
     const auto px = t.finish(g);
     const int line = lit(px, 320, 180, 321, 220);   // the line's thickness, down one column
     const int point = lit(px, 300, 380, 340, 420);  // the point's area
-    if (wide) {
-        check(std::abs(line - 6) <= 1, "a line 6 pixels wide is " + std::to_string(line) + " (" + how + ")");
-        check(std::abs(point - 100) <= 21, "a point 10 pixels across covers " + std::to_string(point) + " pixels (" + how + ")");
-    } else if (t.renderer.msaa() > 1) {
-        // Multisampled, a pixel-wide line or point on the pixels' boundary is shared out between the
-        // pixels each side (half to each, or a quarter to four): a pixel's worth of light all the same.
-        const double line_light = light(px, 320, 180, 321, 220), point_light = light(px, 300, 380, 340, 420);
-        check(std::abs(line_light - 1.0) <= 0.2 && std::abs(point_light - 1.0) <= 0.2,
-              std::string("without wide lines and large points, multisampled: a pixel's light each (") + how + "), got " +
-                  std::to_string(line_light) + " and " + std::to_string(point_light));
-    } else {
-        check(line == 1 && point == 1, std::string("without wide lines and large points: 1 pixel each (") + how + "), got " +
-                                           std::to_string(line) + " and " + std::to_string(point));
-    }
+    // Each by itself: Metal has large points without wide lines.
+    if (wide) check(std::abs(line - 6) <= 1, "a line 6 pixels wide is " + std::to_string(line) + " (" + how + ")");
+    if (large) check(std::abs(point - 100) <= 21, "a point 10 pixels across covers " + std::to_string(point) + " pixels (" + how + ")");
+    // Multisampled, a pixel-wide line or point on the pixels' boundary is shared out between the
+    // pixels each side (half to each, or a quarter to four): a pixel's worth of light all the same.
+    const auto one = [&](int pixels, double light) { return t.renderer.msaa() > 1 ? std::abs(light - 1.0) <= 0.2 : pixels == 1; };
+    if (!wide)
+        check(one(line, light(px, 320, 180, 321, 220)), std::string("without wide lines: a pixel's line (") + how + "), got " + std::to_string(line));
+    if (!large)
+        check(one(point, light(px, 300, 380, 340, 420)), std::string("without large points: a pixel's point (") + how + "), got " + std::to_string(point));
 }
 
 // The EFB's passes (renderer.cpp's begin_planned): one covers only what is drawn, starts from the
@@ -1118,7 +1114,7 @@ void composite_drawn_again(Target& t, Gx& g) {
               rgb(at(again.px, 240, 198)) + " | " + rgb(at(again.px, 480, 400)) + " | " + rgb(at(again.px, 20, 16)));
     check(again.decoded == 0 && again.recomposed == 1,
           "... without decoding it again (decoded " + std::to_string(again.decoded) + ", drawn again " + std::to_string(again.recomposed) + ")");
-    if (gx::texture_watch_on())
+    if (gx::texture_watch_on() && gx::PageWatch::page_size() <= 4096)  // (in a 16 KB page, Apple's, lies all of the texture)
         check(again.hashed < 64 * 64 * 2, "... the write beside it in a page they share hashing only that part again (" +
                                               std::to_string(again.hashed) + " bytes, the texture is 8192)");
     check(written.decoded == 1 && near(at(written.px, 20, 16), 0xE0, 0xE0, 0xE0) && near(at(written.px, 240, 198), 0x60, 0x60, 0x60) &&
@@ -1304,7 +1300,8 @@ void gpu_pages(Target& t, Gx& g) {
     if (compact && gx::texture_watch_on()) {
         check(on_gpu == 8 * kFrames, "GPU pages: A and B the GPU's in every frame, C (its colours written) the CPU's (" + std::to_string(on_gpu) +
                                          " vertices)");
-        check(unwatched == 1 && compared > 0, "GPU pages: the page written in every frame unwatched, its primitives' bytes compared (" +
+        // (With 16 KB pages, Apple's, more of what the test writes shares a page.)
+        check((gx::PageWatch::page_size() <= 4096 ? unwatched == 1 : unwatched >= 1) && compared > 0, "GPU pages: the page written in every frame unwatched, its primitives' bytes compared (" +
                                                   std::to_string(unwatched) + " unwatched, " + std::to_string(compared) + " compared)");
     }
     const auto& a = pictures[1][0];
@@ -3982,7 +3979,7 @@ int main(int argc, char** argv) {
         copy_filter(t, g);
         if (gpu.logic_op) logic_ops(t, g, false, "the GPU's");
         constant_dst_alpha(t, g, gpu.dual_source, gpu.dual_source ? "dual-source" : "approximated");
-        lines_and_points(t, g, gpu.wide_lines && gpu.large_points, "the GPU's");
+        lines_and_points(t, g, gpu.wide_lines, gpu.large_points, "the GPU's");
         clear_after_lines(t, g);
         planned_passes(t, g);
         wild_viewports(t, g);
@@ -4071,7 +4068,7 @@ int main(int argc, char** argv) {
         g.setup();
         logic_ops(t, g, true, "approximated");
         constant_dst_alpha(t, g, false, "approximated");
-        lines_and_points(t, g, false, "fallback");
+        lines_and_points(t, g, false, false, "fallback");
         Stream st;
         take_over(st.gx);
         constant_alpha_six_bits(t, st, false, 0x00E90000u);
