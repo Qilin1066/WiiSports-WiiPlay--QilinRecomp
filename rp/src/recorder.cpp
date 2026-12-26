@@ -2577,7 +2577,15 @@ void record_pixel_format(uint32_t from, uint32_t to) {
         said = true;
     }
     if (to > 1) return;
-    if (from != 2 && held != to) g_frame->packets.push_back({Packet::kConvert, held == 0 ? 0u : 1u});
+    if (from != 2 && held != to) {
+        std::vector<Packet>& packets = g_frame->packets;
+        // RGB8 read as RGBA6 and back with nothing in between is what it was: neither is made. (Punch-Out's
+        // frames start so, for one. Not the other way round: true colour keeps more than RGBA6's bits.)
+        // Nor with a depth the CPU reads in between, which is told by its place among the packets.
+        const bool unread = g_frame->peeks.empty() || g_frame->peeks.back().at < packets.size();
+        if (to == 0 && unread && !packets.empty() && packets.back().kind == Packet::kConvert && packets.back().index == 0) packets.pop_back();
+        else packets.push_back({Packet::kConvert, held == 0 ? 0u : 1u});
+    }
     held = to;
 }
 
@@ -2625,12 +2633,17 @@ static void record_copy_timed(const Registers& r, uint32_t command) {
     const uint32_t blend = r.bp[0x41];
     const bool alpha_target = (r.bp[0x43] & 7) == 1;
     c.clear_color = (blend >> 3) & 1;
-    c.clear_alpha = ((blend >> 4) & 1) && alpha_target;
+    // An RGB8 EFB has no alpha: nothing reads the image's own until it is turned into RGBA6, which makes
+    // it anew. So a clear of the colour takes it along, and is a whole one, which a pass can begin with.
+    const uint32_t pixels = r.bp[0x43] & 7;
+    const bool rgb8 = pixels == 0 || (pixels == 3 && g_held_format == 0);  // (Z24: set for the copy of a depth)
+    c.clear_alpha = alpha_target ? (blend >> 4) & 1 : rgb8 && c.clear_color;
     c.clear_depth = (r.bp[0x40] >> 4) & 1;
     const uint32_t ar = r.bp[0x4F], gb = r.bp[0x50];
     c.clear_rgba[0] = uint8_t(ar & 255), c.clear_rgba[3] = uint8_t((ar >> 8) & 255);
     c.clear_rgba[1] = uint8_t((gb >> 8) & 255), c.clear_rgba[2] = uint8_t(gb & 255);
-    if (!alpha_target) c.clear_rgba[3] = 255;
+    // (Alpha in RGB8: what those bits are as RGBA6's, for an EFB read as that by way of RGB565, which isn't converted.)
+    if (!alpha_target) c.clear_rgba[3] = rgb8 ? uint8_t((gb & 63) << 2 | (gb >> 4 & 3)) : 255;
     c.clear_z = r.bp[0x51] & 0xFFFFFF;
     if (c.to_xfb) {
         // The frame buffer's height after vertical scaling (BP 0x4E: 256 / scale, in 1/256ths):

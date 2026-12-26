@@ -23,6 +23,13 @@ void set_pipeline_seed(const uint8_t* data, size_t size);
 // with a smaller maxStorageBufferRange would (past it, the CPU decodes the frame's runs); 0: the device's.
 void set_decode_range_for_tests(uint64_t bytes);
 
+// The EFB's passes since the renderer was made: how many, and the bytes of the EFB's colour and depth
+// they read from memory as they began and wrote back as they ended (calculated from the passes'
+// areas: what a GPU that draws in tiles moves, but for its own compression).
+struct EfbTraffic {
+    uint64_t frames = 0, passes = 0, read = 0, written = 0;
+};
+
 class Renderer {
 public:
     // `scale`: the EFB's resolution as a multiple of the console's 640x528. `msaa`: set_msaa's.
@@ -87,6 +94,7 @@ public:
     // Whether FSR 3 holds its GPU memory: made and in use, or turned off under five seconds ago
     // (then given back; made again when it's turned on).
     bool fsr3_holding() const;
+    EfbTraffic efb_traffic() const;  // (the thread that renders)
     // Write the pipeline cache and the keys met since the last save, now (the
     // program is about to end without its destructors).
     void save_now();
