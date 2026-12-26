@@ -11,7 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
-- The three games need less of the processor, with the same pictures and sound: models that don't change are prepared once and kept, and the console's matrix routines run faster. In Wii Sports Resort, from the title through its first scenes, the game's own work for a picture took about a sixth less time (5 to 8.1 ms, where it was 5.6 to 10.6 ms).
+- The three games need less of the processor, with the same pictures and sound: models that don't change are prepared once and kept, and the console's matrix routines run faster. In Wii Sports Resort, from the title through its first scenes, the game's own work for a picture took about a sixth less time (5 to 8.1 ms, where it was 5.6 to 10.6 ms). The games' drawing commands also take a shorter way to the graphics processor. That code is shared with our other Wii games, which send more of them; here it saves only a little.
 - The first time you start the game, its language is your system's, if your disc has it. It was always English. A language you have chosen stays.
 - Phones and tablets: a new installation pauses the game when a call or another app comes over it. The setting is in the menu, as before.
 - Steam Deck: in game mode the game starts full screen. Its small window was enlarged and blurred.
