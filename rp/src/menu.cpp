@@ -1288,6 +1288,8 @@ void Menu::display_page() {
     }
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
     ImGui::Checkbox("Pause when another window has the focus", &s_.pause_unfocused);
+#elif defined(QILIN_ANDROID)  // (iPadOS holds an app out of the front by itself)
+    ImGui::Checkbox("Pause when another app is in front", &s_.pause_unfocused);  // (split screen, the notifications, a call's screen)
 #endif
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // iPadOS and Android: the display's own refresh, no modes to choose
     ImGui::SeparatorText("Refresh rate");
