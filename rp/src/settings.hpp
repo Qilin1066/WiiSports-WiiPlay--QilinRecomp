@@ -97,6 +97,9 @@ const char* sticks_label(Sticks s);  // as the menu and the notice say it
 // Settings::window_x and window_y for a window centred on its display.
 constexpr int kWindowCentered = -32768;
 
+// [display] menu_language's names (menu_text.hpp's languages).
+inline constexpr const char* kMenuLanguages[] = {"english", "german", "french", "spanish", "italian"};
+
 struct Settings {
     // [display]
     std::shared_ptr<const Settings> enhanced_display;  // set only during Original comparison
@@ -133,6 +136,7 @@ struct Settings {
     std::string gpu;                  // the graphics device's name (empty: the best one)
     bool performance_overlay = false; // frame rate, 1% and 0.1% lows and frame times in a corner (F3 switches it)
     unsigned menu_scale = 100;        // the settings menu's and the overlay's size, percent
+    unsigned menu_language = 0;       // the settings menu's own words: 0 the system's language, else 1 + its place in kMenuLanguages
     bool variable_refresh = false;    // a G-Sync/FreeSync/VRR display: no mode switch, no locking to the refresh
     bool texture_dump = false;        // texture packs: every texture the game draws saved to textures/dump in the data folder
     bool texture_load = true;         // ... the replacements in textures/load drawn in their place

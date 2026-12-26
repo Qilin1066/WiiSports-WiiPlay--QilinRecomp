@@ -11,6 +11,9 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+- The settings menu, its notices and its questions speak German, French, Spanish and Italian as well as English: your system's language, or the one you choose under "The menu's language" on the Game page. If a wording reads wrong in your language, tell us and it is corrected.
+- Long texts and buttons in the settings menu stay inside the window, on small screens too.
+- Phones and tablets: the settings menu leaves out what only a computer has (full screen, the choice of display, refresh rates of monitors, other windows).
 - When the graphics driver stops or restarts (a driver update, a graphics card overheating, the PC woken from sleep), the game goes on where it was, each player with the same controller. It ended, and what wasn't saved was lost. If it happens three times within two minutes, the game ends and says why.
 - The three games need less of the processor, with the same pictures and sound: models that don't change are prepared once and kept, and the console's matrix routines run faster. In Wii Sports Resort, from the title through its first scenes, the game's own work for a picture took about a sixth less time (5 to 8.1 ms, where it was 5.6 to 10.6 ms). The games' drawing commands also take a shorter way to the graphics processor. That code is shared with our other Wii games, which send more of them; here it saves only a little.
 - The first time you start the game, its language is your system's, if your disc has it. It was always English. A language you have chosen stays.

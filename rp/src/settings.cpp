@@ -595,6 +595,12 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 s.frame_rate = FrameRate(pick);
             } else if (name == "frame_rate_hz") {
                 if (!number(s.frame_rate_hz, kFrameRateLeast, kFrameRateMost)) return false;
+            } else if (name == "menu_language") {
+                bool known = v == "system";
+                if (known) s.menu_language = 0;
+                for (unsigned i = 0; i < std::size(kMenuLanguages); ++i)
+                    if (v == kMenuLanguages[i]) s.menu_language = i + 1, known = true;
+                if (!known) return fail("menu_language is system, english, german, french, spanish or italian");
             } else if (name == "menu_scale") {
                 if (!number(s.menu_scale, kMenuScaleLeast, kMenuScaleMost)) return false;
             } else if (name == "gpu") {
@@ -637,7 +643,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             } else {
                 return fail("[display] has no '" + name +
                             "' (fullscreen monitor aspect hud hud_placement hud_inset_x hud_inset_y scaling smooth smaa fsr sharpness look scanlines mask internal_scale anisotropy msaa fsr3 fsr3_frame_generation draw_distance texture_lod_bias true_color vsync low_latency frame_rate frame_rate_hz gpu "
-                            "performance_overlay menu_scale variable_refresh texture_dump texture_load window_width window_height window_x window_y window_maximized pause_unfocused)");
+                            "performance_overlay menu_scale menu_language variable_refresh texture_dump texture_load window_width window_height window_x window_y window_maximized pause_unfocused)");
             }
             return true;
         }
@@ -893,6 +899,8 @@ std::string settings_text(const Settings& s) {
         "performance_overlay = " + b(s.performance_overlay) + "\n"
         "# The settings menu's and the overlay's size, in percent (75 to 200).\n"
         "menu_scale = " + std::to_string(s.menu_scale) + "\n"
+        "# The menu's own language: system, english, german, french, spanish or italian.\n"
+        "menu_language = " + std::string(s.menu_language >= 1 && s.menu_language <= std::size(kMenuLanguages) ? kMenuLanguages[s.menu_language - 1] : "system") + "\n"
         "# A G-Sync, FreeSync or VRR display with it on in its driver: no switch and no locking to the\n"
         "# refresh; the display follows the game's cadence.\n"
         "variable_refresh = " + b(s.variable_refresh) + "\n"
