@@ -77,6 +77,7 @@
 #include "qilin/host/audio.hpp"
 #include "qilin/host/display.hpp"
 #include "qilin/host/pacing.hpp"
+#include "qilin/host/screen_rest.hpp"
 #include "qilin/host/refresh_rate.hpp"
 #include <SDL3/SDL_cpuinfo.h>
 #include <SDL3/SDL_gamepad.h>
@@ -1450,6 +1451,7 @@ int main(int argc, char** argv) {
             if (menu->quit_requested() && !std::exchange(menu_quit_taken, true)) leave("quit from the settings menu");
             if (menu->take_controls_changed()) controls.look_up(settings, display.get());
             if (menu->take_reload_textures()) apply_texture_packs(true);  // (read now; drawn from once the menu closes)
+            qilin::host::rest_screen(menu->is_open() || focus_paused);  // (the game and its sound wait: the screen may go off)
             if (menu->is_open()) {  // the game is parked: the last picture, with the menu over it
                 controls.release_all(display.get());
                 display->present_again();
