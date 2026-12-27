@@ -141,6 +141,8 @@ F1 or Esc (on a controller, Back and Start together) opens the settings menu ove
 
 The settings (`<game>.ini`, editable by hand), the saves (`nand/`), the pipeline cache and the log live in `qilin/<game>` in your per-user application data (Windows: `%LOCALAPPDATA%\qilin\<game>`), with `<game>` one of `wiisports`, `wiiplay`, `wiisportsresort`, or in `RP_SAVE_DIR` when it is set, or `QILIN_SAVE_DIR` (the launcher's): the download's launcher gives each game `<its folder>/<game>`, with the Miis the three games share in `<its folder>/miis`. Send a capture (F9) or `<game>.log` with any bug report.
 
+If something doesn't work: [docs/troubleshooting.md](docs/troubleshooting.md).
+
 ### Texture packs
 
 Replacement textures, as PNG files, drawn in place of the game's own at any size. To make a pack, set `texture_dump = true` in `<game>.ini` (or tick **Dump textures** on the menu's Display page), play the parts you want to change, copy the files you want from `textures/dump` to `textures/load` in the data folder, edit them keeping their names, and start the game. A file's name is the texture's identity, `<hash>_<format>_<width>x<height>.png`, the same scheme as Billy Hatcher QilinRecomp's. **Reload texture pack** on the Display page reads the folder again while the game runs.

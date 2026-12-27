@@ -48,6 +48,8 @@
 #include "between_clock.hpp"
 #include "between_load.hpp"
 #include "interp.hpp"
+#include "limits.hpp"
+#include "phone.hpp"
 #include "hw.hpp"
 #include "gx.hpp"
 #include "gpu.hpp"
@@ -493,6 +495,7 @@ private:
 // last saw them. On the main thread.
 static uint64_t g_pictures_shown = 0;
 static rp::interp::BetweenLoad g_between_load;
+static double g_between_ms = 0;  // the GPU's time for them in the last second, for each of the game's frames
 static struct {
     const rp::Renderer* renderer = nullptr;  // (null: nothing to watch)
     double picture_hz = 0;                     // their full rate
@@ -506,8 +509,9 @@ static void watch_between_load(unsigned frames, double gpu_ms) {
     rp::interp::BetweenLoad::Second s;
     s.between = r && ns_before >= ns && timed_before >= timed;
     s.frames = frames, s.tick_hz = 1e9 / rp::interp::tick_ns(), s.picture_hz = g_between_asked.picture_hz, s.pictures = unsigned(g_pictures_shown - shown);
+    g_between_ms = s.between && frames ? double(ns_before - ns) / 1e6 / frames : 0.0;
     if (s.between) {
-        s.gpu_ms = gpu_ms + (frames ? double(ns_before - ns) / 1e6 / frames : 0.0);
+        s.gpu_ms = gpu_ms + g_between_ms;
         s.picture_ms = timed_before > timed ? double(ns_before - ns) / 1e6 / double(timed_before - timed) : 0.0;
     }
     if (!g_between_load.second(s)) return;
@@ -539,6 +543,8 @@ static void report_timing(qilin::host::Display* display, rp::Menu* menu, qilin::
     const unsigned frames_drawn = unsigned(now.rendered - last.rendered);
     last = now;
     watch_between_load(frames_drawn, gpu_ms);
+    if (rp::phone::look())
+        qilin::rt::log(rp::phone::hot() ? "the phone is hot (thermal status %d): only the game's own frames for now" : "the phone has cooled (thermal status %d)", rp::phone::thermal_status());
     double present_wait = 0.0;
     if (display) {
         const auto ps = display->take_present_stats();
@@ -570,7 +576,11 @@ static void report_timing(qilin::host::Display* display, rp::Menu* menu, qilin::
         char a[96], b[96];
         std::snprintf(a, sizeof a, "game %.1f ms  draw %.1f ms  GPU %.1f ms", record, draw, gpu_ms);
         std::snprintf(b, sizeof b, "present wait %.1f ms  sound %.0f ms queued", present_wait, sound_now);
-        menu->set_frame_details({a, b});
+        std::vector<std::string> lines{a, b};
+        const double between_ms = frames_drawn && g_between_asked.renderer ? g_between_ms : 0.0;
+        if (const auto l = rp::what_limits(frames_drawn, 1e9 / rp::interp::tick_ns(), gpu_ms + between_ms, record, draw); l != rp::Limit::none)
+            lines.emplace_back(rp::limit_text(l));
+        menu->set_frame_details(std::move(lines));
     }
     if (++seconds % 5) return;
     const auto ft = display ? display->frame_times().summary() : qilin::host::FrameTimes::Summary{};
@@ -1547,12 +1557,27 @@ int main(int argc, char** argv) {
             if (end == at) break;
             lose_at.push_back(seconds);
         }
+    // The player's key or button for the sound: true once a press, not while the menu is open (it has its own box).
+    auto mute_pressed = [&, was = false]() mutable {
+        bool on = false;
+        if (display && menu && !settings.controls[rp::kCtlMute].empty()) {
+            const uint32_t held = display->buttons();
+            for (const rp::Binding& b : settings.controls[rp::kCtlMute])
+                on |= b.kind == rp::Binding::kPad ? (held & b.pad) != 0
+                      : b.kind == rp::Binding::kKey ? display->key_down(display->key_code(b.key.c_str()))
+                                                 : (held & (b.pad ? b.pad : qilin::host::kPadClick)) != 0;
+        }
+        const bool now = on && !std::exchange(was, on);
+        return now && !menu->is_active();
+    };
     if (display) qilin::host::throw_lost(true);
     for (;;) try {
         if (!lose_at.empty() && renderer && rp::frame_count() / double(rp::retrace_hz()) >= lose_at.front()) lose_at.pop_front(), renderer->lose_device();
         g_main_passes.store(++main_passes, std::memory_order_relaxed);  // this thread is the only writer
         if (exit_after > 0 && steady::now() - loop_start >= std::chrono::duration<double>(exit_after)) close_now("RP_EXIT_AFTER: the time is up, closing");
-        if (audio) audio->set_volume(settings.volume, settings.mute_unfocused && display && display->sdl_window() && !display->focused());
+        if (mute_pressed()) menu->toggle_mute();
+        if (audio) audio->set_shape({settings.mono, settings.night_mode, int(settings.balance) - 100});
+        if (audio) audio->set_volume(settings.volume, settings.muted || (settings.mute_unfocused && display && display->sdl_window() && !display->focused()));
         main_doing("the window's events");
         if (display && !display->poll()) leave("window closed");
         if (lost_while_held) throw qilin::host::DeviceLost{lost_while_held};
@@ -1758,11 +1783,11 @@ int main(int argc, char** argv) {
                 if (const std::pair now{settings.frame_rate, unsigned(settings.frame_rate_hz)}; now != chosen) chosen = now, g_between_load.reset();
             }
             const double full_hz = settings.frame_rate == rp::FrameRate::unlimited ? 2.0 * rp::retrace_hz() : present_hz;
-            const bool asked = settings.frame_rate != rp::FrameRate::original && display->sdl_window() && !rp::replay() && full_hz > double(rp::retrace_hz()) + 0.5;
+            const bool asked = !rp::phone::ease_off() && settings.frame_rate != rp::FrameRate::original && display->sdl_window() && !rp::replay() && full_hz > double(rp::retrace_hz()) + 0.5;
             g_between_asked = {asked ? renderer.get() : nullptr, full_hz};
             const unsigned share = settings.frame_rate == rp::FrameRate::unlimited ? 1 : g_between_load.share();
             if (share > 1) present_hz /= share, own_rate = true;  // (by the clock below, as a number of the player's own)
-            const rp::FrameRate rate = g_between_load.off() ? rp::FrameRate::original : settings.frame_rate == rp::FrameRate::own ? rp::FrameRate::display : settings.frame_rate;
+            const rp::FrameRate rate = g_between_load.off() || rp::phone::ease_off() ? rp::FrameRate::original : settings.frame_rate == rp::FrameRate::own ? rp::FrameRate::display : settings.frame_rate;
             rp::interp::set_frame_rate(rate, present_hz);
             unlimited = rate == rp::FrameRate::unlimited;
             // At the display's rate on a display no faster than the game, there is no picture to insert.

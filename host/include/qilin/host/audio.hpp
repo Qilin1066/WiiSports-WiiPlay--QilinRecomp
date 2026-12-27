@@ -30,6 +30,8 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
+#include <iterator>
 #include <vector>
 
 #include "qilin/host/audio_band_limit.hpp"
@@ -41,6 +43,14 @@
 struct SDL_AudioStream;
 
 namespace qilin::host {
+
+// A sample worked out in floats, to the nearest (halves away from 0). Cut off towards 0 it was up to a
+// whole step off, always inwards: a distortion that quiet sound at a low volume is loud enough to
+// show. (No library call and no branch, so that a loop of these is done in vectors.)
+inline int16_t nearest_sample(float v) {
+    v = std::clamp(v, -32768.0f, 32767.0f);
+    return static_cast<int16_t>(static_cast<int>(v + (v < 0.0f ? -0.5f : 0.5f)));
+}
 
 // The queue's rules, on their own (no device): frames are left/right pairs.
 class AudioQueue {
@@ -288,7 +298,7 @@ private:
             for (unsigned c = 0; c < 2; ++c) {
                 const int16_t raw = sounding ? data[2 * i + c] : int16_t{0};
                 const float v = raw + offset_[c] * float(remaining_) / float(ramp_);
-                data[2 * i + c] = last_[c] = static_cast<int16_t>(std::clamp(v, -32768.0f, 32767.0f));
+                data[2 * i + c] = last_[c] = nearest_sample(v);
             }
         }
         if (ramp_frames == frames) return;
@@ -320,7 +330,7 @@ public:
         size_t i = 0;
         for (; i < frames && now_ != target_; ++i) {
             now_ = now_ < target_ ? std::min(target_, now_ + step_) : std::max(target_, now_ - step_);
-            for (unsigned c = 0; c < 2; ++c) data[2 * i + c] = static_cast<int16_t>(float(data[2 * i + c]) * now_);
+            for (unsigned c = 0; c < 2; ++c) data[2 * i + c] = nearest_sample(float(data[2 * i + c]) * now_);
         }
         if (i == frames || now_ == 1.0f) return;
         if (now_ == 0.0f) {
@@ -337,14 +347,16 @@ public:
                 const __m128i signs = _mm_srai_epi16(values, 15);
                 const __m128 lo = _mm_mul_ps(_mm_cvtepi32_ps(_mm_unpacklo_epi16(values, signs)), scale);
                 const __m128 hi = _mm_mul_ps(_mm_cvtepi32_ps(_mm_unpackhi_epi16(values, signs)), scale);
-                // Truncate as in the scalar tail. Normal gain keeps every sample in the signed 16-bit range.
-                const __m128i packed = _mm_packs_epi32(_mm_cvttps_epi32(lo), _mm_cvttps_epi32(hi));
+                // To the nearest, as nearest_sample. A gain under 1 keeps every sample in the signed 16-bit range.
+                const __m128 sign = _mm_set1_ps(-0.0f), half = _mm_set1_ps(0.5f);
+                const auto rounded = [&](__m128 v) { return _mm_cvttps_epi32(_mm_add_ps(v, _mm_or_ps(_mm_and_ps(v, sign), half))); };
+                const __m128i packed = _mm_packs_epi32(rounded(lo), rounded(hi));
                 _mm_storeu_si128(reinterpret_cast<__m128i*>(data + sample), packed);
             }
         }
 #endif
         for (; sample < 2 * frames; ++sample)
-            data[sample] = static_cast<int16_t>(float(data[sample]) * gain);
+            data[sample] = nearest_sample(float(data[sample]) * gain);
     }
 private:
     float now_ = 1.0f, target_ = 1.0f, step_ = 1.0f / 480;
@@ -396,6 +408,117 @@ inline std::string numbered_name(const std::string& name, const std::vector<std:
     return numbered;
 }
 
+// What the player asked of the finished mix (settings): one channel for both ears (a single earbud, hearing on one
+// side), the sides' balance, and a night mode that brings loud moments down and quiet ones up. As the game mixed it
+// by default: the samples then pass untouched.
+struct AudioShape {
+    bool mono = false, night = false;
+    int balance = 0;  // -100 (left only) to 100 (right only)
+    bool operator==(const AudioShape&) const = default;
+};
+
+// AudioShape on the samples, a change taken over 10 ms as AudioGain's. Layouts: 1, 2, or 6 (FL FR FC LFE RL RR);
+// in others only the first pair has sides.
+class AudioShaper {
+public:
+    void set_rate(unsigned rate) {
+        rate_ = std::max(rate, 1000u);
+        step_ = 1.0f / float(rate_ / 100);
+    }
+    void set(const AudioShape& s) {
+        const float b = float(std::clamp(s.balance, -100, 100)) / 100.0f;
+        want_[kLeft] = std::min(1.0f, 1.0f - b);
+        want_[kRight] = std::min(1.0f, 1.0f + b);
+        want_[kMono] = s.mono ? 1.0f : 0.0f;
+        want_[kNight] = s.night ? 1.0f : 0.0f;
+    }
+    void jump(const AudioShape& s) {
+        set(s);
+        std::copy(std::begin(want_), std::end(want_), std::begin(now_));
+        level_ = 0;
+        night_gain_ = 1;
+    }
+    bool idle() const {
+        return now_[kLeft] == 1 && now_[kRight] == 1 && now_[kMono] == 0 && now_[kNight] == 0 &&
+               std::equal(std::begin(want_), std::end(want_), std::begin(now_));
+    }
+    // T: int16_t, or float in the same units, as AudioGain's.
+    template <class T>
+    void process(T* data, size_t frames, unsigned channels = 2) {
+        if (idle()) return;
+        const unsigned ch = std::max(channels, 1u);
+        const unsigned pairs = ch < 2 ? 0 : ch == 6 ? 2 : 1;
+        for (size_t at = 0; at < frames; at += kBlock) {
+            const size_t n = std::min(kBlock, frames - at);
+            // The balance and mono move with every sample: block by block they went in steps of a fifteenth, a crackle
+            // while the balance was moved.
+            float was[kValues], by_sample[kValues];
+            for (unsigned k = 0; k < kValues; ++k) {
+                was[k] = now_[k];
+                const float by = step_ * float(n);
+                now_[k] = now_[k] < want_[k] ? std::min(want_[k], now_[k] + by) : std::max(want_[k], now_[k] - by);
+                by_sample[k] = (now_[k] - was[k]) / float(n);
+            }
+            T* const block = data + at * ch;
+            float from = night_gain_, to = 1.0f;
+            if (now_[kNight] > 0) {
+                // The level follows within 5 ms: a loud sound after a quiet moment went through them at twice its
+                // height, cut off flat. The gain is down already where the sound (as far as it is known) would pass
+                // full scale; only what is raised is held, not what the game made that loud.
+                const float peak = peak_of(block, n * ch);
+                to = 1.0f + (follow(peak, n) - 1.0f) * now_[kNight];
+                const float next = at + n < frames ? peak_of(block + n * ch, std::min(kBlock, frames - at - n) * ch) : 0.0f;
+                from = std::min(from, most_gain(peak));
+                to = std::min(to, most_gain(std::max(peak, next)));
+            }
+            night_gain_ = to;
+            for (size_t i = 0; i < n; ++i) {
+                T* const f = block + i * ch;
+                const float gain = from + (to - from) * float(i + 1) / float(n);
+                const float done = float(i + 1);
+                const float left = was[kLeft] + by_sample[kLeft] * done, right = was[kRight] + by_sample[kRight] * done,
+                            mono = was[kMono] + by_sample[kMono] * done;
+                float v[2 * 2] = {};  // (GCC 14 can't tell that `pairs` is the same in both loops)
+                for (unsigned p = 0; p < pairs; ++p) {
+                    const float l = f[p * 4], r = f[p * 4 + 1], middle = (l + r) * 0.5f;
+                    v[p * 2] = (l + (middle - l) * mono) * left * gain;
+                    v[p * 2 + 1] = (r + (middle - r) * mono) * right * gain;
+                }
+                if (gain != 1.0f)
+                    for (unsigned c = 0; c < ch; ++c) f[c] = sample<T>(float(f[c]) * gain);
+                for (unsigned p = 0; p < pairs; ++p) f[p * 4] = sample<T>(v[p * 2]), f[p * 4 + 1] = sample<T>(v[p * 2 + 1]);
+            }
+        }
+    }
+private:
+    enum { kLeft, kRight, kMono, kNight, kValues };
+    static constexpr size_t kBlock = 32;
+    // Night mode: a third of the change in level over -20 dB, everything twice as loud. The level rises within 5 ms
+    // and falls over half a second, so the gain doesn't pump with every note.
+    static constexpr float kKnee = 0.1f, kMakeUp = 2.0f;
+    template <class T>
+    static T sample(float v) {
+        v = std::clamp(v, -32768.0f, 32767.0f);
+        if constexpr (std::is_same_v<T, float>) return v;
+        else return static_cast<T>(v + (v < 0 ? -0.49f : 0.49f));
+    }
+    template <class T>
+    static float peak_of(const T* data, size_t samples) {
+        float peak = 0;
+        for (size_t i = 0; i < samples; ++i) peak = std::max(peak, std::fabs(float(data[i])));
+        return peak / 32768.0f;
+    }
+    static float most_gain(float peak) { return peak * kMakeUp > 0.99f ? std::max(0.99f / peak, 1.0f) : kMakeUp; }
+    float follow(float now, size_t frames) {
+        const float seconds = float(frames) / float(rate_);
+        level_ += (now - level_) * std::min(1.0f, seconds / (now > level_ ? 0.005f : 0.5f));
+        return level_ <= kKnee ? kMakeUp : kMakeUp * std::pow(level_ / kKnee, -2.0f / 3.0f);
+    }
+    unsigned rate_ = 48000;
+    float step_ = 1.0f / 480, level_ = 0, night_gain_ = 1;
+    float now_[kValues] = {1, 1, 0, 0}, want_[kValues] = {1, 1, 0, 0};
+};
+
 class AudioOut {
 public:
     // A drop of queued sound (over the cap, or a trim to a shorter one) crossfades this long (AudioQueue).
@@ -419,6 +542,8 @@ public:
     void push(const int16_t* left_right, size_t frames, unsigned rate);
 
     void set_volume(unsigned percent, bool muted = false);
+    // Mono, balance and night mode (any thread, never waits: the device's thread takes it at its next piece).
+    void set_shape(const AudioShape& shape);
 
     // The device stopped (true) or playing again (iPadOS: an app sent to the
     // background). A device opened again meanwhile stays as asked.
@@ -534,6 +659,9 @@ private:
     // The fade at a pause and before a playing device is closed (feed; 0 while paused), and whether
     // feed has brought it to silence (fade_out waits for that, then a period for it to be heard).
     AudioGain pause_ramp_;
+    AudioShaper shaper_;                // (feed)
+    std::atomic<uint32_t> shape_{100};  // set_shape's: the balance + 100, then a bit for mono and one for night
+    uint32_t applied_shape_ = 100;      // as shaper_ has it (feed)
     std::atomic<bool> pause_faded_{false};
     std::atomic<uint32_t> dry_{0};  // times the queue ran dry, never reset (the cushion's)
     bool discontinuity_ = false;    // the queue was trimmed: the next feed bridges it

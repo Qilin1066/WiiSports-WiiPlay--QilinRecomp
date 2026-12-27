@@ -836,9 +836,9 @@ std::atomic<uint8_t> g_rate{uint8_t(FrameRate::original)};
 std::atomic<double> g_display_hz{0.0};
 // The game's tick: a retrace, 60 a second (50 on a European console set to 50 Hz: set_tick_rate).
 std::atomic<double> g_tick_hz{60.0};
-double tick_ns() { return 1e9 / g_tick_hz.load(std::memory_order_relaxed); }
 }  // namespace
 
+double tick_ns() { return 1e9 / g_tick_hz.load(std::memory_order_relaxed); }
 bool supported() { return mtxtag::installed(); }
 void set_tick_rate(double hz) { g_tick_hz.store(hz > 0 ? hz : 60.0, std::memory_order_relaxed); }
 void set_frame_rate(FrameRate rate, double display_hz) {

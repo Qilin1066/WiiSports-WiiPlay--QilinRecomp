@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <locale>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -24,22 +25,23 @@ namespace host = qilin::host;
 
 namespace {
 
-constexpr const char* kControlNames[kControlCount] = {
+constexpr const char* kControlNames[kBindingCount] = {
     "up", "down", "left", "right", "one", "two", "a", "plus", "minus", "home",
     "b", "c", "z", "stick_up", "stick_down", "stick_left", "stick_right",
     "swing_left", "swing_right", "swing_up", "swing_down", "thrust", "nunchuk_thrust", "flick", "shake",
-    "twist_left", "twist_right", "tilt_forward", "tilt_back", "sideways", "recentre", "stick_style"};
-constexpr const char* kControlLabels[kControlCount] = {
+    "twist_left", "twist_right", "tilt_forward", "tilt_back", "sideways", "recentre", "stick_style", "mute"};
+constexpr const char* kControlLabels[kBindingCount] = {
     "Up", "Down", "Left", "Right", "1", "2", "A", "+", "-", "Home",
     "B (trigger)", "Nunchuk C", "Nunchuk Z", "Nunchuk stick up", "Nunchuk stick down", "Nunchuk stick left", "Nunchuk stick right",
     "Swing left", "Swing right", "Swing up (bowl, underhand)", "Swing down (overhead)", "Thrust (punch, cue)",
     "Nunchuk thrust (left punch)", "Flick up (pull, jump)", "Shake", "Twist left", "Twist right",
     "Tilt forward (lean on)", "Tilt back (guard up)",
-    "Hold sideways (switch)", "Point at the middle", "Next stick style"};
+    "Hold sideways (switch)", "Point at the middle", "Next stick style", "Sound off and on"};
 constexpr const char* kSticksNames[kSticksCount] = {"game", "cross pad", "angle", "strokes", "angle and strokes"};
 constexpr const char* kSticksLabels[kSticksCount] = {
     "As the game has it", "Left: cross pad; right: turns the remote", "Left: angles the remote; right: turns it",
     "Left: cross pad; right: swings", "Left: angles the remote; right: swings"};
+constexpr const char* kColourAids[] = {"none", "red-weak", "green-weak", "blue-weak"};  // (picture.hpp's ColourAid)
 struct PadName {
     const char* name;   // in the file
     const char* label;  // in the menu
@@ -230,10 +232,27 @@ void picture_defaults(Settings& s) {
     s.hud = d.hud, s.hud_placement = d.hud_placement, s.hud_inset_x = d.hud_inset_x, s.hud_inset_y = d.hud_inset_y;
     s.scaling = d.scaling, s.smooth = d.smooth, s.smaa = d.smaa, s.fsr = d.fsr, s.sharpness = d.sharpness;
     s.look = d.look, s.scanlines = d.scanlines, s.mask = d.mask;
+    plain_colours(s);
     s.scale = d.scale, s.anisotropy = d.anisotropy, s.msaa = d.msaa, s.fsr3 = d.fsr3, s.fsr3_frame_generation = d.fsr3_frame_generation;
     s.draw_distance = d.draw_distance, s.lod_bias = d.lod_bias, s.true_color = d.true_color;
     s.vsync = d.vsync, s.low_latency = d.low_latency, s.frame_rate = d.frame_rate, s.frame_rate_hz = d.frame_rate_hz;
     s.variable_refresh = d.variable_refresh;
+}
+
+void least_delay(Settings& s) {
+    s.vsync = false;
+    s.low_latency = true;  // (for when vsync is put back)
+    s.frame_rate = FrameRate::original;
+    s.fsr3_frame_generation = false;
+}
+
+void plain_colours(Settings& s) {
+    const Settings d;
+    s.brightness = d.brightness, s.contrast = d.contrast, s.gamma = d.gamma, s.saturation = d.saturation;
+    s.colour_aid = d.colour_aid, s.colour_aid_strength = d.colour_aid_strength;
+}
+bool own_colours(const Settings& s) {
+    return s.brightness != 100 || s.contrast != 100 || s.gamma != 100 || s.saturation != 100 || s.colour_aid != host::ColourAid::none;
 }
 
 void set_original_display(Settings& s, bool original) {
@@ -245,6 +264,7 @@ void set_original_display(Settings& s, bool original) {
         s.smaa = false;
         s.fsr = false;
         s.smooth = false;
+        plain_colours(s);
         s.look = qilin::host::Look::plain;
         s.scale = 1;
         s.msaa = 1;
@@ -267,6 +287,8 @@ void set_original_display(Settings& s, bool original) {
     s.smaa = enhanced->smaa;
     s.fsr = enhanced->fsr;
     s.smooth = enhanced->smooth;
+    s.brightness = enhanced->brightness, s.contrast = enhanced->contrast, s.gamma = enhanced->gamma, s.saturation = enhanced->saturation;
+    s.colour_aid = enhanced->colour_aid, s.colour_aid_strength = enhanced->colour_aid_strength;
     s.look = enhanced->look;
     s.scale = enhanced->scale;
     s.msaa = enhanced->msaa;
@@ -326,6 +348,8 @@ host::Picture picture_of(const Settings& s) {
     p.look = s.look;
     p.scanlines = float(s.scanlines) / 100.0f;
     p.mask = float(s.mask) / 100.0f;
+    p.brightness = uint8_t(s.brightness), p.contrast = uint8_t(s.contrast), p.gamma = uint8_t(s.gamma), p.saturation = uint8_t(s.saturation);
+    p.colour_aid = s.colour_aid, p.colour_aid_strength = uint8_t(s.colour_aid_strength);
     p.vsync = s.vsync;
     p.low_latency = s.low_latency;
     p.match_refresh = false;  // the game's fullscreen setting uses the desktop mode
@@ -544,6 +568,21 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!number(s.scanlines, 0, 100)) return false;
             } else if (name == "mask") {
                 if (!number(s.mask, 0, 100)) return false;
+            } else if (name == "brightness") {
+                if (!number(s.brightness, 50, 150)) return false;
+            } else if (name == "contrast") {
+                if (!number(s.contrast, 50, 150)) return false;
+            } else if (name == "gamma") {
+                if (!number(s.gamma, 50, 200)) return false;
+            } else if (name == "saturation") {
+                if (!number(s.saturation, 0, 200)) return false;
+            } else if (name == "colour_aid") {
+                size_t i = 0;
+                while (i < std::size(kColourAids) && v != kColourAids[i]) ++i;
+                if (i == std::size(kColourAids)) return fail("colour_aid is none, red-weak, green-weak or blue-weak");
+                s.colour_aid = host::ColourAid(i);
+            } else if (name == "colour_aid_strength") {
+                if (!number(s.colour_aid_strength, 0, 100)) return false;
             } else if (name == "internal_scale") {
                 if (v == "auto" || v == "0") s.scale = 0;  // auto
                 else if (!number(s.scale, 1, 8)) return false;
@@ -643,7 +682,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!boolean(s.pause_unfocused)) return false;
             } else {
                 return fail("[display] has no '" + name +
-                            "' (fullscreen monitor aspect hud hud_placement hud_inset_x hud_inset_y scaling smooth smaa fsr sharpness look scanlines mask internal_scale anisotropy msaa fsr3 fsr3_frame_generation draw_distance texture_lod_bias true_color vsync low_latency frame_rate frame_rate_hz gpu "
+                            "' (fullscreen monitor aspect hud hud_placement hud_inset_x hud_inset_y scaling smooth smaa fsr sharpness look scanlines mask brightness contrast gamma saturation colour_aid colour_aid_strength internal_scale anisotropy msaa fsr3 fsr3_frame_generation draw_distance texture_lod_bias true_color vsync low_latency frame_rate frame_rate_hz gpu "
                             "performance_overlay menu_scale menu_language variable_refresh texture_dump texture_load window_width window_height window_x window_y window_maximized pause_unfocused)");
             }
             return true;
@@ -685,6 +724,20 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         if (name == "pointer_deadzone") { if (!number(s.pointer_deadzone, 0, 95)) return false; return true; }
         if (name == "rumble_strength") { if (!number(s.rumble_strength, 0, 100)) return false; return true; }
         if (name == "volume") { if (!number(s.volume, 0, 100)) return false; return true; }
+        if (name == "phone_rumble") return boolean(s.phone_rumble);
+        if (name == "muted") return boolean(s.muted);
+        if (name == "mono") return boolean(s.mono);
+        if (name == "night_mode") return boolean(s.night_mode);
+        if (name == "balance") {
+            const bool left = v.starts_with('-');
+            const std::string size = left ? v.substr(1) : v;
+            unsigned x = 0;
+            ok = !size.empty() && size.size() <= 3;
+            for (char ch : size) ok = ok && std::isdigit(static_cast<unsigned char>(ch)), x = x * 10 + unsigned(ch - '0');
+            if (!ok || x > 100) return fail("balance is a whole number from -100 (left only) to 100 (right only)");
+            s.balance = left ? 100 - x : 100 + x;
+            return true;
+        }
         if (name == "mute_unfocused") { if (!boolean(s.mute_unfocused)) return false; return true; }
         if (name == "pause_on_disconnect") { if (!boolean(s.pause_on_disconnect)) return false; return true; }
         if (name == "pause_asleep") { if (!boolean(s.pause_asleep)) return false; return true; }
@@ -720,9 +773,9 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             return true;
         }
         unsigned c = 0;
-        while (c < kControlCount && name != kControlNames[c]) ++c;
-        if (c == kControlCount)
-            return fail("'" + name + "' isn't a Wii Remote button or stroke (up down left right one two a b plus minus home, c z, stick_..., swing_..., thrust, flick, shake, twist_..., tilt_..., sideways, recentre, stick_style) or a setting of [controls]");
+        while (c < kBindingCount && name != kControlNames[c]) ++c;
+        if (c == kBindingCount)
+            return fail("'" + name + "' isn't a Wii Remote button or stroke (up down left right one two a b plus minus home, c z, stick_..., swing_..., thrust, flick, shake, twist_..., tilt_..., sideways, recentre, stick_style), mute (the sound off and on) or a setting of [controls]");
         std::vector<Binding> list;  // (built aside and moved in whole: a bad item leaves the control as it was)
         for (std::string item : input_items(value)) {
             if (trim(item).empty()) continue;
@@ -860,6 +913,16 @@ std::string settings_text(const Settings& s) {
         "look = " + (s.look == host::Look::crt ? "crt" : "plain") + "\n"
         "scanlines = " + std::to_string(s.scanlines) + "\n"
         "mask = " + std::to_string(s.mask) + "\n"
+        "# The picture's colours in percent, 100 as the game draws them: brightness and contrast 50-150, gamma\n"
+        "# 50-200 (above 100: lighter dark parts), saturation 0-200.\n"
+        "brightness = " + std::to_string(s.brightness) + "\n"
+        "contrast = " + std::to_string(s.contrast) + "\n"
+        "gamma = " + std::to_string(s.gamma) + "\n"
+        "saturation = " + std::to_string(s.saturation) + "\n"
+        "# Colours that are hard to tell apart moved further apart: none, red-weak, green-weak or blue-weak, and\n"
+        "# how strongly (0-100).\n"
+        "colour_aid = " + std::string(kColourAids[size_t(s.colour_aid)]) + "\n"
+        "colour_aid_strength = " + std::to_string(s.colour_aid_strength) + "\n"
         "# The game's resolution, as a multiple of the Wii's 640x528: 1 to 8, or auto (the smallest that fills\n"
         "# the screen line for line). Higher is sharper and needs a faster GPU: the GPU's work grows with the\n"
         "# square (8x is 64 times 1x's pixels). RP_SCALE in the environment overrides it.\n"
@@ -926,7 +989,13 @@ std::string settings_text(const Settings& s) {
         "rumble_strength = " + std::to_string(s.rumble_strength) + "\n"
         "# Playback volume and optional muting while another window has focus.\n"
         "volume = " + std::to_string(s.volume) + "\n"
+        "muted = " + b(s.muted) + "\n"
         "mute_unfocused = " + b(s.mute_unfocused) + "\n"
+        "# mono: the same sound in both ears. balance: -100 (left only) to 100 (right only). night_mode: loud\n"
+        "# moments quieter and quiet ones louder.\n"
+        "mono = " + b(s.mono) + "\n"
+        "balance = " + std::to_string(int(s.balance) - 100) + "\n"
+        "night_mode = " + b(s.night_mode) + "\n"
         "# The settings menu opens, pausing the game, when a controller that was playing is disconnected (its\n"
         "# battery, a cable), and when the computer has slept or its screen went dark.\n"
         "pause_on_disconnect = " + b(s.pause_on_disconnect) + "\n"
@@ -940,6 +1009,8 @@ std::string settings_text(const Settings& s) {
         "sound_latency = " + std::to_string(s.sound_latency_ms) + "\n"
         "# The Wii Remote's rumble, on the controller.\n"
         "rumble = " + b(s.rumble) + "\n"
+        "# phone_rumble (Android): the phone itself rumbles while you play by touch.\n"
+        "phone_rumble = " + b(s.phone_rumble) + "\n"
         "# The sounds the game plays on the Wii Remote's own speaker, from the PC's speakers.\n"
         "speaker = " + b(s.speaker) + "\n"
         "# Each remote's speaker heard from its own place, left to right by player (remote 1 at the left), so\n"
@@ -982,7 +1053,7 @@ std::string settings_text(const Settings& s) {
         "# up/down/left/right are the cross pad as the player sees it: held sideways (Charge!, Resort's\n"
         "# Wakeboarding), up is the remote's right. Wii Play's Charge! turns it sideways by itself, and back\n"
         "# after; 'sideways' switches it at any time.\n";
-    for (unsigned c = 0; c < kControlCount; ++c) {
+    for (unsigned c = 0; c < kBindingCount; ++c) {
         std::string list;
         for (size_t i = 0; i < s.controls[c].size(); ++i) list += (i ? ", " : "") + binding_text(s.controls[c][i]);
         t += kControlNames[c];

@@ -83,9 +83,9 @@ POST_SHADERS = [
 FSR3_SHADERS = [
     ("motion.vert", "kFsr3MotionVert", []),
 ]
-# (sources, generated file, shaders)
+# (sources, generated file, shaders, and False: without the debug names, an eighth of the game's shaders)
 GROUPS = [
-    (ROOT / "rp/shaders", ROOT / "rp/src/shaders.inc", SHADERS),
+    (ROOT / "rp/shaders", ROOT / "rp/src/shaders.inc", SHADERS, False),
     (ROOT / "rp/shaders/fsr3", ROOT / "rp/src/fsr3_shaders.inc", FSR3_SHADERS),
     (ROOT / "host/shaders", ROOT / "host/src/shaders.inc", HOST_SHADERS),
     (ROOT / "host/shaders/post", ROOT / "host/src/post_shaders.inc", POST_SHADERS),

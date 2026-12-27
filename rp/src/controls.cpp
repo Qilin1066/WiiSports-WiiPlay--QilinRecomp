@@ -18,6 +18,7 @@
 #include "qilin/rt/system.hpp"
 #if defined(QILIN_ANDROID)
 #include "android_touch.hpp"
+#include "phone.hpp"
 #endif
 
 namespace rp {
@@ -1195,6 +1196,9 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
     for (size_t i = 0; i < kRemotes; ++i) motors[i] = g_rumble[i].take();
     if (display) {
         const bool rumble = s.rumble && focused;
+#if defined(QILIN_ANDROID)
+        phone::rumble(rumble && motors[0] && s.phone_rumble && display->controllers().empty(), s.rumble_strength);
+#endif
         if (place[0] == -1) {
             display->rumble(rumble && motors[0]);
         } else {

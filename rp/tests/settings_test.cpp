@@ -39,7 +39,11 @@ bool same(const rp::Settings& a, const rp::Settings& b) {
         a.window_width != b.window_width || a.window_height != b.window_height || a.window_x != b.window_x || a.window_y != b.window_y ||
         a.window_maximized != b.window_maximized || a.sticks != b.sticks || a.nunchuk != b.nunchuk || a.motion_controls != b.motion_controls)
         return false;
-    for (unsigned c = 0; c < rp::kControlCount; ++c) {
+    if (a.muted != b.muted || a.phone_rumble != b.phone_rumble || a.mono != b.mono || a.night_mode != b.night_mode || a.balance != b.balance || a.brightness != b.brightness ||
+        a.contrast != b.contrast || a.gamma != b.gamma || a.saturation != b.saturation || a.colour_aid != b.colour_aid ||
+        a.colour_aid_strength != b.colour_aid_strength)
+        return false;
+    for (unsigned c = 0; c < rp::kBindingCount; ++c) {
         if (a.controls[c].size() != b.controls[c].size()) return false;
         for (size_t i = 0; i < a.controls[c].size(); ++i) {
             const auto &x = a.controls[c][i], &y = b.controls[c][i];
@@ -60,7 +64,8 @@ std::string error_of(const std::string& text, bool legacy = false) {
 
 }  // namespace
 
-int main() {
+int main() try {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     {
         rp::Settings display;
         display.scale = 3;
@@ -292,7 +297,9 @@ int main() {
         s.texture_dump = true, s.texture_load = false, s.draw_distance = 16, s.lod_bias = -3, s.true_color = false;
         s.controller3 = "guid:n:70616433:0", s.controller4 = "guid:n:70616434:0", s.nunchuk = 2, s.motion_controls = false;
         s.sticks = rp::Sticks::angle_strokes;
-        for (unsigned c = 0; c < rp::kControlCount; ++c) s.controls[c] = {{Binding::kKey, 0, "Keypad " + std::to_string(c)}};
+        s.muted = s.mono = s.night_mode = s.phone_rumble = true, s.balance = 60;
+        s.brightness = 120, s.contrast = 90, s.gamma = 140, s.saturation = 0, s.colour_aid = host::ColourAid::deutan, s.colour_aid_strength = 40;
+        for (unsigned c = 0; c < rp::kBindingCount; ++c) s.controls[c] = {{Binding::kKey, 0, "Keypad " + std::to_string(c)}};
         s.controls[rp::kCtlOne] = {{Binding::kPad, host::kPadLT, {}}, {Binding::kKey, 0, "Left Shift"}};
         rp::Settings back;
         std::string e;
@@ -446,6 +453,7 @@ int main() {
         changed.look = qilin::host::Look::crt;
         check(rp::save_settings(dir, changed) && rp::load_settings(dir).look == qilin::host::Look::crt,
               "saving, then loading, keeps a change");
+        check(qilin::rt::wait_for_files(), "the settings backup worker finishes before cleanup");
         std::filesystem::remove_all(dir);
     }
     {
@@ -507,6 +515,7 @@ int main() {
                       "an edit made while the game ran is kept as .edited");
             }
         }
+        check(qilin::rt::wait_for_files(), "the settings backup worker finishes before cleanup");
         std::filesystem::remove_all(dir);
     }
     check(error_of("[controls]\na = pad:A\na = pad:B\n").rfind("line 3: 'a' is set twice", 0) == 0, "a control set twice");
@@ -616,7 +625,8 @@ int main() {
                   std::filesystem::exists(dir / "wiiplay.ini.good"),
               "a file that read whole is kept as the last good one");
         const std::string whole = rp::settings_text(changed);
-        const std::string holed = whole.substr(0, 2048) + std::string(whole.size() - 2048, '\0'), cut = whole.substr(0, whole.find("[controls]") + 5);
+        const size_t split = whole.size() / 2;
+        const std::string holed = whole.substr(0, split) + std::string(whole.size() - split, '\0'), cut = whole.substr(0, whole.find("[controls]") + 5);
         for (const std::string& left : {std::string(), std::string(4096, '\0'), std::string("\r\n"), holed, cut}) {
             { std::ofstream(dir / "wiiplay.ini", std::ios::binary) << left; }
             std::vector<std::string> told;
@@ -628,6 +638,7 @@ int main() {
         check(rp::load_settings(dir).volume == 70 && qilin::rt::wait_for_files(), "a short file of the player's own is no torn one");
         std::filesystem::remove(dir / "wiiplay.ini");
         check(same(rp::load_settings(dir), d), "a file the player removed: the defaults");
+        check(qilin::rt::wait_for_files(), "the settings backup worker finishes before cleanup");
         std::filesystem::remove_all(dir);
     }
     {
@@ -673,8 +684,13 @@ int main() {
                       std::filesystem::exists(rp::settings_file(fresh)),
                   "an unreadable old settings.ini: the defaults, said, and the old one left alone");
         }
+        check(qilin::rt::wait_for_files(), "the settings backup worker finishes before cleanup");
         std::filesystem::remove_all(dir);
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
+}
+catch (const std::filesystem::filesystem_error& e) {
+    std::fprintf(stderr, "%s\n", e.what());
+    return 1;
 }

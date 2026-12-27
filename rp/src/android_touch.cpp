@@ -1,4 +1,5 @@
 #include "android_touch.hpp"
+#include "phone.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -73,6 +74,9 @@ JNIEXPORT void JNICALL Java_io_github_qilin1066_wiisportswiiplay_GameActivity_na
 }
 JNIEXPORT void JNICALL Java_io_github_qilin1066_wiisportswiiplay_GameActivity_nativeResumed(JNIEnv*, jclass, jboolean resumed) {
     rp::android_touch::set_resumed(resumed);
+}
+JNIEXPORT void JNICALL Java_io_github_qilin1066_wiisportswiiplay_GameActivity_nativeSaving(JNIEnv*, jclass, jboolean saving) {
+    rp::phone::set_saving(saving);
 }
 JNIEXPORT jint JNICALL Java_io_github_qilin1066_wiisportswiiplay_GameActivity_nativeUiState(JNIEnv*, jclass) {
     return rp::android_touch::ui_state();

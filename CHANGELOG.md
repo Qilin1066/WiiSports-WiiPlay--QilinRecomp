@@ -11,6 +11,25 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 
 ## [Unreleased]
 
+- Sound off and on: a box beside the volume, and a key or button of your choice (Controls page, "Sound off and on"). The volume stays as it is.
+- Sound: mono, a left and right balance, and a night mode that makes loud moments quieter and quiet ones louder.
+- The picture's brightness, contrast, gamma and saturation can be set, and colours that red-weak, green-weak or blue-weak eyes confuse moved apart ("Colours" on the Display page). As it comes, the picture is the game's own.
+- "Test the controllers" on the Controls page shows each controller's sticks, triggers, buttons and battery as they arrive.
+- "Least delay" on the Display page sets the shortest way from a press to the picture.
+- F3's frame times say when the graphics card or the processor is the limit, and what helps.
+- Pictures between the game's frames come evenly at every refresh rate, 90, 144 and 165 Hz too. A graphics card that can't draw them all draws every second or third, and all of them again when it can.
+- Phones and tablets: while the device is hot or saves its battery, the pictures between the game's frames are left out. Android: the phone itself can rumble while you play by touch (off unless you choose it).
+- Saved pipelines of earlier versions no longer pile up on your disk and in every start.
+- The window closes at once when you quit; what is still to be saved is saved behind it. Compiled shaders are saved less often while you play.
+- The settings menu asks little of the computer while you leave it open and touch nothing.
+- PNG textures of a pack load faster, and screenshots are saved without holding up the game.
+- A moment without free graphics memory while a screenshot is taken no longer ends the game.
+- A settings file found empty or cut short is brought back from its last good copy.
+- A button or stick that hangs when the menu closes no longer blocks every other input.
+- A controller that goes away while it rumbles is still when it comes back, and very short rumbles are felt.
+- Sound below full volume is a little cleaner: every sample was rounded down.
+- docs/troubleshooting.md: what the messages mean and what helps.
+
 ## [0.5.0] - 2026-12-27
 
 - Scenes with many objects ask less of the processor and the graphics card, with the same pictures: what the objects of a picture have in common (lights, matrices, colours) is sent to the graphics card once instead of once for each.
