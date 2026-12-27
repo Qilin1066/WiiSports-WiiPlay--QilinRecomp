@@ -45,6 +45,8 @@
 #include "boot.hpp"
 #include "audio.hpp"
 #include "enhance.hpp"
+#include "between_clock.hpp"
+#include "between_load.hpp"
 #include "interp.hpp"
 #include "hw.hpp"
 #include "gx.hpp"
@@ -487,6 +489,33 @@ private:
 
 
 // The F3 readout's details (each second) and the timing log (each 5 s).
+// Pictures between frames that the GPU can't keep up with (between_load.hpp), with a window; as the main loop
+// last saw them. On the main thread.
+static uint64_t g_pictures_shown = 0;
+static rp::interp::BetweenLoad g_between_load;
+static struct {
+    const rp::Renderer* renderer = nullptr;  // (null: nothing to watch)
+    double picture_hz = 0;                     // their full rate
+} g_between_asked;
+// Each second, with the game's frames drawn in it and the GPU's time for one.
+static void watch_between_load(unsigned frames, double gpu_ms) {
+    static uint64_t shown_before = 0, ns_before = 0, timed_before = 0;
+    const rp::Renderer* r = g_between_asked.renderer;
+    const uint64_t shown = std::exchange(shown_before, g_pictures_shown), ns = std::exchange(ns_before, r ? r->between_gpu_ns() : 0),
+                   timed = std::exchange(timed_before, r ? r->between_timed() : 0);
+    rp::interp::BetweenLoad::Second s;
+    s.between = r && ns_before >= ns && timed_before >= timed;
+    s.frames = frames, s.tick_hz = 1e9 / rp::interp::tick_ns(), s.picture_hz = g_between_asked.picture_hz, s.pictures = unsigned(g_pictures_shown - shown);
+    if (s.between) {
+        s.gpu_ms = gpu_ms + (frames ? double(ns_before - ns) / 1e6 / frames : 0.0);
+        s.picture_ms = timed_before > timed ? double(ns_before - ns) / 1e6 / double(timed_before - timed) : 0.0;
+    }
+    if (!g_between_load.second(s)) return;
+    if (g_between_load.off()) qilin::rt::log("GPU load: %u frames in the last second, %.1f ms of GPU each: no pictures between frames for now (the settings stay)", frames, s.gpu_ms);
+    else qilin::rt::log("GPU load: %u frames and %u pictures in the last second, %.1f ms of GPU a frame, %.1f of them a picture between: 1 in %u of these for now (the settings stay)",
+                        frames, s.pictures, s.gpu_ms, s.picture_ms, g_between_load.share());
+}
+
 static void report_timing(qilin::host::Display* display, rp::Menu* menu, qilin::host::AudioOut* audio,
                           std::chrono::steady_clock::time_point t) {
     namespace rt = qilin::rt;
@@ -507,7 +536,9 @@ static void report_timing(qilin::host::Display* display, rp::Menu* menu, qilin::
     const double record = per(now.record, last.record, now.frames - last.frames);
     const double draw = per(now.render, last.render, now.rendered - last.rendered);
     const double gpu_ms = per(now.gpu_ns, last.gpu_ns, now.gpu_timed - last.gpu_timed);
+    const unsigned frames_drawn = unsigned(now.rendered - last.rendered);
     last = now;
+    watch_between_load(frames_drawn, gpu_ms);
     double present_wait = 0.0;
     if (display) {
         const auto ps = display->take_present_stats();
@@ -1185,7 +1216,9 @@ int main(int argc, char** argv) {
     const auto clock_ns = [] {
         return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     };
-    uint64_t arrived_ns = 0, next_present_ns = 0;
+    uint64_t looked_ns = 0, next_present_ns = 0;  // when the queue was last looked at for a frame; the next present by the clock
+    rp::interp::BetweenClock beat;  // the moment of the game each picture between shows
+    rp::interp::SeenAt seen_at;
     uint32_t vi_xfb = 0, vi_h = 0;
     std::optional<uint32_t> held_last_xfb;
     bool was_between = false, was_unlimited = false;
@@ -1376,9 +1409,9 @@ int main(int argc, char** argv) {
                 if (was_between) {
                     const auto last = std::find_if(f->copies.rbegin(), f->copies.rend(), [](const auto& c) { return c.to_xfb; });
                     held_last_xfb = last == f->copies.rend() ? std::nullopt : std::optional{last->dest};
+                    const uint64_t ended_ns = f->ended_ns;
                     renderer->render_held(std::move(f));
-                    arrived_ns = clock_ns();
-                    rp::interp::frame_arrived(arrived_ns);
+                    beat.frame(ended_ns, rp::interp::tick_ns());
                 } else {
                     renderer->render(*f);
                     renderer->finished(std::move(f));
@@ -1444,7 +1477,7 @@ int main(int argc, char** argv) {
         if (!rp::wait_for_saves(std::chrono::seconds(1))) rt::log("the game's save is still being written");
         drop_frames();
         [[maybe_unused]] const bool windowed = display && display->sdl_window();
-        pipelines_of = nullptr;
+        pipelines_of = nullptr, g_between_asked = {};
         shown_image = nullptr;
         menu.reset();
         if (display) display->set_pipeline_cache(VK_NULL_HANDLE);
@@ -1496,7 +1529,7 @@ int main(int argc, char** argv) {
         held_last_xfb.reset();
         vi_xfb = 0;
         was_between = was_unlimited = false;
-        arrived_ns = next_present_ns = 0;
+        beat.forget(), seen_at.forget(), next_present_ns = 0;
         drawing_again_at = rp::frame_count();
         if (audio && !focus_paused) audio->set_paused(false);
         rp::request_background_pause(false);
@@ -1720,18 +1753,26 @@ int main(int argc, char** argv) {
             own_rate = settings.frame_rate == rp::FrameRate::own && present_hz_override <= 0 &&
                        (present_hz <= 0 || !display->picture().vsync || double(settings.frame_rate_hz) < present_hz - 0.5);
             if (own_rate) present_hz = double(settings.frame_rate_hz);
-            const rp::FrameRate rate = settings.frame_rate == rp::FrameRate::own ? rp::FrameRate::display : settings.frame_rate;
+            {  // (what the GPU can't do of them is given up for a while: between_load.hpp)
+                static std::pair<rp::FrameRate, unsigned> chosen{settings.frame_rate, settings.frame_rate_hz};
+                if (const std::pair now{settings.frame_rate, unsigned(settings.frame_rate_hz)}; now != chosen) chosen = now, g_between_load.reset();
+            }
+            const double full_hz = settings.frame_rate == rp::FrameRate::unlimited ? 2.0 * rp::retrace_hz() : present_hz;
+            const bool asked = settings.frame_rate != rp::FrameRate::original && display->sdl_window() && !rp::replay() && full_hz > double(rp::retrace_hz()) + 0.5;
+            g_between_asked = {asked ? renderer.get() : nullptr, full_hz};
+            const unsigned share = settings.frame_rate == rp::FrameRate::unlimited ? 1 : g_between_load.share();
+            if (share > 1) present_hz /= share, own_rate = true;  // (by the clock below, as a number of the player's own)
+            const rp::FrameRate rate = g_between_load.off() ? rp::FrameRate::original : settings.frame_rate == rp::FrameRate::own ? rp::FrameRate::display : settings.frame_rate;
             rp::interp::set_frame_rate(rate, present_hz);
-            unlimited = settings.frame_rate == rp::FrameRate::unlimited;
+            unlimited = rate == rp::FrameRate::unlimited;
             // At the display's rate on a display no faster than the game, there is no picture to insert.
             between = !rp::replay() && (unlimited || (rate == rp::FrameRate::display && present_hz > double(rp::retrace_hz()) + 0.5));
         }
         if (between != was_between) {
             renderer->discard_held();
-            arrived_ns = next_present_ns = 0;
-            rp::interp::frame_arrived(0);
+            beat.forget(), seen_at.forget(), next_present_ns = 0;
             rt::log(between ? "frame rate: pictures between the game's frames (%s)" : "frame rate: the game's own%s",
-                    !between ? "" : unlimited ? "unlimited, no vsync" : own_rate ? "the player's own number" : "the display's refresh rate");
+                    !between ? "" : unlimited ? "unlimited, no vsync" : own_rate && settings.frame_rate == rp::FrameRate::own ? "the player's own number" : "the display's refresh rate");
             was_between = between;
         }
         if (unlimited && display->sdl_window() && display->picture().vsync) {  // unlimited presents without waiting for the retrace
@@ -1783,6 +1824,7 @@ int main(int argc, char** argv) {
             }
         };
         main_doing("waiting for the game's frame, or drawing it");
+        looked_ns = clock_ns();
         for (int i = 0; i < 2; ++i)  // what's queued (two at most), then on to showing
             if (auto f = waiting_frame ? std::move(waiting_frame) : !away_frames.empty() ? take_away() : rp::gx::next_frame(between ? 0 : i == 0 ? 4 : 0, vi_ahead)) {
                 if (of_lost_device(f)) continue;
@@ -1792,9 +1834,9 @@ int main(int argc, char** argv) {
                     if (f->captured) rt::log("RP_DFF: no picture of the captured frame while pictures between frames are on (frame_rate)");
                     const auto last = std::find_if(f->copies.rbegin(), f->copies.rend(), [](const auto& c) { return c.to_xfb; });
                     held_last_xfb = last == f->copies.rend() ? std::nullopt : std::optional{last->dest};
+                    const uint64_t ended_ns = f->ended_ns;
                     draw_timed(true, [&] { renderer->render_held(std::move(f)); });
-                    arrived_ns = clock_ns(), frame_came = true;
-                    rp::interp::frame_arrived(arrived_ns);
+                    beat.frame(ended_ns, rp::interp::tick_ns()), frame_came = true;
                     continue;
                 }
                 draw_timed(false, [&] { renderer->render(*f); });
@@ -1864,6 +1906,7 @@ int main(int argc, char** argv) {
         if (newest && vi_xfb) {
             const bool vsynced = !own_rate && display->sdl_window() && display->picture().vsync && !display->picture().variable_refresh;
             uint64_t now = clock_ns(), seen = now;
+            const rp::interp::SeenAt seen_before = seen_at;  // (a pass that shows nothing takes no vblank)
             if (unlimited) {
                 // as fast as they draw
             } else if (vsynced) {
@@ -1874,7 +1917,7 @@ int main(int argc, char** argv) {
                 // Elsewhere (Linux, macOS), the display's own clock from when the last present reached
                 // the screen: the picture's phase was taken as of now, up to a refresh before it's seen.
                 if ((rp::display_vblank(vblank, period) || display->vblank_estimate(vblank, period)) && period)
-                    seen = now >= vblank ? vblank + ((now - vblank) / period + 1) * period : vblank - (vblank - now) / period * period;
+                    seen = seen_at(now >= vblank ? vblank + ((now - vblank) / period + 1) * period : vblank - (vblank - now) / period * period, period);
             } else {
                 // No vsync, or no window: a clock at the display's rate (60 if that isn't known). With
                 // variable refresh, 3% under its fastest: presented at the fastest itself, a picture
@@ -1887,7 +1930,7 @@ int main(int argc, char** argv) {
                 // Until the present: a frame that comes meanwhile is drawn at once (the pass
                 // again, the present still at its time). That wait may end half a millisecond late.
                 if (now + 1'500'000 < next_present_ns && (waiting_frame = rp::gx::next_frame(unsigned((next_present_ns - now - 500'000) / 1'000'000)))) continue;
-                now = clock_ns();
+                looked_ns = now = clock_ns();
                 // Slept to shortly before it, then yielded to it: at 144 Hz and up a plain sleep made the
                 // pictures uneven. By a high-resolution timer on Windows, to within half a millisecond
                 // (a quarter elsewhere): the plain sleep's millisecond and a half of yielding at each
@@ -1897,7 +1940,8 @@ int main(int argc, char** argv) {
                 seen = next_present_ns;
                 next_present_ns += period;
             }
-            const double phase = rp::interp::phase(arrived_ns, seen);
+            // (At the frame before itself, or before that: just past it.)
+            const double phase = std::max(1.0 / 64.0, beat.phase(std::min(looked_ns, seen), seen, rp::interp::tick_ns(), rp::interp::steps()));
             const qilin::host::Image* x = phase < 1.0 ? renderer->render_between(float(phase)) : nullptr;
             float picture_aspect = console_shape * newest->widening;
             if (!x) {  // the newest frame itself (its phase has come, or it can't be blended): its own picture
@@ -1907,11 +1951,16 @@ int main(int argc, char** argv) {
             } else {
                 shown_phase = phase;
             }
-            if (!x) continue;  // (no picture of it yet)
+            if (!x) {  // (no picture of it yet)
+                seen_at = seen_before;
+                continue;
+            }
             renderer->set_shown(x);  // (kept for the menu: renderer.hpp)
             presented = display->present_image(x->image, x->view, x->width, x->height, picture_aspect, vi_h ? vi_h : x->height / renderer_scale, rp::kXfbLayout);
             shown_image = x;
             if (presented) now_shown(picture_aspect);
+            if (presented) ++g_pictures_shown;
+            else seen_at = seen_before;
             if (menu && presented) menu->frame_shown();  // (F9: a capture takes it)
             if (presented && frame_came) steer_to_vblank();
         } else {

@@ -4809,6 +4809,8 @@ const gx::Frame* Renderer::held() const { return impl_->held.get(); }
 void Renderer::discard_held() { impl_->discard_held(); }
 void Renderer::collect_times() { impl_->collect_times(); }
 const interp::Blender::Counts& Renderer::pairing() const { return impl_->blender.counts(); }
+uint64_t Renderer::between_gpu_ns() const { return impl_->between_gpu_ns; }
+uint64_t Renderer::between_timed() const { return impl_->between_gpu_timed; }
 double Renderer::between_gpu_ms() const {
     return impl_->between_gpu_timed ? double(impl_->between_gpu_ns) / 1e6 / double(impl_->between_gpu_timed) : 0.0;
 }

@@ -71,17 +71,11 @@ void set_tick_rate(double hz);
 bool between_frames();
 // unlimited: present without waiting for the retrace.
 bool unlimited();
-// The phase of the picture to present at `now_ns` (the time it will reach the
-// screen, as near as the caller knows), the newest frame having come at
-// `arrived_ns`: above 0, the frame before, up to 1, the newest frame itself,
-// reached one tick after it came. Where the display's rate is a whole multiple
-// n of the game's, phases are the n even steps k/n.
-double phase(uint64_t arrived_ns, uint64_t now_ns);
-// A frame came at `ns` (the main loop, as it takes each): the game's frames' spacing in ticks, the
-// smaller of the last two (1 at the game's full rate, 2 in a scene it draws at 30 a second), which
-// phase() reaches 1 over, so such a scene's pictures between are spread over both retraces instead of
-// reaching the newest halfway and holding it. 0 forgets the spacing (frames stopped, or restarted).
-void frame_arrived(uint64_t ns);
+// How many pictures a tick, where the rate they are shown at is a whole multiple of the game's (within half a
+// percent); 0: it isn't, or isn't known. between_clock.hpp has the phases.
+unsigned steps();
+// The game's tick, in nanoseconds.
+double tick_ns();
 
 // ---- blending (renderer.cpp)
 
