@@ -140,6 +140,11 @@ public final class LauncherActivity extends Activity {
         touch.setOnCheckedChangeListener((button, checked) -> preferences.edit().putBoolean("touch", checked).apply());
         percent(view, preferences, "touchSize", "Size of the touch controls", 50, 150);
         percent(view, preferences, "touchOpacity", "Strength of the touch controls", 20, 100);
+        Button arrange = new Button(this);
+        arrange.setText(R.string.arrange_touch_controls);
+        arrange.setAllCaps(false);
+        arrange.setOnClickListener(v -> startActivity(new Intent(this, ArrangeActivity.class)));
+        view.addView(arrange);
         Button help = new Button(this); help.setText(Say.it(this, "Controls & setup help")); help.setAllCaps(false); view.addView(help);
         help.setOnClickListener(v -> message("Playing " + title(),
             "Game folder: extract your own disc (USA, revision 1) with Dolphin on your PC (right-click the game, Properties, "
@@ -431,6 +436,7 @@ public final class LauncherActivity extends Activity {
                 // The touch switch goes with the game: the game's process never reads this one's settings.
                 if (start) startActivity(new Intent(this, GameActivity.class).putExtra(GameActivity.GAME, game)
                     .putExtra(GameActivity.TOUCH, getSharedPreferences("controls", MODE_PRIVATE).getBoolean("touch", touchDefault()))
+                    .putExtra(ArrangeActivity.PLACES, getSharedPreferences("controls", MODE_PRIVATE).getString("touch-places", null))
                     .putExtra(GameActivity.TOUCH_SIZE, getSharedPreferences("controls", MODE_PRIVATE).getInt("touchSize", 100))
                     .putExtra(GameActivity.TOUCH_OPACITY, getSharedPreferences("controls", MODE_PRIVATE).getInt("touchOpacity", 100)));
                 else message("Could not start the game", "The last game is still closing. Try again in a moment.");

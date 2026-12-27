@@ -234,6 +234,34 @@ int main(int argc, char** argv) {
         ++failures;
     }
 
+    // A disconnected storage folder is different from a missing file on an available drive.
+    {
+        rp::g_open_files.close_all();
+        std::error_code moved;
+        fs::rename(folder / "files", folder / "detached", moved);
+        if (moved) {
+            std::fprintf(stderr, "FAIL could not detach fixture folder\n");
+            ++failures;
+        } else {
+            bool waiting_seen = false;
+            std::error_code restored;
+            std::jthread back([&] {
+                for (int i = 0; i < 400 && !waiting_seen; ++i) {
+                    waiting_seen = rp::disc_folder_away();
+                    if (!waiting_seen) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                fs::rename(folder / "detached", folder / "files", restored);
+            });
+            bool read = false;
+            try { read = rp::read_file(cpu, 0x12, buffer, 8, 0) == 8; } catch (const std::runtime_error&) {}
+            back.join();
+            if (!read || !waiting_seen || restored || rp::disc_folder_away() ||
+                std::memcmp(qilin::rt::guest_ptr(buffer), "BBBBBBBB", 8) != 0) {
+                std::fprintf(stderr, "FAIL a disconnected disc folder did not resume correctly\n");
+                ++failures;
+            }
+        }
+    }
     // A file shorter than the disc says (an extraction cut short) stops at once, not after the
     // 6.3 s of tries meant for a drive that stopped answering.
     {
