@@ -245,7 +245,7 @@ int main(int argc, char** argv) {
         } else {
             bool waiting_seen = false;
             std::error_code restored;
-            std::jthread back([&] {
+            std::thread back([&] {
                 for (int i = 0; i < 400 && !waiting_seen; ++i) {
                     waiting_seen = rp::disc_folder_away();
                     if (!waiting_seen) std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -254,6 +254,7 @@ int main(int argc, char** argv) {
             });
             bool read = false;
             try { read = rp::read_file(cpu, 0x12, buffer, 8, 0) == 8; } catch (const std::runtime_error&) {}
+            catch (...) { back.join(); throw; }
             back.join();
             if (!read || !waiting_seen || restored || rp::disc_folder_away() ||
                 std::memcmp(qilin::rt::guest_ptr(buffer), "BBBBBBBB", 8) != 0) {
