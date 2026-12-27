@@ -1058,6 +1058,7 @@ int main(int argc, char** argv) {
         scale = renderer->scale();  // (less where the graphics memory hadn't room for it)
         renderer->set_fsr3(settings.fsr3, settings.fsr3_frame_generation, float(settings.sharpness) / 100.0f);
         pipelines_of = renderer.get();
+        display->set_pipeline_cache(renderer->pipeline_cache());  // (the window's own pipelines kept with the game's)
         // The game leaving (its menu, a reset) ends the program without SDL running again: a pad
         // rumbling then was never told to stop, and some (XInput, HIDAPI) kept buzzing. Stopped
         // first, through SDL's own lock (this runs on a game thread).
@@ -1220,6 +1221,7 @@ int main(int argc, char** argv) {
     if (display) start_watchdog();
     int joined_pads = 0;  // the controllers playing at the last pass (pause_on_disconnect)
     [[maybe_unused]] qilin::host::SleepWatch sleep_watch;
+    bool sound_rests = false;  // the sound device stopped for a menu left alone
     [[maybe_unused]] bool focus_paused = false;  // pause_unfocused: the game parked while the window hasn't the focus
     if (display && display->sdl_window())
         for (const std::string& name : display->refused_pads())
@@ -1316,6 +1318,8 @@ int main(int argc, char** argv) {
         if (menu) menu->save_if_open();  // (the menu's changes were lost when the window closed over it)
         if (menu) menu->finish_pending_capture();
         follow_window(true);
+        // The window goes at once: what is still written (a save, the compiled pipelines) is finished behind it.
+        if (display && display->sdl_window()) SDL_HideWindow(static_cast<SDL_Window*>(display->sdl_window()));
         rp::before_exit();
         (void)rt::wait_for_files(std::chrono::seconds(2));
         qilin::rt::flush_log();
@@ -1443,6 +1447,7 @@ int main(int argc, char** argv) {
         pipelines_of = nullptr;
         shown_image = nullptr;
         menu.reset();
+        if (display) display->set_pipeline_cache(VK_NULL_HANDLE);
         renderer.reset();
         // The driver may be away for a while (being updated): the window waits for it, and can be closed.
         if (display && losses.size() < kLosses) {
@@ -1610,8 +1615,18 @@ int main(int argc, char** argv) {
             if (menu->take_controls_changed()) controls.look_up(settings, display.get());
             if (menu->take_reload_textures()) apply_texture_packs(true);  // (read now; drawn from once the menu closes)
             qilin::host::rest_screen(menu->is_open() || focus_paused);  // (the game and its sound wait: the screen may go off)
+            // (The device asked for silence for as long as the menu stood open, and kept the sound chip awake.
+            // The first touch starts it again, before the menu can be closed.)
+            if (const bool alone = menu->left_alone() || focus_paused; menu->is_open() ? alone != sound_rests : sound_rests) {
+                sound_rests = menu->is_open() && alone;
+                if (audio) audio->set_paused(sound_rests || focus_paused);
+            }
             if (menu->is_open()) {  // the game is parked: the last picture, with the menu over it
                 controls.release_all(display.get());
+                if (menu->resting()) {  // nothing to show anew: until the next input, or its next look
+                    display->rest(100);
+                    continue;
+                }
                 display->present_again();
                 report_timing(display.get(), menu.get(), audio.get(), std::chrono::steady_clock::now());  // (F3's lines, live under the menu too)
                 if (!settings.vsync) SDL_Delay(8);  // without vsync the menu needn't spin
@@ -1632,7 +1647,7 @@ int main(int argc, char** argv) {
             if (focus_paused) {
                 controls.release_all(display.get());
                 display->present_again();
-                SDL_Delay(16);
+                display->rest(500);  // (a still picture: twice a second, and at once when something comes)
                 continue;
             }
         }

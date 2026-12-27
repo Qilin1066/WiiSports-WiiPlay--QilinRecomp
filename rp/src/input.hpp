@@ -79,8 +79,49 @@ inline void publish_real_motion(const std::array<RemoteInput, kRemotes>& input,
 }
 
 
+// After the menu or another window the game gets nothing until all is let go (the press that closed the menu isn't
+// play). But a worn button may never rest, and a key may be held for another program: after this long what is still
+// held counts as it is, where the game would otherwise have stayed without any input for good.
+class LetGo {
+public:
+    static constexpr uint64_t kMostMs = 1500;
+    // Something is to be let go first (again): said at each pass while it is so.
+    void ask() { waiting_ = true, since_ms_ = 0; }
+    bool waiting() const { return waiting_; }
+    // A look at the controls; whether the game is to have nothing of this one.
+    bool look(bool any_held, uint64_t now_ms) {
+        if (!waiting_) return false;
+        if (since_ms_ == 0) since_ms_ = now_ms ? now_ms : 1;
+        if (!any_held || now_ms - since_ms_ >= kMostMs) waiting_ = false;
+        return true;
+    }
+
+private:
+    bool waiting_ = false;
+    uint64_t since_ms_ = 0;
+};
+
+// A remote's motor as the game sets it. One put on and off again between two looks of the main thread (a short
+// knock) is still given on once: only the last value was looked at, and the knock was never felt.
+class Motor {
+public:
+    void store(bool on, std::memory_order = std::memory_order_relaxed) {
+        if (on) knock_.store(true, std::memory_order_relaxed);
+        on_.store(on, std::memory_order_release);
+    }
+    bool load(std::memory_order = std::memory_order_relaxed) const { return on_.load(std::memory_order_relaxed); }
+    // The main thread's look: on now, or was since the last one.
+    bool take() {
+        const bool on = on_.load(std::memory_order_acquire);
+        return knock_.exchange(false, std::memory_order_relaxed) || on;
+    }
+
+private:
+    std::atomic<bool> on_{false}, knock_{false};
+};
+
 // Whether the guest wants each remote to rumble.
-inline std::array<std::atomic<bool>, kRemotes> g_rumble{};
+inline std::array<Motor, kRemotes> g_rumble{};
 
 // The aiming height KPAD has for a remote (wpad.cpp: what the game set with KPADSetSensorHeight, else
 // the console's sensor bar's), for a real remote's pointer worked out from its own camera's dots.

@@ -553,6 +553,7 @@ struct Display::Impl {
         entry.motion_retry_at = retry ? now + 1000 : 0;
     }
 
+    std::vector<std::string> left_rumbling;  // the controllers that went away while they rumbled (their keys)
     void open_pad(SDL_JoystickID id) {
         for (const Pad& p : pads)
             if (p.id == id) return;
@@ -597,6 +598,9 @@ struct Display::Impl {
         entry.wii.present = native_wii;
         refresh_motion_sensors(entry, SDL_GetTicks());
         entry.pressed = std::find(joined.begin(), joined.end(), key) != joined.end();
+        // Gone in the middle of a rumble (its battery, the cable, out of range) it wasn't told to stop, and may
+        // still be at it. (SDL sends nothing for a value it holds already: the faintest one first.)
+        if (std::erase(left_rumbling, key)) (void)SDL_RumbleGamepad(pad, 1, 1, 1), (void)SDL_RumbleGamepad(pad, 0, 0, 0);
         pads.push_back(std::move(entry));
         pad_topology_changed = true;
         const char* name = SDL_GetGamepadName(pad);
@@ -608,6 +612,8 @@ struct Display::Impl {
             if (pads[i].id == id) {
                 const char* name = SDL_GetGamepadName(pads[i].pad);
                 say("controllers: \"%s\" disconnected", name ? name : "the controller");
+                if (!pads[i].rumble.is_stopped() && std::find(left_rumbling.begin(), left_rumbling.end(), pads[i].key) == left_rumbling.end())
+                    left_rumbling.push_back(pads[i].key);
                 SDL_RumbleGamepad(pads[i].pad, 0, 0, 0);
                 SDL_CloseGamepad(pads[i].pad);
                 pads.erase(pads.begin() + static_cast<std::ptrdiff_t>(i));
@@ -822,6 +828,7 @@ struct Display::Impl {
     }
 
     // The two looks' pipelines, for the format drawn into.
+    VkPipelineCache pipeline_cache = VK_NULL_HANDLE;  // (set_pipeline_cache)
     void make_pipelines(VkFormat format) {
         if (format == pipeline_format) return;
         destroy_pipelines();
@@ -869,7 +876,7 @@ struct Display::Impl {
         const VkShaderModule frags[2] = {plain, crt};
         for (int i = 0; i < 2; ++i) {
             stages[1].module = frags[i];
-            check(vkCreateGraphicsPipelines(gpu.device, VK_NULL_HANDLE, 1, &pci, nullptr, &pipelines[i]), "vkCreateGraphicsPipelines");
+            check(vkCreateGraphicsPipelines(gpu.device, pipeline_cache, 1, &pci, nullptr, &pipelines[i]), "vkCreateGraphicsPipelines");
         }
     }
 
@@ -2566,6 +2573,27 @@ void Display::present_again() {
 }
 
 Gpu& Display::gpu() { return impl_->gpu; }
+void Display::set_pipeline_cache(VkPipelineCache cache) {
+    impl_->pipeline_cache = cache;
+    impl_->post.set_pipeline_cache(cache);
+}
+VkPipelineCache Display::pipeline_cache() const { return impl_->pipeline_cache; }
+void Display::rest(unsigned ms) {
+    Impl& d = *impl_;
+    // With a controller open SDL's own wait looks at it (and at every window message) a thousand times a second.
+    // Looked at here, every 8 ms; the keyboard, the mouse and the window end the wait at once as ever.
+    if (std::none_of(d.pads.begin(), d.pads.end(), [](const Impl::Pad& pad) { return pad.pad != nullptr; })) {
+        SDL_WaitEventTimeout(nullptr, int(ms));
+        return;
+    }
+    SDL_SetHint(SDL_HINT_AUTO_UPDATE_JOYSTICKS, "0");
+    for (const uint64_t end = SDL_GetTicks() + ms;;) {
+        SDL_UpdateGamepads();
+        const uint64_t now = SDL_GetTicks();
+        if (now >= end || SDL_WaitEventTimeout(nullptr, int(std::min<uint64_t>(end - now, 8)))) break;
+    }
+    SDL_SetHint(SDL_HINT_AUTO_UPDATE_JOYSTICKS, "1");
+}
 bool Display::fsr_available() const { return impl_->post.fsr_available(); }
 
 std::vector<uint8_t> Display::read_back() {

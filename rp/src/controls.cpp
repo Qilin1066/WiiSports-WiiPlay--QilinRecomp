@@ -433,7 +433,7 @@ uint32_t Controls::controls_held(uint32_t pad_buttons, const host::Display* disp
 
 void Controls::release_all(host::Display* display) {
     wait_release_ = true;
-    analog_wait_since_.reset();
+    let_go_.ask();
     {
         std::lock_guard lock(g_input_lock);
         for (auto& samples : g_real_samples) samples.clear();
@@ -1173,22 +1173,16 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         g_control_requests.notice = std::move(notice);
     }
     if (wait_release_) {
-        // The buttons must be let go. A stick or trigger still off centre holds the gate too, but
-        // only for 1.5 s of wall time after the last button is let go (the game may be paused, so
-        // not game time): one that rests off centre (drift past the threshold, a trigger resting
-        // at mid-range) would otherwise keep every control from the game until the menu reopened.
-        using clock = std::chrono::steady_clock;
-        constexpr auto kAnalogWait = std::chrono::milliseconds(1500);
-        bool open = focused && !any_held;
-        if (!open || !analog_held) {
-            analog_wait_since_.reset();
-        } else {
-            const clock::time_point now = clock::now();
-            if (!analog_wait_since_) analog_wait_since_ = now;
-            open = now - *analog_wait_since_ >= kAnalogWait;
-            if (open) rt::log("controls: a stick or trigger still rests off centre after the menu: the game reads it again");
-        }
-        if (open) wait_release_ = false, analog_wait_since_.reset();
+        // All must be let go, but what is still held 1.5 s of wall time after the menu closed (the game may
+        // be paused, so not game time) counts as it is: a stick that rests off centre, a trigger at mid-range,
+        // a worn button or a key held for another program would otherwise keep every control from the game
+        // until the menu reopened.
+        if (!focused) let_go_.ask();
+        const bool held = any_held || analog_held;
+        (void)let_go_.look(!focused || held, SDL_GetTicks());
+        const bool open = focused && !let_go_.waiting();
+        if (open && held) rt::log("controls: something is still held a moment after the menu: the game reads it again");
+        if (open) wait_release_ = false;
     }
     {
         std::lock_guard lock(g_input_lock);
@@ -1197,13 +1191,15 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
     // The rumble, while the window has the focus: losing it stopped the motors (release_all), but this
     // put them on again in the same update, so a controller rumbling then (a long rumble, one the game
     // never stopped) went on buzzing in the player's hands while they were in another window.
+    std::array<bool, kRemotes> motors{};
+    for (size_t i = 0; i < kRemotes; ++i) motors[i] = g_rumble[i].take();
     if (display) {
         const bool rumble = s.rumble && focused;
         if (place[0] == -1) {
-            display->rumble(rumble && g_rumble[0].load(std::memory_order_relaxed));
+            display->rumble(rumble && motors[0]);
         } else {
             for (size_t i = 0; i < kRemotes; ++i)
-                if (place[i] >= 0) display->rumble_pad(place[i], rumble && g_rumble[i].load(std::memory_order_relaxed));
+                if (place[i] >= 0) display->rumble_pad(place[i], rumble && motors[i]);
         }
     }
 }
