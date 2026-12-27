@@ -631,6 +631,10 @@ bool Menu::key_bound(const char* name) const {
 // " (2)" and on for more in one second). Encoded and written by the file worker; said where the hint
 // goes. (From Punch-Out!! QilinRecomp.)
 void Menu::screenshot() {
+    if (qilin::rt::file_worker().waiting() >= 8) {  // (33 MB each at 4K)
+        notify("The disk is still busy with the last screenshots.", 4000);
+        return;
+    }
     std::vector<uint8_t> picture;
     uint32_t w = 0, h = 0;
     if (!frame_source_ || !frame_source_(picture, w, h) || w == 0 || h == 0 || picture.size() < size_t(w) * h * 4) {
