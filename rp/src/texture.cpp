@@ -2113,7 +2113,9 @@ static int32_t texture_lookup(const uint32_t*, unsigned, Frame& frame, uint32_t&
     for (size_t i = over.size(); i-- > 0;) {
         CopyEntry& c = *over[i];
         if (c.address == address && c.natural == format && c.width == w && c.height == h && c.stride == row_bytes) {
-            if (i + 1 == over.size()) {
+            // An EFB copy has one image level. Assemble it with the remaining levels in RAM
+            // when the sampler can see more than level zero.
+            if (levels == 1 && i + 1 == over.size()) {
                 c.used = g_frame;
                 return c.id;
             }

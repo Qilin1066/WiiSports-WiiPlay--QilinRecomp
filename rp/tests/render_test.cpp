@@ -2333,6 +2333,20 @@ int pack_test() {
     // A copy at a texture's second mip level (a half-scale copy made into it): a patch over that
     // level, the composite as many levels as the texture.
     {
+        constexpr uint32_t kCopiedBase = 0x00741000;
+        frame.clear();
+        std::memset(rt::guest_ptr(0x80000000u | kCopiedBase), 0x37, 160);
+        const int32_t base = gx::texture_from_copy(kCopiedBase, 16, 8, 8, frame, 64);
+        bp[0x80] = 6u << 5, bp[0x84] = 16u << 8;
+        bp[0x88] = 15 | (7 << 10) | (1u << 20), bp[0x94] = kCopiedBase >> 5;
+        const int32_t composite = gx::texture_for(bp, 0, frame, w, h);
+        check(composite != base && frame.composites.size() == 1 && frame.composites[0].texture == composite &&
+                  frame.composites[0].levels == 2 && frame.composites[0].count == 1 &&
+                  patch_is(frame.composites[0].first, base, 0, 0, 16, 8, 0, 0) &&
+                  frame.patches[frame.composites[0].first].level == 0,
+              "copies: a framebuffer copy of level zero retains the guest's smaller mip");
+    }
+    {
         constexpr uint32_t kMipped = 0x00740000;
         frame.clear();
         std::memset(rt::guest_ptr(0x80000000u | kMipped), 0x22, 256);
