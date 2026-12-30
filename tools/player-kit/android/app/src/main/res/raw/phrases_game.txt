@@ -83,6 +83,7 @@ Settings stays available either way.	„Einstellungen“ bleibt in jedem Fall er
 Shake	Schütteln	Secouer	Agitar	Scuoti
 Sideways	Quer	Horizontal	Horizontal	Orizzontale
 Size of the touch controls	Größe der Touch-Steuerung	Taille des commandes tactiles	Tamaño de los controles táctiles	Dimensione dei comandi touch
+Feel each press	Jeden Druck spüren	Vibrer à chaque appui	Vibrar con cada pulsación	Vibra a ogni pressione
 Steer	Lenken	Diriger	Girar	Sterza
 Stopped by Android	Von Android angehalten	Arrêté par Android	Detenido por Android	Fermato da Android
 Strength of the touch controls	Deckkraft der Touch-Steuerung	Opacité des commandes tactiles	Opacidad de los controles táctiles	Opacità dei comandi touch

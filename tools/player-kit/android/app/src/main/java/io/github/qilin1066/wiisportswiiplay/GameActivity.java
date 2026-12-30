@@ -29,6 +29,7 @@ public final class GameActivity extends SDLActivity {
     // which this process never reads: each process holds its own copy of a preferences file).
     static final String TOUCH = "io.github.qilin1066.wiisportswiiplay.touch";
     static final String TOUCH_SIZE = TOUCH + "Size", TOUCH_OPACITY = TOUCH + "Opacity";  // (percent, the launcher's too)
+    static final String TOUCH_BUZZ = TOUCH + "Buzz";
     // The game process's own settings (the overlay's Tap): written by it alone.
     private static final String GAME_CONTROLS = "game-controls";
     // How long the game's own ending (rp/src/main.cpp's before_exit: the saves' last write) is waited for
@@ -112,6 +113,7 @@ public final class GameActivity extends SDLActivity {
         controls = new TouchControls(this, touch, tapA,
             getIntent().getIntExtra(TOUCH_SIZE, 100), getIntent().getIntExtra(TOUCH_OPACITY, 100));
         controls.setPlaces(getIntent().getStringExtra(ArrangeActivity.PLACES));
+        controls.setBuzz(getIntent().getBooleanExtra(TOUCH_BUZZ, false));
         if (mSurface!=null) mSurface.getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override public void surfaceCreated(SurfaceHolder holder) { askPictureRate(); }  // (a new one after each time away)
             @Override public void surfaceChanged(SurfaceHolder holder,int format,int width,int height) {}

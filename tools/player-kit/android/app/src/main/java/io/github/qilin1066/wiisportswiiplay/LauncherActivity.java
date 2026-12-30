@@ -140,6 +140,9 @@ public final class LauncherActivity extends Activity {
         touch.setOnCheckedChangeListener((button, checked) -> preferences.edit().putBoolean("touch", checked).apply());
         percent(view, preferences, "touchSize", "Size of the touch controls", 50, 150);
         percent(view, preferences, "touchOpacity", "Strength of the touch controls", 20, 100);
+        CheckBox buzz = new CheckBox(this); buzz.setText(Say.it(this, "Feel each press"));
+        buzz.setChecked(preferences.getBoolean("touch-buzz", false)); view.addView(buzz);
+        buzz.setOnCheckedChangeListener((button, checked) -> preferences.edit().putBoolean("touch-buzz", checked).apply());
         Button arrange = new Button(this);
         arrange.setText(R.string.arrange_touch_controls);
         arrange.setAllCaps(false);
@@ -437,6 +440,7 @@ public final class LauncherActivity extends Activity {
                 if (start) startActivity(new Intent(this, GameActivity.class).putExtra(GameActivity.GAME, game)
                     .putExtra(GameActivity.TOUCH, getSharedPreferences("controls", MODE_PRIVATE).getBoolean("touch", touchDefault()))
                     .putExtra(ArrangeActivity.PLACES, getSharedPreferences("controls", MODE_PRIVATE).getString("touch-places", null))
+                    .putExtra(GameActivity.TOUCH_BUZZ, getSharedPreferences("controls", MODE_PRIVATE).getBoolean("touch-buzz", false))
                     .putExtra(GameActivity.TOUCH_SIZE, getSharedPreferences("controls", MODE_PRIVATE).getInt("touchSize", 100))
                     .putExtra(GameActivity.TOUCH_OPACITY, getSharedPreferences("controls", MODE_PRIVATE).getInt("touchOpacity", 100)));
                 else message("Could not start the game", "The last game is still closing. Try again in a moment.");
