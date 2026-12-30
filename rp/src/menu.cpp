@@ -934,7 +934,7 @@ void Menu::live_input() {
     if (tested_pads_ && test_b_since_ && SDL_GetTicks() - test_b_since_ >= 1000) ImGui::SetNextItemOpen(false);
     if (!ImGui::TreeNode("Test the controllers")) return;
     testing_pads_ = true;
-    ImGui::TextDisabled("Every button can be tried here. Hold B for a second to end the test.");
+    ImGui::TextDisabled("Every button can be tried here. Hold B (Circle on a PlayStation controller) for a second to end the test.");
     int n = 0;
     SDL_JoystickID* const ids = SDL_GetGamepads(&n);
     if (n == 0) ImGui::TextDisabled("None connected.");
