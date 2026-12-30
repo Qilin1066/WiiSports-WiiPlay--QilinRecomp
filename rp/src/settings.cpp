@@ -264,7 +264,10 @@ void set_original_display(Settings& s, bool original) {
         s.smaa = false;
         s.fsr = false;
         s.smooth = false;
+        const auto aid = s.colour_aid;  // (kept: who needs it can't compare without)
+        const auto strength = s.colour_aid_strength;
         plain_colours(s);
+        s.colour_aid = aid, s.colour_aid_strength = strength;
         s.look = qilin::host::Look::plain;
         s.scale = 1;
         s.msaa = 1;
@@ -288,7 +291,6 @@ void set_original_display(Settings& s, bool original) {
     s.fsr = enhanced->fsr;
     s.smooth = enhanced->smooth;
     s.brightness = enhanced->brightness, s.contrast = enhanced->contrast, s.gamma = enhanced->gamma, s.saturation = enhanced->saturation;
-    s.colour_aid = enhanced->colour_aid, s.colour_aid_strength = enhanced->colour_aid_strength;
     s.look = enhanced->look;
     s.scale = enhanced->scale;
     s.msaa = enhanced->msaa;
@@ -318,7 +320,7 @@ void set_guest_rate(uint32_t hz) { g_guest_hz = hz == 50 ? 50u : 60u; }
 bool apply_preset(Settings& s, const std::string& name) {
     if (name == "original" || name == "low-end") {  // the console's picture: 1x, its filtering (a Pi 4 does exactly this)
         // No SMAA (a full-screen pass of three, each reading the picture again) and no FSR (two more).
-        s.scale = 1, s.anisotropy = 1, s.msaa = 1, s.vsync = true, s.smaa = false, s.fsr = false;
+        s.scale = 1, s.anisotropy = 1, s.msaa = 1, s.smaa = false, s.fsr = false;
         s.true_color = name == "low-end";  // original: the console's 18-bit colour and its dither; low-end: 24 bits (no cost)
         // The console's shape and frame rate, as the roadmap's low-end has them; nothing over frames.
         s.aspect_w = s.aspect_h = 0, s.aspect_auto = false;
@@ -326,7 +328,7 @@ bool apply_preset(Settings& s, const std::string& name) {
         s.fsr3 = Fsr3::off, s.fsr3_frame_generation = false;
         s.draw_distance = 1, s.lod_bias = 0;
     } else if (name == "desktop") {  // a desktop GPU: 3x (1920x1584 frame buffer), 16x anisotropic, 4x MSAA
-        s.scale = 0, s.anisotropy = 16, s.msaa = 4, s.vsync = true;  // scale: auto (the screen's height)
+        s.scale = 0, s.anisotropy = 16, s.msaa = 4;  // scale: auto (the screen's height); vsync stays as the player has it
         s.true_color = true;
         // Widescreen, at the screen's own shape, and a picture for each refresh of a faster display.
         s.widescreen = true, s.aspect_w = s.aspect_h = 0, s.aspect_auto = true;
