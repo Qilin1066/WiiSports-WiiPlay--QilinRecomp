@@ -88,7 +88,7 @@ public final class GameActivity extends SDLActivity {
             boolean open = (state & 1) != 0;
             // (4: the stick turns or angles the remote without a Nunchuk; 8: it steers, held sideways.)
             controls.setState(open,(state & 2) != 0,(state & 4) != 0,(state & 8) != 0);
-            String caption=open ? "Close" : "Settings";
+            String caption=Say.it(GameActivity.this, open ? "Close" : "Settings");
             if (!caption.contentEquals(settings.getText())) settings.setText(caption);
             handler.postDelayed(this,33);
         }
