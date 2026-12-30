@@ -14,7 +14,6 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 - Windows: saving works in a data folder with a long path; every save after the first was refused there.
 - "Restore and restart" while the game is in the middle of a save lets it finish the save first.
 - Closing the window while the game is paused in the background lets it power off properly.
-- Putting an earlier save back that was cut off (a power cut, say) is finished at the next start.
 - Android: uninstalling the app offers to keep its saves.
 - A settings file found empty or cut short is brought back from its last good copy.
 - The game waits for the disc's folder when its drive goes away, and goes on once it is back.
