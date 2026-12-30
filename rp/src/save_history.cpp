@@ -463,7 +463,9 @@ bool make_snapshot(const fs::path& nand, const fs::path& file, Snapshot& snapsho
 }
 }  // namespace
 
-bool backup_save(const fs::path& nand, const fs::path& file, std::string& error) {
+bool backup_save(const fs::path& its_nand, const fs::path& its_file, std::string& error) {
+    const fs::path nand = qilin::long_folder(its_nand.parent_path()) / its_nand.filename();
+    const fs::path file = qilin::in_folder(its_file, its_nand, nand);
     // An empty file (one just created, before its first write) is no save to go back to: kept, it
     // took one of the five places, pushing a real save out, and restoring it wiped the save.
     std::error_code ec;
@@ -472,7 +474,8 @@ bool backup_save(const fs::path& nand, const fs::path& file, std::string& error)
     return make_snapshot(nand, file, snapshot, error) && prune(nand.parent_path(), snapshot.directory, error);
 }
 
-std::vector<SaveBackup> save_backups(const fs::path& folder) {
+std::vector<SaveBackup> save_backups(const fs::path& user) {
+    const fs::path folder = qilin::long_folder(user);
     std::vector<SaveBackup> out;
     const fs::path root = folder / "save-backups";
     std::error_code ec;
@@ -548,7 +551,8 @@ std::vector<SaveBackup> save_backups(const fs::path& folder) {
     return out;
 }
 
-bool request_save_restore(const fs::path& folder, const fs::path& backup, std::string& error) {
+bool request_save_restore(const fs::path& user, const fs::path& its_backup, std::string& error) {
+    const fs::path folder = qilin::long_folder(user), backup = qilin::in_folder(its_backup, user, folder);
     const std::lock_guard hold(g_choice_lock);  // (a prune either ran before, and the copy's absence is said, or after, and keeps it)
     std::error_code inspection;
     const auto applying = fs::symlink_status(folder / "restore-save.applying.txt", inspection);
@@ -774,7 +778,8 @@ bool save_restore_pending(const fs::path& folder) {
            fs::is_regular_file(fs::symlink_status(folder / "restore-save.applying.txt", ec));
 }
 
-bool cancel_save_restore(const fs::path& folder, std::string& error) {
+bool cancel_save_restore(const fs::path& user, std::string& error) {
+    const fs::path folder = qilin::long_folder(user);
     std::error_code ec;
     for (const char* filename : {"restore-save.txt", "restore-save.applying.txt"}) {
         const auto request = folder / filename;
@@ -799,7 +804,8 @@ bool cancel_save_restore(const fs::path& folder, std::string& error) {
     return true;
 }
 
-bool apply_save_restore(const fs::path& folder, std::string& error, fs::path* restored_file) {
+bool apply_save_restore(const fs::path& user, std::string& error, fs::path* restored_file) {
+    const fs::path folder = qilin::long_folder(user);
     if (restored_file) restored_file->clear();
     RestorePreparation preparation;
     std::string inspection;

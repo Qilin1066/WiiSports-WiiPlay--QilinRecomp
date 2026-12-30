@@ -129,7 +129,7 @@ void save_failed(const fs::path& file, const std::string& why) {
     // (In lines: the notice isn't wrapped.)
     g_warning = "A save couldn't be written: " + qilin::utf8_path(file.filename()) + " (" + why + ").\n"
                 "Free some disk space, or check that the data folder can be written (not read-only,\n"
-                "nor held by a sync or backup program): " + qilin::utf8_path(g_root.parent_path()) + "\n"
+                "nor held by a sync or backup program): " + qilin::utf8_path(qilin::host::user_folder()) + "\n"
                 "The copies kept from before each save are on the settings menu's Game page.";
     g_warning_pending.store(true, std::memory_order_release);
 }
@@ -337,7 +337,7 @@ void swap_in(const fs::path& from, const fs::path& to, std::error_code& ec) {
 
 void init_root() {
     if (!g_root.empty()) return;
-    g_root = qilin::host::user_folder() / "nand";
+    g_root = qilin::long_folder(qilin::host::user_folder()) / "nand";
     {
         const std::lock_guard l(g_current_lock);
         g_current = home_dir();
