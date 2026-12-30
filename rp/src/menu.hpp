@@ -77,6 +77,8 @@ public:
         restart_wait_.cancel();
         close();
     }
+    // Whether the disc's folder is away, once a pass: said for as long as it is, again once another notice is over.
+    void disc_away(bool away);
     // A restart waits for the game to finish its save, the menu closed meanwhile.
     bool restarting() const { return restart_wait_.on(); }
     // Once per pass of the main loop, after the display's poll: opens once
@@ -177,6 +179,7 @@ private:
     uint64_t test_b_since_ = 0;                        // B held there since (SDL_GetTicks; 0: not)
     std::string note_;           // said under the table (what moved where)
     bool restore_pending_ = false;
+    bool disc_away_ = false;     // said that the disc's folder is away
     RestartWait restart_wait_;   // "Restore and restart" with the game in the middle of a save
     void restart_when_saved();
     std::string about_note_;     // said under About (the folder, the details for a report)

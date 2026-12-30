@@ -96,6 +96,35 @@ struct Screen {
 struct MenuLayoutTest {
     int failures = 0, drawn = 0;
 
+    // The notices, and what ending the program lets go: no picture needed.
+    void rules() {
+        const auto check = [&](bool ok, const char* what) {
+            if (!ok) std::printf("FAIL %s\n", what), ++failures;
+        };
+        qilin::host::Display display({});
+        Settings s = default_settings();
+        Menu menu(display, s, "C:/Users/Player/Saved Games/Game");
+        ::ImGui::CreateContext();
+        menu.disc_away(true);
+        const std::string away = menu.banner_;
+        check(!away.empty() && SDL_GetTicks() < menu.banner_until_, "the disc's folder away is said");
+        menu.notify("Sound off.", 60'000);
+        menu.disc_away(true);
+        check(menu.banner_ == "Sound off.", "another notice is shown for its time");
+        menu.banner_until_ = 0;
+        menu.disc_away(true);
+        check(menu.banner_ == away && SDL_GetTicks() < menu.banner_until_, "and then it is said again");
+        menu.disc_away(false);
+        const std::string back = menu.banner_;
+        check(back != away, "the folder back is said");
+        menu.notify("Sound on.", 60'000);
+        menu.disc_away(false);
+        check(menu.banner_ == "Sound on.", "once only");
+        menu.restart_wait_.begin(SDL_GetTicks());
+        menu.close_now();
+        check(!menu.restarting(), "the program ending lets the game run on");
+    }
+
     void run(const Screen& screen, unsigned language) {
         Settings s = default_settings();
         s.menu_language = language;
@@ -210,6 +239,7 @@ int main() {
     constexpr Screen kScreens[] = {{"960x720", 960, 720, 1.0f}, {"1280x800", 1280, 800, 1.0f}, {"4K", 3840, 2160, 1.5f}};
 #endif
     rp::MenuLayoutTest test;
+    test.rules();
     for (const Screen& screen : kScreens)
         for (unsigned language = 1; language <= qilin::text::kLanguages.size(); ++language) test.run(screen, language);
     std::printf("%s: %d pages drawn\n", test.failures ? "FAILED" : "ok", test.drawn);

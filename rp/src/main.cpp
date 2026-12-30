@@ -1667,11 +1667,7 @@ int main(int argc, char** argv) {
             menu->tick();
             // A save that couldn't be written (nand.cpp): on screen, with what to do about it.
             if (const std::string warning = rp::take_save_warning(); !warning.empty()) menu->notify(warning, 30000);
-            if (static bool away = false; rp::disc_folder_away() != away) {
-                away = !away;
-                if (away) menu->notify("The game's files can't be reached (a drive or network that went away?). The game waits for them.", 86'400'000);  // (until they are back)
-                else menu->notify("The game's files are back.", 3000);
-            }
+            menu->disc_away(rp::disc_folder_away());
 #if defined(QILIN_ANDROID)
             // The open menu has every touch: the overlay hides, and holds nothing for the game.
             rp::android_touch::update_ui(menu->is_active(), menu->is_active());
@@ -1702,7 +1698,8 @@ int main(int argc, char** argv) {
         // [display] pause_unfocused: another window (Android: another app) has the focus, the game parks (its time stopped,
         // its sound paused) as for the menu, the last picture kept on screen; back when it has the focus again.
         if (display && display->sdl_window()) {
-            const bool away = settings.pause_unfocused && !display->focused() && !rp::replay();
+            // (Not while the game powers off, or finishes a save before a restart: it never would.)
+            const bool away = settings.pause_unfocused && !display->focused() && !rp::replay() && !power_off_since && !(menu && menu->restarting());
             if (away != focus_paused) {
                 focus_paused = away;
                 rp::request_focus_pause(away);

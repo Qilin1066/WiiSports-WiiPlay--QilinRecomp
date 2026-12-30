@@ -1600,6 +1600,15 @@ void Menu::display_page() {
                         "files added, edited or removed while the game runs).");
 }
 
+// The one notice there is may be replaced (the sound's key, a battery running low) or cleared (the Pause key).
+void Menu::disc_away(bool away) {
+    if (away && (!disc_away_ || SDL_GetTicks() >= banner_until_))
+        notify("The game's files can't be reached (a drive or network that went away?). The game waits for them.", 86'400'000);
+    else if (!away && disc_away_)
+        notify("The game's files are back.", 3000);
+    disc_away_ = away;
+}
+
 void Menu::restart_when_saved() {
     if (!restart_wait_.on() || open_) return;
     switch (restart_wait_.step(save_under_way(std::chrono::milliseconds(500)), game_parked(), SDL_GetTicks())) {
