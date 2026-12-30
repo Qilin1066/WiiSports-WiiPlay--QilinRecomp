@@ -75,19 +75,12 @@ bool files_folder_missing() {
     return !g_files_folder.empty() && !std::filesystem::is_directory(g_files_folder, error);
 }
 
-bool wait_for_files_folder() {
-    if (!files_folder_missing()) return true;
+// However long that takes, as the console waits for its disc: the window goes on and says so (disc_folder_away).
+void wait_for_files_folder() {
     if (disc_waiters.fetch_add(1) == 0)
         rt::log("DVD: waiting for %s to reconnect", qilin::utf8_path(g_files_folder).c_str());
-    // Keep the existing read failure path if a disconnected drive never returns.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    bool available = false;
-    do {
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
-        available = !files_folder_missing();
-    } while (!available && std::chrono::steady_clock::now() < deadline);
-    if (disc_waiters.fetch_sub(1) == 1 && available) rt::log("DVD: the disc's folder is back");
-    return available;
+    while (files_folder_missing()) std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    if (disc_waiters.fetch_sub(1) == 1) rt::log("DVD: the disc's folder is back");
 }
 
 std::map<uint32_t, uint32_t> g_by_start;  // a file's start -> its entry
@@ -495,18 +488,13 @@ bool read_bytes(const Entry& e, uint8_t* out, uint32_t length, uint32_t offset, 
     const char* why = "";
     const auto read_began = std::chrono::steady_clock::now();
     bool ok = read(why);
-    bool waited_for_folder = false;
     const auto reconnect = [&] {
-        if (ok || waited_for_folder || !files_folder_missing()) return true;
-        waited_for_folder = true;
-        if (!wait_for_files_folder()) return false;
-        ok = read(why);
-        return true;
+        while (!ok && files_folder_missing()) {
+            wait_for_files_folder();
+            ok = read(why);
+        }
     };
-    if (!reconnect()) {
-        failure = "the disc's folder did not reconnect: " + qilin::utf8_path(g_files_folder);
-        return false;
-    }
+    reconnect();
     // A slow read (a drive spinning up, a file scanned as it opens) is said, with what was read.
     if (const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - read_began).count(); ok && ms >= 100 && !times)
         rt::log("DVD: reading %u bytes of %s took %lld ms", data_size, e.path.c_str(), static_cast<long long>(ms));
@@ -548,10 +536,7 @@ bool read_bytes(const Entry& e, uint8_t* out, uint32_t length, uint32_t offset, 
         rt::log("DVD read of %u bytes at %u from %s failed (%s): trying again", length, offset, qilin::utf8_path(host).c_str(), why);
         std::this_thread::sleep_for(std::chrono::milliseconds(100u << attempt));  // 0.1 s, then twice as long: 6.3 s in all
         ok = read(why);
-        if (!reconnect()) {
-            failure = "the disc's folder did not reconnect: " + qilin::utf8_path(g_files_folder);
-            return false;
-        }
+        reconnect();
     }
     if (!ok) failure = "DVD read from " + qilin::utf8_path(host) + ": " + why + " (the folder was removed, or the drive it is on stopped answering)";
     return ok;
