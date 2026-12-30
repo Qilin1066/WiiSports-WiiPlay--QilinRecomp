@@ -4,6 +4,7 @@
 // better wording is a change here alone.)
 
 // The pages.
+{"The game finishes its save, then starts again.", {"Das Spiel speichert noch fertig und startet dann neu.", "Le jeu termine sa sauvegarde, puis redémarre.", "El juego termina de guardar y luego se reinicia.", "Il gioco finisce di salvare, poi si riavvia."}},
 {"Chinese (simplified)", {"Chinesisch (vereinfacht)", "Chinois (simplifié)", "Chino (simplificado)", "Cinese (semplificato)"}},
 {"Chinese (traditional)", {"Chinesisch (traditionell)", "Chinois (traditionnel)", "Chino (tradicional)", "Cinese (tradizionale)"}},
 {"Pause when the computer has slept or its screen went dark", {"Anhalten, wenn der Computer im Ruhezustand war oder der Bildschirm ausging", "Pause quand l'ordinateur s'est mis en veille ou que l'écran s'est éteint", "Pausar cuando el ordenador se haya suspendido o su pantalla se apague", "Pausa quando il computer è andato in sospensione o lo schermo si è spento"}},

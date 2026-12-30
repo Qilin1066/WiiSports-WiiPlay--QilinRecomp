@@ -60,7 +60,8 @@ bool replay() { return replay_mode; }
 bool can_wait() { return waits; }
 const char* why_no_wait() { return waits ? nullptr : "the test's"; }
 void add_timer_source(std::function<void()> poll, std::function<uint64_t()>, bool) { timer_poll = std::move(poll); }
-uint64_t time_base() { return 0; }
+uint64_t game_clock = 0;  // (the game's own, which stands still while it is parked)
+uint64_t time_base() { return game_clock; }
 void wake_idle() {}
 void wake_all(rt::Cpu&, uint32_t) { woken = true; }
 void wait_on(rt::Cpu& c, uint32_t) {
@@ -611,6 +612,12 @@ int main(int argc, char** argv) {
         rp::before_exit();
         check(text_of(beside_save) == "newere-save", "beside: before_exit waits for the queued close");
         pending.clear();
+        // A save under way: by the game's own clock, so a menu open over it for longer doesn't make it done.
+        using std::chrono::milliseconds;
+        std::this_thread::sleep_for(milliseconds(30));
+        check(rp::save_under_way(milliseconds(10)), "beside: a save is still under way while the game's clock stands");
+        rp::game_clock += rp::kTimerHz / 2 + 1;
+        check(!rp::save_under_way(milliseconds(500)), "beside: and done once the game has run on for half a second");
         rp::replay_mode = true;
     }
     fs::remove_all(folder);

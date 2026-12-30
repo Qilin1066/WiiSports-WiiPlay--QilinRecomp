@@ -381,9 +381,12 @@ void reply(Cpu& c, int32_t result) { c.r[3] = static_cast<uint32_t>(result); }
 uint32_t fd_of(uint32_t info) { return guest_range_ok(info, 4) ? rt::peek32(cached_view(info)) : UINT32_MAX; }
 FILE* file_at(uint32_t fd) { return fd < g_files.size() ? g_files[fd] : nullptr; }
 
-// When the game last changed one of its files (steady_clock's ticks; 0: never), for save_under_way.
-std::atomic<std::chrono::steady_clock::rep> g_changed_at{0};
-void note_change() { g_changed_at.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed); }
+// When the game last changed one of its files (its own clock, which stands still while it is parked: a menu open over
+// a save half made doesn't make it done; 0: never), for save_under_way. (Not under a replay, whose clock each reading moves.)
+std::atomic<uint64_t> g_changed_at{0};
+void note_change() {
+    if (!replay()) g_changed_at.store(std::max<uint64_t>(time_base(), 1), std::memory_order_relaxed);
+}
 
 // ---- the operations, each giving a NAND result
 int32_t do_create(const std::string& path) {
@@ -1230,7 +1233,9 @@ void nand_init() { init_root(); }
 bool save_under_way(std::chrono::milliseconds quiet) {
     if (g_in_flight.load(std::memory_order_relaxed) > 0) return true;
     const auto at = g_changed_at.load(std::memory_order_relaxed);
-    return at && std::chrono::steady_clock::now().time_since_epoch() - std::chrono::steady_clock::duration(at) < quiet;
+    if (!at) return false;
+    const uint64_t now = time_base();  // (the clock may be a tick behind the other thread's)
+    return now <= at || now - at < static_cast<uint64_t>(quiet.count()) * (kTimerHz / 1000);
 }
 bool wait_for_saves(std::chrono::milliseconds limit) {
     std::unique_lock l(g_jobs_lock);

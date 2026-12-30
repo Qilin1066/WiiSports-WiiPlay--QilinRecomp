@@ -1381,7 +1381,7 @@ int main(int argc, char** argv) {
         if (power_off_since) close_now("asked again while the game powers off: closing now");
         if (!rp::press_power_button()) close_now(why);
         rt::log("%s: the game powers off first, as at the console's POWER button", why);
-        if (menu && menu->is_active()) menu->request_toggle();
+        if (menu && (menu->is_active() || menu->restarting())) menu->close_now();
         follow_window(true);  // (the game's own end doesn't come back here)
         power_off_since = steady::now();
     };
@@ -1471,7 +1471,8 @@ int main(int argc, char** argv) {
         controls.release_all(display.get());
         // (A player who had paused finds the menu open over the game, not the game gone on without them.)
         const bool was_paused = menu && (menu->is_active());
-        if (menu && menu->is_active()) menu->close_now();
+        const bool restarting = menu && menu->restarting();  // (the game's save is waited for below)
+        if (menu && (menu->is_active() || restarting)) menu->close_now();
         const auto pass_until = [&](std::chrono::seconds most, const auto& done) {
             const auto end = std::chrono::steady_clock::now() + most;
             while (!done() && std::chrono::steady_clock::now() < end) {
@@ -1492,6 +1493,7 @@ int main(int argc, char** argv) {
         menu.reset();
         if (display) display->set_pipeline_cache(VK_NULL_HANDLE);
         renderer.reset();
+        if (restarting) rp::restart_program();
         // The driver may be away for a while (being updated): the window waits for it, and can be closed.
         if (display && losses.size() < kLosses) {
             main_doing("waiting for a graphics card after the device was lost");

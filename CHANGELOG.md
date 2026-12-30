@@ -17,6 +17,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 - Android: the Settings button in the game is in your language.
 - Android: uninstalling the app offers to keep its saves.
 - The presets leave vsync as you set it.
+- "Restore and restart" while the game is in the middle of a save lets it finish the save first.
 - Android: "Feel each press" in the app gives a short vibration as a finger reaches a touch button (off unless you choose it).
 - On iPad, Low Power Mode can reduce optional frames.
 - The game waits for the disc's folder when its drive goes away, and goes on once it is back.
