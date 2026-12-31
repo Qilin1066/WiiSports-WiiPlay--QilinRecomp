@@ -474,6 +474,12 @@ if(QILIN_HOST)
     # What reads the depth and the constant alpha, as on a GPU without dual-source blending (many phones).
     add_test(NAME rp_no_dual_source_test COMMAND rp_render_test --no-dual-source-test)
     set_tests_properties(rp_no_dual_source_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600 ENVIRONMENT "RP_MSAA=4")
+    # Their renderer keeps compiled pipelines in the data folder: a folder of each test's own, not the player's.
+    foreach(t rp_render_test rp_render_test_scaled_copy rp_render_test_lost_device rp_render_test_fsr3
+              rp_render_test_ubershader rp_render_test_specialized rp_render_test_full_vertices
+              rp_render_test_msaa rp_no_dual_source_test)
+        set_property(TEST ${t} APPEND PROPERTY ENVIRONMENT "RP_SAVE_DIR=${CMAKE_CURRENT_BINARY_DIR}/test-data/${t}")
+    endforeach()
     add_test(NAME rp_pack_test COMMAND rp_render_test --pack-test)  # (texture packs: names, PNG files, dumps, replacements; no GPU)
     set_tests_properties(rp_pack_test PROPERTIES TIMEOUT 60)
 
