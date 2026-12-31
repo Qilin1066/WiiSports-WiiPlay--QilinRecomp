@@ -505,8 +505,8 @@ void test_dots_pointer() {
 // ---- a real remote: from the bytes its camera sends to the game's pointer
 
 // The infrared part of the remote's report 0x37 for up to four lights, by the camera's own rows,
-// which it counts from the bottom of its picture up (the games' WPAD takes each from 767: Wii Sports
-// 800D1DF0, Wii Play 800D23B8, Wii Sports Resort 80027C00).
+// which it counts from the bottom of its picture up (the games' WPAD takes each from 767 as it reads a
+// report, and leaves the columns: Wii Sports 800D35B0, Wii Play 800D3B78, Wii Sports Resort 8002A2E8).
 struct RawLight {
     unsigned x = 1023, y = 1023;  // (what it sends for none)
 };

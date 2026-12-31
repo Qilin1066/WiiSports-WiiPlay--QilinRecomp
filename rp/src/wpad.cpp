@@ -342,6 +342,7 @@ void make_sample(Cpu& c, uint32_t ch) {
     s.dots = in.native && !in.native_idle ? m::widen_dots(in.dots, widening, &p.lights)
              : in.pointer_on                ? m::camera(pose)
                                             : std::array<m::Dot, 4>{};
+    if (!in.native || in.native_idle) p.lights = {};  // (picked up again, it starts from what it sees then)
     m::gyroscope(p.remote.rate(), s.gyro, s.gyro_slow);
     // The Nunchuk: in the other hand, pointing ahead (level unless the player tilts or twists it).
     p.nunchuk_body.step(p.targets.nunchuk(in), {});
