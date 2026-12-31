@@ -105,6 +105,7 @@
 #include "qilin/rt/memory.hpp"
 #endif
 #if defined(QILIN_ANDROID)
+#include <malloc.h>  // (mallopt)
 // Android: SDL's Java activity (tools/player-kit/android, GameActivity) loads
 // the game's library and calls this file's main (renamed SDL_main) on a
 // thread of its own, with the extracted disc's folder as its argument.
@@ -1270,6 +1271,9 @@ int main(int argc, char** argv) {
         for (const std::string& name : display->refused_pads())
             rt::log("%s is connected, but this account may not read it, so it isn't used; the steam-devices package has the udev rules "
                     "that allow it", name.c_str());
+    if (display && display->sdl_window())
+        for (const std::string& name : display->unread_switch2_pads())
+            rt::log("%s is connected, but SDL can't read it this way: Switch 2 controllers work by USB cable on Linux only", name.c_str());
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
     rp::Background background;  // the app in the background: its sound paused, and the game parked once its save is done
     bool closing_away = false;    // closed there (Android: swiped away): it ends once that is so
@@ -1583,6 +1587,16 @@ int main(int argc, char** argv) {
         main_doing("the window's events");
         if (display && !display->poll()) leave("window closed");
         if (lost_while_held) throw qilin::host::DeviceLost{lost_while_held};
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
+        // The system is short of memory (Android asks at each way into the background too), and ends the apps that
+        // hold the most: what is only kept for later goes back to it.
+        if (display && display->take_low_memory()) {
+            if (renderer) renderer->give_back_memory();
+#if defined(QILIN_ANDROID)
+            (void)mallopt(M_PURGE, 0);  // (what the game's own allocations left free)
+#endif
+        }
+#endif
         main_doing("input and settings");
         if (const int asked = g_host_quit.load(); asked != host_quits_taken) {
             host_quits_taken = asked;
@@ -1699,11 +1713,18 @@ int main(int argc, char** argv) {
         // its sound paused) as for the menu, the last picture kept on screen; back when it has the focus again.
         if (display && display->sdl_window()) {
             // (Not while the game powers off, or finishes a save before a restart: it never would.)
-            const bool away = settings.pause_unfocused && !display->focused() && !rp::replay() && !power_off_since && !(menu && menu->restarting());
+            // (Not before the first picture: it would stand on a black screen, with nothing to say why.)
+            const bool away = settings.pause_unfocused && !display->focused() && !rp::replay() && !power_off_since && !(menu && menu->restarting()) &&
+                              (focus_paused || g_pictures_shown);
             if (away != focus_paused) {
                 focus_paused = away;
                 rp::request_focus_pause(away);
                 if (audio) audio->set_paused(away);
+#if defined(QILIN_ANDROID)
+                if (menu) menu->pause_note(away ? "Paused: another app is in front. Touch the picture to go on." : "");
+#else
+                if (menu) menu->pause_note(away ? "Paused: another window is in front." : "");
+#endif
                 rt::log(away ? "the window lost the focus: the game is paused (pause_unfocused)" : "the window has the focus: the game goes on");
             }
             if (focus_paused) {

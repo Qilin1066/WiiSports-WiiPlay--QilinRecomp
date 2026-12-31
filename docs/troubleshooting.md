@@ -51,6 +51,13 @@ A setting that makes the game unplayable: close the game and rename its settings
 - **Is it the controller?** **Test the controllers** on the Controls page shows its sticks, triggers and buttons as they arrive, and its battery.
 - **The pointer drifts:** raise the **Pointer dead zone**.
 - "but this account may not read it" (Linux): install your distribution's `steam-devices` package, then connect the controller again.
+- **Which controllers have motion:**
+
+  | Controller | Motion |
+  |---|---|
+  | Wii Remote (with MotionPlus or Plus), Switch Joy-Con and Pro Controller, DualSense, DualShock 4 | yes, by Bluetooth or cable |
+  | Switch 2 Joy-Con 2, Pro Controller 2 and GameCube controller | on Linux and Steam Deck by **USB cable** (Joy-Con 2 in their charging grip), with the system's `libusb-1.0` and the `steam-devices` rules. Not by Bluetooth, and not on Windows or a Mac: SDL, which reads the controllers, can't there |
+  | Xbox controllers, and the Steam Deck's own controls through Steam Input | none: use the right stick or the mouse, and the shake and swing inputs on the Controls page |
 
 ## Saves
 

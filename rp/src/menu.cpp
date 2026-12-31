@@ -579,7 +579,7 @@ void Menu::tick() {
     if (!g_control_requests.notice.empty()) notify(std::exchange(g_control_requests.notice, std::string()), 4000);
     if (hint_ && SDL_GetTicks() >= hint_until_) hint_ = false;
     if (banner_until_ && SDL_GetTicks() >= banner_until_) banner_until_ = 0;
-    const bool banner = banner_until_ != 0;
+    const bool banner = banner_until_ != 0 || !pause_note_.empty();
 #if defined(QILIN_IOS)
     no_controls_ = display_.controllers().empty() && !SDL_HasKeyboard();
 #endif
@@ -831,12 +831,11 @@ void Menu::draw_hint() {
 #else
     const char* idle = kHint;
 #endif
-    if (SDL_GetTicks() < banner_until_) {
-        ImGui::TextUnformatted(banner_.c_str());
-        ImGui::TextDisabled("%s", idle);
-    } else {
-        ImGui::TextUnformatted(idle);
-    }
+    const bool notice = SDL_GetTicks() < banner_until_;
+    if (notice) ImGui::TextUnformatted(banner_.c_str());
+    if (!pause_note_.empty()) ImGui::TextUnformatted(pause_note_.c_str());
+    if (notice || !pause_note_.empty()) ImGui::TextDisabled("%s", idle);
+    else ImGui::TextUnformatted(idle);
     ImGui::PopTextWrapPos();
     ImGui::End();
 }
@@ -1087,6 +1086,9 @@ void Menu::controls_page() {
     for (const std::string& name : display_.refused_pads())
         ImGui::TextWrapped("%s: connected, but this account may not read it. Install the steam-devices package (or its udev rules), then "
                            "connect it again.", name.c_str());
+    for (const std::string& name : display_.unread_switch2_pads())
+        ImGui::TextWrapped("%s: connected, but it can't be read this way. Switch 2 controllers work by USB cable on Linux and Steam Deck, not by "
+                           "Bluetooth and not on Windows or a Mac.", name.c_str());
     ImGui::TextDisabled("Automatic slots stay reserved while unplugged. Explicit choices are remembered.");
     const auto percent = [](const char* label, unsigned& value, int lo, int hi) {
         int v = int(value);

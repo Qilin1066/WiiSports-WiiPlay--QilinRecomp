@@ -14,6 +14,7 @@
 #include "qilin/host/card_choice.hpp"
 #include "qilin/host/sleep_watch.hpp"
 #include "../src/fsr3/device_rules.hpp"
+#include "../src/gamepad_sensors.hpp"
 #include "../src/show_watch.hpp"
 
 namespace {
@@ -37,6 +38,14 @@ int main() {
             "I: Bus=0003 Vendor=046d Product=c52b Version=0111\nN: Name=\"A mouse\"\nH: Handlers=mouse0 event5 \nB: KEY=ffff0000 0 0 0 0\n");
         CHECK(pads.size() == 1 && pads[0].name == "Microsoft X-Box 360 pad" && pads[0].event == "event7");
         CHECK(qilin::host::listed_pads("").empty());
+    }
+    // A Switch 2 controller SDL can't read is told apart from one it can (its motion is there) and from the first Switch's.
+    {
+        using qilin::host::unread_switch2_controller;
+        for (const int product : {0x2066, 0x2067, 0x2068, 0x2069, 0x2073})
+            CHECK(unread_switch2_controller(0x057e, uint16_t(product), false) && !unread_switch2_controller(0x057e, uint16_t(product), true));
+        for (const int product : {0x2006, 0x2007, 0x2009, 0x200e, 0x0306, 0x0330, 0x0337}) CHECK(!unread_switch2_controller(0x057e, uint16_t(product), false));
+        CHECK(!unread_switch2_controller(0x045e, 0x2069, false));
     }
     // Frames that don't reach the window: said after three seconds, and when they do again.
     {

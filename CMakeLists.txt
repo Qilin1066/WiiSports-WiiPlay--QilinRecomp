@@ -415,7 +415,7 @@ if(QILIN_HOST)
     # The data folder from RP_SAVE_DIR named in Japanese and with accents:
     # created where it says, and a file written and read back there.
     add_executable(qilin_host_rules_test host/tests/host_rules_test.cpp)
-    target_link_libraries(qilin_host_rules_test PRIVATE qilin_host qilin_warnings)
+    target_link_libraries(qilin_host_rules_test PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
     add_test(NAME qilin_host_rules_test COMMAND qilin_host_rules_test)
     add_executable(qilin_paths_test host/tests/paths_test.cpp)
     target_link_libraries(qilin_paths_test PRIVATE qilin_host qilin_rt qilin_warnings)
@@ -437,6 +437,9 @@ if(QILIN_HOST)
     add_test(NAME qilin_padtest COMMAND qilin_padtest)
     add_test(NAME qilin_motion_sensors_test COMMAND qilin_padtest --motion-sensors)
     set_tests_properties(qilin_padtest PROPERTIES SKIP_RETURN_CODE 77)
+    # What the system tells the app (background, foreground, memory short) reaches the game: a window never shown.
+    add_test(NAME qilin_app_events_test COMMAND qilin_padtest --app-events)
+    set_tests_properties(qilin_app_events_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     # The game's renderer end to end, without the game: GX register writes through
     # the recorder and renderer, the frame read back (skipped without Vulkan 1.3).
     add_executable(rp_render_test rp/tests/render_test.cpp rp/src/recorder.cpp rp/src/hud.cpp rp/src/texture.cpp

@@ -37,6 +37,7 @@ public:
         int x = kCentered, y = kCentered;
         bool maximized = false;
         bool headless = false;
+        bool never_shown = false;             // tests: a window that stays hidden, and is presented to all the same
         bool fullscreen = false;              // borderless, at the desktop's mode
         std::string monitor;                  // the display's name; empty or missing: the main one
         Picture picture;
@@ -71,6 +72,9 @@ public:
     // Linux: the controllers connected that this account may not read (SDL doesn't mention them), by
     // name, looked at again every 3 seconds at most. Elsewhere none.
     const std::vector<std::string>& refused_pads();
+    // Nintendo Switch 2 controllers the system lists but SDL can't read here (gamepad_sensors.hpp), by name;
+    // looked at again every 3 seconds at most.
+    const std::vector<std::string>& unread_switch2_pads();
     void set_player_controllers(const std::string& first, const std::string& second);
     // Up to four players' controllers (empty: automatic, by the order each joined).
     void set_player_controllers(const std::array<std::string, 4>& keys);
@@ -99,6 +103,13 @@ public:
     // Run as the app leaves the front, or the system ends it, before the system may stop it (which it does without another
     // word): what is only in memory is written there. Inside poll().
     void set_background_step(std::function<void()> step);
+    // Whether the system has said that it is short of memory since the last call.
+    bool take_low_memory();
+    // Android: the window has another surface; the next picture goes to it. From any thread, as the window itself is told.
+    // (SDL's events don't say it for sure: a pause and its end between two polls cancel each other out.)
+    static void surface_renewed();
+    unsigned surfaces_made() const;  // how often another was made in the first one's place (tests)
+    void lose_surfaces_for_test(int n);  // the next `n` made are lost again at once
     void set_input_thresholds(unsigned stick, unsigned trigger, unsigned pointer);
     void set_rumble_strength(unsigned percent);
     uint32_t pad_buttons(int place) const;

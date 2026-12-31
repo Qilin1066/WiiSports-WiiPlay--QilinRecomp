@@ -6,6 +6,7 @@
 #include <cstdint>
 #if defined(QILIN_ANDROID)
 #include <jni.h>
+#include "qilin/host/display.hpp"
 #endif
 
 namespace rp::android_touch {
@@ -72,6 +73,7 @@ JNIEXPORT void JNICALL Java_io_github_qilin1066_wiisportswiiplay_GameActivity_na
 JNIEXPORT void JNICALL Java_io_github_qilin1066_wiisportswiiplay_GameActivity_nativeConfigure(JNIEnv*, jclass, jboolean touch, jboolean tap_a) {
     rp::android_touch::configure(touch, tap_a);
 }
+JNIEXPORT void JNICALL Java_io_github_qilin1066_wiisportswiiplay_GameActivity_nativeSurface(JNIEnv*, jclass) { qilin::host::Display::surface_renewed(); }
 JNIEXPORT void JNICALL Java_io_github_qilin1066_wiisportswiiplay_GameActivity_nativeResumed(JNIEnv*, jclass, jboolean resumed) {
     rp::android_touch::set_resumed(resumed);
 }

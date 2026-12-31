@@ -243,9 +243,80 @@ void another_display() {
     d->poll();
     check(!has(one) && !has(two), "unplugged after it, they are gone");
 }
+// Whether a card here has Vulkan 1.3 (as vktest asks): without one, Display stops the program.
+bool vulkan_13_device() {
+    if (volkInitialize() != VK_SUCCESS || volkGetInstanceVersion() < VK_API_VERSION_1_3) return false;
+    VkApplicationInfo app{};
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app.apiVersion = VK_API_VERSION_1_3;
+    VkInstanceCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ici.pApplicationInfo = &app;
+    VkInstance inst = VK_NULL_HANDLE;
+    if (vkCreateInstance(&ici, nullptr, &inst) != VK_SUCCESS) return false;
+    volkLoadInstance(inst);
+    uint32_t n = 0;
+    vkEnumeratePhysicalDevices(inst, &n, nullptr);
+    std::vector<VkPhysicalDevice> cards(n);
+    vkEnumeratePhysicalDevices(inst, &n, cards.data());
+    bool ok = false;
+    for (VkPhysicalDevice card : cards) {
+        VkPhysicalDeviceProperties p;
+        vkGetPhysicalDeviceProperties(card, &p);
+        ok |= p.apiVersion >= VK_API_VERSION_1_3;
+    }
+    vkDestroyInstance(inst, nullptr);
+    return ok;
+}
+
+// What the system tells the app itself, through SDL's own calls for it: SDL queues none of these events, it only tells
+// its event watches, so nothing that looks for them in the queue alone would pass. (The calls are there on every system.)
+void app_events() {
+    qilin::host::Display::Options o;
+    o.width = 320, o.height = 180, o.never_shown = true;
+    qilin::host::Display d(o);
+    int kept = 0;
+    d.set_background_step([&] { ++kept; });
+    SDL_OnApplicationWillEnterBackground();
+    SDL_OnApplicationDidEnterBackground();
+    check(d.in_background() && kept == 1, "leaving the front: the game's own step is run at once, and once");
+    d.poll();
+    check(d.in_background(), "still away after the next poll");
+    SDL_OnApplicationWillEnterForeground();
+    SDL_OnApplicationDidEnterForeground();
+    check(!d.in_background(), "in front again");
+    d.poll();
+    check(!d.in_background() && kept == 1, "and after the next poll");
+    check(!d.take_low_memory(), "no word of memory being short");
+    SDL_OnApplicationDidReceiveMemoryWarning();
+    check(d.take_low_memory() && !d.take_low_memory(), "the system's memory warning reaches the game, once");
+    d.set_background_step({});
+    // A new surface for the window, told by the window and by no event: the next picture goes to it, once.
+    const std::vector<uint8_t> picture(64 * 36 * 4, 0x80);
+    const auto show = [&] { return d.present(64, 36, picture.data(), 16.0f / 9.0f, 36); };
+    check(show() && d.surfaces_made() == 0, "a picture on the window's first surface");
+    qilin::host::Display::surface_renewed();
+    check(show() && d.surfaces_made() == 1, "the next picture goes to the new surface");
+    check(show() && d.surfaces_made() == 1, "and the one after it needs no other");
+    // Gone again before it was asked anything (an app left as it comes back), twice: the third is drawn on.
+    d.lose_surfaces_for_test(2);
+    qilin::host::Display::surface_renewed();
+    const bool first = show(), second = show();
+    check(!first && !second && show() && d.surfaces_made() == 4, "a new surface lost at once is asked for again");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--app-events") == 0) {  // (its window is never shown, and asks for no focus)
+        if (!vulkan_13_device() || !SDL_Init(SDL_INIT_VIDEO) || !SDL_Vulkan_LoadLibrary(nullptr)) {
+            std::printf("padtest: no display or no Vulkan 1.3 here (%s): skipped\n", SDL_GetError());
+            return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;
+        }
+        SDL_Vulkan_UnloadLibrary();
+        app_events();
+        std::printf("padtest: %s\n", g_failures ? "FAILED" : "passed");
+        return g_failures ? 1 : 0;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--motion-sensors") == 0) {
         if (!SDL_Init(SDL_INIT_GAMEPAD)) {
             std::printf("padtest: SDL gamepad initialization failed (%s)\n", SDL_GetError());

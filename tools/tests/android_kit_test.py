@@ -52,7 +52,7 @@ for game in GAMES:
     library = a.libraries / f'lib{game}_android_link_check.so'
     symbols = subprocess.check_output([a.readelf, '--dyn-syms', '--wide', library], text=True)
     for name in ['JNI_OnLoad', 'SDL_main'] + [prefix + n for n in ('nativeTouch', 'nativeConfigure', 'nativeResumed',
-                                                                    'nativeUiState', 'nativeSettings')]:
+                                                                    'nativeUiState', 'nativeSettings', 'nativeSurface')]:
         assert re.search(r'\bGLOBAL\s+DEFAULT\s+(?!UND)\S+\s+' + name + r'\b', symbols), (game, name)
     headers = subprocess.check_output([a.readelf, '--program-headers', '--wide', library], text=True)
     for line in headers.splitlines():
