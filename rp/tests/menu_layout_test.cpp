@@ -328,6 +328,28 @@ struct MenuLayoutTest {
                 if (menu.quit_) fail(kWays[way], "the first press quits");
                 if (g.OpenPopupStack.Size) fail(kWays[way], "the first press does nothing"), ::ImGui::ClosePopupToLevel(0, false);
             }
+            // Deleting a Mii asks too: the first press keeps it, after a mouse and after a key.
+            for (const bool mouse : {true, false}) {
+                visit(), frames(4);
+                auto& bars = ::ImGui::GetCurrentContext()->TabBars;
+                ImGuiID button = 0;
+                for (int b = 0; b < bars.GetMapSize(); ++b)
+                    if (auto* bar = bars.TryGetMapData(b); bar && bar->Tabs.Size > 3)
+                        ::ImGui::TabBarQueueFocus(bar, &bar->Tabs[3]), button = ImHashStr(qilin::widgets::named("Delete").c_str(), 0, bar->Tabs[3].ID);
+                frames(4), miis.select(0);
+                ::ImGui::SetNavCursorVisible(!mouse), ::ImGui::ActivateItemByID(button), frames(3);
+                const unsigned count = mii::count_miis(miis.db);
+                if (g.OpenPopupStack.Size != 1) {
+                    fail("deleting a Mii", "the question isn't there");
+                    continue;
+                }
+                tap(press);
+                if (mii::count_miis(miis.db) != count) fail("deleting a Mii", "the first press deletes it");
+                if (g.OpenPopupStack.Size) fail("deleting a Mii", "the first press does nothing"), ::ImGui::ClosePopupToLevel(0, false);
+            }
+            for (int b = 0; b < ::ImGui::GetCurrentContext()->TabBars.GetMapSize(); ++b)  // (back to the first page)
+                if (auto* bar = ::ImGui::GetCurrentContext()->TabBars.TryGetMapData(b)) ::ImGui::TabBarQueueFocus(bar, &bar->Tabs[0]);
+            frames(4);
             click(640, 790);  // (no highlight, as a mouse leaves it)
             visit(), io.AddKeyEvent(press, true), frames(30);
             if (menu.close_asked_ || menu.quit_ || g.OpenPopupStack.Size) fail("held as the menu opens", "it presses something");

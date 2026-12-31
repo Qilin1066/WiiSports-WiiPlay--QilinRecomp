@@ -356,8 +356,14 @@ void mii_page() {
     }
     ImGui::EndDisabled();
     if (ImGui::BeginPopup("##delete")) {
-        if (e.selected >= 0) {
+        // (The answer that loses nothing comes first and is highlighted, as in the menu's other questions.)
+        ImGui::SetNavCursorVisible(true);
+        if (e.selected >= 0)
             ImGui::Text("Delete %s? The games forget its records.", mii::to_utf8(mii::name(mii::slot(e.db, unsigned(e.selected)))).c_str());
+        if (ImGui::Button("Keep it")) ImGui::CloseCurrentPopup();
+        ImGui::SetItemDefaultFocus();
+        if (e.selected >= 0) {
+            ImGui::SameLine();
             if (ImGui::Button("Delete")) {
                 mii::clear_slot(e.db, unsigned(e.selected));
                 e.dirty = true;
@@ -367,9 +373,7 @@ void mii_page() {
                 if (mii::count_miis(e.db) == 0) e.note = "With no Miis left, the starter Miis come back the next time a game starts.";
                 ImGui::CloseCurrentPopup();
             }
-            ImGui::SameLine();
         }
-        if (ImGui::Button("Keep it")) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
     ImGui::SameLine();
