@@ -117,6 +117,11 @@ struct Gx {
         scissor(0, 0, 640, 480);
         ortho(0, 640, 0, 480);
     }
+    // Draws with a picture (an 8x8 texture of 16-bit texels) or without.
+    void picture(bool on) {
+        BP(0x88, 7u | (7u << 10) | (5u << 20)), BP(0x94, 0x00600000u >> 5);
+        BP(0x28, on ? 1u << 6 : 0u);
+    }
     void view(float x, float y, float w, float h) {
         XFf(0x101A, w / 2), XFf(0x101B, -h / 2), XFf(0x101C, 16777215.0f);
         XFf(0x101D, 342.0f + x + w / 2), XFf(0x101E, 342.0f + y + h / 2), XFf(0x101F, 16777215.0f);
@@ -430,8 +435,15 @@ void test_hud() {
         hud::set_aim(0, 50.0f / 320.0f - 1.0f, 1.0f - 110.0f / 240.0f, true);
         const auto cursor = [](Gx& g) {
             g.quad(40, 300, 80, 320);  // 0: a part at the left
+            g.picture(true);
             g.quad(40, 100, 60, 120);  // 1: the cursor, at the aim, last
+            g.picture(false);
         };
+        const auto plain_box = [](Gx& g) {
+            g.quad(40, 300, 80, 320);
+            g.quad(40, 100, 60, 120);  // 1: a box with no picture
+        };
+        scene("a plain box at the aim", hud::Place::edges, w, plain_box, {{0, 0, "a part at the left"}, {1, 320, "the box"}}, 2);
         scene("a cursor at the aim, edges", hud::Place::edges, w, cursor, {{0, 0, "a part at the left"}, {1, 320, "the cursor"}}, 2);
         scene("a cursor at the aim, stretched", hud::Place::stretched, w, cursor, {{0, kLeave, "a part at the left"}, {1, 320, "the cursor"}}, 2);
         // Moved quickly: the frame's hand is where the remote pointed a moment ago, and stays placed as before,
@@ -439,6 +451,7 @@ void test_hud() {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
         hud::set_aim(0, 0.6f, -0.5f, true);
         scene("a cursor behind the aim", hud::Place::edges, w, cursor, {{0, 0, "a part at the left"}, {1, 320, "the cursor"}}, 2);
+        scene("a plain box the aim has left", hud::Place::edges, w, plain_box, {{0, 0, "a part at the left"}, {1, 0, "the box"}}, 2);
         hud::set_aim(0, 0, 0, false);
         scene("a cursor just after its aim", hud::Place::edges, w, cursor, {{0, 0, "a part at the left"}, {1, 320, "the cursor"}}, 2);
         std::this_thread::sleep_for(std::chrono::milliseconds(250));

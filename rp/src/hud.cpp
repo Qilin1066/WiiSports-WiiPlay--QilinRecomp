@@ -53,7 +53,6 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -538,7 +537,8 @@ void squeeze(gx::Frame& f, float w, Place p, float ix, float iy) {
         // The aims now, and after them those of the last moments: a hand moved quickly is drawn where the
         // remote pointed a few frames ago, away from the aim now, and was placed with the HUD for those
         // pictures and under the aim for the rest: it flickered between two places. By an earlier aim only
-        // what has the picture of a cursor found at an aim is taken, not a part the pointer has just left.
+        // what has the picture of a cursor found at an aim is taken (a draw with none can't be told), not a
+        // part the pointer has just left.
         float aim_x[kAims * (1 + kTrail)], aim_y[kAims * (1 + kTrail)];
         unsigned aims = 0;
         const auto add_aim = [&](uint32_t v) {
@@ -553,14 +553,14 @@ void squeeze(gx::Frame& f, float w, Place p, float ix, float iy) {
         for (const auto& trail : g_trail)
             for (const auto& a : trail)
                 if (const uint64_t v = a.load(std::memory_order_relaxed); v && now - uint32_t(v >> 32) <= kTrailMs) add_aim(uint32_t(v));
-        static thread_local std::array<int32_t, 2 * kAims> cursors = [] { std::array<int32_t, 2 * kAims> none; none.fill(INT_MIN); return none; }();
+        static thread_local std::array<int32_t, 2 * kAims> cursors = [] { std::array<int32_t, 2 * kAims> none; none.fill(-1); return none; }();
         static thread_local unsigned next_cursor = 0;
         for (size_t i = flats.size(); aims && i-- > 0;) {
             Flat& fl = flats[i];
             const float width = fl.right - fl.left, height = fl.bottom - fl.top;
             const float margin = 0.03f * width;
             const int32_t shows = f.draws[fl.draw].textures[0];
-            const bool known = std::find(cursors.begin(), cursors.end(), shows) != cursors.end();
+            const bool known = shows >= 0 && std::find(cursors.begin(), cursors.end(), shows) != cursors.end();
             bool at_aim = false, at_now = false;
             if (fl.x1 - fl.x0 <= kCursor * width && fl.y1 - fl.y0 <= kCursor * height)
                 for (unsigned k = 0; k < (known ? aims : aims_now) && !at_aim; ++k)
@@ -569,7 +569,7 @@ void squeeze(gx::Frame& f, float w, Place p, float ix, float iy) {
                     at_now = at_aim && k < aims_now;
             if (!at_aim) break;  // (under the cursor: the HUD, which keeps its rule)
             fl.follows = true;
-            if (at_now && !known) cursors[next_cursor++ % cursors.size()] = shows;
+            if (at_now && !known && shows >= 0) cursors[next_cursor++ % cursors.size()] = shows;
         }
     }
 
