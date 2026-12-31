@@ -39,6 +39,15 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 - The settings menu asks little of the computer while you leave it open and touch nothing.
 - PNG textures of a pack load faster, and screenshots are saved without holding up the game.
 - docs/troubleshooting.md: what the messages mean and what helps.
+- Linux and Steam Deck: the downloads read Nintendo's Switch 2 controllers by USB cable, with their motion (they need the system's libusb). A Switch 2 controller that can't be read (by Bluetooth, or on Windows or a Mac) is named on the Controls page, with what works.
+- Recomp Launcher: Wii Sports and Wii Sports Resort say that the European disc is right too.
+- Some rarer kinds of broken data from the game (a stale address of a palette, a vertex format without a position) no longer end it.
+- Android: changing the system's font weight or grammatical gender while playing no longer closes the game.
+- Android: with another window in front (a handheld's floating panel, a game sidebar, a chat bubble, split screen), a touch on the picture goes on with the game; it stood still until that window was closed. While the game waits, the picture says why, on a computer too.
+- Android: after a quick switch to another app and back, the picture goes to the window's new surface at once.
+- Android: the phone's status and navigation bars no longer lie over the game.
+- Phones and tablets short of memory get back what the game only keeps for later, so the system is less quick to end it.
+- When the graphics driver stops, the log says what the driver reports of it, where it can.
 
 ## [0.5.0] - 2026-12-27
 
