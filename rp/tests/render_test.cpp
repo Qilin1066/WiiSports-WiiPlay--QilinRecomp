@@ -4470,6 +4470,22 @@ int main(int argc, char** argv) {
         t.finish(g, false);  // everything this renderer's textures are in, drawn by it
     }
     {
+        // As on a GPU without blend state set per draw (Gpu::dynamic_blend): each in a pipeline of its own.
+        host::Gpu fixed = gpu;
+        fixed.dynamic_blend = fixed.dynamic_logic = false;
+        Target t(fixed);
+        Gx g;
+        g.scratch = 0x00710000u;
+        g.setup();
+        sanity(t, g);
+        if (fixed.logic_op) logic_ops(t, g, false, "the GPU's, a pipeline each");
+        constant_dst_alpha(t, g, fixed.dual_source, fixed.dual_source ? "dual-source, a pipeline each" : "approximated, a pipeline each");
+        constant_alpha_ways(t, g, fixed.dual_source, fixed.dual_source ? "dual-source, a pipeline each" : "approximated, a pipeline each");
+        take_over(g);
+        g.setup();
+        t.finish(g, false);
+    }
+    {
         // As on a GPU without the optional features (Apple's, through MoltenVK).
         host::Gpu without = gpu;
         without.logic_op = without.wide_lines = without.large_points = without.dual_source = false;

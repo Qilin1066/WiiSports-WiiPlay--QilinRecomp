@@ -468,6 +468,11 @@ if(QILIN_HOST)
     # And with every vertex in the full layout (the compact one is the default).
     add_test(NAME rp_render_test_full_vertices COMMAND rp_render_test)
     set_tests_properties(rp_render_test_full_vertices PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500 ENVIRONMENT "RP_FULL_VERTICES=1")
+    # And with mapped buffers taken as the GPU's own memory, as on a graphics chip in the processor, and as the host's.
+    foreach(local 1 0)
+        add_test(NAME rp_render_test_mapped_local_${local} COMMAND rp_render_test)
+        set_tests_properties(rp_render_test_mapped_local_${local} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500 ENVIRONMENT "RP_MAPPED_LOCAL=${local}")
+    endforeach()
     # And with every renderer multisampled 4x (the menu's setting), as players may have it.
     add_test(NAME rp_render_test_msaa COMMAND rp_render_test)
     set_tests_properties(rp_render_test_msaa PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1500 ENVIRONMENT "RP_MSAA=4")
@@ -477,6 +482,7 @@ if(QILIN_HOST)
     # Their renderer keeps compiled pipelines in the data folder: a folder of each test's own, not the player's.
     foreach(t rp_render_test rp_render_test_scaled_copy rp_render_test_lost_device rp_render_test_fsr3
               rp_render_test_ubershader rp_render_test_specialized rp_render_test_full_vertices
+              rp_render_test_mapped_local_1 rp_render_test_mapped_local_0
               rp_render_test_msaa rp_no_dual_source_test)
         set_property(TEST ${t} APPEND PROPERTY ENVIRONMENT "RP_SAVE_DIR=${CMAKE_CURRENT_BINARY_DIR}/test-data/${t}")
     endforeach()
@@ -489,7 +495,8 @@ if(QILIN_HOST)
     set(QILIN_GRAPHICS_TEST_ENV "" CACHE STRING "Extra environment for the tests that draw (VAR=value;...)")
     if(QILIN_GRAPHICS_TEST_ENV)
         set_property(TEST qilin_vktest qilin_padtest rp_render_test rp_render_test_ubershader
-                     rp_render_test_specialized rp_render_test_full_vertices rp_render_test_msaa rp_no_dual_source_test rp_render_test_scaled_copy rp_render_test_lost_device rp_render_test_fsr3 APPEND PROPERTY ENVIRONMENT ${QILIN_GRAPHICS_TEST_ENV})
+                     rp_render_test_specialized rp_render_test_full_vertices rp_render_test_mapped_local_1 rp_render_test_mapped_local_0
+                     rp_render_test_msaa rp_no_dual_source_test rp_render_test_scaled_copy rp_render_test_lost_device rp_render_test_fsr3 APPEND PROPERTY ENVIRONMENT ${QILIN_GRAPHICS_TEST_ENV})
     endif()
 
     # The downloads' launcher, `Play <game>` (Windows: .exe; macOS: the

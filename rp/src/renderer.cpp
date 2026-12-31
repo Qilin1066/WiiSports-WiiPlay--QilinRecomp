@@ -2130,6 +2130,8 @@ struct Renderer::Impl {
             probe.destroy(gpu);
             const uint32_t type = gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
             mapped_is_local = (gpu.memory.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ? 1 : 0;
+            static const std::optional<int> asked = rt::env_integer<int>("RP_MAPPED_LOCAL");
+            if (asked) mapped_is_local = *asked != 0;  // (rp_render_test_mapped_local_1 and _0; the pictures are the same)
             rt::log("render: the vertex decode pass reads %s", mapped_is_local ? "its mapped buffers (the GPU's own memory)"
                                                                                : "copies in the GPU's own memory (its mapped buffers are the host's)");
         }
