@@ -295,6 +295,8 @@ int cmd_cfg(const Args& a) {
     Cfg cfg(dol);
     cfg.run();
     std::print("{}", cfg.summary());
+    for (const Suspect& s : cfg.unread_switches()) std::println("function {:08X}: {}", s.start, s.why);
+    for (const uint32_t at : cfg.table_calls()) std::println("the bctr at {:08X} calls through a table of functions", at);
     if (a.json) {
         write_text_file(native_path(*a.json), cfg.to_json());
     }
@@ -634,6 +636,9 @@ int cmd_lift(const Args& given) {
     take_plan(a, dol, disc);  // (without a disc header: a supported build's, by its SHA-256)
     Cfg cfg(dol);
     cfg.run();
+    // In the player's build.log: what a report of a game that stops needs.
+    for (const Suspect& s : cfg.unread_switches()) std::println(stderr, "qilin: function {:08X}: {}", s.start, s.why);
+    for (const uint32_t at : cfg.table_calls()) std::println(stderr, "qilin: the bctr at {:08X} calls through a table of functions", at);
     const std::vector<PlanRange> plan = a.plan ? load_plan(*a.plan) : std::vector<PlanRange>{};
     auto plan_of = [&](uint32_t start) -> const PlanRange* {
         if (!a.plan) return nullptr;
