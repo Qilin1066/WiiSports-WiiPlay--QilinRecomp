@@ -778,6 +778,49 @@ int main(int argc, char** argv) {
     check((g_indices_seen.load() & 3) == 3, "matrix indices written to XF's registers, then to the CP's: the last written is the vertices'");
     check((g_indices_seen.load() & 28) == 28, "primitives in one format: a new array base or an XF matrix index between them reaches the next");
 
+    // State left wild (a stale pointer, a register never set, as a scene changes over): each of these
+    // stopped the game. What can't be read is left out, and what is drawn after it is decoded as before.
+    {
+        const rp::Stats at_first = rp::gpu_stats();
+        cp(c, 0x50, (1u << 9) | (1u << 13)), cp(c, 0x71, 1u | (4u << 1) | (6u << 14));  // the triangles' format
+        cp(c, 0xAC, 0x02000000u), cp(c, 0xBC, 16);              // CP array 12 (LOAD_INDX_A) between MEM1 and MEM2
+        byte(c, 0x20), word(c, (5u << 16) | (11u << 12) | 0);   // LOAD_INDX_A: element 5, 12 words to XF 0
+        triangle();
+        cp(c, 0x50, 2u << 9), cp(c, 0xA0, 0x02000000u), cp(c, 0xB0, 12);  // positions by index, from no memory
+        byte(c, 0x90), byte(c, 0), byte(c, 3), byte(c, 0), byte(c, 1), byte(c, 2);
+        cp(c, 0x50, 1u << 13);                                  // a colour and no position
+        byte(c, 0x91), byte(c, 0), byte(c, 3);
+        for (int v = 0; v < 3; ++v) word(c, 0xFF8040FFu);
+        cp(c, 0x50, (1u << 9) | (1u << 13)), cp(c, 0xA0, kPositions & 0x1FFFFFFFu);
+        bp(c, 0x64, 0x02000000u >> 5), bp(c, 0x65, (16u << 10) | 0u);  // a palette from no memory
+        triangle();
+        flush(c);
+        rp::catch_up_gpu();
+        const rp::Stats then = rp::gpu_stats();
+        check(then.draws - at_first.draws == 4 && then.vertices - at_first.vertices == 12,
+              "matrices, vertices and palettes from where no memory is, and vertices without a position: the draws after them are decoded");
+
+        gx::Frame frame;
+        const auto texture = [&](uint32_t physical, uint32_t format) {
+            uint32_t regs[256] = {};
+            regs[0x88] = 7u | (3u << 10) | (format << 20);  // 8x4, texture map 0
+            regs[0x94] = physical >> 5;
+            uint32_t w = 0, h = 0;
+            return gx::texture_for(regs, 0, frame, w, h);
+        };
+        check(texture(0x02000000u, 1) == -1 && texture(0x017FFFE0u, 6) == -1, "a texture where no memory is, or running past its end, is drawn as none");
+        bool none = true;
+        for (const uint32_t format : {7u, 11u, 12u, 13u, 15u}) none = none && texture(0x00300000u, format) == -1;
+        check(none, "so is one in a format GX doesn't have");
+        check(texture(0x00300000u, 1) >= 0, "a texture in memory after them is decoded");
+
+        // The picture's own pixels, read and written by the CPU (GXPeekARGB, GXPokeARGB, GXPeekZ, GXPokeZ).
+        rt::write32(c, 0xC8000000u | (20u << 12) | (10u << 2), 0xFFFFFFFFu);
+        rt::write32(c, 0xC8400000u | (20u << 12) | (10u << 2), 0x00123456u);
+        check(rt::read32(c, 0xC8000000u | (20u << 12) | (10u << 2)) == 0xFF000000u, "a pixel's colour written is let go, and read as opaque black");
+        check(rt::read32(c, 0xC8400000u | (20u << 12) | (10u << 2)) <= 0x00FFFFFFu, "a pixel's depth can be read");
+    }
+
     // The pixel engine's interrupts are levels until GX acknowledges them, as on the console: two
     // tokens and two draw-dones that arrive before one poll make one token and one finish interrupt
     // (the handler reads the later token once), not one each; after the acknowledgement the next
@@ -834,6 +877,20 @@ int main(int argc, char** argv) {
     check(shown() == kFbA, "a frame buffer set without VIFlush isn't shown");
     vi("VIFlush")(c);
     check(shown() == kFbB, "until it is flushed");
+
+    // A frame buffer past the end of memory (a stale pointer): a black picture, where it stopped the game.
+    c.r[3] = 0x817FF000u, vi("VISetNextFrameBuffer")(c);
+    vi("VIFlush")(c);
+    check(shown() == 0x817FF000u, "a frame buffer past the end of memory reaches the screen");
+    {
+        std::vector<uint8_t> rgba;
+        uint64_t last = 0;
+        uint32_t w = 0, h = 0;
+        const bool took = rp::take_frame(&last, 1000, rgba, w, h);
+        bool black = took && rgba.size() == size_t{w} * h * 4 && !rgba.empty();
+        for (size_t i = 0; black && i < rgba.size(); ++i) black = rgba[i] == (i % 4 == 3 ? 255 : 0);
+        check(black, "and is shown black");
+    }
 
     // The texture maps' last answers: kept over an EFB copy or a palette load elsewhere, looked up
     // again after one over the texture's memory or its palette (the decoder is idle: its recorder's

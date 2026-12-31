@@ -15,6 +15,7 @@
 #include "recorder.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <bit>
 #include <chrono>
@@ -139,9 +140,9 @@ const uint8_t* array_data(const Registers& r, unsigned array, uint32_t index, ui
     static constexpr uint8_t kZeros[64] = {};
     if (bytes > sizeof kZeros)
         rt::fatal(nullptr, "vertex array %u: element %u (%u bytes at %08X) is outside MEM1 and MEM2", array, index, bytes, base + index * stride);
-    static bool said = false;
-    if (!said) rt::log("vertex array %u: element %u (%u bytes at %08X) is outside MEM1 and MEM2: read as zeros", array, index, bytes, base + index * stride);
-    said = true;
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true, std::memory_order_relaxed))
+        rt::log("vertex array %u: element %u (%u bytes at %08X) is outside MEM1 and MEM2: read as zeros", array, index, bytes, base + index * stride);
     return kZeros;
 }
 
@@ -386,7 +387,10 @@ Plan plan_of(const Registers& r, const Format& f) {
     for (uint8_t i = 0; i < 8; ++i)
         if (f.vcd_lo & (2u << i)) add({Step::kTexMtx, 0, 0, 0, i, 0, 0}), pl.has |= kHasTexMatrix0 << i;
     const unsigned pos_how = (f.vcd_lo >> 9) & 3;
-    if (pos_how == 0) rt::fatal(nullptr, "a vertex format without a position");
+    if (pos_how == 0) {  // (nothing to place: record_primitive passes such a primitive over)
+        pl.usable = false;
+        return pl;
+    }
     add({Step::kPos, uint8_t(pos_how), uint8_t(f.pos_fmt), uint8_t(f.pos_n), 0, uint8_t(component_size(f.pos_fmt)), f.pos_scale});
     if (const unsigned how = (f.vcd_lo >> 11) & 3) {
         if (how != 1 && f.nbt && f.nbt3) pl.usable = false;
@@ -2405,6 +2409,13 @@ QILIN_RECORDER_INLINE static void record_primitive_timed(const Registers& r, uin
             else data += decode_checked(r, fmt, plan, data, count, f.vertices.data() + first);
         }
     } else {  // the general reader (rare formats), then the layout
+        if (((fmt.vcd_lo >> 9) & 3) == 0) {
+            // A vertex format without a position (a vertex descriptor left wild): nothing to draw,
+            // said once, where it stopped the game. The command decoder steps over its bytes itself.
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true, std::memory_order_relaxed)) rt::log("gx: a primitive in a vertex format without a position: left out");
+            return;
+        }
         settle_normal();
         if (g_gpu_vertices) ++g_gpu_counts.layout;
         first = read_general(r, fmt, data, count, f, has, small);

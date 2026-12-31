@@ -2008,7 +2008,14 @@ static int32_t texture_lookup(const uint32_t* bp, unsigned map, Frame& frame, ui
                               uint32_t mode1, uint32_t image0, uint32_t image3, uint32_t tlut);
 
 void load_tlut(uint32_t source, uint32_t tmem_address, uint32_t bytes) {
-    if (tmem_address + bytes > sizeof g_tmem) rt::fatal(nullptr, "a palette load runs past TMEM (%u bytes at %X)", bytes, tmem_address);
+    // A load running past TMEM's end, or from where no memory is (a stale pointer): left out, said
+    // once, where it stopped the game.
+    if (uint64_t{tmem_address} + bytes > sizeof g_tmem || in_memory(source, bytes) < bytes) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true, std::memory_order_relaxed))
+            rt::log("textures: a palette load of %u bytes from %08X to TMEM %X runs outside memory: left out", bytes, source, tmem_address);
+        return;
+    }
     std::memcpy(g_tmem + tmem_address, guest(source, bytes), bytes);
     g_palette_hash_valid = 0;
     for (Memo& m : g_memo)
@@ -2201,7 +2208,12 @@ static int32_t texture_lookup(const uint32_t*, unsigned, Frame& frame, uint32_t&
         const uint32_t offset = (tlut & 0x3FF) << 9;
         const uint32_t entries = format == 8 ? 16 : format == 9 ? 256 : 16384;
         palette_bytes = entries * 2;
-        if (offset + palette_bytes > sizeof g_tmem) rt::fatal(nullptr, "a palette runs past TMEM");
+        if (offset + palette_bytes > sizeof g_tmem) {  // (drawn as none: it stopped the game)
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true, std::memory_order_relaxed))
+                rt::log("textures: the palette of a texture at %08X runs past TMEM's end: drawn as none", address);
+            return -1;
+        }
         palette = g_tmem + offset;
         palette_hash = (format == 8 ? hash_bytes(palette, palette_bytes) : palette_hash_for(palette, offset, palette_bytes)) ^ tf;
     }
