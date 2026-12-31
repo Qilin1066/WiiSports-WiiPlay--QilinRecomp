@@ -916,11 +916,14 @@ void Controls::update(const Settings& s, host::Display* display, double seconds)
         bool real_aim = false;
         if (wii.present && !wait_release_) {
             double kx = 0, ky = 0;
-            if (motion::dots_pointer(r.dots, kpad_sensor_height(unsigned(i)), kx, ky) && std::isfinite(kx) && std::isfinite(ky)) {
+            const motion::Vec3 up = pl.real ? pl.real_up : motion::Vec3{0, 0, 1};
+            if (motion::dots_pointer(r.dots, kpad_sensor_height(unsigned(i)), kx, ky, up, &pl.lights) && std::isfinite(kx) && std::isfinite(ky)) {
                 pl.point_x = std::clamp(static_cast<float>(kx), -1.5f, 1.5f);
                 pl.point_y = std::clamp(static_cast<float>(-ky), -1.5f, 1.5f);  // (KPAD's y is down)
                 real_aim = true;
             }
+        } else {
+            pl.lights = {};
         }
         r.point_x = pl.point_x, r.point_y = pl.point_y;
         // Charge! expects no IR marks while the remote is held sideways.

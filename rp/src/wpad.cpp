@@ -141,6 +141,7 @@ struct Channel {
     unsigned real_starved = 0;  // reports in a row with no new reading of a motion controller's
     uint32_t motion_instance = 0;
     m::Sample sample;
+    m::LightPair lights;   // a real remote's, for widen_dots
     uint16_t buttons = 0;  // with the sample
 };
 Channel g_ch[kRemotes];
@@ -239,6 +240,7 @@ void disconnect(uint32_t ch) {
         // A new controller on this channel starts without the previous one's input or motion.
         p.buttons = 0;
         p.sample = {};
+        p.lights = {};
         p.remote = {};
         p.nunchuk_body = {};
         p.held[0] = p.held[1] = 0;
@@ -337,7 +339,7 @@ void make_sample(Cpu& c, uint32_t ch) {
     m::accelerometer_body(p.remote.force_g(), m::kAccOneG, s.acc);
     // A real remote's camera sees the sensor bar by the physical screen: in a widened frame its
     // dots are moved as if the game's own picture filled the screen (motion.hpp's widen_dots).
-    s.dots = in.native && !in.native_idle ? m::widen_dots(in.dots, widening)
+    s.dots = in.native && !in.native_idle ? m::widen_dots(in.dots, widening, &p.lights)
              : in.pointer_on                ? m::camera(pose)
                                             : std::array<m::Dot, 4>{};
     m::gyroscope(p.remote.rate(), s.gyro, s.gyro_slow);

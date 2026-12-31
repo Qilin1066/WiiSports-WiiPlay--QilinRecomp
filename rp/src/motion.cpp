@@ -178,28 +178,50 @@ size_t pack_status(const StatusInfo& info, const Sample& s, uint8_t* out) {
     return size;
 }
 
-std::array<Dot, 4> widen_dots(const std::array<Dot, 4>& dots, double widening) {
-    if (!(widening > 1.0001) || !std::isfinite(widening)) return dots;
+bool LightPair::see(const std::array<Dot, 4>& dots) {
     size_t seen[2], n = 0;
     for (size_t i = 0; i < dots.size() && n < 2; ++i)
         if (dots[i].size) seen[n++] = i;
-    if (n < 2) return dots;
-    // In KPAD's units (2/1024 a pixel, 0 at the picture's middle).
-    const auto unit_x = [](double px) { return (px * 2 - 1023) / 1024; };
-    const auto unit_y = [](double py) { return (py * 2 - 767) / 1024; };
-    const Dot& a = dots[seen[0]];
-    const Dot& b = dots[seen[1]];
-    double vx = unit_x(b.x) - unit_x(a.x), vy = unit_y(b.y) - unit_y(a.y);
-    const double length = std::sqrt(vx * vx + vy * vy);
-    if (!(length > 0)) return dots;
-    vx /= length, vy /= length;
-    const double mx = (unit_x(a.x) + unit_x(b.x)) / 2, my = (unit_y(a.y) + unit_y(b.y)) / 2;
-    // Turned back by the dots' tilt (as KPAD does; either order of the two gives the same), the
-    // across part made w times as far, and turned again.
-    const double f1 = vx, f2 = -vy;
-    const double rx = (f1 * mx - f2 * my) * widening, ry = f2 * mx + f1 * my;
-    const double nx = f1 * rx + f2 * ry, ny = -f2 * rx + f1 * ry;
-    const double dx = (nx - mx) * 512, dy = (ny - my) * 512;  // in pixels
+    if (n == 2) {
+        const Dot &a = dots[seen[0]], &b = dots[seen[1]];
+        ax = a.x, ay = a.y, bx = b.x, by = b.y;
+        return known = ax != bx || ay != by;
+    }
+    if (n == 0 || !known) return known = false;
+    // One left: the nearer of the two as they were, the other as far from it as it was.
+    const Dot& d = dots[seen[0]];
+    const auto far = [&](double x, double y) { return (d.x - x) * (d.x - x) + (d.y - y) * (d.y - y); };
+    const bool first = far(ax, ay) <= far(bx, by);
+    const double dx = d.x - (first ? ax : bx), dy = d.y - (first ? ay : by);
+    ax += dx, bx += dx, ay += dy, by += dy;
+    return true;
+}
+
+namespace {
+
+// The lights' middle in KPAD's units (2/1024 a pixel, 0 at the picture's middle) turned back by their
+// tilt, and the direction from the first to the second that it was turned by.
+struct Middle {
+    double x, y, f1, f2;
+};
+Middle middle_of(const LightPair& p) {
+    const double length = std::hypot(p.bx - p.ax, p.by - p.ay);
+    const double f1 = (p.bx - p.ax) / length, f2 = -(p.by - p.ay) / length;
+    const double mx = (p.ax + p.bx - 1023) / 1024, my = (p.ay + p.by - 767) / 1024;
+    return {f1 * mx - f2 * my, f2 * mx + f1 * my, f1, f2};
+}
+
+}  // namespace
+
+std::array<Dot, 4> widen_dots(const std::array<Dot, 4>& dots, double widening, LightPair* pair) {
+    LightPair now;
+    LightPair& lights = pair ? *pair : now;
+    const bool seen = lights.see(dots);  // (kept up without a widening too: it may begin with one light)
+    if (!(widening > 1.0001) || !std::isfinite(widening) || !seen) return dots;
+    // The across part of the middle made w times as far (either order of the two gives the same), and
+    // turned again: how far both are moved, in pixels.
+    const Middle m = middle_of(lights);
+    const double across = m.x * (widening - 1) * 512, dx = m.f1 * across, dy = -m.f2 * across;
     std::array<Dot, 4> out = dots;
     for (Dot& d : out) {
         if (!d.size) continue;
@@ -219,25 +241,18 @@ bool dots_centre(const Pose& p, double& cx, double& cy) {
     return true;
 }
 
-bool dots_pointer(const std::array<Dot, 4>& dots, double sensor_height, double& x, double& y) {
-    size_t seen[2], n = 0;
-    for (size_t i = 0; i < dots.size() && n < 2; ++i)
-        if (dots[i].size) seen[n++] = i;
-    if (n < 2) return false;
-    const Dot* a = &dots[seen[0]];
-    const Dot* b = &dots[seen[1]];
-    if (b->x < a->x) std::swap(a, b);
-    const auto unit_x = [](double px) { return (px * 2 - 1023) / 1024; };
-    const auto unit_y = [](double py) { return (py * 2 - 767) / 1024; };
-    double vx = unit_x(b->x) - unit_x(a->x), vy = unit_y(b->y) - unit_y(a->y);
-    const double length = std::sqrt(vx * vx + vy * vy);
-    if (!(length > 0)) return false;
-    vx /= length, vy /= length;
-    const double mx = (unit_x(a->x) + unit_x(b->x)) / 2, my = (unit_y(a->y) + unit_y(b->y)) / 2;
-    const double f1 = vx, f2 = -vy;
-    const double rx = f1 * mx - f2 * my, ry = f2 * mx + f1 * my;
+bool dots_pointer(const std::array<Dot, 4>& dots, double sensor_height, double& x, double& y, Vec3 up, LightPair* pair) {
+    LightPair now;
+    LightPair& lights = pair ? *pair : now;
+    if (!lights.see(dots)) return false;
+    // The room's right as the camera's picture has it (x right, y down), for the way up is in the
+    // remote's axes: the bar's left light comes first along it. Pointing nearly straight up or down
+    // there is none to tell by, and the picture's own is taken.
+    if (std::hypot(up.x, up.z) < 0.2) up = {0, 0, 1};
+    if ((lights.bx - lights.ax) * up.z + (lights.by - lights.ay) * up.x < 0) std::swap(lights.ax, lights.bx), std::swap(lights.ay, lights.by);
+    const Middle m = middle_of(lights);
     const double scale = pointer_scale(sensor_height);
-    x = -rx * scale, y = (sensor_height - ry) * scale;
+    x = -m.x * scale, y = (sensor_height - m.y) * scale;
     return true;
 }
 

@@ -102,6 +102,7 @@ private:
         // Which way is up in the controller's own axes (its gyroscope's turns, pulled towards its
         // accelerometer's gravity): the pointer turns about the room's up and across, not the pad's.
         motion::Vec3 real_up{0, 0, 1};
+        motion::LightPair lights;  // the sensor bar's, as a real remote's camera last saw them
         // The gyroscope's resting offset, learnt while the controller lies still (`still_*`: the
         // stillness so far, its turning summed and how long, and the acceleration it began with).
         motion::Vec3 gyro_bias, still_sum, still_force;

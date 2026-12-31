@@ -9,6 +9,8 @@
 #include <cstdio>
 #include <utility>
 
+#include "qilin/host/wii_ir.h"
+
 using namespace rp::motion;
 
 namespace {
@@ -500,6 +502,123 @@ void test_dots_pointer() {
     check(!dots_pointer(one, k.sensor_height, sx, sy), "one light alone gives no pointer");
 }
 
+// ---- a real remote: from the bytes its camera sends to the game's pointer
+
+// The infrared part of the remote's report 0x37 for up to four lights, by the camera's own rows,
+// which it counts from the bottom of its picture up (the games' WPAD takes each from 767: Wii Sports
+// 800D1DF0, Wii Play 800D23B8, Wii Sports Resort 80027C00).
+struct RawLight {
+    unsigned x = 1023, y = 1023;  // (what it sends for none)
+};
+void pack_lights(const std::array<RawLight, 4>& l, unsigned char out[10]) {
+    for (size_t pair = 0; pair < 2; ++pair) {
+        const RawLight &a = l[pair * 2], &b = l[pair * 2 + 1];
+        unsigned char* p = out + pair * 5;
+        p[0] = static_cast<unsigned char>(a.x), p[1] = static_cast<unsigned char>(a.y);
+        p[2] = static_cast<unsigned char>((a.y >> 8) << 6 | (a.x >> 8) << 4 | (b.y >> 8) << 2 | (b.x >> 8));
+        p[3] = static_cast<unsigned char>(b.x), p[4] = static_cast<unsigned char>(b.y);
+    }
+}
+// As the Wii driver (cmake/wii-remote.cmake) and Display::poll hand them on: a touchpad's fingers.
+std::array<Dot, 4> received(const std::array<RawLight, 4>& l) {
+    unsigned char bytes[10];
+    pack_lights(l, bytes);
+    QilinWiiIrDot dots[4];
+    qilin_wii_ir_decode(bytes, dots);
+    std::array<Dot, 4> out{};
+    for (size_t i = 0; i < 4; ++i) {
+        if (!dots[i].visible) continue;
+        const float tx = static_cast<float>(dots[i].x) / 1023.0f, ty = static_cast<float>(dots[i].y) / 767.0f;
+        out[i] = {static_cast<uint16_t>(std::lround(tx * 1023)), static_cast<uint16_t>(std::lround(ty * 767)), 1};
+    }
+    return out;
+}
+std::array<RawLight, 4> seen_by(const Pose& p) {
+    std::array<RawLight, 4> l{};
+    const auto d = camera(p);
+    for (size_t i = 0; i < 2; ++i)
+        if (d[i].size) l[i] = {d[i].x, 767u - d[i].y};
+    return l;
+}
+
+void test_real_pointer() {
+    // Reports worked out by hand, the remote level and the bar below the screen. Pointing up, the bar
+    // sinks in the camera's picture (its low rows); pointing right, it goes to the left.
+    {
+        const auto at = [](unsigned x, unsigned y) { return std::array<RawLight, 4>{RawLight{x - 60, y}, RawLight{x + 60, y}}; };
+        const auto pointer = [&](unsigned x, unsigned y, double& px, double& py) {
+            double ox = 0, oy = 0, gx = 0, gy = 0;
+            const auto dots = received(at(x, y));
+            const bool game = Kpad{}.read(dots, 1, 0, gx, gy, ox, oy);
+            const bool ours = dots_pointer(dots, 0.2, px, py);
+            return game && ours && near(px, gx, 1e-9) && near(py, gy, 1e-9);  // (y down the screen)
+        };
+        double mx = 0, my = 0, ux = 0, uy = 0, dx = 0, dy = 0, lx = 0, ly = 0, rx = 0, ry = 0;
+        const bool all = pointer(512, 281, mx, my) && pointer(512, 181, ux, uy) && pointer(512, 381, dx, dy) &&
+                         pointer(612, 281, lx, ly) && pointer(412, 281, rx, ry);
+        check(all && near(mx, 0, 0.01) && near(my, 0, 0.01), "a real remote's report: the bar a little below its camera's middle is the screen's middle");
+        check(all && uy < -0.3 && dy > 0.3, "a real remote pointed up moves the pointer up, and down down");
+        check(all && lx < -0.3 && rx > 0.3, "a real remote pointed left moves the pointer left, and right right");
+    }
+    // Every way of holding it, the bar below or above the screen (each game's own heights, and the
+    // console's), the lights in either order and in either half of the report.
+    double worst = 0, worst_wide = 0, worst_one = 0;
+    int missed = 0, tried = 0, wrong_way = 0;
+    for (double height : {0.35, 0.2, -0.2, -0.15})
+        for (double roll : {0.0, 0.5, -0.9, kPi / 2, -kPi / 2, 2.6, kPi})
+            for (double x : {-0.4, 0.0, 0.3})
+                for (double y : {-0.4, 0.0, 0.3})
+                    for (unsigned order = 0; order < 3; ++order) {
+                        const Pose p = aim(x, y, roll, height);
+                        auto lights = seen_by(p);
+                        if (order == 1) std::swap(lights[0], lights[1]);
+                        if (order == 2) lights = {RawLight{}, lights[1], RawLight{}, lights[0]};
+                        const auto dots = received(lights);
+                        int16_t c[3];
+                        accelerometer(p, {}, kAccOneG, c);
+                        double hx = 0, hy = 0, gx = 0, gy = 0, ox = 0, oy = 0, px = 0, py = 0;
+                        ++tried;
+                        // (KPAD takes any pair of the four: handed to its reading here as the first two.)
+                        std::array<Dot, 4> two{};
+                        size_t n = 0;
+                        for (const Dot& d : dots)
+                            if (d.size) two[n++] = d;
+                        Kpad k;
+                        k.sensor_height = height;
+                        const Vec3 up{-double(c[0]) / kAccOneG, -double(c[1]) / kAccOneG, double(c[2]) / kAccOneG};
+                        LightPair pair;
+                        if (n != 2 || !Kpad::acc_horizon(Kpad::acc(c, kAccOneG), hx, hy) || !k.read(two, hx, hy, gx, gy, ox, oy) ||
+                            !dots_pointer(dots, height, px, py, up, &pair)) {
+                            ++missed;
+                            continue;
+                        }
+                        worst = std::max({worst, std::fabs(gx - x), std::fabs(gy - y), std::fabs(px - x), std::fabs(py - y)});
+                        if ((x != 0 && gx * x <= 0) || (y != 0 && gy * y <= 0)) ++wrong_way;
+                        // One of the two lost: the pointer stays, and follows the other.
+                        auto one = dots;
+                        for (Dot& d : one)
+                            if (d.size) { d = {}; break; }
+                        double qx = 0, qy = 0;
+                        if (dots_pointer(one, height, qx, qy, up, &pair)) worst_one = std::max({worst_one, std::fabs(qx - x), std::fabs(qy - y)});
+                        else ++missed;
+                        // ... and in a widened frame it is moved as the two were.
+                        LightPair wide;
+                        const auto both = widen_dots(dots, 1.33, &wide), left = widen_dots(one, 1.33, &wide);
+                        for (size_t i = 0; i < 4; ++i)
+                            if (one[i].size) worst_wide = std::max({worst_wide, std::fabs(double(left[i].x) - both[i].x), std::fabs(double(left[i].y) - both[i].y)});
+                    }
+    std::printf("  a real remote's reports: %d of %d not read, %d the wrong way, worst error %.4f, with one light %.4f, widened %.1f pixels\n", missed, tried, wrong_way,
+                worst, worst_one, worst_wide);
+    check(missed == 0 && wrong_way == 0 && worst < 0.012,
+          "a real remote's reports put the game's pointer and ours where it points: level, rolled, upside down, the bar above or below, the lights in any order");
+    check(worst_one < 0.012 && worst_wide == 0, "one light lost for a moment doesn't move the pointer, in a widened frame either");
+    double nx = 0, ny = 0;
+    LightPair pair;
+    const auto none = received({});
+    check(!none[0].size && !none[1].size && !none[2].size && !none[3].size && !dots_pointer(none, 0.2, nx, ny, {0, 0, 1}, &pair), "no light in the report: no pointer");
+    check(!dots_pointer(received({RawLight{300, 300}}), 0.2, nx, ny, {0, 0, 1}, &pair), "one light with no pair before it: no pointer");
+}
+
 // Held upright (Archery's bow, Canoeing's paddle): pointing up with its face to the player, leant about the
 // line to the screen, turned with the body about the room's up by the aim; and a paddle's stroke, swung
 // towards the screen, tips its top forward and back again, MotionPlus's sum following it.
@@ -552,6 +671,7 @@ int main() {
     test_packing();
     test_widened_dots();
     test_dots_pointer();
+    test_real_pointer();
     std::printf(failures ? "%d failed\n" : "all passed\n", failures);
     return failures ? 1 : 0;
 }
