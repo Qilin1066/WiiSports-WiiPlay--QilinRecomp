@@ -64,6 +64,10 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 - Steam Deck: in game mode the full screen box in the menu is the desktop's setting only, F11 leaves the game over the whole screen, and the screen's refresh rate is left to game mode.
 - The first press of Enter, or of a controller's A, does what the menu's highlighted button says, in its questions too, and a key held since the game answers nothing. It did nothing where a mouse or the program itself had opened the question. The same goes for the launcher.
 - Deleting a Mii on the Miis page: "Keep it" comes first and is the highlighted answer, so a second press by mistake keeps the Mii.
+- A real Wii Remote's pointer moves up when you point up. In the menus of all three games the hand went down instead, with the sensor bar above or below the screen; the mouse and other controllers were right.
+- A real Wii Remote held upside down or turned far to its side moves the hand the right way in a widened picture too, and the hand stays where it is when the remote loses sight of one of the sensor bar's two lights.
+- In a picture wider than the game's own, the hand no longer flickers between two places when it is moved quickly.
+- The Miis' eyes are always their own. Now and then a Mii or two had grey scribbles for eyes, others each time the game was started.
 
 ## [0.5.0] - 2026-12-27
 
