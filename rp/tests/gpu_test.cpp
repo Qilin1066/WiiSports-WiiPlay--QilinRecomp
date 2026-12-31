@@ -901,6 +901,12 @@ int main(int argc, char** argv) {
             rt::poke32(at, 0x7F43D378u), rt::poke32(at + 4, 0x38800001u);                 // mr r3, r26; li r4, 1
             rt::poke32(at + 8, 0x48000001u | ((to - (at + 8)) & 0x03FFFFFCu)), rt::poke32(at + 12, 0x4E800020u);  // bl
         }
+        // (Both called just before by the same function, DCInvalidateRange.)
+        for (const uint32_t at : {kCode - 4, kCode + 0x1C}) rt::poke32(at, 0x48000001u | ((kCode + 0x300 - at) & 0x03FFFFFCu));
+        check(rp::face_copies_found(kCode + 0x20), "a program's copies of a Mii's face are found in its code");
+        rt::poke32(kCopyTex, 0x4E800020u);
+        check(!rp::face_copies_found(kCode + 0x20), "a program with another GXCopyTex: known, and said in the log");
+        rt::poke32(kCopyTex, copy_tex[0]);
         const uint64_t waited = rp::catch_up_wait_ns();
         rp::memory_given_to_gpu(kCode + 0x20);
         for (int i = 0; i < 8; ++i) bp(c, 0x45, 0);  // (a burst and more; a register that does nothing)

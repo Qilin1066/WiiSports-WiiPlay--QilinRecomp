@@ -1671,22 +1671,32 @@ uint64_t fifo_wait_ns() { return g_fifo_wait_ns.load(std::memory_order_relaxed) 
 uint64_t catch_up_wait_ns() { return g_catch_up_ns.load(std::memory_order_relaxed); }
 void catch_up_gpu() { catch_up_gpu_now(); }
 namespace {
+bool code(uint32_t a) { return (a & 3) == 0 && a >= 0x80000000u && a < 0x81800000u - 32; }
+// Where the instruction at `at` calls (bl); 0 for any other.
+uint32_t called_at(uint32_t at) {
+    const uint32_t op = rt::peek32(at);
+    return (op & 0xFC000003u) == 0x48000001u ? at + ((op & 0x03FFFFFCu) ^ 0x02000000u) - 0x02000000u : 0;
+}
 // Whether the game's code at `at` calls GXCopyTex next: the first call within a few instructions (its two
 // arguments are set there), to a function that begins as GXCopyTex does in every game's SDK (r4, "clear",
 // asked for first, then the pipe's address and the first BP command; GXCopyDisp begins so too).
 bool copy_to_texture_next(uint32_t at) {
-    const auto code = [](uint32_t a) { return (a & 3) == 0 && a >= 0x80000000u && a < 0x81800000u - 32; };
     for (unsigned i = 0; i < 4; ++i, at += 4) {
         if (!code(at)) return false;
-        const uint32_t op = rt::peek32(at);
-        if ((op & 0xFC000003u) != 0x48000001u) continue;  // (bl)
-        const uint32_t to = at + ((op & 0x03FFFFFCu) ^ 0x02000000u) - 0x02000000u;
+        const uint32_t to = called_at(at);
+        if (to == 0) continue;
         return code(to) && rt::peek32(to) == 0x2C040000u && rt::peek32(to + 4) == 0x41820030u &&
                rt::peek32(to + 12) == 0x3CA0CC01u && rt::peek32(to + 16) == 0x38000061u;
     }
     return false;
 }
 }  // namespace
+bool face_copies_found(uint32_t return_address) {
+    const uint32_t gives_up = called_at(return_address - 4);
+    for (uint32_t at = 0x80003100u; at < 0x80800000u; at += 4)  // (the program's own code, modules apart)
+        if (called_at(at) == gives_up && copy_to_texture_next(at + 4)) return true;
+    return false;
+}
 // A Mii's face is drawn from its parts (eyes, mouth, eyebrows, unpacked into the heap) and copied to its
 // texture; RFL then frees the parts and unpacks the next Mii's into the same memory, with no wait for the
 // GPU: the console's is done with them long before. The GPU thread can be a frame's commands behind (it
@@ -1700,7 +1710,12 @@ bool copy_to_texture_next(uint32_t at) {
 // its voices' memory up every 3 ms, 30 KB of it, and the 3D library its models' matrices every frame: with
 // a wait at those, the game and its sound kept step with the graphics card.
 void memory_given_to_gpu(uint32_t return_address) {
-    if (g_gpu_threaded && copy_to_texture_next(return_address)) g_catch_up_after_burst = true;
+    if (!g_gpu_threaded) return;  // (decoded as it is sent: nothing can be behind)
+    // (Once, a few milliseconds, at the first call the program's own code makes.)
+    static bool looked = false;
+    if (!looked && code(return_address - 4) && called_at(return_address - 4) != 0 && (looked = true) && !face_copies_found(return_address))
+        rt::log("no copy of a Mii's face was found in this program's code: the Miis' eyes and mouths may be wrong now and then");
+    if (copy_to_texture_next(return_address)) g_catch_up_after_burst = true;
 }
 
 void load_position_matrix(Cpu& c, uint32_t matrix, uint32_t xf_address, uint32_t tag, const float view[12], uint32_t id) {

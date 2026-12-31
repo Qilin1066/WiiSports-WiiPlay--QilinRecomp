@@ -33,6 +33,9 @@ void catch_up_gpu();
 // `return_address`. Where that is a copy of the EFB to a texture (GXCopyTex), what it has sent the GPU
 // until then is decoded before it goes on past the next burst (gpu.cpp).
 void memory_given_to_gpu(uint32_t return_address);
+// Whether the program has such a copy after any of its calls to the function that returns to
+// `return_address` (DCInvalidateRange); memory_given_to_gpu says so in the log, once, where it has none.
+bool face_copies_found(uint32_t return_address);
 
 // A position matrix load as GXLoadPosMtxImm writes it (mtxtag.cpp, the guest's thread):
 // command 0x10, eleven more words than one, the XF address, and the twelve words at guest
