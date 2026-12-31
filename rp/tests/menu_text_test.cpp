@@ -266,6 +266,15 @@ void test_code(const std::filesystem::path& folder, const std::vector<std::files
         const std::size_t named = menu.find("libusb-1.0", from), rules = menu.find("steam-devices", from);
         check(linux_text < named && linux_text < rules && named < other && rules < other, "Linux's text for a Switch 2 controller names libusb and the udev rules");
     }
+    // The notice on a save asked for that the start couldn't bring back: put together there, shown once the menu is up.
+    int save_notices = 0;
+    if (std::filesystem::exists(folder / "main.cpp"))
+        for (const Literal& each : literals(source(folder / "main.cpp"))) {
+            if (!each.before.ends_with("restore_error = ")) continue;
+            ++save_notices;
+            if (!in_a_phrase(each.text)) fail("no phrase for main.cpp line " + std::to_string(each.line) + ": " + each.text);
+        }
+    check(save_notices == 1, "the notice on a save that couldn't be brought back is found");
     // A phrase of this project's own that the code no longer says: the longest piece between its places.
     // (A message made from pieces has them apart in the source: 14 letters in a row are enough.)
     for (const text::Phrase& phrase : kOwn) {
@@ -299,6 +308,8 @@ void test_messages() {
     is("Captured for a report: C:/x", "Für einen Bericht aufgezeichnet: C:/x");
     is("The computer slept: the game is paused. Close this menu (Esc) to go on.", "Der Computer war im Ruhezustand: Das Spiel ist angehalten. Zum Weiterspielen dieses Menü schließen (Esc).");
     is("A save couldn't be written: a.dat (x).", "Ein Spielstand konnte nicht geschrieben werden: a.dat (x).");
+    is("The save you chose couldn't be restored (a.dat is damaged). The game goes on with the current save; the log has more.",
+       "Der gewählte Spielstand konnte nicht zurückgeholt werden (a.dat is damaged). Das Spiel geht mit dem jetzigen Spielstand weiter; im Protokoll steht mehr.");
     is("Height is 200, outside 0-127", "Größe ist 200, außerhalb von 0-127");
 }
 
