@@ -31,6 +31,7 @@ using rt::Cpu;
 
 namespace rp {
 void dsp_interrupt_enables(uint32_t) {}  // no DSP here
+void memory_given_to_gpu(uint32_t) {}  // nor a GPU
 }  // namespace rp
 
 namespace {

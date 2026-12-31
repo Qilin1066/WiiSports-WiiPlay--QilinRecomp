@@ -1141,6 +1141,9 @@ size_t g_outgoing_size = 0;
 
 unsigned send_run(Cpu& c, const uint8_t* bursts, unsigned n);
 void hand_over();
+void catch_up_gpu_now();
+// memory_given_to_gpu: catch_up_gpu_now once the next burst has gone.
+bool g_catch_up_after_burst = false;
 
 // ---- display lists copied as they're called (the guest's side)
 // The GPU thread reads a display list when it reaches the call to it, which can be a frame's
@@ -1386,6 +1389,7 @@ unsigned send_run(Cpu& c, const uint8_t* bursts, unsigned n) {
         at += m;
         if ((g_outgoing_size += m) == sizeof g_outgoing) hand_over();
     }
+    if (g_catch_up_after_burst) [[unlikely]] g_catch_up_after_burst = false, catch_up_gpu_now();
     return n;
 }
 
@@ -1666,6 +1670,19 @@ void init_gpu() {
 uint64_t fifo_wait_ns() { return g_fifo_wait_ns.load(std::memory_order_relaxed) + g_catch_up_ns.load(std::memory_order_relaxed); }
 uint64_t catch_up_wait_ns() { return g_catch_up_ns.load(std::memory_order_relaxed); }
 void catch_up_gpu() { catch_up_gpu_now(); }
+// A Mii's face is drawn from its parts (eyes, mouth, eyebrows, unpacked into the heap) and copied to its
+// texture; RFL then frees the parts and unpacks the next Mii's into the same memory, with no wait for the
+// GPU: the console's is done with them long before. The GPU thread can be a frame's commands behind (it
+// waits for the renderer, the more so on a slow graphics card), and read the parts when other data was in
+// their place: scribbles for eyes, on another Mii each time. As display lists are (catch_up_gpu_now's
+// comment), the memory is read before it can change. RFL gives the copy's memory up in the cache just
+// before each copy: every draw is sent by then, but for up to 31 bytes in the pipe, and the copy's own
+// commands (45 bytes) push those out. The smallest such copy is 2 KB (32x32 texels of 16 bits); the sound
+// library's buffers, given up every few milliseconds, are smaller.
+void memory_given_to_gpu(uint32_t bytes) {
+    constexpr uint32_t kSmallest = 2048;
+    if (g_gpu_threaded && bytes >= kSmallest) g_catch_up_after_burst = true;
+}
 
 void load_position_matrix(Cpu& c, uint32_t matrix, uint32_t xf_address, uint32_t tag, const float view[12], uint32_t id) {
     // Where the command will start in the decoder's stream: the bursts sent on so far and the

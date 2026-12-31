@@ -649,7 +649,9 @@ int main(int argc, char** argv) {
     std::thread renderer([&] {
         while (!renderer_on.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         while (!stop.load())
-            if (auto f = rp::gx::next_frame(5)) {
+            if (!renderer_on.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            } else if (auto f = rp::gx::next_frame(5)) {
                 const auto note = [](const uint32_t (&m)[3], const float (&at)[3]) {
                     const uint32_t pos = m[0] & 0xFF, tex3 = m[1] & 0xFF;
                     if (pos == 3 && tex3 == 0) g_indices_seen.fetch_or(1);
@@ -658,6 +660,7 @@ int main(int argc, char** argv) {
                     if (at[0] == 123.0f && pos == 6) g_indices_seen.fetch_or(4);
                     if (at[0] == 456.0f && pos == 6) g_indices_seen.fetch_or(8);
                     if (at[0] == 456.0f && pos == 9) g_indices_seen.fetch_or(16);
+                    if (at[0] == 123.0f && pos == 12) g_indices_seen.fetch_or(32);  // (memory reused after a copy)
                 };
                 for (const auto& v : f->vertices) note(v.matrices, v.pos);
                 for (const auto& v : f->small) note(v.matrices, v.pos);
@@ -877,6 +880,35 @@ int main(int argc, char** argv) {
     check(shown() == kFbA, "a frame buffer set without VIFlush isn't shown");
     vi("VIFlush")(c);
     check(shown() == kFbB, "until it is flushed");
+
+    // Memory the GPU reads used again right after a copy to a texture, with no wait for the GPU (a Mii's eyes
+    // and mouth, freed once its face is copied), while the GPU thread is held by a renderer that takes no
+    // frame: the draw has what was there when it was sent.
+    {
+        rp::catch_up_gpu();
+        renderer_on.store(false);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));  // (next_frame's wait over)
+        for (int i = 0; i < 4; ++i) bp(c, 0x52, 1u << 14);
+        cp(c, 0x50, 2u << 9), cp(c, 0x70, 0x1009), cp(c, 0xA0, kArrayA & 0x1FFFFFFFu), cp(c, 0xB0, 12);
+        cp(c, 0x30, 12u);
+        indexed();
+        std::thread taker([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            renderer_on.store(true);
+        });
+        rp::memory_given_to_gpu(2048);  // DCInvalidateRange, and GXCopyTex with its clear
+        bp(c, 0x4F, 0), bp(c, 0x50, 0), bp(c, 0x51, 0xFFFFFF), bp(c, 0x49, 0), bp(c, 0x4A, (31u << 10) | 31u), bp(c, 0x4D, 8);
+        bp(c, 0x4B, 0x00430000u >> 5), bp(c, 0x52, (5u << 4) | (1u << 11)), bp(c, 0x43, 0);
+        std::memset(rt::guest_ptr(kArrayA), 0, 12);
+        taker.join();
+        bp(c, 0x52, 1u << 14);
+        flush(c);
+        rp::catch_up_gpu();
+        for (const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+             !(g_indices_seen.load() & 32) && std::chrono::steady_clock::now() < until;)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        check((g_indices_seen.load() & 32) != 0, "memory used again after a copy to a texture: the draw before it has what it was sent with");
+    }
 
     // A frame buffer past the end of memory (a stale pointer): a black picture, where it stopped the game.
     c.r[3] = 0x817FF000u, vi("VISetNextFrameBuffer")(c);
