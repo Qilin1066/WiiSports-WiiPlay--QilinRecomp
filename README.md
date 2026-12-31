@@ -185,7 +185,7 @@ With Visual Studio's generator (Windows) add `--config Release` to the build, an
 
 ```sh
 sudo apt install git cmake make g++-14 libx11-dev libxext-dev libwayland-dev libxkbcommon-dev libegl-dev \
-                 libasound2-dev libpulse-dev libudev-dev libdbus-1-dev
+                 libasound2-dev libpulse-dev libudev-dev libdbus-1-dev libusb-1.0-0-dev
 git clone https://github.com/Qilin1066/WiiSports-WiiPlay--QilinRecomp && cd WiiSports-WiiPlay--QilinRecomp
 ```
 
