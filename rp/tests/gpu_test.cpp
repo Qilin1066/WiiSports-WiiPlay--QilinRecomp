@@ -892,11 +892,24 @@ int main(int argc, char** argv) {
         cp(c, 0x50, 2u << 9), cp(c, 0x70, 0x1009), cp(c, 0xA0, kArrayA & 0x1FFFFFFFu), cp(c, 0xB0, 12);
         cp(c, 0x30, 12u);
         indexed();
+        // DCInvalidateRange's callers: RFL's goes on to GXCopyTex, the sound library's to another function.
+        constexpr uint32_t kCode = 0x80009000u, kCopyTex = kCode + 0x100, kOther = kCode + 0x200;
+        const uint32_t copy_tex[] = {0x2C040000u, 0x41820030u, 0x80E29648u, 0x3CA0CC01u, 0x38000061u};  // (its first instructions)
+        for (uint32_t i = 0; i < 5; ++i) rt::poke32(kCopyTex + 4 * i, copy_tex[i]), rt::poke32(kOther + 4 * i, 0x4E800020u);
+        for (uint32_t i = 0; i < 2; ++i) {
+            const uint32_t at = kCode + 0x20 * i, to = i == 0 ? kCopyTex : kOther;
+            rt::poke32(at, 0x7F43D378u), rt::poke32(at + 4, 0x38800001u);                 // mr r3, r26; li r4, 1
+            rt::poke32(at + 8, 0x48000001u | ((to - (at + 8)) & 0x03FFFFFCu)), rt::poke32(at + 12, 0x4E800020u);  // bl
+        }
+        const uint64_t waited = rp::catch_up_wait_ns();
+        rp::memory_given_to_gpu(kCode + 0x20);
+        for (int i = 0; i < 8; ++i) bp(c, 0x45, 0);  // (a burst and more; a register that does nothing)
+        check(rp::catch_up_wait_ns() == waited, "memory given up with no copy after it (the sound library's, every 3 ms): the game doesn't wait");
         std::thread taker([&] {
             std::this_thread::sleep_for(std::chrono::milliseconds(300));
             renderer_on.store(true);
         });
-        rp::memory_given_to_gpu(2048);  // DCInvalidateRange, and GXCopyTex with its clear
+        rp::memory_given_to_gpu(kCode);  // DCInvalidateRange, and GXCopyTex with its clear
         bp(c, 0x4F, 0), bp(c, 0x50, 0), bp(c, 0x51, 0xFFFFFF), bp(c, 0x49, 0), bp(c, 0x4A, (31u << 10) | 31u), bp(c, 0x4D, 8);
         bp(c, 0x4B, 0x00430000u >> 5), bp(c, 0x52, (5u << 4) | (1u << 11)), bp(c, 0x43, 0);
         std::memset(rt::guest_ptr(kArrayA), 0, 12);

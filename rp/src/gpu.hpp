@@ -29,10 +29,10 @@ uint64_t catch_up_wait_ns();
 // The GPU thread decodes everything the guest has sent it before this returns (the guest's
 // thread; the GPU's registers do it as a display list is begun, see gpu.cpp).
 void catch_up_gpu();
-// The game gives up `bytes` of memory in the CPU's cache (DCInvalidateRange; the guest's thread): the
-// GPU is to write there, as a copy of the EFB to a texture. What it has sent the GPU until then is
-// decoded before it goes on past the next burst (gpu.cpp).
-void memory_given_to_gpu(uint32_t bytes);
+// The game gives memory up in the CPU's cache (DCInvalidateRange; the guest's thread), and goes on at
+// `return_address`. Where that is a copy of the EFB to a texture (GXCopyTex), what it has sent the GPU
+// until then is decoded before it goes on past the next burst (gpu.cpp).
+void memory_given_to_gpu(uint32_t return_address);
 
 // A position matrix load as GXLoadPosMtxImm writes it (mtxtag.cpp, the guest's thread):
 // command 0x10, eleven more words than one, the XF address, and the twelve words at guest

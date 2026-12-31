@@ -1670,6 +1670,23 @@ void init_gpu() {
 uint64_t fifo_wait_ns() { return g_fifo_wait_ns.load(std::memory_order_relaxed) + g_catch_up_ns.load(std::memory_order_relaxed); }
 uint64_t catch_up_wait_ns() { return g_catch_up_ns.load(std::memory_order_relaxed); }
 void catch_up_gpu() { catch_up_gpu_now(); }
+namespace {
+// Whether the game's code at `at` calls GXCopyTex next: the first call within a few instructions (its two
+// arguments are set there), to a function that begins as GXCopyTex does in every game's SDK (r4, "clear",
+// asked for first, then the pipe's address and the first BP command; GXCopyDisp begins so too).
+bool copy_to_texture_next(uint32_t at) {
+    const auto code = [](uint32_t a) { return (a & 3) == 0 && a >= 0x80000000u && a < 0x81800000u - 32; };
+    for (unsigned i = 0; i < 4; ++i, at += 4) {
+        if (!code(at)) return false;
+        const uint32_t op = rt::peek32(at);
+        if ((op & 0xFC000003u) != 0x48000001u) continue;  // (bl)
+        const uint32_t to = at + ((op & 0x03FFFFFCu) ^ 0x02000000u) - 0x02000000u;
+        return code(to) && rt::peek32(to) == 0x2C040000u && rt::peek32(to + 4) == 0x41820030u &&
+               rt::peek32(to + 12) == 0x3CA0CC01u && rt::peek32(to + 16) == 0x38000061u;
+    }
+    return false;
+}
+}  // namespace
 // A Mii's face is drawn from its parts (eyes, mouth, eyebrows, unpacked into the heap) and copied to its
 // texture; RFL then frees the parts and unpacks the next Mii's into the same memory, with no wait for the
 // GPU: the console's is done with them long before. The GPU thread can be a frame's commands behind (it
@@ -1677,11 +1694,13 @@ void catch_up_gpu() { catch_up_gpu_now(); }
 // their place: scribbles for eyes, on another Mii each time. As display lists are (catch_up_gpu_now's
 // comment), the memory is read before it can change. RFL gives the copy's memory up in the cache just
 // before each copy: every draw is sent by then, but for up to 31 bytes in the pipe, and the copy's own
-// commands (45 bytes) push those out. The smallest such copy is 2 KB (32x32 texels of 16 bits); the sound
-// library's buffers, given up every few milliseconds, are smaller.
-void memory_given_to_gpu(uint32_t bytes) {
-    constexpr uint32_t kSmallest = 2048;
-    if (g_gpu_threaded && bytes >= kSmallest) g_catch_up_after_burst = true;
+// commands (45 bytes) push those out.
+// Only such a call has the game wait, whatever its size: one GXCopyTex follows at once where it returns to.
+// (RFLiCapture's and RFLiSetupCopyTex's alone in Wii Sports, Wii Play and Resort.) The sound library gives
+// its voices' memory up every 3 ms, 30 KB of it, and the 3D library its models' matrices every frame: with
+// a wait at those, the game and its sound kept step with the graphics card.
+void memory_given_to_gpu(uint32_t return_address) {
+    if (g_gpu_threaded && copy_to_texture_next(return_address)) g_catch_up_after_burst = true;
 }
 
 void load_position_matrix(Cpu& c, uint32_t matrix, uint32_t xf_address, uint32_t tag, const float view[12], uint32_t id) {
