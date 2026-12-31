@@ -39,7 +39,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 - The settings menu asks little of the computer while you leave it open and touch nothing.
 - PNG textures of a pack load faster, and screenshots are saved without holding up the game.
 - docs/troubleshooting.md: what the messages mean and what helps.
-- Linux and Steam Deck: the downloads read Nintendo's Switch 2 controllers by USB cable, with their motion (they need the system's libusb). A Switch 2 controller that can't be read (by Bluetooth, or on Windows or a Mac) is named on the Controls page, with what works.
+- Linux and Steam Deck: the downloads read Nintendo's Switch 2 controllers by USB cable, with their motion (they need the system's libusb). A Switch 2 controller that can't be read (by Bluetooth, or on Windows or a Mac) is named on the Controls page, with what works; on Linux, with what it still needs.
 - Recomp Launcher: Wii Sports and Wii Sports Resort say that the European disc is right too.
 - Some rarer kinds of broken data from the game (a stale address of a palette, a vertex format without a position) no longer end it.
 - Android: changing the system's font weight or grammatical gender while playing no longer closes the game.

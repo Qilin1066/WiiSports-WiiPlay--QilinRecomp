@@ -260,6 +260,12 @@ void test_code(const std::filesystem::path& folder, const std::vector<std::files
             if (each.text.starts_with("Paused: another ") && !said) fail("why the game is paused isn't checked: main.cpp line " + std::to_string(each.line));
         }
     check(!std::filesystem::exists(folder / "main.cpp") || paused_said, "the main loop's reason for a pause is found");
+    // On Linux a Switch 2 controller that isn't read may be on its cable already: the text names what else it needs.
+    if (const std::string menu = source(folder / "menu.cpp"); menu.find("unread_switch2_pads") != std::string::npos) {
+        const std::size_t from = menu.find("unread_switch2_pads"), linux_text = menu.find("__linux__", from), other = menu.find("#else", from);
+        const std::size_t named = menu.find("libusb-1.0", from), rules = menu.find("steam-devices", from);
+        check(linux_text < named && linux_text < rules && named < other && rules < other, "Linux's text for a Switch 2 controller names libusb and the udev rules");
+    }
     // A phrase of this project's own that the code no longer says: the longest piece between its places.
     // (A message made from pieces has them apart in the source: 14 letters in a row are enough.)
     for (const text::Phrase& phrase : kOwn) {

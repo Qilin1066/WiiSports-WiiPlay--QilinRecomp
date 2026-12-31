@@ -1273,7 +1273,12 @@ int main(int argc, char** argv) {
                     "that allow it", name.c_str());
     if (display && display->sdl_window())
         for (const std::string& name : display->unread_switch2_pads())
+#if defined(__linux__) && !defined(QILIN_ANDROID)
+            rt::log("%s is connected, but SDL can't read it: a Switch 2 controller needs its USB cable, the system's libusb-1.0 and the "
+                    "steam-devices udev rules", name.c_str());
+#else
             rt::log("%s is connected, but SDL can't read it this way: Switch 2 controllers work by USB cable on Linux only", name.c_str());
+#endif
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
     rp::Background background;  // the app in the background: its sound paused, and the game parked once its save is done
     bool closing_away = false;    // closed there (Android: swiped away): it ends once that is so

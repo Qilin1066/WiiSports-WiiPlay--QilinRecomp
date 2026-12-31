@@ -1087,8 +1087,14 @@ void Menu::controls_page() {
         ImGui::TextWrapped("%s: connected, but this account may not read it. Install the steam-devices package (or its udev rules), then "
                            "connect it again.", name.c_str());
     for (const std::string& name : display_.unread_switch2_pads())
+#if defined(__linux__) && !defined(QILIN_ANDROID)
+        // (On the cable already, or not: what is missing here is named.)
+        ImGui::TextWrapped("%s: connected, but it can't be read. It needs its USB cable, the system's libusb-1.0 and the steam-devices package "
+                           "(or its udev rules). Then connect it again.", name.c_str());
+#else
         ImGui::TextWrapped("%s: connected, but it can't be read this way. Switch 2 controllers work by USB cable on Linux and Steam Deck, not by "
                            "Bluetooth and not on Windows or a Mac.", name.c_str());
+#endif
     ImGui::TextDisabled("Automatic slots stay reserved while unplugged. Explicit choices are remembered.");
     const auto percent = [](const char* label, unsigned& value, int lo, int hi) {
         int v = int(value);

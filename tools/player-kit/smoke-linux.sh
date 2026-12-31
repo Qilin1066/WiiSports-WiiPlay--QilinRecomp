@@ -137,6 +137,8 @@ for game in $games; do
     code=$?
     set -e
     [ "$code" -eq 2 ] && grep -q '^usage: ' run.txt || { cat run.txt; fail "the stand-in $game ended with $code, not its usage"; }
+    # SDL3 is built without a word when libusb's headers aren't there, and then reads no Switch 2 controller.
+    grep -aq 'libusb-1\.0\.so' "$game" || fail "SDL3 in $game was built without libusb (Switch 2 controllers)"
     echo "kit link ($game): ok ($(du -h "$game" | cut -f1))"
 done
 
