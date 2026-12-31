@@ -672,7 +672,7 @@ set_tests_properties(rp_threads_test_cancel_main PROPERTIES TIMEOUT 300 ENVIRONM
                      PASS_REGULAR_EXPRESSION "the game chose to power off: closing")
 add_test(NAME rp_threads_test_restart COMMAND rp_threads_test)
 set_tests_properties(rp_threads_test_restart PROPERTIES TIMEOUT 300 ENVIRONMENT THREADS_TEST_LEAVE=restart
-                     PASS_REGULAR_EXPRESSION "OSRestart started the program again(.|\n)*all passed")
+                     PASS_REGULAR_EXPRESSION "all passed after OSRestart started the program again" FAIL_REGULAR_EXPRESSION "FAIL")
 # The same with Wii Sports Resort's 2009 OS, which replaces OSDisableScheduler too.
 add_executable(rp_threads_test_resort rp/tests/threads_test.cpp rp/src/threads.cpp rp/src/os.cpp rp/src/restart.cpp
                rp/src/priority.cpp host/src/thread_priority.cpp rp/src/rom_font.cpp)

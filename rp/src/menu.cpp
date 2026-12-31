@@ -29,6 +29,7 @@
 #include "menu_widgets.hpp"
 #include "pad_words.hpp"
 #include "qilin/host/pacing.hpp"
+#include "qilin/host/game_mode.hpp"
 #include "sc.hpp"
 #include "mii_editor.hpp"
 #include "os.hpp"
@@ -287,7 +288,7 @@ bool Menu::take_reload_textures() {
 // left: the sync that makes the file durable held up the thread that presents (F3 in play, closing the
 // menu). A failure comes back through the mailbox to be said (tick).
 void Menu::save() {
-    s_.fullscreen = display_.fullscreen();
+    if (!qilin::host::steam_game_mode()) s_.fullscreen = display_.fullscreen();
     qilin::rt::file_worker().post([folder = folder_, saved = s_, mailbox = mailbox_] {
         if (save_settings(folder, saved)) return;
         const std::string file = qilin::utf8_path(settings_file(folder));
@@ -1309,9 +1310,9 @@ void Menu::display_page() {
     }
 #if !defined(QILIN_MENU_HANDHELD)  // iPadOS and Android: the whole screen, always
     ImGui::SeparatorText("Window");
-    bool full = display_.fullscreen();
+    bool full = qilin::host::steam_game_mode() ? s_.fullscreen : display_.fullscreen();
     if (ImGui::Checkbox("Full screen (F11 or Alt+Enter)", &full)) {
-        display_.set_fullscreen(full);
+        if (!qilin::host::steam_game_mode()) display_.set_fullscreen(full);  // (there for the desktop only: a window would be blurred)
         s_.fullscreen = full;
     }
     {
@@ -1637,7 +1638,7 @@ void Menu::game_page() {
             ImGui::PushID(int(i));
             ImGui::TextWrapped("%s", backups[i].label.c_str());
             if (ImGui::Button("Restore and restart")) {
-                s_.fullscreen = display_.fullscreen();
+                if (!qilin::host::steam_game_mode()) s_.fullscreen = display_.fullscreen();
                 // The settings are saved on the way if they can be; a run whose settings can't be
                 // saved (the .ini unreadable, a read-only folder) can still restore a save.
                 (void)qilin::rt::wait_for_files();  // (an earlier save still queued isn't written over this one)

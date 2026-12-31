@@ -7,6 +7,7 @@
 // a time (the fence is waited for before the next is recorded), so the one
 // descriptor set is rewritten for each.
 #include "qilin/host/display.hpp"
+#include "qilin/host/game_mode.hpp"
 #include "qilin/host/refresh_rate.hpp"
 #include "qilin/host/rumble.hpp"
 #include "qilin/host/controller_history.hpp"
@@ -1480,18 +1481,6 @@ bool mouse_report(bool focused, bool moved, bool& kept) {
     return report;
 }
 
-// Steam's game mode (gamescope) shows every window over the whole screen: a smaller one was drawn
-// small and enlarged, blurred. The game starts full screen there.
-[[maybe_unused]] static bool steam_game_mode() {
-#if defined(__linux__) && !defined(__ANDROID__)
-    const char* const desktop = SDL_getenv("XDG_CURRENT_DESKTOP");
-    const char* const gamescope = SDL_getenv("GAMESCOPE_WAYLAND_DISPLAY");
-    return (desktop && std::string_view(desktop) == "gamescope") || (gamescope && *gamescope);
-#else
-    return false;
-#endif
-}
-
 Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
 #if defined(__ANDROID__)
     // The whole screen, always: SDL lays the system's bars over the picture otherwise.
@@ -1762,7 +1751,7 @@ bool Display::poll() {
             e.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED || e.type == SDL_EVENT_WINDOW_RESTORED || fullscreen_event ||
             (display_event && e.display.displayID == SDL_GetDisplayForWindow(d.window)))
             d.need_rebuild = true, d.suboptimal_rebuilds = 0;
-        if (fullscreen_event) d.fullscreen_changed = true;
+        if (fullscreen_event) d.fullscreen_changed = !steam_game_mode();  // (the setting is the desktop's there)
         // The app out of the front, and in it again (app_event_watch has seen to the picture): the controls are let go.
         if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND) {
             d.motion_focused = false;
@@ -2811,13 +2800,15 @@ void Display::set_fullscreen(bool on) {
     (void)on;
     return;  // the whole screen, always: no modes to choose
 #else
-    fullscreen_on(on, SDL_GetDisplayForWindow(impl_->window));
+    // (In Steam's game mode over the whole screen whatever is asked: a smaller window would be blurred up to it.)
+    fullscreen_on(on || steam_game_mode(), SDL_GetDisplayForWindow(impl_->window));
 #endif
 }
 // A mode is its display's: SDL takes the window to the display of the mode it's given.
 void Display::fullscreen_on(bool on, uint32_t display) {
     std::string why;
-    const SDL_DisplayMode* mode = on ? even_mode(display, impl_->picture, why) : nullptr;
+    // (Steam's game mode has the screen itself and only pretends to change its mode.)
+    const SDL_DisplayMode* mode = on && !steam_game_mode() ? even_mode(display, impl_->picture, why) : nullptr;
     impl_->mode_note = why;
     impl_->mode_display = display;
     if (const SDL_DisplayMode* desk = SDL_GetDesktopDisplayMode(display)) {
