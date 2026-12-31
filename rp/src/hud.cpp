@@ -50,7 +50,10 @@
 #include "kept_geometry.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -72,6 +75,14 @@ std::atomic<bool (*)(const gx::Frame&, const gx::Draw&)> g_follows{nullptr};
 // and a flag), so a reader never sees one remote's x with another moment's y.
 constexpr unsigned kAims = 4;
 std::atomic<uint32_t> g_aims[kAims] = {};
+// Where each aim has been lately: a time (ms) above the packed aim, one about every kTrailStep. The
+// cursor in a frame is drawn where the remote pointed when the game read it, a few frames before
+// the aim now.
+constexpr unsigned kTrail = 10, kTrailStep = 12, kTrailMs = 120;
+std::atomic<uint64_t> g_trail[kAims][kTrail] = {};
+uint32_t now_ms() {
+    return uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
 std::atomic<float> g_shown{1.0f};  // set_shown: the widening of the frame on screen
 std::atomic<float> g_far_scale{1.0f};  // set_far_scale
 uint32_t pack_aim(float x, float y) {
@@ -203,8 +214,15 @@ void set_follows_world(bool (*source)(const gx::Frame&, const gx::Draw&)) { g_fo
 void set_aim(unsigned remote, float x, float y, bool on) {
     if (remote >= kAims) return;
     const bool usable = on && std::isfinite(x) && std::isfinite(y);
-    g_aims[remote].store(usable ? pack_aim(x, y) : 0u, std::memory_order_relaxed);
+    const uint32_t aim = usable ? pack_aim(x, y) : 0u;
     // (0 is "off": a packed aim is never 0, as each half of one at -3.9 is still above 0.)
+    const uint32_t before = g_aims[remote].exchange(aim, std::memory_order_relaxed);
+    static unsigned next[kAims] = {};
+    static uint32_t last[kAims] = {};
+    if (const uint32_t now = now_ms(); before && before != aim && now - last[remote] >= kTrailStep) {
+        g_trail[remote][next[remote]++ % kTrail].store(uint64_t{now} << 32 | before, std::memory_order_relaxed);
+        last[remote] = now;
+    }
 }
 
 void set_shown(float widening) {
@@ -517,25 +535,41 @@ void squeeze(gx::Frame& f, float w, Place p, float ix, float iy) {
     {
         float fw, fh;
         frame_size(f, fw, fh);
-        float aim_x[kAims], aim_y[kAims];
+        // The aims now, and after them those of the last moments: a hand moved quickly is drawn where the
+        // remote pointed a few frames ago, away from the aim now, and was placed with the HUD for those
+        // pictures and under the aim for the rest: it flickered between two places. By an earlier aim only
+        // what has the picture of a cursor found at an aim is taken, not a part the pointer has just left.
+        float aim_x[kAims * (1 + kTrail)], aim_y[kAims * (1 + kTrail)];
         unsigned aims = 0;
+        const auto add_aim = [&](uint32_t v) {
+            aim_x[aims] = (unpack_half(v >> 16) + 1.0f) * 0.5f * fw;
+            aim_y[aims] = (1.0f - unpack_half(v)) * 0.5f * fh;
+            ++aims;
+        };
         for (const auto& a : g_aims)
-            if (const uint32_t v = a.load(std::memory_order_relaxed)) {
-                aim_x[aims] = (unpack_half(v >> 16) + 1.0f) * 0.5f * fw;
-                aim_y[aims] = (1.0f - unpack_half(v)) * 0.5f * fh;
-                ++aims;
-            }
+            if (const uint32_t v = a.load(std::memory_order_relaxed)) add_aim(v);
+        const unsigned aims_now = aims;
+        const uint32_t now = now_ms();
+        for (const auto& trail : g_trail)
+            for (const auto& a : trail)
+                if (const uint64_t v = a.load(std::memory_order_relaxed); v && now - uint32_t(v >> 32) <= kTrailMs) add_aim(uint32_t(v));
+        static thread_local std::array<int32_t, 2 * kAims> cursors = [] { std::array<int32_t, 2 * kAims> none; none.fill(INT_MIN); return none; }();
+        static thread_local unsigned next_cursor = 0;
         for (size_t i = flats.size(); aims && i-- > 0;) {
             Flat& fl = flats[i];
             const float width = fl.right - fl.left, height = fl.bottom - fl.top;
             const float margin = 0.03f * width;
-            bool at_aim = false;
+            const int32_t shows = f.draws[fl.draw].textures[0];
+            const bool known = std::find(cursors.begin(), cursors.end(), shows) != cursors.end();
+            bool at_aim = false, at_now = false;
             if (fl.x1 - fl.x0 <= kCursor * width && fl.y1 - fl.y0 <= kCursor * height)
-                for (unsigned k = 0; k < aims && !at_aim; ++k)
+                for (unsigned k = 0; k < (known ? aims : aims_now) && !at_aim; ++k)
                     at_aim = aim_x[k] >= fl.x0 - margin && aim_x[k] <= fl.x1 + margin && aim_y[k] >= fl.y0 - margin &&
-                             aim_y[k] <= fl.y1 + margin;
+                             aim_y[k] <= fl.y1 + margin,
+                    at_now = at_aim && k < aims_now;
             if (!at_aim) break;  // (under the cursor: the HUD, which keeps its rule)
             fl.follows = true;
+            if (at_now && !known) cursors[next_cursor++ % cursors.size()] = shows;
         }
     }
 
@@ -634,6 +668,8 @@ float place(gx::Frame& f) {
         // (Stretched, only what follows the scene or an aim is placed.)
         bool aimed = false;
         for (const auto& a : g_aims) aimed |= a.load(std::memory_order_relaxed) != 0;
+        for (const auto& trail : g_trail)
+            for (const auto& a : trail) aimed |= a.load(std::memory_order_relaxed) != 0;
         const bool followers = aimed || g_follows.load(std::memory_order_relaxed) != nullptr;
         if (inset || (shown > 1.001f && (p != Place::stretched || followers))) squeeze(f, shown, p, ix, iy);
     }

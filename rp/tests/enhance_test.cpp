@@ -4,6 +4,7 @@
 // console's own shape and widened), their cameras' projections and flat
 // parts compared. No window, no GPU: the frames are inspected, not drawn.
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -13,6 +14,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "enhance.hpp"
@@ -432,7 +434,14 @@ void test_hud() {
         };
         scene("a cursor at the aim, edges", hud::Place::edges, w, cursor, {{0, 0, "a part at the left"}, {1, 320, "the cursor"}}, 2);
         scene("a cursor at the aim, stretched", hud::Place::stretched, w, cursor, {{0, kLeave, "a part at the left"}, {1, 320, "the cursor"}}, 2);
+        // Moved quickly: the frame's hand is where the remote pointed a moment ago, and stays placed as before,
+        // for a moment after the aim is lost too.
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        hud::set_aim(0, 0.6f, -0.5f, true);
+        scene("a cursor behind the aim", hud::Place::edges, w, cursor, {{0, 0, "a part at the left"}, {1, 320, "the cursor"}}, 2);
         hud::set_aim(0, 0, 0, false);
+        scene("a cursor just after its aim", hud::Place::edges, w, cursor, {{0, 0, "a part at the left"}, {1, 320, "the cursor"}}, 2);
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
         scene("no aim", hud::Place::edges, w, cursor, {{0, 0, "a part at the left"}, {1, 0, "a part where a cursor was"}}, 2);
 
         // A model drawn into a corner of the EFB for a texture (a small viewport): no camera of the
