@@ -142,6 +142,7 @@ struct Channel {
     uint32_t motion_instance = 0;
     m::Sample sample;
     m::LightPair lights;   // a real remote's, for widen_dots
+    m::LightPair aimed;    // ... and those the game is given, for its pointer (hud.hpp's set_aim)
     uint16_t buttons = 0;  // with the sample
 };
 Channel g_ch[kRemotes];
@@ -240,7 +241,8 @@ void disconnect(uint32_t ch) {
         // A new controller on this channel starts without the previous one's input or motion.
         p.buttons = 0;
         p.sample = {};
-        p.lights = {};
+        p.lights = p.aimed = {};
+        hud::set_aim(ch, 0, 0, false);
         p.remote = {};
         p.nunchuk_body = {};
         p.held[0] = p.held[1] = 0;
@@ -343,6 +345,13 @@ void make_sample(Cpu& c, uint32_t ch) {
              : in.pointer_on                ? m::camera(pose)
                                             : std::array<m::Dot, 4>{};
     if (!in.native || in.native_idle) p.lights = {};  // (picked up again, it starts from what it sees then)
+    // Where the game's pointer is, for the hand it draws there: from the dots it is given, so a mouse, a
+    // pad's stick (which turns the remote here) and a real remote alike. Its camera off, there is none.
+    {
+        double x = 0, y = 0;
+        const bool on = p.dpd != 0 && m::dots_pointer(s.dots, sensor_height(ch), x, y, p.remote.force_g(), &p.aimed);
+        hud::set_aim(ch, static_cast<float>(x), static_cast<float>(-y), on);  // (KPAD's y is down)
+    }
     m::gyroscope(p.remote.rate(), s.gyro, s.gyro_slow);
     // The Nunchuk: in the other hand, pointing ahead (level unless the player tilts or twists it).
     p.nunchuk_body.step(p.targets.nunchuk(in), {});

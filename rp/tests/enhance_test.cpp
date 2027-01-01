@@ -15,6 +15,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "enhance.hpp"
@@ -117,9 +118,12 @@ struct Gx {
         scissor(0, 0, 640, 480);
         ortho(0, 640, 0, 480);
     }
-    // Draws with a picture (an 8x8 texture of 16-bit texels) or without.
-    void picture(bool on) {
-        BP(0x88, 7u | (7u << 10) | (5u << 20)), BP(0x94, 0x00600000u >> 5);
+    // Draws with a picture (an 8x8 texture of 16-bit texels: the n'th, filled with n's low four bits) or without.
+    void picture(bool on, uint32_t n = 0) {
+        const uint32_t at = 0x00600000u + n * 0x1000u;
+        for (uint32_t i = 0; i < 128; i += 4)
+            if (rt::peek32(0x80000000u + at + i) != (n & 15u)) rt::poke32(0x80000000u + at + i, n & 15u);
+        BP(0x88, 7u | (7u << 10) | (5u << 20)), BP(0x94, at >> 5);
         BP(0x28, on ? 1u << 6 : 0u);
     }
     void view(float x, float y, float w, float h) {
@@ -247,6 +251,7 @@ struct Expect {
     float anchor;
     const char* what;
     bool clipped = false;  // its scissor is a pane's clip: squeezed about the same anchor
+    bool begins = false;   // at an edge of the view (640 wide) or past it, which it keeps: only its inner end goes about the anchor
 };
 template <class Scene>
 void scene(const char* name, hud::Place place, float w, Scene&& draw, std::initializer_list<Expect> expects, size_t draws) {
@@ -282,12 +287,14 @@ void scene(const char* name, hud::Place place, float w, Scene&& draw, std::initi
                   at + e.what + " is left as drawn (" + std::to_string(n.x0) + ".." + std::to_string(n.x1) + ")");
             continue;
         }
-        const float x0 = e.anchor + (o.x0 - e.anchor) / w, x1 = e.anchor + (o.x1 - e.anchor) / w;
+        float x0 = e.anchor + (o.x0 - e.anchor) / w, x1 = e.anchor + (o.x1 - e.anchor) / w;
+        if (e.begins && o.x0 <= 1) x0 = o.x0 * x1 / o.x1;  // (what lies past the edge stays past it)
+        else if (e.begins) x1 = 640 + (o.x1 - 640) * (640 - x0) / (640 - o.x0);
         check(close(n.x0, x0) && close(n.x1, x1),
               at + e.what + ": " + std::to_string(o.x0) + ".." + std::to_string(o.x1) + " about " + std::to_string(e.anchor) + " should be " +
                   std::to_string(x0) + ".." + std::to_string(x1) + ", is " + std::to_string(n.x0) + ".." + std::to_string(n.x1));
         // What the squeeze is for: shown `w` times as wide, the part has the width it had unwidened.
-        check(close((n.x1 - n.x0) * w, o.x1 - o.x0, 0.05f), at + e.what + " keeps its width on screen");
+        check(e.begins || close((n.x1 - n.x0) * w, o.x1 - o.x0, 0.05f), at + e.what + " keeps its width on screen");
         const int32_t* os = plain->draws[e.draw].scissor;
         const int32_t* ns = wide->draws[e.draw].scissor;
         if (e.clipped) {
@@ -431,31 +438,204 @@ void test_hud() {
         hud::set_follows_world(nullptr);
 
         // The pointer's cursor, drawn last where the remote points: it stays under the aim (placed as
-        // the 3D is), while the HUD beside it keeps its rule; stretched, the HUD is left and the cursor still placed.
-        hud::set_aim(0, 50.0f / 320.0f - 1.0f, 1.0f - 110.0f / 240.0f, true);
-        const auto cursor = [](Gx& g) {
-            g.quad(40, 300, 80, 320);  // 0: a part at the left
-            g.picture(true);
-            g.quad(40, 100, 60, 120);  // 1: the cursor, at the aim, last
+        // the 3D is). A box there that has moved with no aim yet can be a score, and the HUD beside it keeps its rule.
+        const auto aim_at = [](float x, float y, bool on = true) { hud::set_aim(0, x / 320.0f - 1.0f, 1.0f - y / 240.0f, on); };
+        const auto rest = [] { std::this_thread::sleep_for(std::chrono::milliseconds(150)); };
+        float hand_x = 50, hand_y = 110;  // the hand, 20 by 20, as the game draws it
+        uint32_t hand_shows = 0;
+        const auto hand = [&](Gx& g, float x, float y) {
+            g.picture(true, hand_shows);
+            g.quad(x - 10, y - 10, x + 10, y + 10);
             g.picture(false);
+        };
+        const auto cursor = [&](Gx& g) {
+            g.quad(40, 300, 80, 320);  // 0: a part at the left
+            hand(g, hand_x, hand_y);   // 1: the cursor, last
         };
         const auto plain_box = [](Gx& g) {
             g.quad(40, 300, 80, 320);
             g.quad(40, 100, 60, 120);  // 1: a box with no picture
         };
+        aim_at(50, 110), rest();
         scene("a plain box at the aim", hud::Place::edges, w, plain_box, {{0, 0, "a part at the left"}, {1, 320, "the box"}}, 2);
-        scene("a cursor at the aim, edges", hud::Place::edges, w, cursor, {{0, 0, "a part at the left"}, {1, 320, "the cursor"}}, 2);
-        scene("a cursor at the aim, stretched", hud::Place::stretched, w, cursor, {{0, kLeave, "a part at the left"}, {1, 320, "the cursor"}}, 2);
+        static bool seen = false;  // (the next widening's turn has the hand's picture known already)
+        if (!std::exchange(seen, true)) {
+            // (Letters: the same picture under the aim at two places, each time another way.)
+            scene("a button's letters at the aim", hud::Place::edges, w, [&](Gx& g) { g.quad(40, 300, 80, 320), hand(g, 58, 104); },
+                  {{0, 0, "a part at the left"}, {1, 320, "the letters"}}, 2);
+            aim_at(300, 200), rest();
+            scene("another button's letters", hud::Place::edges, w, [&](Gx& g) { g.quad(40, 300, 80, 320), hand(g, 292, 209); },
+                  {{0, 0, "a part at the left"}, {1, 320, "the letters"}}, 2);
+            aim_at(50, 110), rest();
+            scene("a picture at the aim", hud::Place::edges, w, cursor, {{0, 0, "a part at the left"}, {1, 320, "the picture"}}, 2);
+        }
+        // Found at another place with the aim, it is a cursor: what it points into goes about the middle with it, so the
+        // hand is over what the game finds there.
+        aim_at(hand_x = 300, hand_y = 200), rest();
+        scene("a cursor at the aim", hud::Place::edges, w, cursor, {{0, 320, "a part at the left"}, {1, 320, "the cursor"}}, 2);
         // Moved quickly: the frame's hand is where the remote pointed a moment ago, and stays placed as before,
         // for a moment after the aim is lost too.
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        hud::set_aim(0, 0.6f, -0.5f, true);
-        scene("a cursor behind the aim", hud::Place::edges, w, cursor, {{0, 0, "a part at the left"}, {1, 320, "the cursor"}}, 2);
-        scene("a plain box the aim has left", hud::Place::edges, w, plain_box, {{0, 0, "a part at the left"}, {1, 0, "the box"}}, 2);
-        hud::set_aim(0, 0, 0, false);
-        scene("a cursor just after its aim", hud::Place::edges, w, cursor, {{0, 0, "a part at the left"}, {1, 320, "the cursor"}}, 2);
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
-        scene("no aim", hud::Place::edges, w, cursor, {{0, 0, "a part at the left"}, {1, 0, "a part where a cursor was"}}, 2);
+        aim_at(512, 360);
+        scene("a cursor behind the aim", hud::Place::edges, w, cursor, {{0, 320, "a part at the left"}, {1, 320, "the cursor"}}, 2);
+        aim_at(0, 0, false);
+        scene("a cursor just after its aim", hud::Place::edges, w, cursor, {{0, 320, "a part at the left"}, {1, 320, "the cursor"}}, 2);
+
+        // Wii Party's main menu, as it draws it: panels in pieces, a row's own and its neighbours' making one line from
+        // 32 to 618 of 640; buttons at both sides; the hand; and after it the hands of players without a remote, the
+        // same picture, unseen in the middle.
+        const auto menu = [&](Gx& g) {
+            g.quad(35, 38, 589, 202);     // 0: the upper panel
+            g.quad(589, 38, 605, 202);    // 1: its right edge
+            g.quad(376, 198, 618, 383);   // 2: the panel picked, over its row
+            g.quad(32, 183, 160, 251);    // 3: a panel's label, at the left
+            g.quad(59, 374, 197, 454);    // 4: a button at the left
+            g.quad(443, 374, 581, 454);   // 5: ... and at the right
+            hand(g, hand_x, hand_y);      // 6
+            hand(g, 324, 259);            // 7: a second player's
+        };
+        aim_at(hand_x = 496, hand_y = 317);
+        scene("a menu pointed into", hud::Place::edges, w, menu,
+              {{0, 320, "the upper panel"}, {1, 320, "its edge"}, {2, 320, "the panel picked"}, {3, 320, "a label"}, {4, 320, "a button at the left"},
+               {5, 320, "a button at the right"}, {6, 320, "the hand"}, {7, 320, "another player's hand"}}, 8);
+        check(hud::shown_widening() == 1.0f, "the frame on screen isn't widened yet");
+        hud::set_shown(w);
+        check(hud::shown_widening() == w, "... and is: the aim goes into the game's own picture");
+        // A background in two pieces still fills the view, the seam between them where the rest has it.
+        scene("a cursor over a background in pieces", hud::Place::edges, w,
+              [&](Gx& g) {
+                  g.quad(0, 0, 330, 480), g.quad(330, 0, 640, 480);
+                  hand(g, hand_x, hand_y);
+              },
+              {{0, 320, "its left piece", false, true}, {1, 320, "its right piece", false, true}, {2, 320, "the cursor"}}, 3);
+        // The hand in a layer that isn't placed (a stretched HUD, or what a texture copy reads back): left with what it
+        // points at, and the aim is where the player points on the picture as shown.
+        scene("a menu pointed into, stretched", hud::Place::stretched, w, menu,
+              {{0, kLeave, "the upper panel"}, {5, kLeave, "a button at the right"}, {6, kLeave, "the hand"}}, 8);
+        check(hud::shown_widening() == 1.0f, "a hand in a stretched HUD: the aim is left alone");
+        scene("a menu pointed into, again", hud::Place::edges, w, menu, {{5, 320, "a button at the right"}, {6, 320, "the hand"}}, 8);
+        check(hud::shown_widening() == w, "... and placed again, it isn't");
+        scene("a hand in a layer read back", hud::Place::edges, w, [&](Gx& g) { menu(g), g.copy_texture(0, 0, 640, 480); },
+              {{5, kLeave, "a button at the right"}, {6, kLeave, "the hand"}}, 8);
+        check(hud::shown_widening() == 1.0f, "a hand in a layer read back: the aim is left alone");
+        // The hand gone (the pointer off the picture, or the game's hand hidden), however long: while the same screen
+        // is drawn nothing in it moves, nor does the aim; another screen has its own.
+        const auto screen = [&](Gx& g, uint32_t from, bool with_hand) {
+            for (uint32_t n = 0; n < 4; ++n) g.picture(true, from + n), g.quad(40, 60 + 90 * float(n), 90, 100 + 90 * float(n));
+            g.picture(false);
+            if (with_hand) hand(g, hand_x, hand_y);
+        };
+        const auto gone = [&] { aim_at(0, 0, false), std::this_thread::sleep_for(std::chrono::milliseconds(2100)); };
+        scene("a hand in a page read back", hud::Place::edges, w, [&](Gx& g) { screen(g, 1, true), g.copy_texture(0, 0, 640, 480); },
+              {{0, kLeave, "a button at the left"}, {4, kLeave, "the hand"}}, 5);
+        gone();
+        scene("... without its hand", hud::Place::edges, w, [&](Gx& g) { screen(g, 1, false), g.copy_texture(0, 0, 640, 480); }, {{0, kLeave, "a button at the left"}}, 4);
+        check(hud::shown_widening() == 1.0f, "a page read back whose hand is gone: the aim stays as it was");
+        aim_at(hand_x, hand_y);
+        scene("a page with the hand", hud::Place::edges, w, [&](Gx& g) { screen(g, 1, true); }, {{0, 320, "a button at the left"}, {4, 320, "the hand"}}, 5);
+        // The hand as Wii Sports and Resort draw it. Found in a stretched HUD, it is told by the aim (shown_widening).
+        const auto found = [&](const char* what, bool want, auto&& draw) {
+            scene("a page with the hand, again", hud::Place::edges, w, [&](Gx& g) { screen(g, 1, true); }, {{4, 320, "the hand"}}, 5);
+            check(hud::shown_widening() == w, "the hand is placed");
+            hud::set_place(hud::Place::stretched);
+            Gx g;
+            g_test_widening = w;
+            g.setup(), screen(g, 1, false), draw(g), g.scene_3d();
+            gx::recycle_frame(g.end());
+            check((hud::shown_widening() == 1.0f) == want, what);
+        };
+        const auto other = [&](Gx& g, uint32_t n, float x0, float y0, float x1, float y1) { g.picture(true, n), g.quad(x0, y0, x1, y1), g.picture(false); };
+        found("a hand with unused triangles at the origin is found", true, [&](Gx& g) {
+            g.picture(true, hand_shows), g.quads({{hand_x - 10, hand_y - 10, hand_x + 10, hand_y + 10}, {0, 0, 0, 0}}), g.picture(false);
+        });
+        found("a hand before others far above the picture is found", true, [&](Gx& g) { hand(g, hand_x, hand_y), other(g, 9, 300, -400, 320, -380); });
+        found("a hand with its dots after it is found", true, [&](Gx& g) { hand(g, hand_x, hand_y), other(g, 9, hand_x - 10, hand_y + 8, hand_x + 10, hand_y + 14); });
+        found("a hand before a part elsewhere isn't: the HUD is drawn after the hand", false, [&](Gx& g) { hand(g, hand_x, hand_y), other(g, 9, 100, 440, 120, 460); });
+        const auto page_taken = [&](Gx& g, uint32_t from, bool with_hand) {  // (the whole picture copied, the scene in it)
+            g.scene_3d(), g.ortho(0, 640, 0, 480);
+            screen(g, from, with_hand), g.copy_texture(0, 0, 640, 456);
+        };
+        scene("a page whose picture is taken", hud::Place::edges, w, [&](Gx& g) { page_taken(g, 1, true); }, {{1, 320, "a button at the left"}, {5, 320, "the hand"}}, 6);
+        scene("a band and a broad panel", hud::Place::edges, w,
+              [&](Gx& g) {
+                  g.quad(24, 60, 620, 300);                                 // 0
+                  g.quad(0, 400, 330, 450), g.quad(330, 400, 640, 450);     // 1, 2
+                  g.quad(100, 410, 180, 440);                               // 3: in the band's line
+                  hand(g, hand_x, hand_y);                                  // 4
+              },
+              {{0, 320, "a panel short of both edges"}, {1, 320, "a band's left piece", false, true}, {2, 320, "... and its right", false, true}, {3, 320, "a button in the band"}, {4, 320, "the hand"}}, 5);
+        // Wii Sports' bars begin past the edge, and Resort's band has pieces the game keeps out of the picture: those
+        // stay out.
+        scene("bars that begin past the edges", hud::Place::edges, w,
+              [&](Gx& g) {
+                  g.quad(-60, 30, 190, 56), g.quad(396, 400, 700, 430);
+                  g.quad(-220, 242, -70, 360), g.quad(-70, 242, 678, 360), g.quad(678, 242, 830, 360);
+                  hand(g, hand_x, hand_y);
+              },
+              {{0, 320, "a bar from the left", false, true}, {1, 320, "a bar from the right", false, true}, {2, 0, "a piece out at the left"},
+               {3, kLeave, "the band"}, {4, 640, "a piece out at the right"}, {5, 320, "the hand"}}, 6);
+        // A panel slid in from the left and out at the right, a pixel a frame: what shows of it never steps.
+        {
+            float worst = 0, before0 = 0, before1 = 0;
+            bool whole = true, rests = false;
+            g_test_widening = w;
+            for (int at = -230; at <= 680; ++at) {
+                Gx g;
+                g.setup(), g.quad(float(at), 60, float(at + 200), 120), hand(g, hand_x, hand_y), g.scene_3d();
+                auto f = g.end();
+                if (!f || f->draws.size() != 3) {
+                    whole = false;
+                    break;
+                }
+                const Span n = span_of(*f, 0);
+                const float x0 = std::clamp(n.x0, 0.0f, 640.0f), x1 = std::clamp(n.x1, 0.0f, 640.0f);
+                if (at > -230) worst = std::max({worst, std::fabs(x0 - before0), std::fabs(x1 - before1)});
+                before0 = x0, before1 = x1;
+                if (at == 40) rests = close(n.x0, 320 + (40 - 320) / w) && close(n.x1, 320 + (240 - 320) / w);
+                gx::recycle_frame(std::move(f));
+            }
+            g_test_widening = 1.0f;
+            check(whole && worst < 10, "a panel slid across a pixel at a time moves " + std::to_string(worst).substr(0, 4) + " at most");
+            check(rests, "... and off the edges is where the game finds it");
+        }
+        scene("a page with the hand once more", hud::Place::edges, w, [&](Gx& g) { screen(g, 1, true); }, {{4, 320, "the hand"}}, 5);
+        scene("the next page, its hand not there yet", hud::Place::edges, w, [&](Gx& g) { screen(g, 21, false); }, {{0, 320, "a button at the left"}}, 4);
+        gone();
+        scene("the page without its hand", hud::Place::edges, w, [&](Gx& g) { screen(g, 21, false); }, {{0, 320, "a button at the left"}}, 4);
+        scene("one button of four another", hud::Place::edges, w, [&](Gx& g) { screen(g, 22, false); }, {{0, 320, "a button at the left"}}, 4);
+        scene("everything hidden", hud::Place::edges, w, [&](Gx& g) { g.quad(0, 0, 640, 480); }, {{0, kLeave, "a fade"}}, 1);
+        scene("... and back", hud::Place::edges, w, [&](Gx& g) { screen(g, 22, false); }, {{0, 320, "a button at the left"}}, 4);
+        scene("another screen, no pointer in it", hud::Place::edges, w, [&](Gx& g) { screen(g, 41, false); }, {{0, 0, "a score at the left"}}, 4);
+        check(hud::shown_widening() == w, "... where the aim is as the picture's widening has it");
+        scene("its picture taken", hud::Place::edges, w, [&](Gx& g) { page_taken(g, 41, false); }, {{1, kLeave, "a score at the left"}}, 5);
+        scene("a broad panel there", hud::Place::edges, w, [&](Gx& g) { screen(g, 41, false), g.quad(24, 60, 620, 300); }, {{4, kLeave, "a panel nine tenths across"}}, 5);
+        // (A button and its label under the pointer, drawn last: looked at, and left to the HUD's rule.)
+        aim_at(50, 440), rest();
+        scene("a button and its label", hud::Place::edges, w, [&](Gx& g) { screen(g, 41, false), other(g, 50, 40, 430, 90, 450), other(g, 51, 76, 435, 88, 445); },
+              {{4, 0, "the button"}, {5, 0, "its label"}}, 6);
+        // (A score the pointer comes to rest on, its digit changing under it.)
+        const auto score = [&](Gx& g, uint32_t digit) { screen(g, 41, false), other(g, digit, 540, 440, 570, 460); };
+        aim_at(200, 200), rest();
+        scene("a score", hud::Place::edges, w, [&](Gx& g) { score(g, 52); }, {{4, 640, "the score"}}, 5);
+        aim_at(555, 450), rest();
+        scene("a score under the pointer", hud::Place::edges, w, [&](Gx& g) { score(g, 52); }, {{4, 640, "the score"}}, 5);
+        scene("a score changing under the pointer", hud::Place::edges, w, [&](Gx& g) { score(g, 53); }, {{4, 640, "the score"}}, 5);
+        // There the hand's picture, loaded anew at another place, is known at once.
+        static uint32_t copies = 64;  // (16 apart: the same picture)
+        hand_shows = copies, copies += 16;
+        aim_at(hand_x, hand_y);
+        scene("the hand in a new scene", hud::Place::edges, w, [&](Gx& g) { screen(g, 41, true); }, {{0, 320, "a button at the left"}, {4, 320, "the hand"}}, 5);
+        // Two players' hands, and between them a third's that the game holds at the edge, its aim past it.
+        hud::set_aim(1, 0.5f, 0.5f, true);
+        scene("three hands", hud::Place::edges, w,
+              [&](Gx& g) { screen(g, 41, false), hand(g, 480, 120), hand(g, 625, 300), hand(g, hand_x, hand_y); },
+              {{4, 320, "the second player's hand"}, {5, 320, "the third's"}, {6, 320, "the first's"}}, 7);
+        hud::set_aim(1, 0, 0, false);
+        // And without a pointer, each part by its rule again.
+        gone();
+        hand_shows = 0;
+        hud::set_shown(1.0f);
+        scene("no aim", hud::Place::edges, w, [&](Gx& g) { screen(g, 1, true); }, {{0, 0, "a part at the left"}}, 5);
 
         // A model drawn into a corner of the EFB for a texture (a small viewport): no camera of the
         // scene's, left as it is.

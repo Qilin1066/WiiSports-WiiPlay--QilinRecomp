@@ -1773,18 +1773,6 @@ int main(int argc, char** argv) {
         rp::g_speakers_on = settings.speaker;  // (read by the guest's sound thread: a bool, set from here alone)
         // The players' Wii Remotes (without a display, --headless: the scripted presses and pointer alone).
         if (!rp::replay()) controls.update(settings, display.get(), rp::frame_count() / double(rp::retrace_hz()));  // (game time: see the top)
-        {  // where the remotes point, for the cursor the game draws there (hud.hpp's set_aim)
-            std::array<rp::RemoteInput, rp::kRemotes> aims;
-            {
-                const std::lock_guard l(rp::g_input_lock);
-                aims = rp::g_remote_input;
-            }
-            for (unsigned i = 0; i < rp::kRemotes; ++i) {
-                float gx = 0, gy = 0;
-                rp::hud::picture_to_guest(aims[i].point_x, aims[i].point_y, gx, gy);
-                rp::hud::set_aim(i, gx, gy, aims[i].present && aims[i].pointer_on);
-            }
-        }
         if (!renderer) {  // headless: nothing shows the frames, so they're only waited for, not converted
             if (replay_ended.load(std::memory_order_acquire)) {  // RP_REPLAY_RETRACES: nothing left to show, so out (it went on for ever)
                 rp::before_exit();

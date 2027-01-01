@@ -41,6 +41,9 @@ int32_t texture_from_copy(uint32_t address, uint32_t width, uint32_t height, uin
 inline constexpr size_t kCacheEntries = 2048;
 inline constexpr size_t kCacheBytes = size_t(512) << 20;
 void textures_end_frame(Frame& frame);
+// What a texture still in the cache holds (its data, shape and palette hashed), the same for the same picture
+// loaded at another address; 0: an EFB copy's id, or none. Looks through the cache: for a texture or two.
+uint64_t texture_content(int32_t id);
 // Every texture the renderer had is gone (it was made again after its device was lost): from the
 // frame after the one being recorded, each is decoded from the game's memory and handed over again.
 // The EFB's copies were only on the GPU and can't be decoded: those kept in the computer's memory

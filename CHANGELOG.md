@@ -67,6 +67,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 - A real Wii Remote's pointer moves up when you point up. In all three games the hand went down instead, with the sensor bar above or below the screen; the mouse and other controllers were right.
 - In a picture wider than the game's own, the hand is drawn where a real Wii Remote points when it is held upside down too, and no longer jumps when the remote loses sight of one of the sensor bar's two lights.
 - In a picture wider than the game's own, the hand no longer flickers between two places when it is moved quickly.
+- In a picture wider than the game's own, a menu's buttons and panels are where you point at them, and have their own shape. Buttons at the sides were drawn away from where the game has them, the frame around a chosen Mii came apart, and the panels where you choose a Mii were stretched. The hand is where you point with a controller's stick too.
 - The Miis' eyes are always their own. Now and then a Mii or two had grey scribbles for eyes, others each time the game was started.
 
 ## [0.5.0] - 2026-12-27

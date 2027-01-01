@@ -44,9 +44,21 @@ void set_follows_world(bool (*source)(const gx::Frame&, const gx::Draw&));
 // a flat part that follows the aim, not the HUD: the last flat draws of a frame
 // (and those just before them) that hold an aim point, each small, are placed
 // as a mark that follows the world is, so the cursor stays under the aim in a
-// widened scene and isn't moved by the insets. Main thread, after the controls
-// are read; at most four remotes.
+// widened scene and isn't moved by the insets. Other players' hands drawn after
+// it, the same picture, are stepped over. Once it has moved with the aim it is a
+// cursor and not a score the pointer rests on, and while it is there every flat
+// part that doesn't fill its view goes about the view's middle with it: what it
+// is over is what the game finds there. In a stretched HUD, or a layer a texture
+// copy reads back, it is left with what it points at, and the aim as well
+// (shown_widening). All this stays while the same screen is drawn (its flat
+// parts' pictures), the cursor seen or not, so nothing jumps when it goes and
+// comes. Where the game's samples are made (wpad.cpp); at most four remotes.
 void set_aim(unsigned remote, float x, float y, bool on);
+bool aim_of(unsigned remote, float& x, float& y);  // ... as last set; false: off
+
+// What a texture holds, by its id (texture.hpp's texture_content; 0: not known):
+// a cursor loaded again for another scene is known from the one before.
+void set_picture_source(uint64_t (*source)(int32_t));
 
 // How many times farther than the game asks its cameras' far planes are set (enhance.cpp's draw
 // distance, where it is installed; 1: as the game sets them). Pictures between frames weigh a
@@ -60,13 +72,14 @@ float far_scale();
 // The main loop, at each present: the widening of the frame now on screen (1:
 // shown at the console's own shape).
 void set_shown(float widening);
-// The widening of the frame on screen (gx::Frame::widening of the one last presented).
+// The widening of the frame on screen (gx::Frame::widening of the one last presented), for the pointer: 1 while
+// the game's cursor is in a layer that isn't placed, where the game's own picture is as wide as the one shown.
 float shown_widening();
 // A point over the picture as it is shown (-1 to 1 each way, y up: as
 // Display::mouse_moved gives it, the letterbox already taken off) to where it is
 // in the game's own picture (-1 to 1, y up), for the frame on screen: across, w
-// times as far from the middle (the 3D is drawn w times narrower, and so is the
-// HUD's middle third and the cursor); up and down as it is. Beyond 1 is off the
+// times as far from the middle (the 3D is drawn w times narrower, and so are the
+// cursor and the flat parts with it); up and down as it is. Beyond 1 is off the
 // game's own picture (the sides only a wider picture shows).
 void picture_to_guest(float x, float y, float& gx, float& gy);
 // The same in the game's 640x480 screen (y down, 0,0 its top left corner), as

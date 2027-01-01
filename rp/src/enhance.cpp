@@ -16,6 +16,7 @@
 #include <cmath>
 
 #include "hud.hpp"
+#include "texture.hpp"
 
 namespace rp::enhance {
 
@@ -58,6 +59,7 @@ void set_aspect(float aspect, float console, Hud hud) {
     g_widening.store(console > 0 ? std::clamp(aspect / console, 1.0f, 3.0f) : 1.0f, std::memory_order_relaxed);
     hud::set_place(hud == Hud::edges ? hud::Place::edges : hud == Hud::middle ? hud::Place::middle : hud::Place::stretched);
     hud::set_widening_source(wanted);
+    hud::set_picture_source(gx::texture_content);
 }
 
 float widening() { return wanted(); }

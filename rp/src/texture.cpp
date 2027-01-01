@@ -2428,6 +2428,16 @@ void textures_begin_frame(Frame& frame) {
 uint32_t textures_age() { return g_age_asked.load(std::memory_order_acquire); }
 void textures_lost() { g_age_asked.fetch_add(1, std::memory_order_release); }
 
+uint64_t texture_content(int32_t id) {
+    for (const auto& [key, e] : g_cache) {
+        if (e.id != id) continue;
+        const auto& [address, format, w, h, levels, palette] = key;
+        const uint64_t shape = uint64_t{format} << 32 | uint64_t{levels} << 24 | uint64_t{w} << 12 | h;
+        return (e.hash ^ palette * 31 ^ shape * 0x9E3779B97F4A7C15ull) | 1;
+    }
+    return 0;
+}
+
 void textures_end_frame(Frame& frame) {
     frame.textures_age = g_age;
     if (const uint32_t asked = textures_age(); asked != g_age) [[unlikely]] {
