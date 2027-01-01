@@ -187,10 +187,15 @@ int main() {
         check(hand(), "the hand is looked for there");
         rp::hud::set_shown(1.0f), pointer(x, y);
         check(is(x, y, 0.3), "a real remote at the console's own shape: as its camera sees it");
+        const auto hand_x = [&] { return rp::hud::aim_of(0, ax, ay) ? ax : 0.0f; };
         // A pad's stick turns the remote itself: the hand is looked for where that points.
         in.native = false, in.point_x = in.point_y = 0, ++in.recentre_seq, pointer(x, y);
         check(hand() && std::fabs(ax) < 0.02, "a pad's pointer in the middle");
-        in.turn = {0, 0, -0.1}, pointer(x, y), in.turn = {};
+        // (It turns by the clock: held until the hand has moved, not for a number of samples, which on a slow
+        // computer are long enough to turn it off the screen.)
+        in.turn = {0, 0, -0.1};
+        for (int i = 0; i < 2000 && hand_x() < 0.15f; ++i) sample(c);
+        in.turn = {}, pointer(x, y);
         check(hand() && ax > 0.1f, "... and turned by its stick");
         call(c, "WPADControlDpd", 0), sample(c);
         check(!rp::hud::aim_of(0, ax, ay), "a game that turned the camera off has no hand to look for");
