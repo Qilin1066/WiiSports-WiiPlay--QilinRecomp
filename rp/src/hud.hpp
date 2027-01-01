@@ -48,7 +48,7 @@ void set_follows_world(bool (*source)(const gx::Frame&, const gx::Draw&));
 // it, the same picture, are stepped over. Once it has moved with the aim it is a
 // cursor and not a score the pointer rests on, and while it is there every flat
 // part that doesn't fill its view goes about the view's middle with it: what it
-// is over is what the game finds there. In a stretched HUD, or a layer a texture
+// is over is what the game finds there. In a stretched HUD too; in a layer a texture
 // copy reads back, it is left with what it points at, and the aim as well
 // (shown_widening). All this stays while the same screen is drawn (its flat
 // parts' pictures), the cursor seen or not, so nothing jumps when it goes and

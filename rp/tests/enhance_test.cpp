@@ -508,13 +508,13 @@ void test_hud() {
                   hand(g, hand_x, hand_y);
               },
               {{0, 320, "its left piece", false, true}, {1, 320, "its right piece", false, true}, {2, 320, "the cursor"}}, 3);
-        // The hand in a layer that isn't placed (a stretched HUD, or what a texture copy reads back): left with what it
-        // points at, and the aim is where the player points on the picture as shown.
+        // A stretched HUD is placed where a hand points into it: the 3D under a sight is narrowed there too.
         scene("a menu pointed into, stretched", hud::Place::stretched, w, menu,
-              {{0, kLeave, "the upper panel"}, {5, kLeave, "a button at the right"}, {6, kLeave, "the hand"}}, 8);
-        check(hud::shown_widening() == 1.0f, "a hand in a stretched HUD: the aim is left alone");
+              {{0, 320, "the upper panel"}, {5, 320, "a button at the right"}, {6, 320, "the hand"}}, 8);
+        check(hud::shown_widening() == w, "a hand in a stretched HUD: the aim goes with the 3D");
+        // The hand in a layer a texture copy reads back: left with what it points at, and the aim is where the player
+        // points on the picture as shown.
         scene("a menu pointed into, again", hud::Place::edges, w, menu, {{5, 320, "a button at the right"}, {6, 320, "the hand"}}, 8);
-        check(hud::shown_widening() == w, "... and placed again, it isn't");
         scene("a hand in a layer read back", hud::Place::edges, w, [&](Gx& g) { menu(g), g.copy_texture(0, 0, 640, 480); },
               {{5, kLeave, "a button at the right"}, {6, kLeave, "the hand"}}, 8);
         check(hud::shown_widening() == 1.0f, "a hand in a layer read back: the aim is left alone");
@@ -533,14 +533,13 @@ void test_hud() {
         check(hud::shown_widening() == 1.0f, "a page read back whose hand is gone: the aim stays as it was");
         aim_at(hand_x, hand_y);
         scene("a page with the hand", hud::Place::edges, w, [&](Gx& g) { screen(g, 1, true); }, {{0, 320, "a button at the left"}, {4, 320, "the hand"}}, 5);
-        // The hand as Wii Sports and Resort draw it. Found in a stretched HUD, it is told by the aim (shown_widening).
+        // The hand as Wii Sports and Resort draw it. Found in a layer read back, it is told by the aim (shown_widening).
         const auto found = [&](const char* what, bool want, auto&& draw) {
             scene("a page with the hand, again", hud::Place::edges, w, [&](Gx& g) { screen(g, 1, true); }, {{4, 320, "the hand"}}, 5);
             check(hud::shown_widening() == w, "the hand is placed");
-            hud::set_place(hud::Place::stretched);
             Gx g;
             g_test_widening = w;
-            g.setup(), screen(g, 1, false), draw(g), g.scene_3d();
+            g.setup(), screen(g, 1, false), draw(g), g.copy_texture(0, 0, 640, 480), g.scene_3d();
             gx::recycle_frame(g.end());
             check((hud::shown_widening() == 1.0f) == want, what);
         };
@@ -550,7 +549,7 @@ void test_hud() {
         });
         found("a hand before others far above the picture is found", true, [&](Gx& g) { hand(g, hand_x, hand_y), other(g, 9, 300, -400, 320, -380); });
         found("a hand with its dots after it is found", true, [&](Gx& g) { hand(g, hand_x, hand_y), other(g, 9, hand_x - 10, hand_y + 8, hand_x + 10, hand_y + 14); });
-        found("a hand before a part elsewhere isn't: the HUD is drawn after the hand", false, [&](Gx& g) { hand(g, hand_x, hand_y), other(g, 9, 100, 440, 120, 460); });
+        found("a hand, known for one, before a part elsewhere is found", true, [&](Gx& g) { hand(g, hand_x, hand_y), other(g, 9, 100, 440, 120, 460); });
         const auto page_taken = [&](Gx& g, uint32_t from, bool with_hand) {  // (the whole picture copied, the scene in it)
             g.scene_3d(), g.ortho(0, 640, 0, 480);
             screen(g, from, with_hand), g.copy_texture(0, 0, 640, 456);
@@ -607,6 +606,7 @@ void test_hud() {
         scene("... and back", hud::Place::edges, w, [&](Gx& g) { screen(g, 22, false); }, {{0, 320, "a button at the left"}}, 4);
         scene("another screen, no pointer in it", hud::Place::edges, w, [&](Gx& g) { screen(g, 41, false); }, {{0, 0, "a score at the left"}}, 4);
         check(hud::shown_widening() == w, "... where the aim is as the picture's widening has it");
+        scene("... with the HUD stretched", hud::Place::stretched, w, [&](Gx& g) { screen(g, 41, false); }, {{0, kLeave, "a score at the left"}}, 4);
         scene("its picture taken", hud::Place::edges, w, [&](Gx& g) { page_taken(g, 41, false); }, {{1, kLeave, "a score at the left"}}, 5);
         scene("a broad panel there", hud::Place::edges, w, [&](Gx& g) { screen(g, 41, false), g.quad(24, 60, 620, 300); }, {{4, kLeave, "a panel nine tenths across"}}, 5);
         // (A button and its label under the pointer, drawn last: looked at, and left to the HUD's rule.)

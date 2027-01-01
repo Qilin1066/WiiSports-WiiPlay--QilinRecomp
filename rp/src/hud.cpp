@@ -742,7 +742,7 @@ void squeeze(gx::Frame& f, float w, Place p, float ix, float iy) {
             if (const Cursor* c = cursor_of(f.draws[fl.draw].textures[0]); !(c && c->moves) && stands(fl)) continue;
             // (In a layer that isn't placed it stays as drawn with what it points at, and so does the aim:
             // shown_widening.)
-            const bool layer = fl.read_back || p == Place::stretched;
+            const bool layer = fl.read_back;
             if (!layer && sure) fl.follows = true;
             const int32_t shows = f.draws[fl.draw].textures[0];
             const float x = 0.5f * (fl.x0 + fl.x1), y = 0.5f * (fl.y0 + fl.y1);
@@ -762,6 +762,18 @@ void squeeze(gx::Frame& f, float w, Place p, float ix, float iy) {
                 else c->moves = std::fabs(x - c->x) + std::fabs(y - c->y) > 5 * near_by;
             }
             if (c->moves) (layer ? layered : placed) = true;
+        }
+        // A picture known for a cursor is one wherever it is drawn (a sight, and the scores after it).
+        for (Flat& fl : flats) {
+            const Cursor* c = unseen(fl) ? nullptr : cursor_of(f.draws[fl.draw].textures[0]);
+            if (!c || !c->moves || fl.x1 - fl.x0 > kCursor * (fl.right - fl.left) || fl.y1 - fl.y0 > kCursor * (fl.bottom - fl.top)) continue;
+            const float margin = 0.03f * (fl.right - fl.left);
+            bool at_aim = false;
+            for (unsigned k = 0; k < aims && !at_aim; ++k)
+                at_aim = aim_x[k] >= fl.x0 - margin && aim_x[k] <= fl.x1 + margin && aim_y[k] >= fl.y0 - margin && aim_y[k] <= fl.y1 + margin;
+            if (!at_aim) continue;
+            if (!fl.read_back) fl.follows = true;
+            (fl.read_back ? layered : placed) = true;
         }
         std::swap(stood, standing);
         // The screen, by the pictures of its flat parts (the cursors' aside): another once fewer than a third of
@@ -796,7 +808,9 @@ void squeeze(gx::Frame& f, float w, Place p, float ix, float iy) {
     // nearly across the view was taken for something that fills it, and left, and so was a panel nine tenths across.
     // What reaches both edges does fill it. What begins at an edge or past it, a header's tab, a band's piece, still
     // does, its inner end about the middle as the rest: moved in whole, it left a gap there. held_at_edges.)
-    const bool pointed = w > 1.001f && p != Place::stretched && pointed_into(Pointed::placed);
+    // (With the HUD stretched as well: the 3D is narrowed all the same, and a sight left stretched over it missed what it
+    // was on.)
+    const bool pointed = w > 1.001f && pointed_into(Pointed::placed);
     std::erase_if(flats, [&](const Flat& fl) { return fl.read_back || ((fl.broad || fl.in_whole) && !pointed); });
 
     // Lines: a part is the draws that sit side by side in one view.
