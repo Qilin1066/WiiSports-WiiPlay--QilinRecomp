@@ -69,6 +69,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release, which carri
 - In a picture wider than the game's own, the hand no longer flickers between two places when it is moved quickly.
 - In a picture wider than the game's own, a menu's buttons and panels are where you point at them, and have their own shape. Buttons at the sides were drawn away from where the game has them, the frame around a chosen Mii came apart, and the panels where you choose a Mii were stretched. The hand is where you point with a controller's stick too.
 - The Miis' eyes are always their own. Now and then a Mii or two had grey scribbles for eyes, others each time the game was started.
+- Launcher 48: moving the files folder, or unpacked discs, to another place no longer loses the rest of a file the drive couldn't read to its end. Such a file stays where it is, and the launcher names it.
 
 ## [0.5.0] - 2026-12-27
 
